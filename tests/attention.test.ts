@@ -1,0 +1,234 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { createServer } from 'node:http';
+import type { Server, ServerResponse } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import type { TestContext } from 'node:test';
+import { createRequestHandler } from '../server/src/api/router.ts';
+import { assessGoal, isCursor } from '../server/src/core/attention.ts';
+import { TrifoldEventBus } from '../server/src/core/events.ts';
+import { TrifoldStore } from '../server/src/core/store.ts';
+import { HarnessRunner } from '../server/src/harnesses/runner.ts';
+
+const cliPath = join(import.meta.dirname, '../bin/trifold.mjs');
+
+function fixture(t: TestContext) {
+  const dir = mkdtempSync(join(tmpdir(), 'trifold-attention-'));
+  const store = new TrifoldStore(dir);
+  t.after(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const goalId = store.createGoal({ title: 'Goal', cwd: dir }).id;
+  const taskId = store.createTask({ goalId, title: 'Task' }).id;
+  const create = (title: string, ...dependsOn: string[]) =>
+    store.createPoint({ goalId, taskId, title, prompt: title, dependsOn }).point.id;
+  const ask = (id: string, askedAt: string) => store.updatePoint(id, {
+    status: 'needs_human', pendingQuestion: { question: 'Which one?', options: ['A', 'B'], askedAt },
+  });
+  const createRun = (pointId: string) => store.createRun({
+    pointId, goalId, harness: 'codex', model: 'default', mode: 'fresh', compiledPrompt: '', eventsPath: join(dir, pointId),
+  });
+  const graph = (extra: object = {}) => ({ ...store.getGoalGraphSnapshot(goalId, [])!, ...extra });
+  return { dir, store, goalId, create, createRun, ask, graph };
+}
+
+async function serve(t: TestContext) {
+  const setup = fixture(t);
+  const { store, dir } = setup;
+  const eventBus = new TrifoldEventBus();
+  const streams = new Set<ServerResponse>();
+  let graphReads = 0;
+  let dropGraph = false;
+  const start = async (port = 0): Promise<Server> => {
+    const server = createServer();
+    server.listen(port, '127.0.0.1');
+    await once(server, 'listening');
+    const apiUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    const runner = new HarnessRunner({ store, eventBus, apiUrl, cliPath });
+    const handle = createRequestHandler({ store, eventBus, runner, apiUrl, staticDir: dir });
+    server.on('request', (req, res) => {
+      if (req.url?.startsWith('/api/events')) streams.add(res.once('close', () => streams.delete(res)));
+      if (req.url?.endsWith('/graph')) {
+        graphReads += 1;
+        if (dropGraph) {
+          dropGraph = false;
+          req.socket.destroy();
+          return;
+        }
+      }
+      void handle(req, res);
+    });
+    return server;
+  };
+  let server = await start();
+  const { port } = server.address() as { port: number };
+  const stop = async () => {
+    server.closeAllConnections();
+    server.close();
+    await once(server, 'close');
+  };
+  t.after(() => stop().catch(() => {}));
+  const cli = (args: string[], env: NodeJS.ProcessEnv = {}) =>
+    new Promise<{ code: number; stdout: string; stderr: string }>(resolve => {
+      execFile(process.execPath, [cliPath, ...args], {
+        env: { PATH: process.env.PATH, HOME: dir, TRIFOLD_API_URL: `http://127.0.0.1:${port}`, ...env }, timeout: 30000,
+      }, (error, stdout, stderr) => resolve({ code: error ? Number(error.code) : 0, stdout, stderr }));
+    });
+  // The CLI is waiting once it has a stream and has read the graph.
+  const waiting = async (reads = 1) => {
+    while (!streams.size || graphReads < reads) await new Promise(r => setTimeout(r, 10));
+  };
+  const reads = () => graphReads;
+  const changed = () => eventBus.publish({ type: 'graph.changed', goalId: setup.goalId });
+  const restart = async () => {
+    await stop();
+    server = await start(port);
+  };
+  return { ...setup, eventBus, cli, waiting, reads, changed, restart, dropNextGraph: () => { dropGraph = true; } };
+}
+
+test('assessGoal reports each question and failure once per cursor', t => {
+  const { store, create, createRun, ask, graph } = fixture(t);
+  assert.equal(assessGoal(graph()).reason, 'idle', 'an empty Goal is not done');
+  const a = create('A');
+  const gate = create('Gate', a);
+  ask(gate, '2026-01-01T00:00:00.000Z');
+  const before = assessGoal(graph());
+  assert.deepEqual([before.reason, before.needsHuman.length, before.ready.map(p => p.id)], ['idle', 0, [a]],
+    'a gate with unfinished inputs does not need anyone yet');
+  assert.equal(assessGoal(graph(), before.cursor).reason, null);
+
+  store.updatePoint(a, { status: 'done' });
+  const asked = assessGoal(graph(), before.cursor);
+  assert.equal(asked.reason, 'needs_human');
+  assert.deepEqual(asked.needsHuman, [{ id: gate, title: 'Gate', question: 'Which one?', options: ['A', 'B'] }]);
+  assert.equal(assessGoal(graph(), asked.cursor).reason, null);
+
+  ask(gate, '2026-01-02T00:00:00.000Z');
+  assert.equal(assessGoal(graph(), asked.cursor).reason, 'needs_human', 'a new question counts as new');
+
+  const b = create('B');
+  const run = createRun(b);
+  store.updateRun(run.id, { status: 'failed', error: 'x'.repeat(500) });
+  store.updatePointRuntime(b, { status: 'failed', lastRunId: run.id });
+  const failed = assessGoal(graph(), assessGoal(graph({ resumingPointIds: [b] })).cursor);
+  assert.equal(failed.reason, 'failed');
+  assert.equal(failed.failed[0].error?.length, 401);
+  const resuming = assessGoal(graph({ resumingPointIds: [b] }));
+  assert.deepEqual([resuming.phase, resuming.failed.length, resuming.resuming.length], ['active', 0, 1]);
+
+  // Orphan recovery after a crash leaves lastRunId on the run before the interrupted one.
+  store.updateRun(createRun(b).id, { status: 'interrupted', error: 'Server restarted' });
+  const crashed = assessGoal(graph(), failed.cursor);
+  assert.deepEqual([crashed.reason, crashed.failed[0].error, crashed.resolved], ['failed', 'Server restarted', []]);
+
+  const manual = create('Approve the release?');
+  store.updatePoint(manual, { status: 'needs_human' });
+  const open = assessGoal(graph(), crashed.cursor);
+  assert.equal(open.needsHuman.at(-1)?.question, 'Approve the release?');
+  store.updatePoint(manual, { prompt: 'Approve the rollback?', bumpVersion: true });
+  assert.equal(assessGoal(graph(), open.cursor).reason, 'needs_human', 'a reworded gate counts as new');
+  for (const view of [before, asked, failed, resuming, open]) assert.ok(isCursor(view.cursor), view.cursor);
+  for (const bad of ['', 'nope', 'idle,p_1', 'idle,p_1@1,']) assert.ok(!isCursor(bad), bad);
+});
+
+test('assessGoal waits for live processes and reports a decision made elsewhere', t => {
+  const { store, create, createRun, ask, graph } = fixture(t);
+  const a = create('A');
+  const run = createRun(a);
+  store.updatePointRuntime(a, { status: 'done', lastRunId: run.id });
+  const exiting = assessGoal(graph({ liveRunIds: [run.id] }));
+  assert.deepEqual([exiting.reason, exiting.phase, exiting.running.map(p => p.id)], [null, 'active', [a]]);
+  assert.equal(assessGoal(graph(), exiting.cursor).reason, 'done');
+
+  const gate = create('Gate');
+  ask(gate, '2026-01-01T00:00:00.000Z');
+  create('Next', gate);
+  const { cursor } = assessGoal(graph());
+  const decision = 'Long question? '.repeat(40) + '→ A';
+  store.updatePoint(gate, {
+    status: 'done', pendingQuestion: null,
+    conclusion: { summary: 'long', artifacts: [], highlights: ['old', decision], updatedAt: '', source: 'human_edit' },
+  });
+  const answered = assessGoal(graph(), cursor);
+  assert.equal(answered.reason, 'changed');
+  assert.deepEqual(answered.resolved, [{ id: gate, title: 'Gate', status: 'done', outcome: decision }]);
+  store.deletePoint(gate);
+  assert.equal(assessGoal(graph(), cursor).resolved[0].status, 'deleted');
+});
+
+test('wait blocks until a gate opens, then until it is answered in the web UI', async t => {
+  const { goalId, store, create, ask, cli, waiting, reads, changed, eventBus } = await serve(t);
+  const a = create('A');
+  const gate = create('Gate', a);
+  ask(gate, '2026-01-01T00:00:00.000Z');
+  store.updatePointRuntime(a, { status: 'running' });
+
+  const first = cli(['wait', '--goal', goalId, '--json']);
+  await waiting();
+  for (let i = 0; i < 50; i++) eventBus.publish({ type: 'run.delta', goalId, payload: { text: 'graph.changed' } });
+  await new Promise(r => setTimeout(r, 200));
+  assert.equal(reads(), 1, 'output from a run does not trigger graph reads');
+  store.updatePointRuntime(a, { status: 'done' });
+  changed();
+  const opened = JSON.parse((await first).stdout);
+  assert.equal(opened.reason, 'needs_human');
+
+  const second = cli(['wait', '--goal', goalId, '--after', opened.cursor]);
+  await waiting(3);
+  store.updatePoint(gate, { status: 'stale', pendingQuestion: null });
+  changed();
+  const { code, stdout } = await second;
+  assert.equal(code, 0);
+  assert.match(stdout, /changed, 1\/2 done[\s\S]*Settled since the cursor:\n  \S+ Gate \[stale\]/);
+});
+
+test('wait survives a server restart and sees what changed meanwhile', async t => {
+  const { goalId, store, create, cli, waiting, restart, dropNextGraph } = await serve(t);
+  const a = create('A');
+  store.updatePointRuntime(a, { status: 'running' });
+  // Drop the first graph read too: a stream that opened once is enough to keep trying.
+  dropNextGraph();
+  const result = cli(['wait', '--goal', goalId, '--json']);
+  await waiting(2);
+  store.updatePointRuntime(a, { status: 'done' });
+  await restart();
+  assert.equal(JSON.parse((await result).stdout).reason, 'done');
+});
+
+test('status and wait use distinct exit codes and say what to do next', async t => {
+  const { goalId, store, create, cli } = await serve(t);
+  store.updatePointRuntime(create('A'), { status: 'running' });
+  const wait = ['wait', '--goal', goalId];
+  const cases: [string[], NodeJS.ProcessEnv, number, RegExp][] = [
+    [['wait'], {}, 2, /requires --goal/],
+    [['status', '--nope'], {}, 2, /--nope/],
+    [[...wait, '--after', 'nope'], {}, 2, /Copy the cursor/],
+    [[...wait, '--timeout', '0'], {}, 2, /seconds above 0/],
+    [wait, { TRIFOLD_POINT_ID: 'p_1' }, 2, /for operators/],
+    [[...wait, '--timeout', '1'], {}, 124, /keep waiting/],
+    [['wait', '--goal', 'missing'], {}, 1, /not found/i],
+    [wait, { TRIFOLD_API_URL: 'http://127.0.0.1:1' }, 5, /Cannot reach Trifold at http:\/\/127\.0\.0\.1:1 .*\n.*trifold serve/],
+    [['graph'], { TRIFOLD_API_URL: 'http://127.0.0.1:1' }, 1, /Cannot reach Trifold/],
+  ];
+  for (const [args, env, code, message] of cases) {
+    const result = await cli(args, env);
+    assert.equal(result.code, code, args.join(' ') + result.stderr);
+    assert.match(result.stderr, message);
+    assert.equal(result.stdout, '');
+  }
+  store.updateGoal(goalId, { autoAdvance: true, remote: { sshTarget: 'host', remoteCwd: '/work' } });
+  store.updatePointRuntime(store.listPoints(goalId)[0].id, { status: 'pending' });
+  const idle = await cli([...wait, '--timeout', '1']);
+  assert.deepEqual([idle.code, /idle/.test(idle.stdout)], [0, true], 'a short timeout still reports an idle Goal');
+  store.updatePointRuntime(store.listPoints(goalId)[0].id, { status: 'running' });
+  const overview = JSON.parse((await cli(['status', '--json'])).stdout);
+  assert.deepEqual(overview.goals.map((g: { id: string; phase: string; running: number }) => [g.id, g.phase, g.running]),
+    [[goalId, 'active', 1]]);
+  assert.match((await cli(['status', '--goal', goalId], { TRIFOLD_POINT_ID: 'p_1' })).stdout, /active, 0\/1 done/);
+});
