@@ -19,7 +19,7 @@ import { listSshHosts } from '../server/src/harnesses/ssh.ts';
 import { InvalidEdgeEndpointError, TrifoldStore } from '../server/src/core/store.ts';
 import {
   applyGraphPatch, EdgeConflictError, forkPoint, getDownstreamPointIds, getReadyPoints, isActiveHumanGate,
-  propagateGoalStale, propagateStale, wouldCreateCycle,
+  propagateGoalStale, propagateStale, questionId, wouldCreateCycle,
 } from '../server/src/core/graph.ts';
 import { compilePointPrompt, isTrifoldSkillInstalled, planPointContext } from '../server/src/core/context-compiler.ts';
 import { TrifoldEventBus } from '../server/src/core/events.ts';
@@ -1556,6 +1556,7 @@ test('same-task inheritance and resume send the human decision without replaying
   assert.equal(before.sessionStrategy, 'append_upstream');
   assert.equal(before.kvCacheAttempted, true);
   assert.doesNotMatch(before.compiledPrompt, /\[SYNC DELTA/);
+  store.updatePoint(a.id, { status: 'needs_human' });
   const { point: answered } = await request('POST', 'points/' + a.id + '/answer', { answer: 'Use UTC only' });
   assert.equal(answered.sessionVersion, a.version);
   assert.equal(answered.version, a.version + 1);
@@ -1659,7 +1660,11 @@ test('API locks prompt edits and decisions, supports explicit unlock and stales 
   await request('POST', path + '/agent/ask-human', { question: 'Which zone?', runId: askRun.id });
   store.updateRun(askRun.id, { status: 'done' });
   store.updatePointRuntime(a.id, { activeRunId: null, lastRunId: askRun.id });
-  const { point: answered } = await request('POST', path + '/answer', { answer: 'UTC' });
+  const gate = store.getPoint(a.id)!;
+  await request('POST', path + '/answer', { answer: 'UTC', questionId: 'v1' }, 409);
+  await request('POST', path + '/answer', { answer: 'UTC', questionId: 1 }, 400);
+  assert.deepEqual(store.getPoint(a.id), gate);
+  const { point: answered } = await request('POST', path + '/answer', { answer: 'UTC', questionId: questionId(gate) });
   assert.equal(answered.lockedByHuman, true);
   assert.match(answered.prompt, /^Revised[\s\S]*Which zone\?[\s\S]*UTC/);
   assert.match(answered.conclusion.summary, /Validated the data[\s\S]*UTC/);
@@ -1674,14 +1679,19 @@ test('API locks prompt edits and decisions, supports explicit unlock and stales 
   await request('PATCH', path, { lockedByHuman: false });
   const startMock = t.mock.method(runner, 'startPointRun', async (_args: Parameters<HarnessRunner['startPointRun']>[0], applyAnswer: () => Point) =>
     ({ point: applyAnswer(), run: null }));
+  await request('POST', path + '/answer', { answer: 'No weekends', rerunPoint: true }, 409);
+  assert.equal(startMock.mock.calls.length, 0, 'a settled Point does not start');
+  store.updatePoint(a.id, { status: 'needs_human' });
   const rerun = await request('POST', path + '/answer', { answer: 'No weekends', rerunPoint: true });
   assert.equal(rerun.point.lockedByHuman, true);
   assert.match(rerun.point.prompt, /UTC[\s\S]*No weekends/);
   assert.match(rerun.point.conclusion.summary, /UTC[\s\S]*No weekends/);
   assert.equal(startMock.mock.calls.length, 1);
   assert.equal(startMock.mock.calls[0]?.arguments[0]?.extraInstruction, undefined);
-  await Promise.all(['First', 'Second'].map(answer => request('POST', path + '/answer', { answer })));
-  for (const answer of ['First', 'Second']) assert.ok(store.getPoint(a.id)?.prompt.includes(answer));
+  store.updatePoint(a.id, { status: 'needs_human' });
+  const both = await Promise.allSettled(['First', 'Second'].map(answer => request('POST', path + '/answer', { answer })));
+  assert.deepEqual(both.map(r => r.status).sort(), ['fulfilled', 'rejected'], 'only one of two answers wins');
+  await request('POST', 'points/missing/answer', { answer: 'A' }, 404);
 });
 
 test('planPointContext distinguishes KV-cache fork/append, inline human decision, and cross-harness read', t => {

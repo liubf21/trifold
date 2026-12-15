@@ -34,6 +34,8 @@ const usage = `Usage: trifold [--host <host>] [--port <port>] [--data-dir <dir>]
   status [--goal <id>] [--json]  Show what is running and what needs you
   wait --goal <id> [--after <cursor>] [--timeout <seconds>] [--json]
        Block until a decision, a failure, or a finished or idle Goal needs you
+  answer <pointId> --question-id <id> --text '...' [--rerun | --no-rerun] [--json]
+       Pass on a decision the user made
   graph [--goal <id>]
   read-session <pointId> [--level card|index|slice] [--from 0] [--limit 30] [--query '...']
                          [--max-chars N] [--event-index N] [--include-raw]

@@ -73,11 +73,12 @@ async function serve(t: TestContext) {
     await once(server, 'close');
   };
   t.after(() => stop().catch(() => {}));
-  const cli = (args: string[], env: NodeJS.ProcessEnv = {}) =>
+  const cli = (args: string[], env: NodeJS.ProcessEnv = {}, input = '') =>
     new Promise<{ code: number; stdout: string; stderr: string }>(resolve => {
-      execFile(process.execPath, [cliPath, ...args], {
+      const child = execFile(process.execPath, [cliPath, ...args], {
         env: { PATH: process.env.PATH, HOME: dir, TRIFOLD_API_URL: `http://127.0.0.1:${port}`, ...env }, timeout: 30000,
       }, (error, stdout, stderr) => resolve({ code: error ? Number(error.code) : 0, stdout, stderr }));
+      child.stdin!.end(input);
     });
   // The CLI is waiting once it has a stream and has read the graph.
   const waiting = async (reads = 1) => {
@@ -106,7 +107,10 @@ test('assessGoal reports each question and failure once per cursor', t => {
   store.updatePoint(a, { status: 'done' });
   const asked = assessGoal(graph(), before.cursor);
   assert.equal(asked.reason, 'needs_human');
-  assert.deepEqual(asked.needsHuman, [{ id: gate, title: 'Gate', question: 'Which one?', options: ['A', 'B'] }]);
+  assert.deepEqual(asked.needsHuman, [{
+    id: gate, title: 'Gate', questionId: String(Date.parse('2026-01-01T00:00:00.000Z')),
+    question: 'Which one?', options: ['A', 'B'], rerunsAfterAnswer: false,
+  }]);
   assert.equal(assessGoal(graph(), asked.cursor).reason, null);
 
   ask(gate, '2026-01-02T00:00:00.000Z');
@@ -231,4 +235,28 @@ test('status and wait use distinct exit codes and say what to do next', async t 
   assert.deepEqual(overview.goals.map((g: { id: string; phase: string; running: number }) => [g.id, g.phase, g.running]),
     [[goalId, 'active', 1]]);
   assert.match((await cli(['status', '--goal', goalId], { TRIFOLD_POINT_ID: 'p_1' })).stdout, /active, 0\/1 done/);
+});
+
+test('answer passes on one decision for the question that was read', async t => {
+  const { goalId, store, create, ask, cli } = await serve(t);
+  const gate = create('Gate');
+  ask(gate, '2026-01-01T00:00:00.000Z');
+  const read = async () => JSON.parse((await cli(['status', '--goal', goalId, '--json'])).stdout).needsHuman[0].questionId;
+  const old = await read();
+  ask(gate, '2026-01-02T00:00:00.000Z');
+  const answer = (questionId: string, text = 'A') => ['answer', gate, '--question-id', questionId, '--text', text];
+  const outdated = await cli(answer(old));
+  assert.deepEqual([outdated.code, /question has changed/.test(outdated.stderr)], [4, true]);
+  assert.equal((await cli(answer(await read()), { TRIFOLD_POINT_ID: gate })).code, 2, 'a worker cannot answer');
+  assert.equal((await cli(['answer', gate, '--text', 'A'])).code, 2, 'the question ID is required');
+  assert.equal((await cli(answer(await read(), '-'))).code, 2, 'standard input was empty');
+  assert.equal(store.getPoint(gate)?.status, 'needs_human');
+
+  const { stdout, code } = await cli([...answer(await read(), '-'), '--json'], {}, 'A, but "quoted"\n');
+  assert.equal(code, 0);
+  const result = JSON.parse(stdout);
+  assert.deepEqual([result.point.status, result.runId], ['done', null], 'a gate without runs only records the decision');
+  assert.match(store.getPoint(gate)!.conclusion!.summary, /Which one\? → .*A, but "quoted"$/);
+  const again = await cli(answer(old));
+  assert.deepEqual([again.code, /already have been answered/.test(again.stderr)], [4, true]);
 });

@@ -60,6 +60,12 @@ export function isActiveHumanGate(point: Point, pointsById: Map<string, Point>, 
     edges.every(e => e.toPointId !== point.id || pointsById.get(e.fromPointId)?.status === 'done');
 }
 
+/** Names one question of a gate, so an answer to an older question can be refused. */
+export function questionId({ pendingQuestion, version }: Point): string {
+  // A gate made by hand may carry its question in the prompt only.
+  return pendingQuestion ? String(Date.parse(pendingQuestion.askedAt)) : 'v' + version;
+}
+
 function markStale(store: StoreLike, points: Point[], edges: Edge[], reason: string): string[] {
   // Check readiness before any writes so gate invalidation does not depend on traversal order.
   const changed = points.filter(point => {

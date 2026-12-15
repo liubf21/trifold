@@ -1,11 +1,14 @@
 import type { GoalGraphSnapshot, Point } from '../../../shared/types.ts';
-import { getReadyPoints, isActiveHumanGate } from './graph.ts';
+import { getReadyPoints, isActiveHumanGate, questionId } from './graph.ts';
 
 export type AttentionReason = 'needs_human' | 'failed' | 'done' | 'idle' | 'changed';
 type Phase = 'active' | 'done' | 'idle';
 
 export const INITIAL_CURSOR = 'active';
 export const isCursor = (value: string) => /^(active|done|idle)(,[\w-]+@[\w-]*)*$/.test(value);
+
+/** Same default as the web UI. */
+export const hasRun = (point: Point) => Boolean(point.activeRunId || point.lastRunId);
 
 const brief = ({ id, title }: Point) => ({ id, title });
 const clip = (text: string | null | undefined) =>
@@ -36,8 +39,7 @@ export function assessGoal(
 
   const phase: Phase = running.length || resuming.length ? 'active'
     : points.length && doneCount === points.length ? 'done' : 'idle';
-  // A gate made by hand may carry its question in the prompt only.
-  const gateItems = gates.map(p => `${p.id}@${p.pendingQuestion ? Date.parse(p.pendingQuestion.askedAt) : 'v' + p.version}`);
+  const gateItems = gates.map(p => `${p.id}@${questionId(p)}`);
   // Runs are newest first. After a crash lastRunId can still name the run before the interrupted one.
   const failedItems = failed.map(p => `${p.id}@${runs(p)[0]?.id ?? ''}`);
   const items = [...gateItems, ...failedItems];
@@ -57,7 +59,10 @@ export function assessGoal(
     goal: { id: goal.id, title: goal.title, cwd: goal.cwd, remote: goal.remote, autoAdvance: goal.autoAdvance },
     progress: { done: doneCount, total: points.length },
     needsHuman: gates.map(p => ({
-      ...brief(p), question: p.pendingQuestion?.question ?? p.prompt, options: p.pendingQuestion?.options ?? [],
+      ...brief(p), questionId: questionId(p),
+      question: p.pendingQuestion?.question ?? p.prompt, options: p.pendingQuestion?.options ?? [],
+      // A worker that asked mid-run continues with the answer. A gate without runs only records it.
+      rerunsAfterAnswer: hasRun(p),
     })),
     failed: failed.map(p => ({ ...brief(p), error: clip(runs(p)[0]?.error) })),
     running: running.map(p => ({

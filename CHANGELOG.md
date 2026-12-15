@@ -7,10 +7,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Changed
+- `POST /api/points/:id/answer` now returns `409` when the Point is not waiting for a decision. Before, an answer could be recorded twice or on a Point that never asked.
 - Refined [README.md](./README.md), [README-zh-CN.md](./README-zh-CN.md), and the illustrated Getting Started guides.
 - Switched the default first-run starter Goal to **Add a to-do feature** and replaced the sidebar language switch with a compact icon picker.
 
 ### Added
+- Added `trifold answer`, which names the question it answers, so a late answer cannot land on a newer question ([#29](https://github.com/liubf21/trifold/issues/29)).
 - Added `trifold status` and `trifold wait`, so an agent or a script learns when a Goal needs a decision, failed, finished or stopped, without polling ([#29](https://github.com/liubf21/trifold/issues/29)).
 - Added open-source governance and security documentation ([SECURITY.md](./SECURITY.md), [CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md), [CHANGELOG.md](./CHANGELOG.md), PR template, and Dependabot configuration).
 

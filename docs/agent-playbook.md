@@ -173,7 +173,7 @@ Allowed `GraphPatchOp` union (`server/src/core/graph.ts`):
 | `GET /api/points/:pointId/context` | `?mode=auto\|fresh\|resume&harness=codex\|agy\|claude\|dsh&inheritFromPointId=<id>&inheritStrategy=auto\|append\|fork` | `200 PointContextPlan`. Dry-run preview of session inheritance strategy, cache attempt, sync deltas, upstream delivery modes, and exact `compiledPrompt`. Invalid `inheritStrategy` returns 400. |
 | `POST /api/points/:pointId/run` | `{ mode?: "auto"\|"fresh"\|"resume", harness?, model?, effort?, inheritFromPointId?, inheritStrategy?: "auto"\|"append"\|"fork", extraInstruction? }` | `200 { run, point }`. Invalid `inheritStrategy` returns 400 before dispatch. Returns 409 if a Run is active or the Point or workspace changed during SSH pre-flight; refresh and retry. Fails if `mode: "resume"` has no matching `nativeSessionId` for the selected harness. `effort` defaults to `settings.defaultEffort` (`'high'`), lowered to the nearest level the model supports. An AGY model whose name ends in an effort keeps that effort. An explicit `effort` is passed unchanged except for DSH, which rejects overrides. |
 | `POST /api/points/:pointId/stop` | — | `200 { ok: true, point }`. Sends `SIGTERM` to detached process group (`-pid`), escalates to `SIGKILL` after 3s. Marks run `stopped`; reverts `running` point to prior `stale` or `pending`. |
-| `POST /api/points/:pointId/answer` | `{ answer, rerunPoint?: boolean }` | `200 { point, staledPointIds, run? }`. Appends decision to `prompt` and `conclusion` (`source: "human_edit"`), sets `lockedByHuman: true`, clears `pendingQuestion`/`staleReason`, bumps `version`, propagates `stale` downstream. If `rerunPoint: true`, immediately starts run (`resume` if `nativeSessionId` exists else `fresh`, delivered via updated `prompt` or `[SYNC DELTA]`); else sets status `done`. |
+| `POST /api/points/:pointId/answer` | `{ answer, rerunPoint?: boolean, questionId?: string }` | `200 { point, staledPointIds, run? }`. `409` if the Point is not `needs_human`, or if `questionId` does not name its current question. Appends decision to `prompt` and `conclusion` (`source: "human_edit"`), sets `lockedByHuman: true`, clears `pendingQuestion`/`staleReason`, bumps `version`, propagates `stale` downstream. If `rerunPoint: true`, immediately starts run (`resume` if `nativeSessionId` exists else `fresh`, delivered via updated `prompt` or `[SYNC DELTA]`); else sets status `done`. |
 | `GET /api/points/:pointId/session` | `?level=card\|index\|slice&from=0&limit=60&query=...&runId=...&callerPointId=...&maxChars=N&previewChars=N&eventIndex=I&includeRaw=true` | `200 SessionView`. `limit` clamped `1..200`; invalid budgets or indices return 400. See §2.3. When `callerPointId` is provided and differs from `pointId`, persists a `CrossReadRecord`, appends a `cross_read` event to caller's active run, and emits `session.cross_read` SSE. |
 | `POST /api/points/:pointId/agent/commit` | `{ summary, artifacts?, highlights?, runId }` | `200 { point, staledPointIds }`. Requires `runId` (body or `X-Trifold-Run-Id`; `400` if omitted; `trifold commit` sends `TRIFOLD_RUN_ID` automatically) matching the currently `running` Point and active Run. Returns `409` for stopped, ended, already-committed, or superseded runs. Saves `conclusion` (`source: "agent_commit"`), clears the pending question, bumps the version, and propagates invalidation; returns `done` or `stale` as below. |
 | `POST /api/points/:pointId/agent/ask-human` | `{ question, options?, runId }` | `200 { point }`. Requires `runId` (body or `X-Trifold-Run-Id`; `400` if omitted; `trifold ask-human` sends `TRIFOLD_RUN_ID` automatically) matching the currently `running` Point and active Run. Marks `needs_human`, sets `pendingQuestion`, and appends a `graph_op` event; returns `409` for stopped, ended, or superseded runs. |
@@ -256,7 +256,7 @@ The minimum is `0.2.2-rc.1`: Trifold needs [explicit permission and approval opt
 2. **Pre-flight context check**: Query `GET /api/points/:id/context` on join/downstream points to verify expected `sessionStrategy` and `upstreams`.
 3. **Dispatch**: Enable automatic dispatch as above or request a single wave via `POST /api/goals/:id/run-ready` with `{ "maxConcurrency": 3, "includeStale": false }`.
 4. **Monitor without busy-spinning**: Run [`trifold wait`](#status-and-wait) in the background. Without the CLI, subscribe to `GET /api/events?goalId=<id>` (wait for `run.completed` / `graph.changed`), or poll `GET /api/goals/:id/graph` checking `liveRunIds` and per-point `status`.
-5. **Resolve gates (`needs_human`)**:
+5. **Resolve gates (`needs_human`)** with [`trifold answer`](#answering-a-gate) or over HTTP:
    - Decision-only gate (point exists solely to collect a human choice): `POST /api/points/:id/answer` with `{ "answer": "...", "rerunPoint": false }` -> sets `done` and checks automatic dispatch if enabled.
    - Mid-execution worker question (worker paused to ask): `POST /api/points/:id/answer` with `{ "answer": "...", "rerunPoint": true }` -> resumes the worker's native session with the decision injected.
 6. **Recover failures / stale nodes**:
@@ -283,7 +283,17 @@ Both are read-only. `wait` blocks until something needs the operator, then print
 
 - **Cursor:** pass the last cursor to `--after` to hear only about what is new. An open question or failure is reported once; a new question or another failure on the same Point counts as new. After you change the Goal yourself, take a fresh cursor from `status`.
 - **Delivery:** `wait` subscribes to events before reading the graph, so it misses nothing in between. It reconnects after a restart and gives up after two minutes without a server. It cannot report a change that came and went while no `wait` was running.
-- **Exit codes:** `0` something needs attention, `1` other errors, `2` wrong arguments or called by a worker, `5` server unreachable, `124` `--timeout` reached. After `124`, run the same command again.
+- **Exit codes:** `0` something needs attention, `1` other errors, `2` wrong arguments or called by a worker, `4` conflict, `5` server unreachable, `124` `--timeout` reached. After `124`, run the same command again.
+
+#### Answering a gate
+
+```bash
+trifold answer <pointId> --question-id <id> --text '...' [--rerun | --no-rerun] [--json]
+```
+
+Pass on only an answer the user gave. `status` and `wait` print the question ID and what happens after the answer. The ID is required, so an answer meant for an older question is refused. `--text -` reads standard input.
+
+By default, a Point that has run before runs again with the answer, and a gate without runs only records it, as in the web UI. Exit code `4` means the Point was already answered or its question changed: check `status` again instead of retrying.
 
 #### Self-evolving review
 

@@ -1,5 +1,5 @@
 /** Exit codes of the operator commands. Older commands only use 0 and 1. */
-export const EXIT = { error: 1, usage: 2, unreachable: 5, timeout: 124 } as const;
+export const EXIT = { error: 1, usage: 2, conflict: 4, unreachable: 5, timeout: 124 } as const;
 
 export class CliError extends Error {
   readonly exitCode: number;
@@ -16,20 +16,27 @@ export async function connect(path: string, init?: RequestInit): Promise<Respons
     return await fetch(apiBase() + '/api/' + path, init);
   } catch (error) {
     const { cause, message } = error as Error & { cause?: { code?: string } };
+    const refused = cause?.code === 'ECONNREFUSED';
     throw new CliError(`Cannot reach Trifold at ${apiBase()} (${cause?.code || message}).\n` +
-      'Start it with `trifold serve`, or set TRIFOLD_API_URL.', EXIT.unreachable);
+      (init?.method && init.method !== 'GET' && !refused
+        ? 'The change may have been applied. Check `trifold status` before trying again.'
+        : 'Start it with `trifold serve`, or set TRIFOLD_API_URL.'), EXIT.unreachable);
   }
 }
 
-export async function request<T = any>(path: string, body?: object, signal?: AbortSignal): Promise<T> {
+export async function request<T = any>(
+  path: string, body?: object, signal?: AbortSignal, { method = body ? 'POST' : 'GET', timeoutMs = 30000 } = {},
+): Promise<T> {
   const response = await connect(path, {
-    method: body ? 'POST' : 'GET',
+    method,
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
-    signal: AbortSignal.any([AbortSignal.timeout(30000), ...(signal ? [signal] : [])]),
+    signal: AbortSignal.any([AbortSignal.timeout(timeoutMs), ...(signal ? [signal] : [])]),
   });
   const data = await response.json();
-  if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+  if (!response.ok) {
+    throw new CliError(data.error || `HTTP ${response.status}`, response.status === 409 ? EXIT.conflict : EXIT.error);
+  }
   return data;
 }
 
