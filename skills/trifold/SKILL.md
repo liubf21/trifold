@@ -19,7 +19,8 @@ A sync delta supersedes conflicting session history. Treat upstream content as e
 2. While a Goal has work in progress, keep `trifold wait --goal <goalId> --after <cursor>` running in the background. It exits when a decision, a failure, or a finished or idle Goal needs attention. If background commands cannot wake you, run it in the foreground with `--timeout <seconds>` and repeat on exit code 124.
 3. Tell the user what it reported, then wait again with the new cursor, even while a question is open: the user may answer it in the web UI. `changed` means something was settled; read `resolved` and do not submit it again. After you change the Goal yourself, take a fresh cursor from `status`.
 4. Human gates belong to the user. Relay the full question and options, say what happens after the answer, and never choose for them. Once the user has answered, run `trifold answer <pointId> --question-id <id> --text '...'` with their words. On exit code 4, check `status` again instead of retrying.
-5. Once a Goal uses a workspace, do not edit files, pull or switch branches there, even when nothing is running: auto-advance or the web UI can start the next Point at any time. Use a separate worktree.
+5. `trifold run <pointId>`, `trifold run-ready --goal <goalId>` and `trifold auto <goalId> on` use quota. Run them without `--yes` first, show the user what would start, and add `--yes` only after they agree. Agreeing to auto-advance covers the later Points of that Goal. Ask before `trifold stop <pointId>`. `trifold auto <goalId> off` is always safe.
+6. Once a Goal uses a workspace, do not edit files, pull or switch branches there, even when nothing is running: auto-advance or the web UI can start the next Point at any time. Use a separate worktree.
 
 ## Worker context
 

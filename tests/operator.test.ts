@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { Server, ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -289,4 +289,52 @@ test('an interrupted reply to an answer says that it may have been recorded', as
   });
   assert.equal(code, 5);
   assert.match(stderr, /may have been applied/);
+});
+
+test('run commands preview without --yes and start what they showed', async t => {
+  const { dir, goalId, store, create, ask, cli } = await serve(t);
+  const bin = join(dir, 'codex');
+  writeFileSync(bin, `#!/usr/bin/env node
+if (process.argv.includes('--version')) { console.log('codex-cli 1.0.0'); process.exit(); }
+console.log(JSON.stringify({ type: 'thread.started', thread_id: 'thread' }));
+console.log(JSON.stringify({ type: 'item.completed', item: { id: '1', type: 'agent_message', text: 'Finished' } }));
+`, { mode: 0o755 });
+  // The runner reads this in the test process, which hosts the server.
+  const before = process.env.TRIFOLD_CODEX_BIN;
+  process.env.TRIFOLD_CODEX_BIN = bin;
+  t.after(() => before === undefined ? delete process.env.TRIFOLD_CODEX_BIN : process.env.TRIFOLD_CODEX_BIN = before);
+
+  const a = create('A'), b = create('B', a), c = create('C', b), gate = create('Gate', c);
+  ask(gate, '2026-01-01T00:00:00.000Z');
+  const runs = () => store.listRunsForGoal(goalId).length;
+  const json = async (...args: string[]) => {
+    const { code, stdout, stderr } = await cli([...args, '--json']);
+    return { code, stderr, ...(stdout && JSON.parse(stdout)) };
+  };
+
+  const early = await json('run', b, '--effort', 'low', '--model', 'm1');
+  assert.deepEqual([early.code, early.effort, early.points[0].model, early.unfinishedInputs.map((p: { id: string }) => p.id)],
+    [3, 'low', 'm1', [a]]);
+  const wave = await json('run-ready', '--goal', goalId);
+  assert.deepEqual([wave.code, wave.points.map((p: { id: string }) => p.id)], [3, [a]]);
+  const auto = await json('auto', goalId, 'on');
+  assert.deepEqual([auto.code, auto.blocked, auto.points.length], [3, false, 1]);
+  assert.match((await cli(['auto', goalId, 'on'])).stdout, /Would start now:[\s\S]*uses model quota[\s\S]*Add --yes/);
+  for (const args of [['run', a, '--effort', 'huge'], ['run', a, '--mode', 'x'], ['run'], ['run-ready'],
+    ['run-ready', '--goal', goalId, '--max', '0'], ['auto', goalId], ['stop']]) {
+    assert.equal((await cli(args)).code, 2, args.join(' '));
+  }
+  assert.equal((await json('run', gate, '--yes')).code, 4, 'running a gate would drop its question');
+  assert.deepEqual([runs(), store.getGoal(goalId)?.autoAdvance], [0, false], 'nothing has started yet');
+
+  const started = await json('run-ready', '--goal', goalId, '--yes');
+  assert.deepEqual([started.code, started.started.map((r: { pointId: string }) => r.pointId)], [0, [a]]);
+  assert.equal((await json('wait', '--goal', goalId)).reason, 'idle');
+  assert.equal((await json('run', b, '--yes')).started[0].pointId, b);
+  assert.equal((await json('wait', '--goal', goalId)).reason, 'idle');
+  assert.equal((await json('auto', goalId, 'on', '--yes')).goal.autoAdvance, true);
+  assert.equal((await json('wait', '--goal', goalId)).reason, 'needs_human');
+  assert.equal(runs(), 3);
+  assert.equal((await json('auto', goalId, 'off')).goal.autoAdvance, false);
+  assert.equal((await json('stop', c)).point.status, 'done');
 });

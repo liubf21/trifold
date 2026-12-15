@@ -254,7 +254,7 @@ The minimum is `0.2.2-rc.1`: Trifold needs [explicit permission and approval opt
 
 1. **Create graph**: Create Goal (`POST /api/goals`) -> Tasks (`POST /api/goals/:id/tasks`) -> Points with `lockedByHuman: true` and explicit `dependsOn` (or one atomic `POST /api/goals/:id/apply-patch`).
 2. **Pre-flight context check**: Query `GET /api/points/:id/context` on join/downstream points to verify expected `sessionStrategy` and `upstreams`.
-3. **Dispatch**: Enable automatic dispatch as above or request a single wave via `POST /api/goals/:id/run-ready` with `{ "maxConcurrency": 3, "includeStale": false }`.
+3. **Dispatch** with the [run commands](#starting-and-stopping-runs) or over HTTP: Enable automatic dispatch as above or request a single wave via `POST /api/goals/:id/run-ready` with `{ "maxConcurrency": 3, "includeStale": false }`.
 4. **Monitor without busy-spinning**: Run [`trifold wait`](#status-and-wait) in the background. Without the CLI, subscribe to `GET /api/events?goalId=<id>` (wait for `run.completed` / `graph.changed`), or poll `GET /api/goals/:id/graph` checking `liveRunIds` and per-point `status`.
 5. **Resolve gates (`needs_human`)** with [`trifold answer`](#answering-a-gate) or over HTTP:
    - Decision-only gate (point exists solely to collect a human choice): `POST /api/points/:id/answer` with `{ "answer": "...", "rerunPoint": false }` -> sets `done` and checks automatic dispatch if enabled.
@@ -283,7 +283,7 @@ Both are read-only. `wait` blocks until something needs the operator, then print
 
 - **Cursor:** pass the last cursor to `--after` to hear only about what is new. An open question or failure is reported once; a new question or another failure on the same Point counts as new. After you change the Goal yourself, take a fresh cursor from `status`.
 - **Delivery:** `wait` subscribes to events before reading the graph, so it misses nothing in between. It reconnects after a restart and gives up after two minutes without a server. It cannot report a change that came and went while no `wait` was running.
-- **Exit codes:** `0` something needs attention, `1` other errors, `2` wrong arguments or called by a worker, `4` conflict, `5` server unreachable, `124` `--timeout` reached. After `124`, run the same command again.
+- **Exit codes:** `0` something needs attention, `1` other errors, `2` wrong arguments or called by a worker, `3` preview only, `4` conflict, `5` server unreachable, `124` `--timeout` reached. After `124`, run the same command again.
 
 #### Answering a gate
 
@@ -294,6 +294,21 @@ trifold answer <pointId> --question-id <id> --text '...' [--rerun | --no-rerun] 
 Pass on only an answer the user gave. `status` and `wait` print the question ID and what happens after the answer. The ID is required, so an answer meant for an older question is refused. `--text -` reads standard input.
 
 By default, a Point that has run before runs again with the answer, and a gate without runs only records it, as in the web UI. Exit code `4` means the Point was already answered or its question changed: check `status` again instead of retrying.
+
+#### Starting and stopping runs
+
+```bash
+trifold run <pointId> [--mode auto|fresh|resume] [--harness <kind>] [--model <id>] [--effort <level>] [--extra '...'] [--yes]
+trifold run-ready --goal <goalId> [--include-stale] [--max 3] [--yes]
+trifold auto <goalId> on|off [--yes]
+trifold stop <pointId>
+```
+
+- `run`, `run-ready` and `auto on` use quota. Without `--yes` they only show the Points, harness, model, effort and permission mode, then exit with code `3`. `--yes` states that the user agreed. Turning auto-advance on covers every later Point in that Goal, so make that clear when you ask.
+- `--harness` and `--model` are saved on the Point, as in the web UI. `--effort` applies to this run only.
+- `run` refuses a Point that waits for a decision, because starting it would drop the question. Use `trifold answer`.
+- `run-ready --yes` checks again when it starts, so it can start a Point that became ready after the preview.
+- `auto off` and `stop` take effect at once. `stop` ends the worker and leaves its file changes in place. Ask the user before stopping a run.
 
 #### Self-evolving review
 
