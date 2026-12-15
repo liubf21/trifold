@@ -321,11 +321,18 @@ console.log(JSON.stringify({ type: 'item.completed', item: { id: '1', type: 'age
   assert.deepEqual([auto.code, auto.blocked, auto.points.length], [3, false, 1]);
   assert.match((await cli(['auto', goalId, 'on'])).stdout, /Would start now:[\s\S]*uses model quota[\s\S]*Add --yes/);
   for (const args of [['run', a, '--effort', 'huge'], ['run', a, '--mode', 'x'], ['run'], ['run-ready'],
+    ['run', a, '--mode', 'resume'], ['run', a, '--harness', 'dsh', '--effort', 'low'],
     ['run-ready', '--goal', goalId, '--max', '0'], ['auto', goalId], ['stop']]) {
     assert.equal((await cli(args)).code, 2, args.join(' '));
   }
   assert.equal((await json('run', gate, '--yes')).code, 4, 'running a gate would drop its question');
   assert.deepEqual([runs(), store.getGoal(goalId)?.autoAdvance], [0, false], 'nothing has started yet');
+
+  const full = await json('run-ready', '--goal', store.createGoal({ title: 'Empty', cwd: dir }).id);
+  assert.deepEqual([full.code, full.points], [3, []], 'an empty preview is still a preview');
+  store.updateGoal(goalId, { archived: true });
+  assert.equal((await json('auto', goalId, 'on')).code, 1);
+  store.updateGoal(goalId, { archived: false });
 
   const started = await json('run-ready', '--goal', goalId, '--yes');
   assert.deepEqual([started.code, started.started.map((r: { pointId: string }) => r.pointId)], [0, [a]]);
