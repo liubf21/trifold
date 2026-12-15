@@ -50,9 +50,13 @@ type PreparedSession = Pick<OrganizeSessionItem, 'sessionId' | 'harness' | 'titl
 };
 type Active = {
   child: ChildProcess; pointId: string; runId: string; stopping: boolean; finished: Promise<void>;
-  /** Stopped by the server exiting, in a Goal that resumes the session after the restart. */
+  /** Stopped by the server exiting, not by a person. */
+  shutdown?: boolean;
+  /** That, in a Goal that resumes the session after the restart. */
   interrupted?: boolean;
 };
+// On a `stopped` run, tells a server exit from a person's stop, which leaves no error or the one the run had.
+const SHUT_DOWN = 'Trifold shut down before completion';
 type ResumeTimer = { timer: NodeJS.Timeout; runId: string };
 type Result = { message: string; usage?: RunUsage; error?: string; stderr?: string };
 type Invocation = {
@@ -786,7 +790,7 @@ export class HarnessRunner implements HarnessRunnerLike {
         }
         // The leader is gone, but a tool child in its group may not be: clean the group before `finish` releases it.
         if (active) terminate(active.child, 'SIGKILL');
-        this.finish(run, point, result, active?.stopping ?? false, active?.interrupted ?? false);
+        this.finish(run, point, result, active);
       })
       .catch(error => console.error('Failed to finalize run', run.id, error));
     if (active) active.finished = finished;
@@ -795,7 +799,8 @@ export class HarnessRunner implements HarnessRunnerLike {
     return { run, point: running };
   }
 
-  private finish(run: Run, initial: Point, result: Result, stopped: boolean, interrupted: boolean) {
+  private finish(run: Run, initial: Point, result: Result, active: Active | undefined) {
+    const { stopping: stopped = false, shutdown = false, interrupted = false } = active ?? {};
     const { store, eventBus } = this.options;
     const { goalId, pointId, id: runId } = run;
     const ids = { goalId, pointId, runId };
@@ -820,7 +825,7 @@ export class HarnessRunner implements HarnessRunnerLike {
         if (!point || !current) return null;
         const { nativeSessionId } = current;
         const nativeSessionPath = nativeSessionId === run.nativeSessionId ? path ?? current.nativeSessionPath : current.nativeSessionPath;
-        const error = interrupted ? 'Trifold shut down before completion' : stopped ? null
+        const error = shutdown ? SHUT_DOWN : stopped ? null
           : result.error || (point.status === 'running' && !summary
             ? ['No final assistant message', result.stderr].filter(Boolean).join('\n') : null);
         const finished = store.updateRun(runId, {
@@ -845,7 +850,7 @@ export class HarnessRunner implements HarnessRunnerLike {
         pointDone = final.status === 'done';
         return finished;
       });
-      if (updated?.error) {
+      if (updated?.error && updated.status !== 'stopped') {
         this.append(run, {
           timestamp: endedAt, kind: 'error', title: updated.status === 'interrupted' ? 'Run interrupted' : 'Run failed',
           text: updated.error, status: 'error',
@@ -905,6 +910,8 @@ export class HarnessRunner implements HarnessRunnerLike {
         return;
       }
       await this.startPointRun({ pointId, mode: 'resume' }, undefined, run);
+      // This failure no longer pauses the Goal, so the free slots need not wait for the resumed run to end.
+      void this.maybeAutoAdvance(run.goalId);
     } catch (error) {
       console.error('Auto-resume failed to start point', pointId, error);
     } finally {
@@ -942,7 +949,7 @@ export class HarnessRunner implements HarnessRunnerLike {
     const active = this.activeProcesses.get(pointId);
     if (active) {
       // A person's stop wins even when the server is already exiting.
-      active.interrupted = false;
+      active.shutdown = active.interrupted = false;
       await this.stopActive(active);
     }
     return this.options.store.getPoint(pointId);
@@ -959,7 +966,8 @@ export class HarnessRunner implements HarnessRunnerLike {
         const run = store.getRun(active.runId);
         // An unattended Goal resumes the session after the restart. A run a person is already stopping, and every
         // other Goal, stay stopped.
-        active.interrupted = !active.stopping && Boolean(run && canAutoResume(run.harness) && store.getGoal(run.goalId)?.autoAdvance);
+        active.shutdown = !active.stopping;
+        active.interrupted = active.shutdown && Boolean(run && canAutoResume(run.harness) && store.getGoal(run.goalId)?.autoAdvance);
         if (run) this.append(run, {
           timestamp: now(), kind: 'system', title: 'Server shutting down',
           text: active.interrupted
@@ -1018,8 +1026,11 @@ export class HarnessRunner implements HarnessRunnerLike {
       };
       const waitingForExit = (p: Point) => edges.some(e => e.toPointId === p.id && mayStillRun(e.fromPointId));
       const slots = Math.max(0, Math.floor(maxConcurrency) - points.filter(p => this.activeProcesses.has(p.id)).length);
-      // A Point whose last run was stopped waits for a person: auto-advance must not start it again, now or after a restart.
-      const stopped = (p: Point) => automatic && store.listRunsForPoint(p.id)[0]?.status === 'stopped';
+      // A Point whose last run a person stopped waits for a person: auto-advance must not start it again, now or after a restart.
+      const stopped = (p: Point) => {
+        const run = automatic ? store.listRunsForPoint(p.id)[0] : undefined;
+        return run?.status === 'stopped' && run.error !== SHUT_DOWN;
+      };
       return { ready, candidates: ready.filter(p => !waitingForExit(p) && !stopped(p)).slice(0, slots) };
     };
     const { ready, candidates, pausedReason } = select();

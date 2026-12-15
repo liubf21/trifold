@@ -679,6 +679,40 @@ test('a stop while auto-advance is off still holds when it is turned on again', 
   }
 });
 
+test('a Point only the server stopped is dispatched once auto-advance is on; one a person stopped is not', { timeout: 20000 }, async t => {
+  const { store, goalId, create, steps, calls, runs, status, newRunner } = fixture(t);
+  store.updateGoal(goalId, { autoAdvance: false });
+  const a = create('Stopped by the exit'), b = create('Stopped by a person');
+  steps(a, 'wait');
+  steps(b, 'wait');
+  const runner = newRunner();
+  await runner.startPointRun({ pointId: a });
+  await runner.startPointRun({ pointId: b });
+  await until(() => calls().length === 2, 'both workers');
+  await runner.stopPointRun(b);
+  await runner.shutdown();
+  for (const id of [a, b]) assert.deepEqual([runs(id)[0].status, status(id)], ['stopped', 'pending']);
+
+  store.updateGoal(goalId, { autoAdvance: true });
+  const restarted = newRunner();
+  assert.deepEqual((await restarted.maybeAutoAdvance(goalId)).startedRuns.map(run => run.pointId), [a]);
+  await until(() => status(a) === 'done', 'A to finish');
+  await sleep(200);
+  assert.deepEqual([runs(b).length, status(b)], [1, 'pending']);
+});
+
+test('other ready Points start as soon as a resume is running, not when it ends', { timeout: 20000 }, async t => {
+  const { goalId, create, steps, status, newRunner } = fixture(t, [200, 200]);
+  const a = create('A');
+  steps(a, 'rate', 'wait');
+  const runner = newRunner();
+  await runner.maybeAutoAdvance(goalId);
+  await until(() => status(a) === 'failed', 'A to wait for its resume');
+  const b = create('B');
+  await until(() => status(b) === 'done', 'B to finish while A is still running');
+  assert.equal(status(a), 'running');
+});
+
 test('a Goal description changed while a Point waits reaches the resumed session', { timeout: 20000 }, async t => {
   const { store, goalId, create, steps, calls, status, afterRun, newRunner } = fixture(t, [150, 150]);
   const a = create('A');
