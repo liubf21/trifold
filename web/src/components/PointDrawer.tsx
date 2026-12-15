@@ -28,7 +28,7 @@ import {
   Unlock,
   X,
 } from 'lucide-react';
-import { HARNESSES } from '../../../shared/types.ts';
+import { HARNESSES, REASONING_EFFORTS } from '../../../shared/types.ts';
 import type {
   CrossReadRecord,
   Edge,
@@ -96,6 +96,7 @@ interface PointDrawerProps {
       lockedByHuman?: boolean;
       harness?: HarnessKind;
       model?: string | null;
+      effort?: ReasoningEffort | null;
       conclusion?: PointConclusion | null;
     },
   ) => Promise<void>;
@@ -628,7 +629,8 @@ export function PointDrawer({
             }
             aria-label={tr('选择模型')}
           >
-            <option value="">{defaultModelLabel(point.harness, harnessInfo, defaultEffort)}</option>
+            <option value="">{point.effort && point.harness !== 'dsh'
+              ? tr('默认模型') : defaultModelLabel(point.harness, harnessInfo, defaultEffort)}</option>
             {modelOptions.map((m) => (
               <option key={m} value={m}>
                 {harnessInfo?.modelLabels?.[m] ?? m}
@@ -1276,6 +1278,18 @@ export function PointDrawer({
                     {tr('下次运行策略：')}{tr(SESSION_STRATEGY_LABEL[contextPlan.sessionStrategy])}
                   </span>
                 )}
+                <select
+                  className="tf-select tf-mono"
+                  style={{ width: 'auto', height: 24, padding: '0 4px', fontSize: 'var(--text-caption)' }}
+                  value={point.harness === 'dsh' ? '' : point.effort ?? ''}
+                  disabled={live || point.harness === 'dsh'}
+                  onChange={(e) => void onUpdatePoint(point.id, { effort: (e.target.value || null) as ReasoningEffort | null })}
+                  aria-label={tr('选择思考强度')}
+                  title={tr('思考强度。模型不支持时使用最接近的较低强度')}
+                >
+                  <option value="">{point.harness === 'dsh' ? tr('随配置') : tr('默认强度')}</option>
+                  {REASONING_EFFORTS.map((level) => <option key={level} value={level}>{level}</option>)}
+                </select>
               </div>
 
               {showHistory && !pendingRerun && contextPlan && (contextPlan.upstreams.length > 0 || contextPlan.hasSelfSyncDelta) && (

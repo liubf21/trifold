@@ -108,6 +108,8 @@ export interface Point {
   lockedByHuman: boolean;
   harness: HarnessKind;
   model: string | null;
+  /** Null follows the default effort. A level the model lacks falls back to the nearest one below. */
+  effort: ReasoningEffort | null;
   status: PointStatus;
   conclusion: PointConclusion | null;
   pendingQuestion: PointQuestion | null;
@@ -351,6 +353,7 @@ export type GraphPatchOp =
       prompt: string;
       harness?: HarnessKind;
       model?: string;
+      effort?: ReasoningEffort | null;
       dependsOn?: string[];
     }
   | {
@@ -360,6 +363,7 @@ export type GraphPatchOp =
       prompt?: string;
       harness?: HarnessKind;
       model?: string;
+      effort?: ReasoningEffort | null;
     }
   | {
       op: 'add_edge';

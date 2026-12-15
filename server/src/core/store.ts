@@ -124,7 +124,7 @@ export class TrifoldStore implements StoreLike {
       CREATE TABLE IF NOT EXISTS points (
         id TEXT PRIMARY KEY, goalId TEXT NOT NULL, taskId TEXT NOT NULL,
         title TEXT NOT NULL, prompt TEXT NOT NULL, harness TEXT NOT NULL ${harnessCheck},
-        model TEXT, status TEXT NOT NULL DEFAULT 'pending'
+        model TEXT, effort TEXT, status TEXT NOT NULL DEFAULT 'pending'
           CHECK(status IN ('pending','running','needs_human','done','stale','failed')),
         locked_by_human INTEGER NOT NULL DEFAULT 0, conclusion TEXT, pendingQuestion TEXT, staleReason TEXT,
         version INTEGER NOT NULL DEFAULT 1, activeRunId TEXT, lastRunId TEXT, spawnedByRunId TEXT,
@@ -179,6 +179,7 @@ export class TrifoldStore implements StoreLike {
     if (!goalColumns.has('remote')) this.db.exec('ALTER TABLE goals ADD COLUMN remote TEXT');
     if (goalColumns.has('version')) this.db.exec('ALTER TABLE goals DROP COLUMN version');
     const pointColumns = this.columns('points');
+    if (!pointColumns.has('effort')) this.db.exec('ALTER TABLE points ADD COLUMN effort TEXT');
     if (!pointColumns.has('spawnedByRunId')) this.db.exec('ALTER TABLE points ADD COLUMN spawnedByRunId TEXT');
     if (!pointColumns.has('locked_by_human')) {
       this.db.exec('ALTER TABLE points ADD COLUMN locked_by_human INTEGER NOT NULL DEFAULT 0');
@@ -525,9 +526,9 @@ export class TrifoldStore implements StoreLike {
       }
       const timestamp = now();
       const point = this.one<Point>(`
-        INSERT INTO points (id, goalId, taskId, title, prompt, harness, model, locked_by_human, createdAt, updatedAt, spawnedByRunId)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`, id('p'), input.goalId, input.taskId,
-        input.title, input.prompt, input.harness ?? 'codex', input.model ?? null,
+        INSERT INTO points (id, goalId, taskId, title, prompt, harness, model, effort, locked_by_human, createdAt, updatedAt, spawnedByRunId)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`, id('p'), input.goalId, input.taskId,
+        input.title, input.prompt, input.harness ?? 'codex', input.model ?? null, input.effort ?? null,
         Number(input.lockedByHuman ?? false), timestamp, timestamp, input.spawnedByRunId ?? null)!;
       const edges: Edge[] = [];
       for (const fromPointId of input.dependsOn ?? []) {
@@ -542,7 +543,7 @@ export class TrifoldStore implements StoreLike {
 
   updatePoint(key: string, input: UpdatePointInput): Point | null {
     const fields: (keyof Point)[] = [
-      'title', 'prompt', 'harness', 'model', 'lockedByHuman', 'taskId',
+      'title', 'prompt', 'harness', 'model', 'effort', 'lockedByHuman', 'taskId',
       'status', 'conclusion', 'pendingQuestion', 'staleReason',
     ];
     return this.transaction(() => {

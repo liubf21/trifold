@@ -313,7 +313,7 @@ console.log(JSON.stringify({ type: 'item.completed', item: { id: '1', type: 'age
   };
 
   const early = await json('run', b, '--effort', 'low', '--model', 'm1');
-  assert.deepEqual([early.code, early.effort, early.points[0].model, early.unfinishedInputs.map((p: { id: string }) => p.id)],
+  assert.deepEqual([early.code, early.points[0].effort, early.points[0].model, early.unfinishedInputs.map((p: { id: string }) => p.id)],
     [3, 'low', 'm1', [a]]);
   const wave = await json('run-ready', '--goal', goalId);
   assert.deepEqual([wave.code, wave.points.map((p: { id: string }) => p.id)], [3, [a]]);
@@ -374,6 +374,8 @@ test('graph commands build and change a Goal without starting anything', async t
   assert.deepEqual(store.listEdges(goal.id).map(e => [e.fromPointId, e.toPointId]), [[plan, gate], [gate, build]]);
   await json(['edit', plan, '--prompt', '-', '--model', 'default'], 'New plan');
   assert.deepEqual([store.getPoint(plan)?.prompt, store.getPoint(plan)?.model, store.getPoint(plan)?.lockedByHuman], ['New plan', null, true]);
+  assert.equal((await json(['edit', plan, '--effort', 'low'])).point.effort, 'low');
+  assert.equal((await json(['edit', plan, '--effort', 'default'])).point.effort, null);
   store.updatePoint(plan, { model: 'm1' });
   const copy = (await json(['fork', plan, '--harness', 'codex'])).point;
   assert.deepEqual([copy.harness, copy.model], ['codex', null], 'a model does not follow to another harness');

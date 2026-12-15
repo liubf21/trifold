@@ -13,6 +13,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Switched the default first-run starter Goal to **Add a to-do feature** and replaced the sidebar language switch with a compact icon picker.
 
 ### Added
+- A Point can store its own reasoning effort, so automatic runs no longer always use the default. Set it in the drawer, with `trifold edit <pointId> --effort <level>` or through the API ([#29](https://github.com/liubf21/trifold/issues/29)).
 - Added `trifold delete`, which shows what would be lost first, and `trifold settings` for the default models and effort ([#29](https://github.com/liubf21/trifold/issues/29)).
 - Added `trifold create-goal`, `apply`, `edit`, `unlink`, `move` and `fork` to build and change a graph from a conversation ([#29](https://github.com/liubf21/trifold/issues/29)).
 - Added `trifold run`, `run-ready`, `auto` and `stop`. Commands that use quota show what would start, and start it only with `--yes` ([#29](https://github.com/liubf21/trifold/issues/29)).
