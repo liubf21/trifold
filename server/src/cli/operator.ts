@@ -212,6 +212,7 @@ async function launchPlan(points: Point[], override: { harness?: HarnessKind; mo
     points: points.map(point => {
       const harness = override.harness ?? point.harness;
       const model = override.model || (point.harness === harness && point.model) || settings.defaultModels[harness] || 'default';
+      refuseDshOverride(harness, model, override.effort);
       return { id: point.id, title: point.title, harness, model };
     }),
   };
@@ -256,19 +257,18 @@ async function run(argv: string[]) {
     throw new CliError('This Point is waiting for a decision. Running it would drop the question. Use `trifold answer`.', EXIT.conflict);
   }
   if (point.activeRunId || point.status === 'running') throw new CliError('This Point is already running.', EXIT.conflict);
-  refuseDshOverride(harness ?? point.harness, model, effort);
-  if (values.yes) {
-    const { run } = await request<{ run: Run }>(
-      `points/${id(pointId)}/run`, { mode, harness, model, effort, extraInstruction }, undefined, LAUNCH,
-    );
-    return printStarted(values.json, [run]);
-  }
   const query = new URLSearchParams({ mode, ...(harness && { harness }) });
   const { sessionStrategy } = await request<PointContextPlan>(`points/${id(pointId)}/context?${query}`);
   if (mode === 'resume' && sessionStrategy !== 'resume_self') {
     throw new CliError('There is no session to resume with this harness. Use --mode auto or fresh.', EXIT.usage);
   }
   const plan = await launchPlan([point], { harness, model, effort });
+  if (values.yes) {
+    const { run } = await request<{ run: Run }>(
+      `points/${id(pointId)}/run`, { mode, harness, model, effort, extraInstruction }, undefined, LAUNCH,
+    );
+    return printStarted(values.json, [run]);
+  }
   const statusOf = new Map(graph.points.map(p => [p.id, p]));
   const unfinished = graph.edges.filter(e => e.toPointId === pointId).map(e => statusOf.get(e.fromPointId)!)
     .filter(p => p.status !== 'done').map(({ id, title, status }) => ({ id, title, status }));

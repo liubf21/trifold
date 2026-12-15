@@ -325,6 +325,10 @@ console.log(JSON.stringify({ type: 'item.completed', item: { id: '1', type: 'age
     ['run-ready', '--goal', goalId, '--max', '0'], ['auto', goalId], ['stop']]) {
     assert.equal((await cli(args)).code, 2, args.join(' '));
   }
+  assert.equal((await json('run', a, '--mode', 'resume', '--yes')).code, 2, 'the same checks apply with --yes');
+  const dsh = store.createPoint({ goalId, taskId: store.getPoint(a)!.taskId, title: 'D', prompt: 'D', harness: 'dsh', model: 'm1' }).point.id;
+  assert.equal((await json('run', dsh, '--yes')).code, 2, 'DSH would fail with a saved model');
+  store.deletePoint(dsh);
   assert.equal((await json('run', gate, '--yes')).code, 4, 'running a gate would drop its question');
   assert.deepEqual([runs(), store.getGoal(goalId)?.autoAdvance], [0, false], 'nothing has started yet');
 
