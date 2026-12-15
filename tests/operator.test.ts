@@ -409,3 +409,32 @@ test('graph commands build and change a Goal without starting anything', async t
   }
   assert.deepEqual(store.getGoalGraphSnapshot(goal.id, [])?.edges, before?.edges);
 });
+
+test('delete shows what would be lost and settings changes the defaults', async t => {
+  const { goalId, store, create, cli } = await serve(t);
+  const a = create('A'), b = create('B', a), c = create('C', b);
+  const json = async (...args: string[]) => {
+    const { code, stdout, stderr } = await cli([...args, '--json']);
+    return { code, stderr, ...(stdout && JSON.parse(stdout)) };
+  };
+  const preview = await json('delete', b);
+  assert.deepEqual([preview.code, preview.points.length, preview.edges, preview.downstream.map((p: { id: string }) => p.id)], [3, 1, 2, [c]]);
+  assert.match((await cli(['delete', goalId])).stdout, /3 Points[\s\S]*cannot be undone[\s\S]*--archive[\s\S]*Add --yes/);
+  assert.equal(store.listPoints(goalId).length, 3, 'a preview deletes nothing');
+  assert.equal((await json('delete', b, '--yes')).code, 0);
+  assert.deepEqual([store.getPoint(b), store.listEdges(goalId)], [null, []]);
+  assert.equal((await json('delete', b, '--yes')).code, 1);
+  const taskId = store.getPoint(a)!.taskId;
+  assert.deepEqual((await json('delete', taskId)).points.length, 2);
+  assert.equal((await json('delete', goalId, '--yes')).code, 0);
+  assert.equal(store.getGoal(goalId), null);
+
+  const { permissionMode } = store.getSettings();
+  assert.deepEqual((await json('settings', '--effort', 'low', '--model', 'codex=m1', '--model', 'claude=m=2')).settings,
+    { defaultEffort: 'low', defaultModels: { codex: 'm1', claude: 'm=2' }, permissionMode });
+  await json('settings', '--model', 'codex=default');
+  assert.deepEqual((await json('settings')).settings.defaultModels, { claude: 'm=2' });
+  for (const args of [['--effort', 'x'], ['--model', 'm1'], ['--model', 'x=m1']]) {
+    assert.equal((await json('settings', ...args)).code, 2, args.join(' '));
+  }
+});

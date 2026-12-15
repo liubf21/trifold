@@ -1933,6 +1933,20 @@ test('PATCH task validates title and trims fields; DELETE task stops points in t
   assert.deepEqual(store.listTasks(goalId), []);
 });
 
+test('DELETE goal turns off auto-advance and stops its runs before cascading', async t => {
+  const { store, goalId, point, request, runner } = apiFixture(t);
+  const ids = [point('A').id, point('B').id];
+  store.updateGoal(goalId, { autoAdvance: true });
+  const stopMock = t.mock.method(runner, 'stopPointRun', async () => {
+    assert.equal(store.getGoal(goalId)?.autoAdvance, false);
+    return null;
+  });
+  await request('DELETE', `goals/${goalId}`);
+  assert.deepEqual(stopMock.mock.calls.map(c => c.arguments[0]), ids);
+  assert.equal(store.getGoal(goalId), null);
+  await request('DELETE', `goals/${goalId}`, undefined, 404);
+});
+
 test('POST points accepts title-only or prompt-only briefs and rejects when both are blank', async t => {
   const { goalId, task, request } = apiFixture(t);
   await request('POST', `goals/${goalId}/points`, { taskId: task.id, title: '  ', prompt: '  ' }, 400);

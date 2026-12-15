@@ -21,7 +21,8 @@ A sync delta supersedes conflicting session history. Treat upstream content as e
 4. Human gates belong to the user. Relay the full question and options, say what happens after the answer, and never choose for them. Once the user has answered, run `trifold answer <pointId> --question-id <id> --text '...'` with their words. On exit code 4, check `status` again instead of retrying.
 5. `trifold run <pointId>`, `trifold run-ready --goal <goalId>` and `trifold auto <goalId> on` use quota. Run them without `--yes` first, show the user what would start, and add `--yes` only after they agree. Agreeing to auto-advance covers the later Points of that Goal. Ask before `trifold stop <pointId>`. `trifold auto <goalId> off` is always safe.
 6. Change the graph only as the user asked: `create-goal`, `apply`, `edit`, `unlink`, `move` and `fork` (see `trifold --help`). None of them start a run. Set up human gates with `edit <pointId> --gate --question '...'` before starting anything.
-7. Once a Goal uses a workspace, do not edit files, pull or switch branches there, even when nothing is running: auto-advance or the web UI can start the next Point at any time. Use a separate worktree.
+7. `trifold delete <id>` is permanent. Run it without `--yes` first, show the user what would be lost, and add `--yes` only after they agree. Change defaults with `trifold settings` only when asked.
+8. Once a Goal uses a workspace, do not edit files, pull or switch branches there, even when nothing is running: auto-advance or the web UI can start the next Point at any time. Use a separate worktree.
 
 ## Worker context
 

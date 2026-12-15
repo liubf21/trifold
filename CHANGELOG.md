@@ -7,11 +7,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Changed
+- Deleting a Goal now stops its live runs first, as deleting a Task or Point already did.
 - `POST /api/points/:id/answer` now returns `409` when the Point is not waiting for a decision. Before, an answer could be recorded twice or on a Point that never asked.
 - Refined [README.md](./README.md), [README-zh-CN.md](./README-zh-CN.md), and the illustrated Getting Started guides.
 - Switched the default first-run starter Goal to **Add a to-do feature** and replaced the sidebar language switch with a compact icon picker.
 
 ### Added
+- Added `trifold delete`, which shows what would be lost first, and `trifold settings` for the default models and effort ([#29](https://github.com/liubf21/trifold/issues/29)).
 - Added `trifold create-goal`, `apply`, `edit`, `unlink`, `move` and `fork` to build and change a graph from a conversation ([#29](https://github.com/liubf21/trifold/issues/29)).
 - Added `trifold run`, `run-ready`, `auto` and `stop`. Commands that use quota show what would start, and start it only with `--yes` ([#29](https://github.com/liubf21/trifold/issues/29)).
 - Added `trifold answer`, which names the question it answers, so a late answer cannot land on a newer question ([#29](https://github.com/liubf21/trifold/issues/29)).

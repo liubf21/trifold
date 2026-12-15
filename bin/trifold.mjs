@@ -51,6 +51,8 @@ const usage = `Usage: trifold [--host <host>] [--port <port>] [--data-dir <dir>]
   unlink <fromPointId> <toPointId>
   move <pointId> [--task <id>] [--goal <id>]
   fork <pointId> [--title] [--prompt] [--harness] [--model]  Copy a Point with its dependencies
+  delete <goalId | taskId | pointId> [--yes]  Show what would be lost, or delete it with --yes
+  settings [--model <harness>=<model>]... [--effort <level>]  Show or change the defaults
   graph [--goal <id>]
   read-session <pointId> [--level card|index|slice] [--from 0] [--limit 30] [--query '...']
                          [--max-chars N] [--event-index N] [--include-raw]

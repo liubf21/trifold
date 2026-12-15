@@ -122,7 +122,7 @@ The server parses each distinct transcript locally before the SQLite transaction
 | `GET /api/goals` | — | `200 { goals: Goal[] }` includes archived Goals. Order: `archived ASC, pinned DESC, updatedAt DESC, rowid DESC`. |
 | `POST /api/goals` | `{ title, description?, cwd?, remote?: { sshTarget, remoteCwd }\|null, maxAutoSpawns?: number }` | `201 { goal }`. Creates one default Task. `cwd` defaults to server `process.cwd()` for local Goals, or an isolated empty scratch directory under `<dataDir>/remote-workspaces/<goalId>` when `remote` is set and `cwd` is omitted. New Goals start with `autoAdvance`, `pinned` and `archived` all `false`. Migration defaults missing flags to `false` and `remote` to `null`. |
 | `PATCH /api/goals/:goalId` | `{ title?, description?, cwd?, remote?: { sshTarget, remoteCwd }\|null, autoAdvance?: boolean, maxAutoSpawns?: number, pinned?: boolean, archived?: boolean }` | `200 { goal, staledPointIds }`. Invalid flags, quotas, malformed `remote` or conflicting requests return 400 (see below). Sending `autoAdvance: true` triggers a readiness check (§1.3). Changing `description`, `cwd` or `remote` invalidates completed work goal-wide (subject to the gate rules below) and bumps active running Points so in-flight runs finish `stale` instead of advancing downstream. |
-| `DELETE /api/goals/:goalId` | — | `200 { ok: true }`. Cascades tasks, points, edges, runs, cross-reads. |
+| `DELETE /api/goals/:goalId` | — | `200 { ok: true }`. Stops live runs first, then cascades tasks, points, edges, runs, cross-reads. |
 | `GET /api/goals/:goalId/graph` | — | `200 GoalGraphSnapshot` (`goal`, `tasks`, `points`, `edges`, `runsByPoint`, `crossReads`, `liveRunIds`). |
 | `POST /api/goals/:goalId/tasks` | `{ title, description? }` | `201 { task }`. |
 | `PATCH /api/tasks/:taskId` | `{ title?, description? }` | `200 { task, staledPointIds }`. Changing `description` invalidates completed Points in the Task and their descendants, and bumps running Points in the Task so in-flight runs finish `stale`. |
@@ -336,6 +336,16 @@ None of these start a run. `apply` takes the same operations as [`apply-patch`](
 - **`edit` options:** a Goal takes `--title`, `--description`, `--max-auto-spawns` and `--[no-]archive`; a Task takes `--title` and `--description`; a Point takes `--title`, `--prompt`, `--harness`, `--model` (`default` follows the settings) and `--[no-]lock`. Changing a description or prompt marks completed work that depends on it `stale`, and the command lists it.
 - **Locked Points:** `apply` ignores title and prompt changes to a locked Point. `edit` changes them, so use it only when the user asked.
 - `--description -`, `--prompt -` and `--question -` read standard input.
+
+#### Deleting and settings
+
+```bash
+trifold delete <goalId | taskId | pointId> [--yes]
+trifold settings [--model <harness>=<model>]... [--effort <level>]
+```
+
+- `delete` cannot be undone. Without `--yes` it lists the Points, run history and dependencies that would go, and the Points that build on them, then exits with code `3`. It refuses while a run is live. Workspace files are not touched. Prefer `trifold edit <goalId> --archive` to hide a finished Goal.
+- `settings` without options shows the defaults. `<harness>=default` clears a default model. The permission mode is read-only here: only the user changes it, in the web UI.
 
 #### Self-evolving review
 

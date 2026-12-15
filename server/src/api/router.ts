@@ -599,8 +599,10 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
         }
 
         if (!sub && method === 'DELETE') {
-          const ok = store.deleteGoal(goalId);
-          if (!ok) return sendError(res, 404, 'Goal not found');
+          // Off first, or a run that ends meanwhile could start the next Point.
+          if (!store.updateGoal(goalId, { autoAdvance: false })) return sendError(res, 404, 'Goal not found');
+          await Promise.all(store.listPoints(goalId).map(point => runner.stopPointRun(point.id)));
+          store.deleteGoal(goalId);
           eventBus.publish({ type: 'graph.changed', goalId });
           sendJson(res, 200, { ok: true });
           return;
