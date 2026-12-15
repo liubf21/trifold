@@ -27,7 +27,8 @@ jobs:
           # Keep this version equal to the minimum in package.json "engines".
           - { os: ubuntu-latest, node: "24.0.0" }
           - { os: ubuntu-latest, node: "24" }
-          - { os: macos-latest, node: "24" }
+          # macos-latest (arm64) can queue for over 15 minutes; Intel runners have been quicker to start.
+          - { os: macos-26-intel, node: "24" }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
