@@ -1941,8 +1941,12 @@ test('DELETE goal turns off auto-advance and stops its runs before cascading', a
     assert.equal(store.getGoal(goalId)?.autoAdvance, false);
     return null;
   });
+  store.updatePointRuntime(ids[1], { activeRunId: 'late' });
+  await request('DELETE', `goals/${goalId}`, undefined, 409);
+  assert.ok(store.getGoal(goalId), 'a run that started meanwhile keeps the Goal');
+  store.updatePointRuntime(ids[1], { activeRunId: null });
   await request('DELETE', `goals/${goalId}`);
-  assert.deepEqual(stopMock.mock.calls.map(c => c.arguments[0]), ids);
+  assert.deepEqual(stopMock.mock.calls.map(c => c.arguments[0]), [...ids, ...ids]);
   assert.equal(store.getGoal(goalId), null);
   await request('DELETE', `goals/${goalId}`, undefined, 404);
 });

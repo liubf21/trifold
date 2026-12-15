@@ -602,6 +602,10 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           // Off first, or a run that ends meanwhile could start the next Point.
           if (!store.updateGoal(goalId, { autoAdvance: false })) return sendError(res, 404, 'Goal not found');
           await Promise.all(store.listPoints(goalId).map(point => runner.stopPointRun(point.id)));
+          // Deleting now would leave a worker that nothing tracks.
+          if (store.listPoints(goalId).some(point => point.activeRunId)) {
+            return sendError(res, 409, 'A run started while this goal was being deleted. Try again');
+          }
           store.deleteGoal(goalId);
           eventBus.publish({ type: 'graph.changed', goalId });
           sendJson(res, 200, { ok: true });

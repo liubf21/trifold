@@ -434,7 +434,7 @@ test('delete shows what would be lost and settings changes the defaults', async 
     { defaultEffort: 'low', defaultModels: { codex: 'm1', claude: 'm=2' }, permissionMode });
   await json('settings', '--model', 'codex=default');
   assert.deepEqual((await json('settings')).settings.defaultModels, { claude: 'm=2' });
-  for (const args of [['--effort', 'x'], ['--model', 'm1'], ['--model', 'x=m1']]) {
+  for (const args of [['--effort', 'x'], ['--model', 'm1'], ['--model', 'x=m1'], ['--model', 'dsh=m1']]) {
     assert.equal((await json('settings', ...args)).code, 2, args.join(' '));
   }
 });

@@ -565,7 +565,9 @@ async function settings(argv: string[]) {
   const defaultModels = values.model && Object.fromEntries(values.model.map(pair => {
     const [, harness, model] = /^([^=]+)=(.+)$/.exec(pair) ?? [];
     if (!model) throw new CliError('Use --model <harness>=<model>, or <harness>=default to clear it.', EXIT.usage);
-    return [oneOf('model', harness, HARNESSES)!, model === 'default' ? null : model];
+    const kind = oneOf('model', harness, HARNESSES)!;
+    refuseDshOverride(kind, model);
+    return [kind, model === 'default' ? null : model];
   }));
   const { settings } = await request<{ settings: TrifoldSettings }>('settings',
     defaultEffort || defaultModels ? { defaultEffort, defaultModels } : undefined, undefined,
