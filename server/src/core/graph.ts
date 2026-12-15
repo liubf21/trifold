@@ -117,7 +117,7 @@ function markContextChanged(store: StoreLike, points: Point[], reason: string): 
     if (!current) continue;
     if (current.status === 'running' || current.activeRunId) {
       store.updatePoint(current.id, { staleReason: mergeReason(current.staleReason, reason), bumpVersion: true });
-    } else if (current.status === 'stale' && current.nativeSessionId) {
+    } else if ((current.status === 'stale' || current.status === 'failed') && current.nativeSessionId) {
       const merged = mergeReason(current.staleReason, reason);
       if (merged !== current.staleReason) store.updatePoint(current.id, { staleReason: merged });
     }

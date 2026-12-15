@@ -1,0 +1,767 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { createServer as createTcpServer } from 'node:net';
+import { tmpdir, uptime } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import type { TestContext } from 'node:test';
+import type { Run } from '../shared/types.ts';
+import { createRequestHandler } from '../server/src/api/router.ts';
+import { autoResumeCount } from '../server/src/core/context-compiler.ts';
+import { TrifoldEventBus } from '../server/src/core/events.ts';
+import { GOAL_DESCRIPTION_CHANGED, propagateGoalStale } from '../server/src/core/graph.ts';
+import { TrifoldStore } from '../server/src/core/store.ts';
+import { isTransientFailure } from '../server/src/harnesses/parsers.ts';
+import { HarnessRunner, workerExited } from '../server/src/harnesses/runner.ts';
+
+const root = join(import.meta.dirname, '..');
+const RATE_LIMIT = 'exceeded retry limit, last status: 429 Too Many Requests';
+
+// Stub Codex. Each call takes the next step from steps.<pointId> (default `ok`) and logs itself to calls.jsonl.
+//   ok        answers and exits
+//   rate      opens the session, then fails on a rate limit
+//   nosession fails on a rate limit before any session exists
+//   fatal     opens the session, then fails on an error that will not pass
+//   wait      opens the session and runs until SIGTERM
+//   hang      like wait, with a tool child in the same process group that ignores SIGTERM
+const stubSource = `#!/usr/bin/env node
+const fs = require('node:fs');
+const { spawn } = require('node:child_process');
+const args = process.argv.slice(2);
+if (args[0] !== 'exec') process.exit(0);
+const dir = process.env.STUB_DIR, point = process.env.TRIFOLD_POINT_ID;
+const resume = args[1] === 'resume';
+const session = resume ? args.at(-2) : 'session-' + point;
+const file = dir + '/steps.' + point;
+const steps = fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\\n').filter(Boolean) : [];
+const step = steps.shift() ?? 'ok';
+fs.writeFileSync(file, steps.join('\\n'));
+const out = row => console.log(JSON.stringify(row));
+let prompt = '';
+process.stdin.on('data', chunk => { prompt += chunk; }).on('end', () => {
+  fs.appendFileSync(dir + '/calls.jsonl', JSON.stringify({ point, resume, session, step, pid: process.pid, prompt }) + '\\n');
+  if (step !== 'nosession') out({ type: 'thread.started', thread_id: session });
+  if (step === 'ok') return out({ type: 'item.completed', item: { type: 'agent_message', text: 'done ' + point } });
+  if (step === 'rate' || step === 'nosession') {
+    out({ type: 'turn.failed', error: { message: ${JSON.stringify(RATE_LIMIT)} } });
+    process.exit(1);
+  }
+  if (step === 'fatal') {
+    out({ type: 'turn.failed', error: { message: 'unsupported model' } });
+    process.exit(1);
+  }
+  if (step === 'hang') {
+    const child = spawn(process.execPath, ['-e', 'process.on("SIGTERM", () => {}); setInterval(() => {}, 1000);'], { stdio: 'ignore' });
+    fs.writeFileSync(dir + '/pids.' + point, process.pid + ' ' + child.pid);
+  }
+  setInterval(() => {}, 1000);
+});
+`;
+
+type Call = { point: string; resume: boolean; session: string; step: string; pid: number; prompt: string };
+
+const alive = (pid: number) => {
+  try { process.kill(pid, 0); return true; }
+  catch (error) { return (error as NodeJS.ErrnoException).code === 'EPERM'; }
+};
+const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+const until = async (check: () => boolean, what: string | (() => string), timeoutMs = 10000) => {
+  const deadline = Date.now() + timeoutMs;
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error('Timed out waiting for ' + (typeof what === 'string' ? what : what()));
+    await sleep(20);
+  }
+};
+const mark = (parent: Run) => `[trifold:auto-resume parent=${parent.id}]\n`;
+
+function fixture(t: TestContext, delays = [40, 80]) {
+  const dir = mkdtempSync(join(tmpdir(), 'trifold-recovery-'));
+  const stub = join(dir, 'stub');
+  writeFileSync(stub, stubSource, { mode: 0o755 });
+  // No test may read the real home, real sessions or a real CLI.
+  const env: Record<string, string> = {
+    TRIFOLD_CODEX_BIN: stub, STUB_DIR: dir, HOME: dir, CODEX_HOME: '', TRIFOLD_RUN_TIMEOUT_MS: '',
+  };
+  const previous = Object.keys(env).map(key => [key, process.env[key]] as const);
+  Object.assign(process.env, env);
+  const store = new TrifoldStore(dir);
+  const bus = new TrifoldEventBus();
+  const runners: HarnessRunner[] = [];
+  const spare: number[] = [];
+  const newRunner = (autoResumeDelaysMs = delays) => {
+    const runner = new HarnessRunner({
+      store, eventBus: bus, apiUrl: 'http://127.0.0.1:1', cliPath: join(root, 'bin/trifold.mjs'), autoResumeDelaysMs,
+    });
+    runners.push(runner);
+    return runner;
+  };
+  t.after(async () => {
+    await Promise.all(runners.map(runner => runner.shutdown()));
+    for (const pid of spare) try { process.kill(-pid, 'SIGKILL'); } catch { /* gone */ }
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+    for (const [key, value] of previous) if (value === undefined) delete process.env[key]; else process.env[key] = value;
+  });
+  const goalId = store.createGoal({ title: 'Goal', cwd: dir }).id;
+  store.updateGoal(goalId, { autoAdvance: true });
+  const taskId = store.createTask({ goalId, title: 'Task' }).id;
+  // The brief is unmistakable, so a resume that replays it is caught.
+  const create = (title: string, ...dependsOn: string[]) =>
+    store.createPoint({ goalId, taskId, title, prompt: 'ORIGINAL BRIEF ' + title, dependsOn }).point.id;
+  const steps = (pointId: string, ...list: string[]) => writeFileSync(join(dir, 'steps.' + pointId), list.join('\n'));
+  const calls = (pointId?: string): Call[] => (existsSync(join(dir, 'calls.jsonl'))
+    ? readFileSync(join(dir, 'calls.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line) as Call) : [])
+    .filter(call => !pointId || call.point === pointId);
+  /** Newest first. */
+  const runs = (pointId: string) => store.listRunsForPoint(pointId);
+  const status = (pointId: string) => store.getPoint(pointId)!.status;
+  // Runs right after the runner finished the Point's run and scheduled what follows, before any timer can fire.
+  const afterRun = (pointId: string, act: () => unknown) => {
+    const publish = bus.publish.bind(bus);
+    let done = false;
+    bus.publish = event => {
+      publish(event);
+      if (!done && event.type === 'run.completed' && event.pointId === pointId) {
+        done = true;
+        setImmediate(act);
+      }
+    };
+  };
+  /** A live process group of its own, as a worker has. */
+  const sleeper = async () => {
+    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore' });
+    await once(child, 'spawn');
+    spare.push(child.pid!);
+    return child;
+  };
+  /** What a server that died mid-run leaves behind, after the next start reconciled it. `committed`: the worker had already committed its conclusion. */
+  const orphan = (pointId: string, pid: number, committed = false) => {
+    const session = 'session-' + pointId;
+    const run = store.createRun({
+      goalId, pointId, mode: 'fresh', sessionStrategy: 'fresh', harness: 'codex', model: 'default',
+      compiledPrompt: 'ORIGINAL BRIEF', eventsPath: join(dir, 'runs', pointId, 'events.jsonl'),
+    });
+    store.updateRun(run.id, { pid, nativeSessionId: session });
+    store.updatePointRuntime(pointId, {
+      status: committed ? 'done' : 'running', activeRunId: run.id, nativeSessionId: session,
+      ...(committed && { conclusion: { summary: 'early', artifacts: [], highlights: [], updatedAt: new Date().toISOString(), source: 'agent_commit' as const } }),
+    });
+    assert.deepEqual(store.reconcileOrphanedRuns(), [run.id]);
+    assert.equal(store.getRun(run.id)!.status, 'interrupted');
+    assert.equal(status(pointId), committed ? 'done' : 'failed');
+    return run.id;
+  };
+  return { dir, store, bus, goalId, taskId, create, steps, calls, runs, status, afterRun, newRunner, sleeper, orphan };
+}
+
+test('only rate limits, overload and dropped connections count as temporary failures', () => {
+  for (const error of [
+    RATE_LIMIT,
+    'stream disconnected before completion: error sending request',
+    'stream closed before response.completed',
+    'Selected model is at capacity. Please try a different model.',
+    'We are currently experiencing high demand, which may cause temporary errors.',
+    'unexpected status 503 Service Unavailable',
+    'API Error: Connection lost mid-response',
+    'API Error: The computer went to sleep mid-response',
+    'API Error: 529 {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}',
+    'API Error: 500 {"type":"error","error":{"type":"api_error","message":"Internal server error"}}',
+    'Request rejected (429)',
+    'rate_limit_exceeded',
+    'RESOURCE_EXHAUSTED: model API overloaded',
+    'UNAVAILABLE: stream ended prematurely',
+    'read ECONNRESET',
+    'getaddrinfo EAI_AGAIN api.example.com',
+    'socket hang up',
+    'No final assistant message\nfetch failed',
+    'Run timed out',
+  ]) assert.equal(isTransientFailure(error), true, error);
+  for (const error of [
+    null, '',
+    // A subscription limit resets in hours, not minutes.
+    "You've hit your 5-hour limit · resets 4:50pm",
+    'You’ve hit your usage limit. Try again later.',
+    '429 Quota exceeded for this billing period',
+    'usage_limit_reached',
+    'Your credit balance is too low to access the API',
+    'stream ended, reason: content_filter',
+    'API Error: 400 {"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long"}}',
+    'context_window_exceeded',
+    'API Error: 401 authentication_error',
+    'UNAUTHENTICATED: request had invalid credentials',
+    'PERMISSION_DENIED',
+    'unsupported model',
+    'No final assistant message',
+    'codex exited (SIGKILL)',
+    'Process terminated before completion (recovered on startup)',
+    // A number alone proves nothing: stderr holds any text.
+    'wrote 500 lines to out.txt, then exited 1',
+  ]) assert.equal(isTransientFailure(error), false, String(error));
+});
+
+test('automatic resumes are counted from the newest unbroken chain of marked runs', () => {
+  const run = (id: string, compiledPrompt: string) => ({ id, compiledPrompt }) as Run;
+  const first = run('r_1', 'Point: A');
+  const second = run('r_2', '[trifold:auto-resume parent=r_1]\nResume point p.');
+  const third = run('r_3', '[trifold:auto-resume parent=r_2]\nResume point p.');
+  assert.equal(autoResumeCount([]), 0);
+  assert.equal(autoResumeCount([first]), 0);
+  assert.equal(autoResumeCount([second, first]), 1);
+  assert.equal(autoResumeCount([third, second, first]), 2);
+  // A run a person started carries no mark, wherever the text appears.
+  const manual = run('r_4', 'Resume point p.\nAdditional instruction: [trifold:auto-resume parent=r_3]\n');
+  assert.equal(autoResumeCount([manual, third, second, first]), 0);
+  assert.equal(autoResumeCount([run('r_5', '[trifold:auto-resume parent=r_4]\nx'), manual, third, second, first]), 1);
+  // The mark must name the run right before it.
+  assert.equal(autoResumeCount([run('r_6', '[trifold:auto-resume parent=r_1]\nx'), third, second, first]), 0);
+});
+
+test('a rate-limited run is resumed once on its own session, then the Goal carries on', { timeout: 20000 }, async t => {
+  const { store, bus, goalId, create, steps, calls, runs, status, newRunner } = fixture(t);
+  const a = create('A'), b = create('B', a);
+  steps(a, 'rate');
+  const order: string[] = [];
+  const publish = bus.publish.bind(bus);
+  bus.publish = event => {
+    publish(event);
+    if (event.type === 'run.started' || event.type === 'run.completed') order.push(event.type + ':' + event.pointId);
+  };
+  await newRunner().maybeAutoAdvance(goalId);
+  await until(() => status(b) === 'done', 'B to finish');
+
+  const [resumed, failed] = runs(a);
+  assert.equal(runs(a).length, 2);
+  assert.deepEqual([failed.status, failed.error], ['failed', RATE_LIMIT]);
+  assert.deepEqual([resumed.status, resumed.mode, resumed.sessionStrategy], ['done', 'resume', 'resume_self']);
+  assert.equal(resumed.nativeSessionId, failed.nativeSessionId);
+  assert.ok(resumed.compiledPrompt.startsWith(mark(failed)), resumed.compiledPrompt);
+  assert.ok(Date.parse(resumed.startedAt) - Date.parse(failed.endedAt!) >= 40, 'the first resume waits its delay');
+  // The session is continued, never replayed.
+  const [fresh, again] = calls(a);
+  assert.deepEqual([fresh.resume, again.resume, again.session], [false, true, 'session-' + a]);
+  assert.match(fresh.prompt, /ORIGINAL BRIEF A/);
+  assert.doesNotMatch(again.prompt, /ORIGINAL BRIEF/);
+  assert.match(again.prompt, /continue from where it stopped/);
+  assert.equal(calls(a).length, 2);
+  // B waited for A: the Point stayed failed, and the Goal paused, until the resume was done.
+  assert.deepEqual(order, [a, a, b].flatMap(id => ['run.started:' + id, 'run.completed:' + id]));
+  assert.equal(status(a), 'done');
+  assert.equal(store.getPoint(a)!.conclusion?.summary, 'done ' + a);
+});
+
+test('the third failure in a row stays failed, and a run by a person starts the count again', { timeout: 20000 }, async t => {
+  const { goalId, create, steps, calls, runs, status, newRunner } = fixture(t);
+  const a = create('A'), b = create('B', a);
+  steps(a, 'rate', 'rate', 'rate');
+  const runner = newRunner();
+  await runner.maybeAutoAdvance(goalId);
+  await until(() => runs(a).length === 3 && runs(a)[0].status === 'failed', 'three failed runs');
+  await sleep(400);
+  const [third, second, first] = runs(a);
+  assert.equal(runs(a).length, 3, 'no third resume');
+  assert.ok(second.compiledPrompt.startsWith(mark(first)) && third.compiledPrompt.startsWith(mark(second)));
+  assert.ok(Date.parse(third.startedAt) - Date.parse(second.endedAt!) >= 80, 'the second resume waits longer');
+  assert.equal(status(a), 'failed');
+  assert.equal(runs(b).length, 0, 'the Goal stays paused');
+  assert.deepEqual(await runner.maybeAutoAdvance(goalId), { startedRuns: [], pausedReason: 'failed' });
+
+  // A person resumes it by hand. That run fails the same way, and is resumed automatically once more.
+  steps(a, 'rate');
+  await runner.startPointRun({ pointId: a, mode: 'resume' });
+  await until(() => status(b) === 'done', 'B to finish');
+  const [auto, manual] = runs(a);
+  assert.equal(runs(a).length, 5);
+  assert.doesNotMatch(manual.compiledPrompt, /trifold:auto-resume/);
+  assert.equal(manual.status, 'failed');
+  assert.ok(auto.compiledPrompt.startsWith(mark(manual)));
+  assert.equal(auto.status, 'done');
+  assert.equal(calls(a).length, 5);
+});
+
+test('other errors, a missing session, a closed switch and DSH are never resumed', { timeout: 20000 }, async t => {
+  const { store, goalId, taskId, dir, create, steps, calls, runs, status, newRunner } = fixture(t);
+  const runner = newRunner();
+  for (const step of ['fatal', 'nosession']) {
+    const a = create(step), b = create('after ' + step, a);
+    steps(a, step);
+    await runner.maybeAutoAdvance(goalId);
+    await until(() => status(a) === 'failed', step + ' to fail');
+    await sleep(300);
+    assert.equal(runs(a).length, 1, step);
+    assert.equal(runs(a)[0].nativeSessionId, step === 'fatal' ? 'session-' + a : null);
+    assert.equal(runs(b).length, 0, 'the Goal pauses');
+    assert.deepEqual(await runner.maybeAutoAdvance(goalId), { startedRuns: [], pausedReason: 'failed' });
+    // Out of the way of the next case.
+    store.deletePoint(b);
+    store.deletePoint(a);
+  }
+
+  // The same failure in a Goal that is not unattended.
+  store.updateGoal(goalId, { autoAdvance: false });
+  const manual = create('manual');
+  steps(manual, 'rate');
+  await runner.startPointRun({ pointId: manual });
+  await until(() => status(manual) === 'failed', 'manual run to fail');
+  await runner.maybeAutoAdvance(goalId);
+  await sleep(300);
+  assert.equal(runs(manual).length, 1);
+  store.deletePoint(manual);
+
+  // DSH keeps failing for good, even with a session and a temporary error on record.
+  store.updateGoal(goalId, { autoAdvance: true });
+  const dsh = store.createPoint({ goalId, taskId, title: 'DSH', prompt: 'DSH', harness: 'dsh' }).point.id;
+  const run = store.createRun({
+    goalId, pointId: dsh, mode: 'fresh', harness: 'dsh', model: 'default', compiledPrompt: 'DSH',
+    eventsPath: join(dir, 'runs', dsh, 'events.jsonl'), nativeSessionId: 'dsh-session',
+  });
+  store.updateRun(run.id, { status: 'failed', error: RATE_LIMIT, endedAt: new Date().toISOString() });
+  store.updatePointRuntime(dsh, { status: 'failed', lastRunId: run.id, nativeSessionId: 'dsh-session' });
+  assert.deepEqual(await runner.maybeAutoAdvance(goalId), { startedRuns: [], pausedReason: 'failed' });
+  await sleep(300);
+  assert.equal(runs(dsh).length, 1);
+  assert.equal(calls().length, 3);
+});
+
+test('a run past the time limit is ended with its whole process group, then resumed within the same budget', { timeout: 30000 }, async t => {
+  const { store, dir, goalId, create, steps, calls, runs, status, newRunner } = fixture(t, [40]);
+  // Long enough for a stub on a busy machine to open its session first: a run without one is not resumed.
+  const limit = 1500;
+  process.env.TRIFOLD_RUN_TIMEOUT_MS = String(limit);
+  const a = create('A');
+  steps(a, 'hang', 'hang');
+  const runner = newRunner();
+  await runner.maybeAutoAdvance(goalId);
+  await until(() => runs(a).length === 2 && runs(a)[0].status === 'failed', () => 'both runs to time out: ' +
+    JSON.stringify(runs(a).map(run => [run.status, run.error, run.nativeSessionId])));
+  const [second, first] = runs(a);
+  assert.deepEqual([first.error, second.error], ['Run timed out', 'Run timed out']);
+  assert.ok(Date.parse(first.endedAt!) - Date.parse(first.startedAt) >= limit);
+  assert.ok(second.compiledPrompt.startsWith(mark(first)));
+  assert.equal(calls(a)[1].resume, true);
+  // The tool child ignored SIGTERM and held no pipe: it goes with the group.
+  const [leader, child] = readFileSync(join(dir, 'pids.' + a), 'utf8').split(' ').map(Number);
+  await until(() => !alive(leader) && !alive(child), 'the timed-out group to exit', 3000);
+  // One resume was allowed here, and the timeout used it.
+  await sleep(300);
+  assert.equal(runs(a).length, 2);
+  assert.equal(status(a), 'failed');
+
+  // A Goal a person is watching has no limit.
+  store.updateGoal(goalId, { autoAdvance: false });
+  const watched = create('Watched');
+  steps(watched, 'wait');
+  await runner.startPointRun({ pointId: watched });
+  await sleep(limit + 300);
+  assert.equal(status(watched), 'running');
+  await runner.stopPointRun(watched);
+  assert.deepEqual([runs(watched)[0].status, status(watched)], ['stopped', 'pending']);
+});
+
+test('a Point a person stopped is not started again by a resume, auto-advance or a restart', { timeout: 20000 }, async t => {
+  const { store, goalId, create, steps, calls, runs, status, newRunner } = fixture(t);
+  const a = create('A'), other = create('Other');
+  steps(a, 'wait');
+  const runner = newRunner();
+  assert.equal((await runner.maybeAutoAdvance(goalId)).startedRuns.length, 2);
+  await until(() => status(other) === 'done' && calls(a).length === 1, 'the other Point to finish');
+  await runner.stopPointRun(a);
+  assert.deepEqual([runs(a)[0].status, status(a)], ['stopped', 'pending']);
+
+  assert.deepEqual(await runner.maybeAutoAdvance(goalId), { startedRuns: [] });
+  // A restart: the old server is gone and a new one starts on the same data.
+  await runner.shutdown();
+  assert.deepEqual(store.reconcileOrphanedRuns(), []);
+  const restarted = newRunner();
+  assert.deepEqual(await restarted.maybeAutoAdvance(goalId), { startedRuns: [] });
+  await sleep(300);
+  assert.equal(runs(a).length, 1);
+  assert.equal(status(a), 'pending');
+
+  // The person can still run it.
+  assert.equal((await restarted.runReadyPoints({ goalId })).startedRuns.length, 1);
+  await until(() => status(a) === 'done', 'A to finish');
+});
+
+test('stopping a Point that waits for its resume cancels it for good', { timeout: 20000 }, async t => {
+  const { goalId, create, steps, runs, status, afterRun, newRunner } = fixture(t, [150, 150]);
+  const a = create('A');
+  steps(a, 'rate');
+  const runner = newRunner();
+  let stopped: Promise<unknown> | undefined;
+  const waiting: string[][] = [];
+  afterRun(a, () => {
+    waiting.push(runner.getResumingPointIds(goalId));
+    stopped = runner.stopPointRun(a);
+    waiting.push(runner.getResumingPointIds(goalId));
+  });
+  await runner.maybeAutoAdvance(goalId);
+  await until(() => Boolean(stopped), 'the stop');
+  await stopped;
+  assert.deepEqual(waiting, [[a], []]);
+  assert.deepEqual([runs(a)[0].status, runs(a)[0].error, status(a)], ['stopped', RATE_LIMIT, 'failed']);
+  await sleep(500);
+  assert.equal(runs(a).length, 1);
+  // Not after a restart either: the stop is on the run, not in memory.
+  await runner.shutdown();
+  const restarted = newRunner([20, 20]);
+  assert.deepEqual(await restarted.maybeAutoAdvance(goalId), { startedRuns: [], pausedReason: 'failed' });
+  await sleep(300);
+  assert.equal(runs(a).length, 1);
+  assert.equal(status(a), 'failed');
+});
+
+test('closing auto-advance cancels a waiting resume, and opening it again resumes', { timeout: 20000 }, async t => {
+  const { store, goalId, create, steps, runs, status, afterRun, newRunner } = fixture(t, [150, 150]);
+  const a = create('A');
+  steps(a, 'rate');
+  const runner = newRunner();
+  let closed = false;
+  afterRun(a, () => { store.updateGoal(goalId, { autoAdvance: false }); closed = true; });
+  await runner.maybeAutoAdvance(goalId);
+  await until(() => closed, 'the switch to close');
+  await sleep(500);
+  assert.equal(runs(a).length, 1);
+  assert.equal(status(a), 'failed');
+
+  store.updateGoal(goalId, { autoAdvance: true });
+  await runner.maybeAutoAdvance(goalId);
+  await until(() => status(a) === 'done', 'A to resume');
+  assert.ok(runs(a)[0].compiledPrompt.startsWith(mark(runs(a)[1])));
+});
+
+test('archiving the Goal cancels a waiting resume', { timeout: 20000 }, async t => {
+  const { store, bus, goalId, create, steps, runs, status, afterRun, newRunner } = fixture(t, [1000, 1000]);
+  const a = create('A');
+  steps(a, 'rate');
+  const runner = newRunner();
+  const server = createServer().listen(0, '127.0.0.1');
+  t.after(() => server.close());
+  await once(server, 'listening');
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const apiUrl = 'http://127.0.0.1:' + address.port;
+  server.on('request', createRequestHandler({ store, runner, eventBus: bus, apiUrl, staticDir: store.dataDir }));
+  let archived: Promise<Response> | undefined;
+  afterRun(a, () => {
+    archived = fetch(apiUrl + '/api/goals/' + goalId, { method: 'PATCH', body: JSON.stringify({ archived: true }) });
+  });
+  await runner.maybeAutoAdvance(goalId);
+  await until(() => Boolean(archived), 'the archive request');
+  assert.equal((await archived!).status, 200);
+  assert.ok(Date.now() - Date.parse(runs(a)[0].endedAt!) < 1000, 'archived while the resume was still waiting');
+  assert.deepEqual([store.getGoal(goalId)!.archived, store.getGoal(goalId)!.autoAdvance], [true, false]);
+  await sleep(1500);
+  assert.equal(runs(a).length, 1);
+  assert.equal(status(a), 'failed');
+});
+
+test('shutting down cancels a waiting resume', { timeout: 20000 }, async t => {
+  const { goalId, create, steps, runs, status, afterRun, newRunner } = fixture(t, [150, 150]);
+  const a = create('A');
+  steps(a, 'rate');
+  const runner = newRunner();
+  let down: Promise<void> | undefined;
+  afterRun(a, () => { down = runner.shutdown(); });
+  await runner.maybeAutoAdvance(goalId);
+  await until(() => Boolean(down), 'the shutdown');
+  await down;
+  await sleep(500);
+  assert.equal(runs(a).length, 1);
+  assert.equal(status(a), 'failed');
+  assert.deepEqual(await runner.maybeAutoAdvance(goalId), { startedRuns: [] });
+});
+
+test('a run by a person replaces a waiting resume', { timeout: 20000 }, async t => {
+  const { goalId, create, steps, calls, runs, status, afterRun, newRunner } = fixture(t, [150, 150]);
+  const a = create('A');
+  steps(a, 'rate');
+  const runner = newRunner();
+  let rerun: Promise<unknown> | undefined;
+  afterRun(a, () => { rerun = runner.startPointRun({ pointId: a, mode: 'resume' }); });
+  await runner.maybeAutoAdvance(goalId);
+  await until(() => Boolean(rerun), 'the manual run');
+  await rerun;
+  await until(() => status(a) === 'done', 'A to finish');
+  await sleep(500);
+  assert.equal(runs(a).length, 2);
+  assert.doesNotMatch(runs(a)[0].compiledPrompt, /trifold:auto-resume/);
+  assert.equal(calls(a).length, 2);
+});
+
+test('only a process group that is certainly gone counts as exited', async t => {
+  const { sleeper } = fixture(t);
+  const startedAt = new Date().toISOString();
+  const child = await sleeper();
+  assert.equal(workerExited({ pid: child.pid!, startedAt }), false, 'a live group');
+  assert.equal(workerExited({ pid: null, startedAt }), false, 'no recorded process');
+  // Process 1 leads a group this user may not signal, and -1 would address every process.
+  assert.equal(workerExited({ pid: 1, startedAt }), false, 'never probe process 1');
+  process.kill(-child.pid!, 'SIGKILL');
+  await once(child, 'exit');
+  assert.equal(workerExited({ pid: child.pid!, startedAt }), true, 'the group is gone');
+  // A run from before this machine booted cannot have a live worker. Some sandboxes hide the boot time.
+  let booted: number | undefined;
+  try { booted = Date.now() - uptime() * 1000; } catch { /* unknown */ }
+  if (booted !== undefined) {
+    assert.equal(workerExited({ pid: process.pid, startedAt: new Date(booted - 60_000).toISOString() }), true);
+  }
+});
+
+test('after a crash, a restart resumes the interrupted Point and carries on with what is ready', { timeout: 20000 }, async t => {
+  const { goalId, create, calls, runs, status, newRunner, sleeper, orphan } = fixture(t);
+  const a = create('A'), b = create('B', a), free = create('Free');
+  // The old worker died with its server.
+  const old = await sleeper();
+  process.kill(-old.pid!, 'SIGKILL');
+  await once(old, 'exit');
+  const interrupted = orphan(a, old.pid!);
+
+  const restarted = newRunner();
+  // What the server does once it listens.
+  assert.deepEqual(await restarted.maybeAutoAdvance(goalId), { startedRuns: [], pausedReason: 'failed' });
+  await until(() => status(b) === 'done' && status(free) === 'done', 'the Goal to finish');
+  const [resumed, first] = runs(a);
+  assert.equal(first.id, interrupted);
+  assert.equal(runs(a).length, 2);
+  assert.ok(resumed.compiledPrompt.startsWith(`[trifold:auto-resume parent=${interrupted}]\n`));
+  assert.ok(Date.parse(resumed.startedAt) - Date.parse(first.endedAt!) >= 40);
+  assert.deepEqual(calls(a).map(call => [call.resume, call.session]), [[true, 'session-' + a]]);
+  assert.doesNotMatch(calls(a)[0].prompt, /ORIGINAL BRIEF/);
+});
+
+test('a Point whose old worker may still be running stays failed', { timeout: 20000 }, async t => {
+  const { goalId, create, calls, runs, status, newRunner, sleeper, orphan } = fixture(t);
+  const a = create('A'), b = create('B', a);
+  const old = await sleeper();
+  orphan(a, old.pid!);
+  const restarted = newRunner();
+  await restarted.maybeAutoAdvance(goalId);
+  await sleep(500);
+  assert.equal(runs(a).length, 1);
+  assert.equal(status(a), 'failed');
+  assert.equal(calls().length, 0, 'no second process');
+  assert.equal(alive(old.pid!), true, 'the old worker is never signalled');
+  assert.equal(runs(b).length, 0);
+
+  // Once it is gone, the next look at the Goal resumes the Point.
+  process.kill(-old.pid!, 'SIGKILL');
+  await once(old, 'exit');
+  await restarted.maybeAutoAdvance(goalId);
+  await until(() => status(b) === 'done', 'the Goal to finish');
+  assert.equal(runs(a).length, 2);
+});
+
+test('a clean shutdown interrupts unattended runs for the restart to resume; other Goals stay stopped', { timeout: 20000 }, async t => {
+  const { store, dir, goalId, create, steps, calls, runs, status, newRunner } = fixture(t);
+  const a = create('A'), b = create('B', a);
+  const stoppedByPerson = create('Stopped');
+  const watchedGoal = store.createGoal({ title: 'Watched', cwd: dir }).id;
+  const watched = store.createPoint({
+    goalId: watchedGoal, taskId: store.createTask({ goalId: watchedGoal, title: 'Task' }).id, title: 'W', prompt: 'W',
+  }).point.id;
+  for (const id of [a, stoppedByPerson, watched]) steps(id, 'wait');
+  const runner = newRunner();
+  await runner.maybeAutoAdvance(goalId);
+  await runner.startPointRun({ pointId: watched });
+  await until(() => calls().length === 3, 'three workers');
+  const pids = calls().map(call => call.pid);
+  // A stop by a person that the shutdown overtakes is still a stop.
+  const stop = runner.stopPointRun(stoppedByPerson);
+  await runner.shutdown();
+  await stop;
+  for (const pid of pids) assert.equal(alive(pid), false);
+  assert.deepEqual([runs(a)[0].status, status(a)], ['interrupted', 'failed']);
+  assert.deepEqual([runs(stoppedByPerson)[0].status, status(stoppedByPerson)], ['stopped', 'pending']);
+  assert.deepEqual([runs(watched)[0].status, status(watched)], ['stopped', 'pending']);
+
+  assert.deepEqual(store.reconcileOrphanedRuns(), []);
+  const restarted = newRunner();
+  await restarted.maybeAutoAdvance(goalId);
+  await until(() => status(b) === 'done', 'the Goal to finish');
+  assert.ok(runs(a)[0].compiledPrompt.startsWith(mark(runs(a)[1])));
+  assert.deepEqual(calls(a).map(call => call.resume), [false, true]);
+  await sleep(200);
+  assert.equal(runs(stoppedByPerson).length, 1);
+  assert.equal(runs(watched).length, 1);
+});
+
+test('after a crash, what builds on an early commit waits until that old worker is gone', { timeout: 20000 }, async t => {
+  const { goalId, create, calls, runs, status, newRunner, sleeper, orphan } = fixture(t);
+  const a = create('A'), b = create('B', a);
+  // A committed early, then the server died: the Point is done and its worker lives on.
+  const old = await sleeper();
+  orphan(a, old.pid!, true);
+  const restarted = newRunner();
+  assert.deepEqual(await restarted.maybeAutoAdvance(goalId), { startedRuns: [] });
+  await sleep(300);
+  assert.equal(runs(b).length, 0, 'B must not continue a session its old worker may still write');
+  assert.equal(alive(old.pid!), true, 'the old worker is never signalled');
+
+  process.kill(-old.pid!, 'SIGKILL');
+  await once(old, 'exit');
+  await restarted.maybeAutoAdvance(goalId);
+  await until(() => status(b) === 'done', 'B to finish');
+  assert.deepEqual(calls(b).map(call => [call.resume, call.session]), [[true, 'session-' + a]]);
+});
+
+test('a stop while the server shuts down still cancels the waiting resume for good', { timeout: 20000 }, async t => {
+  const { goalId, create, steps, calls, runs, status, afterRun, newRunner } = fixture(t, [400, 400]);
+  const a = create('A'), b = create('B');
+  steps(a, 'rate');
+  steps(b, 'wait');
+  const runner = newRunner();
+  let failed = false;
+  afterRun(a, () => { failed = true; });
+  await runner.maybeAutoAdvance(goalId);
+  await until(() => failed && calls(b).length === 1, 'A to wait for its resume while B runs');
+  // The shutdown has dropped its timers and waits for B when the stop arrives.
+  const shutdown = runner.shutdown();
+  await runner.stopPointRun(a);
+  await shutdown;
+  assert.deepEqual([runs(a)[0].status, status(a)], ['stopped', 'failed']);
+
+  const restarted = newRunner([20, 20]);
+  await restarted.maybeAutoAdvance(goalId);
+  await until(() => status(b) === 'done', 'B to be resumed');
+  await sleep(300);
+  assert.equal(runs(a).length, 1);
+  assert.equal(status(a), 'failed');
+});
+
+test('a stop after a resume was held back for a live old worker still cancels it', { timeout: 20000 }, async t => {
+  const { goalId, create, calls, runs, status, newRunner, sleeper, orphan } = fixture(t);
+  const a = create('A');
+  const old = await sleeper();
+  orphan(a, old.pid!);
+  const restarted = newRunner();
+  await restarted.maybeAutoAdvance(goalId);
+  // The resume came due and was refused, so no timer is left.
+  await sleep(300);
+  assert.equal(runs(a).length, 1);
+  await restarted.stopPointRun(a);
+  assert.deepEqual([runs(a)[0].status, status(a)], ['stopped', 'failed']);
+
+  process.kill(-old.pid!, 'SIGKILL');
+  await once(old, 'exit');
+  assert.deepEqual(await restarted.maybeAutoAdvance(goalId), { startedRuns: [], pausedReason: 'failed' });
+  await sleep(300);
+  assert.equal(runs(a).length, 1);
+  assert.equal(calls().length, 0);
+});
+
+test('a stop while auto-advance is off still holds when it is turned on again', { timeout: 20000 }, async t => {
+  const { store, goalId, create, steps, runs, status, afterRun, newRunner } = fixture(t);
+  const a = create('Stopped while the resume waits'), b = create('Stopped after the resume lapsed');
+  steps(a, 'rate');
+  steps(b, 'rate');
+  const runner = newRunner();
+  let stopped: Promise<unknown> | undefined;
+  afterRun(a, () => {
+    store.updateGoal(goalId, { autoAdvance: false });
+    stopped = runner.stopPointRun(a);
+  });
+  await runner.maybeAutoAdvance(goalId);
+  await until(() => Boolean(stopped) && status(b) === 'failed', 'both Points to fail');
+  await stopped;
+  // B's timer comes due while the switch is off, so none is left when the stop arrives.
+  await sleep(300);
+  await runner.stopPointRun(b);
+
+  store.updateGoal(goalId, { autoAdvance: true });
+  assert.deepEqual(await runner.maybeAutoAdvance(goalId), { startedRuns: [], pausedReason: 'failed' });
+  await sleep(300);
+  for (const id of [a, b]) {
+    assert.deepEqual(runs(id).map(run => [run.status, run.error]), [['stopped', RATE_LIMIT]]);
+    assert.equal(status(id), 'failed');
+  }
+});
+
+test('a Goal description changed while a Point waits reaches the resumed session', { timeout: 20000 }, async t => {
+  const { store, goalId, create, steps, calls, status, afterRun, newRunner } = fixture(t, [150, 150]);
+  const a = create('A');
+  steps(a, 'rate');
+  let waiting: string | undefined;
+  afterRun(a, () => {
+    // What PATCH /api/goals/:id does.
+    store.updateGoal(goalId, { description: 'NEW REQUIREMENT' });
+    propagateGoalStale(store, goalId, GOAL_DESCRIPTION_CHANGED);
+    waiting = status(a);
+  });
+  await newRunner().maybeAutoAdvance(goalId);
+  await until(() => status(a) === 'done', 'A to finish');
+  assert.equal(waiting, 'failed', 'the change leaves the waiting Point as it was');
+  const [, resumed] = calls(a);
+  assert.equal(resumed.resume, true);
+  assert.match(resumed.prompt, /NEW REQUIREMENT/);
+  assert.equal(store.getPoint(a)!.staleReason, null);
+});
+
+test('the real server dispatches unattended Goals when it starts, and schedules the resume of what its exit interrupted', { timeout: 40000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'trifold-recovery-server-'));
+  const stub = join(dir, 'stub');
+  writeFileSync(stub, stubSource, { mode: 0o755 });
+  const seed = new TrifoldStore(dir);
+  const goalId = seed.createGoal({ title: 'Goal', cwd: dir }).id;
+  seed.updateGoal(goalId, { autoAdvance: true });
+  const pointId = seed.createPoint({
+    goalId, taskId: seed.createTask({ goalId, title: 'Task' }).id, title: 'A', prompt: 'A',
+  }).point.id;
+  seed.close();
+  writeFileSync(join(dir, 'steps.' + pointId), 'wait');
+  const port = await new Promise<number>(resolve => {
+    const probe = createTcpServer().listen(0, '127.0.0.1', () => {
+      const { port } = probe.address() as { port: number };
+      probe.close(() => resolve(port));
+    });
+  });
+  const servers: ReturnType<typeof spawn>[] = [];
+  const launch = () => {
+    const child = spawn(process.execPath, ['--experimental-strip-types', 'server/src/index.ts'], {
+      cwd: root, stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, HOME: dir, CODEX_HOME: '', TRIFOLD_DATA_DIR: dir, TRIFOLD_HOST: '127.0.0.1', TRIFOLD_PORT: String(port),
+        TRIFOLD_CODEX_BIN: stub, TRIFOLD_AGY_BIN: stub, TRIFOLD_CLAUDE_BIN: stub, TRIFOLD_DSH_BIN: stub, STUB_DIR: dir,
+        TRIFOLD_RUN_TIMEOUT_MS: '' },
+    });
+    servers.push(child);
+    let text = '';
+    for (const stream of [child.stdout!, child.stderr!]) stream.on('data', chunk => { text += chunk; });
+    return { child, log: () => text };
+  };
+  const callLog = join(dir, 'calls.jsonl');
+  const calls = () => existsSync(callLog) ? readFileSync(callLog, 'utf8').trim().split('\n').map(line => JSON.parse(line) as Call) : [];
+  const inspect = () => {
+    const store = new TrifoldStore(dir);
+    try { return { point: store.getPoint(pointId)!, runs: store.listRunsForPoint(pointId) }; }
+    finally { store.close(); }
+  };
+  t.after(() => {
+    for (const child of servers) child.kill('SIGKILL');
+    for (const call of calls()) try { process.kill(-call.pid, 'SIGKILL'); } catch { /* gone */ }
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  // Nobody asks for the run: the Goal is unattended and the Point is ready.
+  const first = launch();
+  await until(() => calls().length === 1, 'the Point to be dispatched at startup\n' + first.log());
+  first.child.kill('SIGTERM');
+  const [code] = await once(first.child, 'exit');
+  assert.equal(code, 0, first.log());
+  assert.equal(alive(calls()[0].pid), false);
+  let { point, runs } = inspect();
+  assert.deepEqual([runs[0].status, point.status, point.activeRunId], ['interrupted', 'failed', null]);
+  assert.equal(runs[0].nativeSessionId, 'session-' + pointId);
+
+  // The restart waits out the first delay, counted from when that run ended, before it resumes. It starts nothing else.
+  const second = launch();
+  await until(() => second.log().includes('automatic resume 1/2 in'), 'the resume to be scheduled\n' + second.log());
+  assert.match(second.log(), new RegExp(`point ${pointId}: run ${runs[0].id} ended early; automatic resume 1/2 in ([1-5]?\\d|60)s`));
+  second.child.kill('SIGTERM');
+  assert.equal((await once(second.child, 'exit'))[0], 0, second.log());
+  ({ point, runs } = inspect());
+  assert.equal(runs.length, 1);
+  assert.equal(point.status, 'failed');
+  assert.equal(calls().length, 1);
+});

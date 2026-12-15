@@ -209,6 +209,7 @@ export type HarnessDetectionOptions = { forceRefresh?: boolean };
 export interface HarnessRunnerLike {
   detectHarnesses(settings?: TrifoldSettings, opts?: HarnessDetectionOptions): Promise<HarnessStatus[]>;
   getLiveRunIds(): string[];
+  getResumingPointIds(goalId: string): string[];
   startPointRun(args: {
     pointId: string;
     mode?: 'auto' | 'fresh' | 'resume';

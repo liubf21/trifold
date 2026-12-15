@@ -57,6 +57,8 @@ export function startServer(options: ServerOptions = {}) {
     if (reconciled.length > 0) {
       console.log(`[trifold] reconciled ${reconciled.length} orphaned run(s) from prior crash`);
     }
+    // Unattended Goals carry on by themselves: resume what the last exit cut short, then dispatch what is ready.
+    for (const goal of store.listGoals()) if (goal.autoAdvance) void runner.maybeAutoAdvance(goal.id);
   });
   installShutdownHandlers({ server, store, runner });
   return app;

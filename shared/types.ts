@@ -339,6 +339,8 @@ export interface GoalGraphSnapshot {
   runsByPoint: Record<string, Run[]>;
   crossReads: CrossReadRecord[];
   liveRunIds: string[];
+  /** Failed Points with an automatic resume scheduled. Server memory, like `liveRunIds`; only the graph endpoint adds it. */
+  resumingPointIds?: string[];
 }
 
 export type GraphPatchOp =

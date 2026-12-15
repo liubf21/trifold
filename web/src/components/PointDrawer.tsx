@@ -74,6 +74,8 @@ interface PointDrawerProps {
   runsByPoint: GoalGraphSnapshot['runsByPoint'];
   crossReads: CrossReadRecord[];
   liveRunIds: string[];
+  /** An automatic resume of this Point is scheduled. */
+  resuming: boolean;
   harnesses: HarnessStatus[];
   defaultEffort?: ReasoningEffort;
   initialTab: 'overview' | 'session';
@@ -154,6 +156,7 @@ export function PointDrawer({
   runsByPoint,
   crossReads,
   liveRunIds,
+  resuming,
   harnesses,
   defaultEffort = 'high',
   initialTab,
@@ -961,6 +964,30 @@ export function PointDrawer({
                 )}
               </div>
             </div>
+            {resuming && !live && (
+              <button
+                type="button"
+                className="tf-btn tf-btn-sm"
+                style={{ flexShrink: 0 }}
+                disabled={actionBusy !== null}
+                title={tr('稍后会自动续跑本点；取消后不会再自动启动')}
+                onClick={async () => {
+                  setActionBusy('stop');
+                  try {
+                    await onStopPoint(point.id);
+                  } finally {
+                    setActionBusy(null);
+                  }
+                }}
+              >
+                {actionBusy === 'stop' ? (
+                  <Loader2 size={12} className="animate-spin" />
+                ) : (
+                  <Square size={12} />
+                )}
+                <span>{tr('取消自动续跑')}</span>
+              </button>
+            )}
             {canResumeInterrupted && !live && (
               <button
                 type="button"

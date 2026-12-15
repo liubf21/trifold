@@ -457,6 +457,8 @@ export const english = {
   '续接': 'Next',
   '续接新探索点': 'Add follow-up point',
   '重跑': 'Rerun',
+  '取消自动续跑': 'Cancel auto-resume',
+  '稍后会自动续跑本点；取消后不会再自动启动': 'This Point resumes by itself soon. Cancel to keep it from starting again.',
   '续跑本点': 'Resume',
   '洁净新建': 'Fresh',
   '自动': 'Auto',

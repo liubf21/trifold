@@ -608,7 +608,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
         if (sub === 'graph' && method === 'GET') {
           const snapshot = store.getGoalGraphSnapshot(goalId, runner.getLiveRunIds());
           if (!snapshot) return sendError(res, 404, 'Goal not found');
-          sendJson(res, 200, snapshot);
+          sendJson(res, 200, { ...snapshot, resumingPointIds: runner.getResumingPointIds(goalId) });
           return;
         }
 
