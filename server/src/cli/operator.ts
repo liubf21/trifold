@@ -2,7 +2,7 @@ import { readFileSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
-import { HARNESSES, REASONING_EFFORTS } from '../../../shared/types.ts';
+import { AUTO_SPAWNS, HARNESSES, REASONING_EFFORTS } from '../../../shared/types.ts';
 import type {
   Edge, Goal, GoalGraphSnapshot, HarnessKind, Point, PointContextPlan, Run, Task, TrifoldSettings,
 } from '../../../shared/types.ts';
@@ -351,9 +351,11 @@ async function stop(argv: string[]) {
 const PATCH = { method: 'PATCH' };
 const staleNote = (ids: string[]) => ids.length ? `\nNow stale: ${ids.join(', ')}` : '';
 
-function wholeNumber(flag: string, value: string | undefined): number | undefined {
+function spawnLimit(value: string | undefined): number | undefined {
   if (value === undefined) return undefined;
-  if (!/^\d+$/.test(value)) throw new CliError(`--${flag} must be a whole number.`, EXIT.usage);
+  if (!/^\d+$/.test(value) || Number(value) > AUTO_SPAWNS.max) {
+    throw new CliError(`--max-auto-spawns must be a whole number from ${AUTO_SPAWNS.min} to ${AUTO_SPAWNS.max}.`, EXIT.usage);
+  }
   return Number(value);
 }
 
@@ -371,7 +373,7 @@ async function createGoal(argv: string[]) {
   }
   const { goal } = await request<{ goal: Goal }>('goals', {
     title: values.title, cwd, description: values.description && readText(values.description),
-    maxAutoSpawns: wholeNumber('max-auto-spawns', values['max-auto-spawns']),
+    maxAutoSpawns: spawnLimit(values['max-auto-spawns']),
   });
   if (values.json) return printJson({ goal: { id: goal.id, title: goal.title, cwd: goal.cwd } });
   console.log(`Created ${goal.title} (${goal.id}) in ${goal.cwd}.`);
@@ -437,13 +439,14 @@ async function edit(argv: string[]) {
     title: values.title?.trim(),
     description: values.description && readText(values.description),
     prompt: values.prompt && readText(values.prompt),
-    maxAutoSpawns: wholeNumber('max-auto-spawns', values['max-auto-spawns']),
+    maxAutoSpawns: spawnLimit(values['max-auto-spawns']),
     archived: values.archive, lockedByHuman: values.lock,
     harness: oneOf('harness', values.harness, HARNESSES),
     // `default` follows the setting for the harness.
     model: values.model === 'default' ? null : values.model,
   };
-  if (values.gate === false || !values.gate !== !values.question || (values.options && !values.gate)) {
+  const question = values.question && readText(values.question).trim();
+  if (values.gate === false || !values.gate !== !question || (values.options && !values.gate)) {
     throw new CliError("A gate needs --gate --question '...' [--options 'A|B'].", EXIT.usage);
   }
   if (values.gate) {
@@ -453,7 +456,7 @@ async function edit(argv: string[]) {
     }
     body.status = 'needs_human';
     body.pendingQuestion = {
-      question: readText(values.question!).trim(), askedAt: new Date().toISOString(),
+      question, askedAt: new Date().toISOString(),
       options: (values.options ?? '').split('|').map(option => option.trim()).filter(Boolean),
     };
   }

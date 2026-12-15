@@ -397,6 +397,8 @@ test('graph commands build and change a Goal without starting anything', async t
     [['edit', plan], 2, /Nothing to change/],
     [['edit', goal.id, '--prompt', 'x'], 2, /goal has no --prompt/],
     [['edit', plan, '--question', 'x'], 2, /needs --gate/],
+    [['edit', plan, '--gate', '--question', ' '], 2, /needs --gate/],
+    [['edit', goal.id, '--max-auto-spawns', '201'], 2, /from 0 to 200/],
     [['edit', plan, '--gate', '--question', 'x'], 4, /while it is done/],
     [['edit', 'x_1', '--title', 'x'], 2, /g_\.\.\./],
     [['move', plan], 2, /Usage/],
