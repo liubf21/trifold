@@ -517,12 +517,27 @@ export function parseDshStreamLine(line: string, now = new Date().toISOString())
   }
 }
 
+/** Decode every frame. Before Node 24.22, `zstdDecompressSync` silently stops after the first one. */
+export function decompressZstd(input: Buffer, maxOutputLength: number): Buffer {
+  const chunks: Buffer[] = [];
+  let remaining = maxOutputLength;
+  do {
+    const { buffer, engine } = zstdDecompressSync(input, { maxOutputLength: remaining, info: true }) as unknown as
+      { buffer: Buffer; engine: { bytesWritten: number } };
+    chunks.push(buffer);
+    remaining -= buffer.length;
+    // Despite its name, bytesWritten counts the compressed input consumed.
+    input = input.subarray(engine.bytesWritten || input.length);
+  } while (input.length);
+  return Buffer.concat(chunks);
+}
+
 function readTranscriptText(filePath: string): string {
   const fd = openSync(filePath, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
     const raw = readFileSync(fd);
     return filePath.endsWith('.zst')
-      ? zstdDecompressSync(raw, { maxOutputLength: 128 * 1024 * 1024 }).toString('utf8')
+      ? decompressZstd(raw, 128 * 1024 * 1024).toString('utf8')
       : raw.toString('utf8');
   } finally {
     closeSync(fd);

@@ -29,7 +29,7 @@ import {
   detectHarnesses, discoverCodexModels, parseAgyModelsOutput, pickDefaultModelForEffort, resolveAgyBin, resolveCodexBin, resolveEffort,
 } from '../server/src/harnesses/detect.ts';
 import {
-  extractJsonFromText, extractUsageFromEvents, parseAgyNativeTranscript, parseAgyStreamLine, parseClaudeStreamLine,
+  decompressZstd, extractJsonFromText, extractUsageFromEvents, parseAgyNativeTranscript, parseAgyStreamLine, parseClaudeStreamLine,
   parseCodexNativeRollout, parseCodexStreamLine, parseNativeTranscript, readCodexCumulativeUsage,
 } from '../server/src/harnesses/parsers.ts';
 
@@ -76,6 +76,12 @@ test('Codex baseline uses the last complete cumulative record, not the last turn
   ].join('\n'));
   assert.deepEqual(readCodexCumulativeUsage(file),
     { inputTokens: 500, cachedInputTokens: 320, cacheWriteTokens: 0, outputTokens: 50 });
+});
+
+test('zstd: every frame is decoded and the output limit covers all of them', () => {
+  const frames = Buffer.concat(['first\n', 'second\n'].map(text => zstdCompressSync(text)));
+  assert.equal(decompressZstd(frames, 13).toString(), 'first\nsecond\n');
+  assert.throws(() => decompressZstd(frames, 12));
 });
 
 test('agy: nested step updates preserve whitespace, result is authoritative', () => {
