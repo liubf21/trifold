@@ -1102,7 +1102,7 @@ for (const source of ['stream_extract', 'agent_commit'] as const) {
 const send = row => console.log(JSON.stringify(row));
 send({type:'thread.started',thread_id:'mid-run-session'});
 async function finish() {
-  await new Promise(r => setTimeout(r, 80));
+  for (let i = 0; i < 900 && !require('node:fs').existsSync('patched'); i++) await new Promise(r => setTimeout(r, 10));
   if (${source === 'agent_commit'}) {
     const url = process.env.TRIFOLD_API_URL + '/api/points/' + process.env.TRIFOLD_POINT_ID + '/agent/commit';
     const res = await fetch(url, {
@@ -1120,6 +1120,7 @@ finish();
       const patchBody = scope === 'goal' ? { description: 'LIMIT_FIVE' } : { description: 'TASK_FIVE' };
       const patchRes = await fetch(patchUrl, { method: 'PATCH', body: JSON.stringify(patchBody) });
       assert.equal(patchRes.status, 200);
+      writeFileSync(join(store.getGoal(goalId)!.cwd, 'patched'), ''); // Let the worker finish only now.
       await completed;
       // Allow any erroneous async autoAdvance tick to settle if a regression existed.
       await new Promise(r => setTimeout(r, 40));
