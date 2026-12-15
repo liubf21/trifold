@@ -52,6 +52,8 @@ const until = async (check: () => boolean, what: string, timeoutMs = 15000) => {
     await new Promise(resolve => setTimeout(resolve, 25));
   }
 };
+// The OS may list a killed process for a moment, so allow a short delay.
+const gone = (pid: number) => until(() => !alive(pid), 'process ' + pid + ' to exit', 2000);
 const freePort = () => new Promise<number>(resolve => {
   const probe = createServer().listen(0, '127.0.0.1', () => {
     const { port } = probe.address() as { port: number };
@@ -131,8 +133,8 @@ for (const [name, entry] of entries) {
     s.server.kill('SIGTERM');
     const { code, signal } = await s.exited;
     assert.deepEqual({ code, signal }, { code: 0, signal: null }, s.log());
-    assert.equal(alive(leader), false, 'worker leader still alive');
-    assert.equal(alive(child), false, 'worker child still alive');
+    await gone(leader);
+    await gone(child);
     const { point, runs } = s.inspect(s.pointIds[0]);
     assert.equal(runs[0].status, 'stopped');
     assert.equal(point.status, 'pending');
@@ -150,8 +152,8 @@ test('SIGINT kills workers that ignore SIGTERM after the grace period, including
   const { code, signal } = await s.exited;
   assert.deepEqual({ code, signal }, { code: 0, signal: null }, s.log());
   assert.ok(Date.now() - started >= 2500, 'must wait for the SIGTERM grace period before SIGKILL');
-  assert.equal(alive(leader), false);
-  assert.equal(alive(child), false);
+  await gone(leader);
+  await gone(child);
   assert.equal(s.inspect(s.pointIds[0]).runs[0].status, 'stopped');
 });
 
@@ -162,8 +164,8 @@ test('a tool child that ignores SIGTERM and holds no pipe does not survive its l
   const [leader, child] = s.pids(s.pointIds[0]);
   s.server.kill('SIGTERM');
   assert.equal((await s.exited).code, 0, s.log());
-  assert.equal(alive(leader), false);
-  assert.equal(alive(child), false);
+  await gone(leader);
+  await gone(child);
 });
 
 test('a tool child left behind by a worker that finished normally is cleaned when the run is finalized', { timeout: 30000 }, async t => {
@@ -207,7 +209,7 @@ test('repeated signals do not cut the graceful stop short (one Ctrl-C under npm 
   s.server.kill('SIGINT');
   const { code } = await s.exited;
   assert.equal(code, 0, s.log());
-  for (const pid of workers.flat()) assert.equal(alive(pid), false, `pid ${pid} still alive`);
+  for (const pid of workers.flat()) await gone(pid);
   for (const id of s.pointIds) {
     const { point, runs } = s.inspect(id);
     assert.equal(runs[0].status, 'stopped');
@@ -243,8 +245,8 @@ test('no new run starts once shutdown begins, including auto-advance and planner
   await assert.rejects(runner.planGraph({ goalId, instruction: 'x' }), /shutting down/);
   await shutdown;
   assert.equal(runner.getLiveRunIds().length, 0);
-  assert.equal(alive(leader), false);
-  assert.equal(alive(child), false);
+  await gone(leader);
+  await gone(child);
   assert.equal(store.getPoint(b)!.status, 'pending');
   assert.equal(store.listRunsForPoint(b).length, 0);
   assert.equal(store.listRunsForPoint(a)[0].status, 'stopped');
