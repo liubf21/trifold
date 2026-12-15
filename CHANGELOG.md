@@ -12,6 +12,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 - Added open-source governance and security documentation ([SECURITY.md](./SECURITY.md), [CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md), [CHANGELOG.md](./CHANGELOG.md), PR template, and Dependabot configuration).
+- CI now covers the oldest supported Node 24, macOS and Windows startup, and checks commit sign-off.
+- Pushing a version tag builds a draft GitHub release. Publishing it submits the same file to npm for approval.
+
+### Fixed
+- Compressed native sessions are read in full on Node versions before 24.22. Some were cut short or missing from the import list.
 
 ## [0.9.0] - 2026-12-16
 

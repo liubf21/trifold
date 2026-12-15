@@ -21,7 +21,7 @@ Open [the local UI](http://127.0.0.1:14319). The last command uses a disposable 
 1. Branch from the latest `main`, or from your fork of it. Keep one topic per pull request.
 2. Read the [engineering contract](./AGENTS.md). Keep the server, shared code, CLI and tests on the Node standard library. Frontend dependencies belong under `web/` in the source tree.
 3. Add a regression test for behavior changes. Keep test data synthetic and isolated. The regular test suite does not require paid model calls. The [live cache benchmark](./docs/agent-playbook.md#14-kv-cache-comparison) does.
-4. Update both READMEs when changing onboarding and the [playbook](./docs/agent-playbook.md) when changing agent contracts.
+4. Add user-visible changes to `Unreleased` in the [changelog](./CHANGELOG.md). Update both READMEs when changing onboarding and the [playbook](./docs/agent-playbook.md) when changing agent contracts.
 5. Run the checks:
 
 ```bash
@@ -70,7 +70,7 @@ Never post credentials, private model IDs, local paths, raw sessions or database
 
 For maintainers. Trifold uses [semantic versioning](https://semver.org). Before 1.0, a minor version may contain breaking changes. List them first in the release notes.
 
-1. Open a pull request that sets the version with `npm version <version> --no-git-tag-version`, then merge it.
+1. Open a pull request that sets the version with `npm version <version> --no-git-tag-version` and moves the `Unreleased` entries in the [changelog](./CHANGELOG.md) under that version. Merge it.
 2. Tag the merged commit on `main` and push the tag:
 
    ```bash
@@ -80,12 +80,9 @@ For maintainers. Trifold uses [semantic versioning](https://semver.org). Before 
 
 3. The [release workflow](./.github/workflows/release.yml) checks that the tag matches `package.json` and is on `main`, runs all CI jobs again, then packs and smoke-tests the CLI. It creates a **draft** release with the package, `SHA256SUMS` and a signed record of the commit and workflow that built it.
 4. Edit the generated notes and publish the draft. Nothing is public before this step.
-5. To publish on npm, upload the same file instead of building again:
+5. Publishing the release starts the [npm workflow](./.github/workflows/publish-npm.yml). It checks that the released file came from the release workflow, then submits that same file to npm. Prereleases get the `next` tag.
+6. Approve the version on npmjs.com, or with `npm stage approve <stage-id>`. Both need 2FA. People can install it only after this step.
 
-   ```bash
-   gh release download v<version> --pattern '*.tgz'
-   gh attestation verify trifold-<version>.tgz --repo liubf21/trifold
-   npm publish ./trifold-<version>.tgz
-   ```
+The npm workflow needs a one-time setup: in the package settings on npmjs.com, add a GitHub Actions trusted publisher for `liubf21/trifold` with the workflow `publish-npm.yml`, and allow only `npm stage publish`. No npm token is stored in this repository.
 
-If the workflow fails, nothing was published. Delete the draft if there is one, fix the cause on `main`, then delete the tag and tag again. Never move the tag or replace the files of a published release. Ship a new patch version instead.
+If the release workflow fails, nothing was published. Delete the draft if there is one, fix the cause on `main`, then delete the tag and tag again. Never move the tag or replace the files of a published release. Ship a new patch version instead.
