@@ -12,6 +12,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Switched the default first-run starter Goal to **Add a to-do feature** and replaced the sidebar language switch with a compact icon picker.
 
 ### Added
+- Added `trifold create-goal`, `apply`, `edit`, `unlink`, `move` and `fork` to build and change a graph from a conversation ([#29](https://github.com/liubf21/trifold/issues/29)).
 - Added `trifold run`, `run-ready`, `auto` and `stop`. Commands that use quota show what would start, and start it only with `--yes` ([#29](https://github.com/liubf21/trifold/issues/29)).
 - Added `trifold answer`, which names the question it answers, so a late answer cannot land on a newer question ([#29](https://github.com/liubf21/trifold/issues/29)).
 - Added `trifold status` and `trifold wait`, so an agent or a script learns when a Goal needs a decision, failed, finished or stopped, without polling ([#29](https://github.com/liubf21/trifold/issues/29)).

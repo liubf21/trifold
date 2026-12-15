@@ -252,7 +252,7 @@ The minimum is `0.2.2-rc.1`: Trifold needs [explicit permission and approval opt
 
 **Operating sequence:**
 
-1. **Create graph**: Create Goal (`POST /api/goals`) -> Tasks (`POST /api/goals/:id/tasks`) -> Points with `lockedByHuman: true` and explicit `dependsOn` (or one atomic `POST /api/goals/:id/apply-patch`).
+1. **Create graph** with the [graph commands](#building-and-changing-a-graph) or over HTTP: Create Goal (`POST /api/goals`) -> Tasks (`POST /api/goals/:id/tasks`) -> Points with `lockedByHuman: true` and explicit `dependsOn` (or one atomic `POST /api/goals/:id/apply-patch`).
 2. **Pre-flight context check**: Query `GET /api/points/:id/context` on join/downstream points to verify expected `sessionStrategy` and `upstreams`.
 3. **Dispatch** with the [run commands](#starting-and-stopping-runs) or over HTTP: Enable automatic dispatch as above or request a single wave via `POST /api/goals/:id/run-ready` with `{ "maxConcurrency": 3, "includeStale": false }`.
 4. **Monitor without busy-spinning**: Run [`trifold wait`](#status-and-wait) in the background. Without the CLI, subscribe to `GET /api/events?goalId=<id>` (wait for `run.completed` / `graph.changed`), or poll `GET /api/goals/:id/graph` checking `liveRunIds` and per-point `status`.
@@ -309,6 +309,33 @@ trifold stop <pointId>
 - `run` refuses a Point that waits for a decision, because starting it would drop the question. Use `trifold answer`.
 - `run-ready --yes` checks again when it starts, so it can start a Point that became ready after the preview.
 - `auto off` and `stop` take effect at once. `stop` ends the worker and leaves its file changes in place. Ask the user before stopping a run.
+
+#### Building and changing a graph
+
+```bash
+trifold create-goal --title '...' --cwd <dir> [--description '...'] [--max-auto-spawns N]
+trifold apply --goal <goalId> --file <ops.json | ->
+trifold edit <goalId | taskId | pointId> [options]
+trifold unlink <fromPointId> <toPointId>
+trifold move <pointId> [--task <id>] [--goal <id>]
+trifold fork <pointId> [--title '...'] [--prompt '...'] [--harness <kind>] [--model <id>]
+```
+
+None of these start a run. `apply` takes the same operations as [`apply-patch`](#transactional-patching-planning--native-import), as a JSON array, and either applies all of them or none:
+
+```json
+[
+  { "op": "create_task", "tempId": "t", "title": "Import" },
+  { "op": "create_point", "tempId": "plan", "taskId": "t", "title": "Plan", "prompt": "...", "harness": "codex" },
+  { "op": "create_point", "tempId": "gate", "taskId": "t", "title": "Approve the plan", "prompt": "...", "dependsOn": ["plan"] },
+  { "op": "create_point", "taskId": "t", "title": "Build", "prompt": "...", "dependsOn": ["gate"] }
+]
+```
+
+- **Gates:** create the Point, then run `trifold edit <pointId> --gate --question '...' --options 'A|B'` before starting anything.
+- **`edit` options:** a Goal takes `--title`, `--description`, `--max-auto-spawns` and `--[no-]archive`; a Task takes `--title` and `--description`; a Point takes `--title`, `--prompt`, `--harness`, `--model` (`default` follows the settings) and `--[no-]lock`. Changing a description or prompt marks completed work that depends on it `stale`, and the command lists it.
+- **Locked Points:** `apply` ignores title and prompt changes to a locked Point. `edit` changes them, so use it only when the user asked.
+- `--description -`, `--prompt -` and `--question -` read standard input.
 
 #### Self-evolving review
 
