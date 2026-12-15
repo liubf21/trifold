@@ -105,6 +105,8 @@ Runtime & dev:
 - `npm run dev:web` — Vite dev server on `:5179` proxying `/api` to `:4319`.
 - Key env vars: `TRIFOLD_DATA_DIR` (default `~/.trifold`), `TRIFOLD_HOST` (default `127.0.0.1`), `TRIFOLD_PORT` / `PORT` (default `4319`), `TRIFOLD_API_URL` (default `http://127.0.0.1:4319`), `TRIFOLD_DEFAULT_EFFORT` (default `high`), `TRIFOLD_CODEX_BIN`, `TRIFOLD_AGY_BIN`, `TRIFOLD_CLAUDE_BIN`, `TRIFOLD_DSH_BIN`.
 
+Contribution, review and release rules for humans and agents are in [CONTRIBUTING.md](CONTRIBUTING.md). Sign off every commit with `git commit -s`; CI rejects pull requests without it.
+
 ### 1+1 Convergent Review & Occam's Razor Adjudication
 
 - Per milestone, allow at most **one full independent Codex review** for real P0/P1 failures and overengineering, including redundant state columns. Only a confirmed P0/P1 fix permits **one narrow delta review** of that fix. Never restart the full review loop.
