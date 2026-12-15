@@ -142,7 +142,8 @@ pre,
   font-variant-numeric: tabular-nums;
 }
 
-:focus-visible {
+:focus-visible,
+.tf-language-icon:has(:focus-visible) {
   outline: 2px solid var(--color-link);
   outline-offset: 2px;
 }
@@ -335,6 +336,19 @@ pre,
   cursor: not-allowed;
 }
 
+.tf-language-icon {
+  position: relative;
+}
+
+.tf-language {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+
 /* Inputs & Selects */
 .tf-input,
 .tf-select,
@@ -353,15 +367,6 @@ pre,
 .tf-select {
   height: 32px;
   padding: 0 10px;
-}
-
-.tf-language {
-  width: auto;
-  max-width: 84px;
-  height: 26px;
-  padding: 0 3px;
-  font-size: var(--text-caption);
-  cursor: pointer;
 }
 
 .tf-textarea {

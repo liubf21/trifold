@@ -451,18 +451,20 @@ export function Sidebar({
             </span>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-            <Languages size={14} aria-hidden="true" />
-            <select
-              className="tf-select tf-language"
-              aria-label={tr('界面语言')}
-              title={tr('界面语言')}
-              defaultValue={languagePreference()}
-              onChange={e => setLanguage(e.target.value)}
-            >
-              <option value="auto">{tr('跟随浏览器')}</option>
-              <option value="en" lang="en">English</option>
-              <option value="zh-CN" lang="zh-CN">简体中文</option>
-            </select>
+            <label className="tf-icon-btn tf-language-icon">
+              <Languages size={16} aria-hidden="true" />
+              <select
+                className="tf-language"
+                aria-label={tr('界面语言')}
+                title={tr('界面语言')}
+                defaultValue={languagePreference()}
+                onChange={e => setLanguage(e.target.value)}
+              >
+                <option value="auto">{tr('跟随浏览器')}</option>
+                <option value="en" lang="en">English</option>
+                <option value="zh-CN" lang="zh-CN">简体中文</option>
+              </select>
+            </label>
             <button
               type="button"
               className="tf-icon-btn"

@@ -941,7 +941,7 @@ test('migration rolls back schema and data changes on malformed legacy input', t
   }
 });
 
-test('starter waits for a human choice, then runs two independent steps before the invitation', async t => {
+test('starter turns a to-do feature choice into parallel design and test inputs for a development ticket', async t => {
   const { store, goalId, request } = apiFixture(t);
   store.deleteGoal(goalId);
   const bus = new TrifoldEventBus();
@@ -954,12 +954,13 @@ test('starter waits for a human choice, then runs two independent steps before t
   assert.deepEqual(getReadyPoints(points, edges), []);
   const choice = points.find(p => p.status === 'needs_human');
   assert.ok(choice?.pendingQuestion?.options.length);
-  const answer = choice.pendingQuestion.options[0];
+  const answer = '批量完成';
+  assert.ok(choice.pendingQuestion.options.includes(answer));
   await request('POST', 'points/' + choice.id + '/answer', { answer, rerunPoint: false });
   assert.equal(store.listRunsForGoal(goal.id).length, 0);
   const ready = () => getReadyPoints(store.listPoints(goal.id), edges);
   const parallel = ready();
-  assert.equal(parallel.length, 2);
+  assert.deepEqual(parallel.map(p => p.title).sort(), ['设计操作流程', '列出测试用例'].sort());
   for (const point of parallel) {
     const prompt = compilePointPrompt({
       goal, point, task: store.getTask(point.taskId)!, allPoints: store.listPoints(goal.id), edges,
@@ -971,7 +972,7 @@ test('starter waits for a human choice, then runs two independent steps before t
   assert.deepEqual(ready(), [parallel[1]]);
   store.updatePoint(parallel[1].id, { status: 'done' });
   const last = ready();
-  assert.equal(last.length, 1);
+  assert.deepEqual(last.map(p => p.title), ['写开发任务单']);
   assert.deepEqual(new Set(edges.filter(e => e.toPointId === last[0].id).map(e => e.fromPointId)),
     new Set(parallel.map(p => p.id)));
 });

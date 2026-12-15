@@ -1,30 +1,30 @@
 **English** | [简体中文](getting-started.zh-CN.md) · [Back to README](../README.md)
 
-# Your first invitation in Trifold
+# Plan a new feature for a to-do list
 
-Follow the [quick start](../README.md#quick-start), leave the terminal open and visit [Trifold](http://127.0.0.1:4319). The language selector beside **Trifold** defaults to **Auto**: Chinese browsers get Simplified Chinese, other browsers get English. Pick **English** or **简体中文** to save a preference in this browser. **You don't need an AI tool for the first step.** If you already have goals, Trifold leaves them alone. You can [start your own goal](#start-your-own-goal) instead.
+Follow the [quick start](../README.md#quick-start), leave the terminal open and visit [Trifold](http://127.0.0.1:4319). **You don't need an AI tool for the first step.** If you already have goals, Trifold leaves them alone. You can [start your own goal](#start-your-own-goal) instead.
 
 ## 1. Make a choice without AI
 
-Open **Starter · Book club invitation**. Each card is one step. Follow the arrows: your theme feeds two independent steps, a title and an agenda. The invitation needs both results.
+If you have no goals at startup, Trifold creates **Starter · Add a to-do feature**. Each card is one step. Your choice feeds two independent steps: designing the user flow and writing test cases. The final ticket needs both results.
 
-![The first action is below the input. The theme on the left feeds two cards in the middle that lead to the invitation on the right.](assets/getting-started-en.png)
+![The feature choice on the left feeds the user flow and test cases in the middle. Both lead to the development ticket on the right.](assets/getting-started-en.png)
 
-Click **Make a choice**. Pick **The future in science fiction** or enter your own theme, then click **Save decision**. Skip **Save & run**.
+Click **Make a choice**. Pick **Complete multiple tasks** or enter your own feature, then click **Save decision**. Skip **Save & run**.
 
-<img src="assets/getting-started-choice-en.png" width="300" alt="The mobile decision panel with the first theme selected. You can save even with no local AI tools.">
+<img src="assets/getting-started-choice-en.png" width="300" alt="The mobile decision panel with the first feature selected. You can save even with no local AI tools.">
 
 Close the panel. Your choice appears on the first card. **Run ready (2)** means two steps have the information they need. You can stop here to avoid model calls. On a small screen, drag the blank canvas or switch to **List** to see all cards.
 
-## 2. Write the invitation with AI
+## 2. Write the development ticket with AI
 
 Check the top of the sidebar (open the top-left menu on mobile). **One configured tool is enough.** The screenshot uses sample tool data. If none are detected, select **Setup tips** or see [troubleshooting](#troubleshooting).
 
-**Runs can use paid credits.** Switching the interface language does not translate saved work. The example asks for a Chinese invitation and tells the agent not to send it. Expand **View or edit original instructions** to inspect the stored brief. These instructions don't enforce read-only permissions. Check that you trust the working directory before running.
+**Runs can use paid credits.** Switching the interface language does not translate saved work. The example asks agents to reply in the language of your chosen feature without accessing files or running commands. Expand **View or edit original instructions** to inspect the stored brief. These instructions don't enforce read-only permissions. Check that you trust the working directory before running.
 
-1. Click **Run ready (2)** to draft the title and agenda in parallel. To try just one, open its card and click **Run**.
-2. Once both finish, click **Run ready (1)** to write the invitation. Leave **Auto-advance** off for now. Enabling it can start paid work immediately.
-3. Open **Write the invitation**. Look under **Details → Results & artifacts** for the draft. Open **Session** to inspect the work. If you see **Review**, answer the question first.
+1. Click **Run ready (2)** to design the user flow and write test cases in parallel. To try just one, open its card and click **Run**.
+2. Once both finish, click **Run ready (1)** to combine both results into a ticket. Leave **Auto-advance** off for now. Enabling it can start paid work immediately.
+3. Open **Write the development ticket**. Look under **Details → Results & artifacts** for the draft. Open **Session** to inspect the work. If you see **Review**, answer the question first.
 
 ## Start your own goal
 

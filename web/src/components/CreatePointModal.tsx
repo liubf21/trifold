@@ -315,7 +315,7 @@ export function CreatePointModal({
             <input
               id="cp-title"
               className="tf-input"
-              placeholder={tr('例如：列出文章提纲')}
+              placeholder={tr('例如：测试批量完成')}
               value={title}
               onChange={(e) => setTitle(e.target.value)}
               autoFocus={!continueFromPoint}
@@ -333,7 +333,7 @@ export function CreatePointModal({
               id="cp-prompt"
               className="tf-textarea"
               rows={4}
-              placeholder={tr('例如：为第一次参加读书会的朋友写一份提纲，列出三个讨论问题。')}
+              placeholder={tr('例如：为批量完成待办事项写两个测试用例，列出操作和预期结果。')}
               value={prompt}
               onChange={(e) => setPrompt(e.target.value)}
               autoFocus={Boolean(continueFromPoint)}

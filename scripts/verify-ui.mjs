@@ -244,6 +244,19 @@ async function inspectLanguage(browserDefault) {
   if (picker?.value !== 'auto' || document.documentElement.lang !== browserDefault) {
     throw new Error('Expected browser language: ' + browserDefault);
   }
+  const mobile = innerWidth <= 900;
+  if (mobile) {
+    $('.tf-topbar .tf-mobile-only').click();
+    await wait(() => Math.abs($('.tf-sidebar').getBoundingClientRect().left) < 0.5);
+  }
+  const icon = picker.previousElementSibling.getBoundingClientRect();
+  if (document.elementFromPoint(icon.x + icon.width / 2, icon.y + icon.height / 2) !== picker) {
+    throw new Error('The language icon must open the picker directly');
+  }
+  if (mobile) {
+    $('.tf-sidebar .tf-mobile-only').click();
+    await wait(() => $('.tf-sidebar').getBoundingClientRect().right <= 0);
+  }
   async function choose(value, expected) {
     picker.value = value;
     picker.dispatchEvent(new Event('change', { bubbles: true }));
@@ -253,15 +266,15 @@ async function inspectLanguage(browserDefault) {
   if (!$('[aria-label="New goal"]') || !$('.tf-next-step').innerText.includes('Make a choice') ||
       /\p{Script=Han}/u.test($('.tf-main').innerText)) throw new Error('Starter not in English');
   $('.tf-next-step button').click();
-  await wait(() => $('.tf-drawer')?.innerText.includes('The future in science fiction'));
+  await wait(() => $('.tf-drawer')?.innerText.includes('Complete multiple tasks'));
   if (/\p{Script=Han}/u.test($('.tf-drawer').innerText) || $('#drawer-prompt').checkVisibility()) {
     throw new Error('Expected a translated starter brief with the original available on request');
   }
   const input = $('.tf-drawer form textarea');
   $('.tf-drawer form button').click();
-  await wait(() => input.value === 'The future in science fiction');
+  await wait(() => input.value === 'Complete multiple tasks');
   await choose('zh-CN', 'zh-CN');
-  if (!$('[aria-label="新建目标"]') || input.value !== 'The future in science fiction' || !input.isConnected) {
+  if (!$('[aria-label="新建目标"]') || input.value !== 'Complete multiple tasks' || !input.isConnected) {
     throw new Error('Switching language must preserve the decision draft');
   }
   await choose('auto', browserDefault);
@@ -1199,7 +1212,7 @@ fi
     for (const p of points) {
       const current = saved.find(s => s.id === p.id);
       if (p.id === choice.id) {
-        assert(current.prompt.startsWith(p.prompt) && current.prompt.endsWith('The future in science fiction'));
+        assert(current.prompt.startsWith(p.prompt) && current.prompt.endsWith('Complete multiple tasks'));
         assert.equal(current.status, 'done');
       } else assert.deepEqual(current, p, 'Changing language modified the starter');
     }
