@@ -2,8 +2,9 @@ import { readFileSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 import type { Goal, GoalGraphSnapshot, Point, Run } from '../../../shared/types.ts';
-import { assessGoal, hasRun, isCursor } from '../core/attention.ts';
+import { assessGoal, isCursor } from '../core/attention.ts';
 import type { GoalAttention } from '../core/attention.ts';
+import { questionId } from '../core/graph.ts';
 import { apiBase, CliError, connect, EXIT, id, request } from './client.ts';
 
 const string = { type: 'string' } as const;
@@ -169,7 +170,13 @@ async function answer(argv: string[]) {
   }
   const text = readText(values.text).trim();
   if (!text) throw new CliError('The answer is empty.', EXIT.usage);
-  const rerunPoint = values.rerun ?? hasRun((await findPoint(pointId)).point);
+  const { point, graph } = await findPoint(pointId);
+  // The server checks this again. A server from before this command would ignore the question ID.
+  if (point.status !== 'needs_human' || questionId(point) !== values['question-id']) {
+    throw new CliError(point.status === 'needs_human' ? 'The question has changed. Read it again before answering.'
+      : 'This Point is not waiting for a decision. It may already have been answered.', EXIT.conflict);
+  }
+  const rerunPoint = values.rerun ?? Boolean(graph.runsByPoint[pointId]?.length);
   const result = await request<{ point: Point; staledPointIds: string[]; run?: Run }>(
     `points/${id(pointId)}/answer`, { answer: text, questionId: values['question-id'], rerunPoint }, undefined, LAUNCH,
   );

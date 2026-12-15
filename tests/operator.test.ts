@@ -11,6 +11,7 @@ import type { TestContext } from 'node:test';
 import { createRequestHandler } from '../server/src/api/router.ts';
 import { assessGoal, isCursor } from '../server/src/core/attention.ts';
 import { TrifoldEventBus } from '../server/src/core/events.ts';
+import { questionId } from '../server/src/core/graph.ts';
 import { TrifoldStore } from '../server/src/core/store.ts';
 import { HarnessRunner } from '../server/src/harnesses/runner.ts';
 
@@ -108,7 +109,7 @@ test('assessGoal reports each question and failure once per cursor', t => {
   const asked = assessGoal(graph(), before.cursor);
   assert.equal(asked.reason, 'needs_human');
   assert.deepEqual(asked.needsHuman, [{
-    id: gate, title: 'Gate', questionId: String(Date.parse('2026-01-01T00:00:00.000Z')),
+    id: gate, title: 'Gate', questionId: questionId(store.getPoint(gate)!),
     question: 'Which one?', options: ['A', 'B'], rerunsAfterAnswer: false,
   }]);
   assert.equal(assessGoal(graph(), asked.cursor).reason, null);
@@ -244,6 +245,11 @@ test('answer passes on one decision for the question that was read', async t => 
   const read = async () => JSON.parse((await cli(['status', '--goal', goalId, '--json'])).stdout).needsHuman[0].questionId;
   const old = await read();
   ask(gate, '2026-01-02T00:00:00.000Z');
+  const asked = store.getPoint(gate)!.pendingQuestion!;
+  const unedited = await read();
+  store.updatePoint(gate, { pendingQuestion: { ...asked, options: ['X'] } });
+  assert.notEqual(await read(), unedited, 'editing the options makes a new question');
+  store.updatePoint(gate, { pendingQuestion: asked });
   const answer = (questionId: string, text = 'A') => ['answer', gate, '--question-id', questionId, '--text', text];
   const outdated = await cli(answer(old));
   assert.deepEqual([outdated.code, /question has changed/.test(outdated.stderr)], [4, true]);
@@ -259,4 +265,28 @@ test('answer passes on one decision for the question that was read', async t => 
   assert.match(store.getPoint(gate)!.conclusion!.summary, /Which one\? → .*A, but "quoted"$/);
   const again = await cli(answer(old));
   assert.deepEqual([again.code, /already have been answered/.test(again.stderr)], [4, true]);
+});
+
+test('an interrupted reply to an answer says that it may have been recorded', async t => {
+  const { graph, goalId, create, createRun, ask } = fixture(t);
+  const gate = create('Gate');
+  createRun(gate); // The first run ended in a crash, so the Point never got a lastRunId.
+  ask(gate, '2026-01-01T00:00:00.000Z');
+  const [{ questionId, rerunsAfterAnswer }] = assessGoal(graph()).needsHuman;
+  assert.equal(rerunsAfterAnswer, true);
+  const server = createServer((req, res) => {
+    if (req.url === '/api/goals') return void res.end(JSON.stringify({ goals: [{ id: goalId }] }));
+    if (req.method === 'GET') return void res.end(JSON.stringify(graph()));
+    res.writeHead(200, { 'Content-Length': 100 }).write('{"point":');
+    setTimeout(() => res.destroy(), 50);
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => server.close());
+  const { code, stderr } = await new Promise<{ code: unknown; stderr: string }>(resolve => {
+    execFile(process.execPath, [cliPath, 'answer', gate, '--question-id', questionId, '--text', 'A'], {
+      env: { ...process.env, TRIFOLD_POINT_ID: '', TRIFOLD_API_URL: `http://127.0.0.1:${(server.address() as { port: number }).port}` },
+    }, (error, _stdout, stderr) => resolve({ code: error?.code ?? 0, stderr }));
+  });
+  assert.equal(code, 5);
+  assert.match(stderr, /may have been applied/);
 });

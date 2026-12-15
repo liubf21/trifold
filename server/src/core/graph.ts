@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { StoreLike, UpdatePointRuntimeInput } from '../../../shared/interfaces.ts';
 import { isHarness } from '../../../shared/types.ts';
 import type { Edge, GraphPatchOp, HarnessKind, Point, PointConclusion, Run } from '../../../shared/types.ts';
@@ -62,8 +63,10 @@ export function isActiveHumanGate(point: Point, pointsById: Map<string, Point>, 
 
 /** Names one question of a gate, so an answer to an older question can be refused. */
 export function questionId({ pendingQuestion, version }: Point): string {
-  // A gate made by hand may carry its question in the prompt only.
-  return pendingQuestion ? String(Date.parse(pendingQuestion.askedAt)) : 'v' + version;
+  if (!pendingQuestion) return 'v' + version; // A gate made by hand may carry its question in the prompt only.
+  // Covers the text too: editing a question keeps its askedAt.
+  const { question, options, askedAt } = pendingQuestion;
+  return createHash('sha256').update(JSON.stringify([question, options, askedAt])).digest('hex').slice(0, 12);
 }
 
 function markStale(store: StoreLike, points: Point[], edges: Edge[], reason: string): string[] {

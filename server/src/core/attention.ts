@@ -7,9 +7,6 @@ type Phase = 'active' | 'done' | 'idle';
 export const INITIAL_CURSOR = 'active';
 export const isCursor = (value: string) => /^(active|done|idle)(,[\w-]+@[\w-]*)*$/.test(value);
 
-/** Same default as the web UI. */
-export const hasRun = (point: Point) => Boolean(point.activeRunId || point.lastRunId);
-
 const brief = ({ id, title }: Point) => ({ id, title });
 const clip = (text: string | null | undefined) =>
   text && text.length > 400 ? text.slice(0, 400) + '…' : text || null;
@@ -62,7 +59,7 @@ export function assessGoal(
       ...brief(p), questionId: questionId(p),
       question: p.pendingQuestion?.question ?? p.prompt, options: p.pendingQuestion?.options ?? [],
       // A worker that asked mid-run continues with the answer. A gate without runs only records it.
-      rerunsAfterAnswer: hasRun(p),
+      rerunsAfterAnswer: runs(p).length > 0,
     })),
     failed: failed.map(p => ({ ...brief(p), error: clip(runs(p)[0]?.error) })),
     running: running.map(p => ({
