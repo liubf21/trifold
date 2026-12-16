@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { hasGateWork } from '../../../shared/human-gate.ts';
 import type { StoreLike, UpdatePointRuntimeInput } from '../../../shared/interfaces.ts';
 import { isHarness, REASONING_EFFORTS } from '../../../shared/types.ts';
 import type { Edge, GraphPatchOp, HarnessKind, Point, PointConclusion, Run } from '../../../shared/types.ts';
@@ -51,16 +52,6 @@ function requirePoint(store: StoreLike, id: string): Point {
   return point;
 }
 
-function isUntouched(point: Point): boolean {
-  return point.version === 1 && !point.conclusion && !point.lastRunId && !point.activeRunId;
-}
-
-export function isActiveHumanGate(point: Point, pointsById: Map<string, Point>, edges: Edge[]): boolean {
-  if (point.status !== 'needs_human') return false;
-  return !isUntouched(point) ||
-    edges.every(e => e.toPointId !== point.id || pointsById.get(e.fromPointId)?.status === 'done');
-}
-
 /** Names one question of a gate, so an answer to an older question can be refused. */
 export function questionId({ pendingQuestion, version }: Point): string {
   if (!pendingQuestion) return 'v' + version; // A gate made by hand may carry its question in the prompt only.
@@ -73,7 +64,7 @@ function markStale(store: StoreLike, points: Point[], edges: Edge[], reason: str
   // Check readiness before any writes so gate invalidation does not depend on traversal order.
   const changed = points.filter(point => {
     if (point.status !== 'needs_human') return point.status === 'done';
-    if (isUntouched(point)) return false;
+    if (!hasGateWork(point)) return false;
     return !edges.some(e => e.toPointId === point.id && store.getPoint(e.fromPointId)?.status !== 'done');
   });
   for (const point of changed) {

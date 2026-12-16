@@ -1,9 +1,9 @@
 import { starter } from '../../../shared/starter.ts';
 import type { Goal, Point, Task } from '../../../shared/types.ts';
-import { language } from './i18n.ts';
+import { language, tr } from './i18n.ts';
 
 // The server seeds this exercise before it knows the browser's language.
-// Localize only the shipped copy. Editors and runs use the original snapshot.
+// Localize only display copies. Keep the original snapshot for persistence and runs.
 export function showEnglishStarter(goal?: Goal) {
   return language() === 'en' && goal?.title === starter.goal.title && goal.description === starter.goal.description;
 }
@@ -12,10 +12,19 @@ export function goalLabel(goal: Goal) {
   return showEnglishStarter(goal) ? 'Starter · Add a to-do feature' : goal.title;
 }
 
-export function starterTask(task: Task): Task {
-  return task.title === starter.task
-    ? { ...task, title: 'Pick a feature → Design and test → Write a ticket' }
-    : task;
+export function displayTasks(goal: Goal, tasks: Task[]): Task[] {
+  if (language() !== 'en') return tasks;
+  const example = showEnglishStarter(goal);
+  return tasks.map(task => {
+    if (example && task.title === starter.task) {
+      return { ...task, title: 'Pick a feature → Design and test → Write a ticket' };
+    }
+    // The API seeds an empty first task. Never translate arbitrary task text.
+    if (task.position === 0 && !task.description && task.title === '主线任务') {
+      return { ...task, title: tr('主线任务') };
+    }
+    return task;
+  });
 }
 
 const titles = new Map([

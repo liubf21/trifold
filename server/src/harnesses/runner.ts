@@ -5,25 +5,27 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { isDeepStrictEqual } from 'node:util';
+import { isActiveHumanGate } from '../../../shared/human-gate.ts';
 import type { EventBusLike, HarnessRunnerLike, UpdatePointRuntimeInput } from '../../../shared/interfaces.ts';
-import { HARNESSES, isHarness } from '../../../shared/types.ts';
+import { HARNESSES, HARNESS_NAMES, isHarness } from '../../../shared/types.ts';
 import type {
   CommitOrganizedGoalsResult, Goal, GoalRemoteConfig, HarnessKind, NativeSessionSummary, OrganizeSessionItem,
   Point, ReasoningEffort, Run, RunUsage, SessionEvent, TrifoldSettings,
 } from '../../../shared/types.ts';
 import { planPointContext } from '../core/context-compiler.ts';
+import { newEventsPath, removeRunEvents } from '../core/events.ts';
 import {
-  getReadyPoints, graphPatchFields, isActiveHumanGate, isGraphPatchOp, propagateStale, runConclusionPatch, type TransactionalStore,
+  getReadyPoints, graphPatchFields, isGraphPatchOp, propagateStale, runConclusionPatch, type TransactionalStore,
 } from '../core/graph.ts';
 import { buildDeterministicOrganizePlan, buildOrganizePrompt, validateOrganizePlan } from '../core/session-organizer.ts';
 import { TargetGoalNotFoundError } from '../core/store.ts';
-import { agyModelEffort, detectHarnesses, dshVersionError, harnessPath, resolveEffort, resolveHarnessBin } from './detect.ts';
+import { agyModelEffort, claudeSandboxError, cursorCliError, cursorSandboxError, detectHarnesses, dshVersionError, harnessPath, resolveEffort, resolveHarnessBin } from './detect.ts';
 import {
-  dshSessionCompacted, findDshSessionFile, readDshSession,
+  cursorSessionIdFromPath, dshSessionCompacted, dshSessionIdFromPath, findCursorSessionFile, findDshSessionFile, hasCursorChatStore, readDshSession,
   extractNativeSessionDigest, findAgySessionFile, findClaudeSessionFile, findCodexSessionFile, listNativeSessions,
 } from './native-sessions.ts';
 import {
-  addDshUsage, compactionEvent, parseDshStreamLine,
+  addDshUsage, compactionEvent, parseCursorNativeTranscript, parseCursorStreamLine, parseDshStreamLine,
   extractJsonFromText, extractUsageFromEvents, parseAgyNativeTranscript, parseAgyStreamLine, parseClaudeNativeTranscript,
   parseClaudeStreamLine, parseCodexNativeRollout, parseCodexStreamLine, readCodexCumulativeUsage,
 } from './parsers.ts';
@@ -40,10 +42,10 @@ type RunnerOptions = {
   apiUrl: string;
   cliPath: string;
 };
-type Args<K extends keyof HarnessRunnerLike> = Parameters<HarnessRunnerLike[K]>[0];
+type Args<K extends keyof HarnessRunnerLike> = Parameters<NonNullable<HarnessRunnerLike[K]>>[0];
 type Snapshot = Pick<OrganizeSessionItem, 'sessionId' | 'harness' | 'title'> & { path: null; events: SessionEvent[] };
 type PreparedSession = Pick<OrganizeSessionItem, 'sessionId' | 'harness' | 'title'> & {
-  path: string | null; dshCwd?: string;
+  path: string | null; dshCwd?: string; dshResumable?: boolean;
   eventsPath: string; prompt: string; summary: string; usage?: RunUsage; saved: boolean;
 };
 type Active = { child: ChildProcess; pointId: string; runId: string; stopping: boolean; finished: Promise<void> };
@@ -114,13 +116,8 @@ async function cliProbe(
 }
 
 async function claudeWriteGrants(bin: string, args: Invocation, env: NodeJS.ProcessEnv): Promise<string[]> {
-  // Older CLIs echo blockWritesOutsideWorkingDirectories without enforcing it.
-  const minimum = '2.1.314';
-  const version = /^(\d+\.\d+\.\d+)(?: \(Claude Code\))?$/.exec(await cliProbe(bin, args, env, ['--version']))?.[1];
-  if (!version || version.localeCompare(minimum, 'en', { numeric: true }) < 0) {
-    throw new Error(`Claude Code ${minimum} or later is required for workspace-write (detected: ${version ?? 'unknown'}). ` +
-      'Update Claude Code before running this Point.');
-  }
+  const error = claudeSandboxError(await cliProbe(bin, args, env, ['--version']));
+  if (error) throw new Error(error + ' Update Claude Code before running this Point.');
   // --settings cannot remove grants merged from other settings files.
   const output = await cliProbe(bin, args, env, [
     '-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose',
@@ -153,10 +150,10 @@ const tokenKeys = ['inputTokens', 'cachedInputTokens', 'cacheWriteTokens', 'outp
 
 const now = () => new Date().toISOString();
 
-const sessionFinders = { codex: findCodexSessionFile, agy: findAgySessionFile, claude: findClaudeSessionFile, dsh: findDshSessionFile };
-const streamParsers = { codex: parseCodexStreamLine, agy: parseAgyStreamLine, claude: parseClaudeStreamLine, dsh: parseDshStreamLine };
+const sessionFinders = { codex: findCodexSessionFile, agy: findAgySessionFile, claude: findClaudeSessionFile, dsh: findDshSessionFile, cursor: findCursorSessionFile };
+const streamParsers = { codex: parseCodexStreamLine, agy: parseAgyStreamLine, claude: parseClaudeStreamLine, dsh: parseDshStreamLine, cursor: parseCursorStreamLine };
 const transcriptParsers = {
-  codex: parseCodexNativeRollout, agy: parseAgyNativeTranscript, claude: parseClaudeNativeTranscript,
+  codex: parseCodexNativeRollout, agy: parseAgyNativeTranscript, claude: parseClaudeNativeTranscript, cursor: parseCursorNativeTranscript,
 };
 
 function nativeFile(harness: HarnessKind, id: string) {
@@ -177,12 +174,18 @@ export class SessionPlannerError extends Error {}
 
 export function nativeSessionPoints(store: TransactionalStore, goalId: string): Map<string, string> {
   const points = new Map<string, string>();
+  const record = (pointId: string, nativeSessionId: string | null, nativeSessionPath: string | null, harness: HarnessKind) => {
+    const id = nativeSessionId
+      || (harness === 'cursor' && nativeSessionPath ? cursorSessionIdFromPath(nativeSessionPath) : null)
+      || (harness === 'dsh' && nativeSessionPath ? dshSessionIdFromPath(nativeSessionPath) : null);
+    if (id && !points.has(id)) points.set(id, pointId);
+  };
   for (const point of store.listPoints(goalId)) {
-    if (point.nativeSessionId) points.set(point.nativeSessionId, point.id);
+    record(point.id, point.nativeSessionId, point.nativeSessionPath, point.harness);
   }
   // A later fresh run can replace the Point's native binding. Runs are newest first.
   for (const run of store.listRunsForGoal(goalId)) {
-    if (run.nativeSessionId && !points.has(run.nativeSessionId)) points.set(run.nativeSessionId, run.pointId);
+    record(run.pointId, run.nativeSessionId, run.nativeSessionPath, run.harness);
   }
   return points;
 }
@@ -205,6 +208,19 @@ function verifyNativeSession(item: OrganizeSessionItem) {
     const id = /^rollout-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-(.+)\.jsonl(?:\.zst)?$/.exec(basename(item.path))?.[1];
     if (id && id !== item.sessionId) throw new InvalidNativeSessionError('Native session ID mismatch');
   }
+  if (item.harness === 'cursor' && cursorSessionIdFromPath(item.path) !== item.sessionId) {
+    throw new InvalidNativeSessionError('Native session ID mismatch');
+  }
+  if (item.harness === 'dsh' && dshSessionIdFromPath(item.path) !== item.sessionId) {
+    throw new InvalidNativeSessionError('Native session ID mismatch');
+  }
+}
+
+function sameWorkspace(a: string | undefined, b: string | undefined): boolean {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  try { return realpathSync(a) === realpathSync(b); }
+  catch { return false; }
 }
 
 function sessionDigests(sessions: OrganizeSessionItem[]): NativeSessionSummary[] {
@@ -280,6 +296,11 @@ function command(args: Invocation, plain: boolean, noEphemeral = false) {
   const { harness, model, effort, explicitEffort, prompt, resumeId, forkId, cwd, planning, settings } = args;
   const fullAccess = !planning && settings.permissionMode === 'full-access';
   const useModel = Boolean(model && model !== 'default');
+  if (harness === 'cursor') {
+    return ['--print', '--output-format', 'stream-json', '--sandbox', fullAccess ? 'disabled' : 'enabled',
+      ...(planning ? ['--mode', 'ask'] : fullAccess ? ['--force'] : []),
+      ...(useModel ? ['--model', model] : []), ...(resumeId ? ['--resume', resumeId] : [])];
+  }
   if (harness === 'agy') {
     const effortArgs = (!agyModelEffort(model) || explicitEffort) ? ['--effort', effort] : [];
     const modeArgs = planning
@@ -326,7 +347,8 @@ function stream(args: Invocation, markFirstEvent: () => void) {
   let lastError = '';
   let seen = false;
   let unpriced = false;
-  let dshFinal: string | undefined;
+  const requiresFinal = args.harness === 'dsh' || args.harness === 'cursor';
+  let finalMessage: string | undefined;
 
   function emit(e: Event) {
     if (e.kind === 'message' && e.text.trim()) result.message = e.text;
@@ -348,15 +370,15 @@ function stream(args: Invocation, markFirstEvent: () => void) {
     if (frame.delta !== undefined || frame.events.some(event => event.kind !== 'system')) markFirstEvent();
     const delta = frame.delta ?? (frame.step && frame.events[0]?.kind === 'message' ? frame.events[0].text : '');
     if (delta) args.onDelta?.(delta);
-    if (args.harness === 'dsh') {
-      if (dshFinal !== undefined) throw new Error('Unexpected DSH output after final');
+    if (requiresFinal) {
+      if (finalMessage !== undefined) throw new Error(`Unexpected ${HARNESS_NAMES[args.harness]} output after final`);
       if (frame.sessionId !== undefined && (!/^\w[\w-]*$/.test(frame.sessionId) ||
           (args.resumeId && frame.sessionId !== args.resumeId) || (sessionId && frame.sessionId !== sessionId))) {
-        throw new Error('Invalid or mismatched DSH session ID');
+        throw new Error(`Invalid or mismatched ${HARNESS_NAMES[args.harness]} session ID`);
       }
       if (frame.finalMessage !== undefined) {
-        if (!sessionId) throw new Error('Missing DSH opening session');
-        dshFinal = frame.finalMessage;
+        if (!sessionId) throw new Error(`Missing ${HARNESS_NAMES[args.harness]} opening session`);
+        finalMessage = frame.finalMessage;
       }
     }
     if (frame.sessionId && sessionId !== frame.sessionId) {
@@ -398,10 +420,10 @@ function stream(args: Invocation, markFirstEvent: () => void) {
 
   return { line, finish() {
     pending.forEach((_, index) => flush(index));
-    if (args.harness === 'dsh') {
-      result.message = dshFinal ?? '';
-      if (dshFinal === undefined && seen) result.error ||= 'Missing completed DSH final';
-      if (result.usage && Object.keys(result.usage).length) {
+    if (requiresFinal) {
+      result.message = finalMessage ?? '';
+      if (finalMessage === undefined && seen) result.error ||= `Missing completed ${HARNESS_NAMES[args.harness]} final`;
+      if (args.harness === 'dsh' && result.usage && Object.keys(result.usage).length) {
         emit({ kind: 'usage', title: 'DSH', timestamp: now(), text: JSON.stringify(result.usage) });
       }
     }
@@ -432,12 +454,11 @@ async function execute(
   if (!statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) {
     throw new Error(`Working directory does not exist: ${cwd}`);
   }
-  // Elsewhere the sandbox has its own loopback, so a worker could not reach the Trifold API. Never drop the limit silently.
   const limited = !planning && args.settings.permissionMode !== 'full-access';
-  const limitClaude = limited && harness === 'claude', limitAgy = limited && harness === 'agy';
-  if (limitClaude && process.platform !== 'darwin') {
-    throw new Error('Trifold can limit Claude Code writes to the workspace only on macOS, so this run was not started. ' +
-      'To run it without write limits, choose full access in Settings (permissionMode: full-access).');
+  const limitClaude = limited && harness === 'claude';
+  const platformError = limitClaude && claudeSandboxError();
+  if (platformError) {
+    throw new Error(platformError + ' To run it without write limits, choose full access in Settings (permissionMode: full-access).');
   }
   const bin = resolveHarnessBin(harness);
   if (!bin) throw new Error(`${harness} executable not found`);
@@ -445,9 +466,16 @@ async function execute(
   if (planning) {
     for (const key of Object.keys(env)) if (key.startsWith('TRIFOLD_')) delete env[key];
   }
-  if ((limitClaude || limitAgy) && args.env?.TRIFOLD_SSH_TARGET) {
-    throw new Error(`${limitAgy ? 'AGY' : 'Claude Code'}'s sandbox blocks SSH, so a limited worker cannot reach the remote workspace and this run was not started. ` +
+  if (limited && (harness === 'claude' || harness === 'agy' || harness === 'cursor') && args.env?.TRIFOLD_SSH_TARGET) {
+    const label = harness === 'agy' ? 'AGY' : HARNESS_NAMES[harness];
+    throw new Error(`${label}'s sandbox blocks SSH, so a limited worker cannot reach the remote workspace and this run was not started. ` +
       'Use another harness, or choose full access in Settings (permissionMode: full-access).');
+  }
+  if (harness === 'cursor') {
+    if (args.explicitEffort) throw new Error('Cursor does not support a separate effort override');
+    const error = cursorCliError(await cliProbe(bin, args, env, ['--help'])) ??
+      (limited || planning ? cursorSandboxError(cwd) : undefined);
+    if (error) throw new Error(error);
   }
   if (harness === 'dsh') {
     if (args.model !== 'default' || args.explicitEffort) throw new Error('DSH model and effort are configured by the headless profile');
@@ -513,6 +541,9 @@ async function execute(
     result.message = output.trim();
     args.onEvent?.({ kind: 'message', title: 'Codex', text: result.message, timestamp: now() });
   }
+  if (harness === 'cursor' && code !== 0 && stderr.includes('Authentication required')) {
+    stderr = 'Cursor: Authentication required. Run cursor-agent login (or use the executable set in TRIFOLD_CURSOR_BIN).';
+  }
   if (failure || code !== 0) result.error = failure || result.error || stderr.trim() || lastError || `${harness} exited (${code ?? child.signalCode})`;
   if (!result.message && lastError) result.error ||= lastError;
   result.stderr = stderr.trim();
@@ -525,6 +556,8 @@ export class HarnessRunner implements HarnessRunnerLike {
   private readonly options: RunnerOptions;
   private readonly activeProcesses = new Map<string, Active>();
   private readonly plannerProcesses = new Set<ChildProcess>();
+  private readonly pausedAutoAdvance = new Map<string, number>();
+  private deferredGoals?: Set<string>;
   private shutdownPromise: Promise<void> | undefined;
   private readonly checking = new Map<string, Point>();
 
@@ -545,10 +578,6 @@ export class HarnessRunner implements HarnessRunnerLike {
     const point = store.updatePointRuntime(pointId, patch);
     if (!point) throw new Error('Point no longer exists: ' + pointId);
     return point;
-  }
-
-  private eventsPath() {
-    return join(this.options.store.runsDir, crypto.randomUUID(), 'events.jsonl');
   }
 
   private append(run: Run, event: Event) {
@@ -575,7 +604,7 @@ export class HarnessRunner implements HarnessRunnerLike {
 
   async startPointRun(args: Args<'startPointRun'>, applyAnswer?: () => Point) {
     const { store } = this.options;
-    if (this.shutdownPromise) throw new Error('Server is shutting down');
+    this.checkDispatch();
     const point = store.getPoint(args.pointId);
     if (!point) throw new Error('Point not found');
     if (this.checking.has(point.id) || this.activeProcesses.has(point.id) || point.activeRunId || point.status === 'running') {
@@ -624,6 +653,10 @@ export class HarnessRunner implements HarnessRunnerLike {
     if (mode === 'resume' && sessionStrategy !== 'resume_self') {
       throw new Error('Resume requires a native session for the selected harness');
     }
+    if (plan.inheritFromPointId &&
+        (this.activeProcesses.has(plan.inheritFromPointId) || this.checking.has(plan.inheritFromPointId))) {
+      throw new WorkerConflictError('Upstream session is still active; wait for it to exit or run in fresh mode');
+    }
     const forkId = sessionStrategy === 'fork_upstream' ? inheritedId : null;
     const resumeId = sessionStrategy === 'fork_upstream' ? null : inheritedId;
     // Resume writes to the same rollout, so snapshot its totals before spawning.
@@ -632,7 +665,7 @@ export class HarnessRunner implements HarnessRunnerLike {
     const persistedMode: 'fresh' | 'resume' = inheritedId ? 'resume' : 'fresh';
     const initialNativeId = sessionStrategy === 'resume_self' ? resumeId : null;
     let run = store.createRun({
-      goalId, pointId, mode: persistedMode, sessionStrategy, harness, model, compiledPrompt, eventsPath: this.eventsPath(),
+      goalId, pointId, mode: persistedMode, sessionStrategy, harness, model, compiledPrompt, eventsPath: newEventsPath(store.runsDir),
       pointVersion: point.version,
       upstreamVersions: Object.fromEntries(plan.upstreams.map(u => [u.pointId, u.version])),
       nativeSessionId: initialNativeId, nativeSessionPath: initialNativeId ? point.nativeSessionPath : null,
@@ -824,9 +857,48 @@ export class HarnessRunner implements HarnessRunnerLike {
     for (const child of this.plannerProcesses) terminate(child, 'SIGKILL');
   }
 
+  private checkDispatch() {
+    if (this.shutdownPromise) throw new Error('Server is shutting down');
+    if (this.deferredGoals) throw new WorkerConflictError('Server is reloading; retry shortly');
+  }
+
+  async drainForReload() {
+    this.deferredGoals = new Set();
+    // An already accepted SSH preflight may still become a live worker.
+    while (this.checking.size || this.activeProcesses.size || this.plannerProcesses.size) {
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+  }
+
+  getDeferredGoalIds() {
+    return Array.from(this.deferredGoals ?? []);
+  }
+
+  resumeAfterReload(goalIds: string[]) {
+    this.deferredGoals = undefined;
+    for (const id of goalIds) void this.maybeAutoAdvance(id);
+  }
+
+  async withoutAutoAdvance<T>(goalId: string, work: () => Promise<T>): Promise<T> {
+    this.pausedAutoAdvance.set(goalId, (this.pausedAutoAdvance.get(goalId) ?? 0) + 1);
+    try {
+      return await work();
+    } finally {
+      const remaining = (this.pausedAutoAdvance.get(goalId) ?? 1) - 1;
+      if (remaining > 0) this.pausedAutoAdvance.set(goalId, remaining);
+      else this.pausedAutoAdvance.delete(goalId);
+    }
+  }
+
   async maybeAutoAdvance(goalId: string): Promise<{ startedRuns: Run[]; pausedReason?: string }> {
     try {
-      if (this.shutdownPromise || !this.options.store.getGoal(goalId)?.autoAdvance) return { startedRuns: [] };
+      if (this.shutdownPromise || this.pausedAutoAdvance.has(goalId) || !this.options.store.getGoal(goalId)?.autoAdvance) {
+        return { startedRuns: [] };
+      }
+      if (this.deferredGoals) {
+        this.deferredGoals.add(goalId);
+        return { startedRuns: [], pausedReason: 'reloading' };
+      }
       const { startedRuns, pausedReason } = await this.runReadyPoints({ goalId }, true);
       return pausedReason ? { startedRuns, pausedReason } : { startedRuns };
     } catch (error) {
@@ -839,7 +911,7 @@ export class HarnessRunner implements HarnessRunnerLike {
     { goalId, includeStale, maxConcurrency = 3 }: Args<'runReadyPoints'>, automatic = false,
   ) {
     const { store } = this.options;
-    if (this.shutdownPromise) throw new Error('Server is shutting down');
+    this.checkDispatch();
     const goal = store.getGoal(goalId);
     if (!goal) throw new Error('Goal not found');
     const select = () => {
@@ -907,7 +979,7 @@ export class HarnessRunner implements HarnessRunnerLike {
 
   private async planJson(harness: HarnessKind, prompt: string, cwd: string, timeoutMs: number, model?: string) {
     const settings = this.options.store.getSettings();
-    if (this.shutdownPromise) throw new Error('Server is shutting down');
+    this.checkDispatch();
     const plannerModel = model || settings.defaultModels[harness] || 'default';
     const result = await execute({
       harness, prompt, cwd, planning: { timeoutMs }, stopped: () => !!this.shutdownPromise,
@@ -942,6 +1014,7 @@ export class HarnessRunner implements HarnessRunnerLike {
         throw new Error('Invalid planner response');
       }
     } catch (cause) {
+      if (cause instanceof WorkerConflictError) throw cause;
       throw new SessionPlannerError('AI 整理失败，请重试或改用按目录整理（0 Token）。', { cause });
     }
     return { ...validateOrganizePlan(raw, digests, 'ai', cwd), digests };
@@ -955,24 +1028,25 @@ export class HarnessRunner implements HarnessRunnerLike {
     try {
       for (const item of sessions) {
         const { harness, path, sessionId } = item;
-        let events: SessionEvent[], dshCwd: string | undefined;
+        let events: SessionEvent[], dshCwd: string | undefined, dshResumable: boolean | undefined;
         if (item.path === null) events = item.events;
         else if (harness === 'dsh') {
           try {
             const session = readDshSession(item.path, sessionId, true);
             dshCwd = session.digest.cwd;
+            dshResumable = session.headlessResumable;
             events = session.events;
           } catch {
-            throw new InvalidNativeSessionError('Not an importable DSH headless session');
+            throw new InvalidNativeSessionError('Not an importable DSH session');
           }
         } else events = transcriptParsers[harness](item.path);
         if (!events.length) throw new InvalidNativeSessionError('Empty native session');
         const prompt = events.find(e => e.kind === 'user')?.text || item.title || sessionId;
         const summary = events.findLast(e => e.kind === 'message' && e.text.trim())?.text || prompt;
         const usage = extractUsageFromEvents(events);
-        const eventsPath = this.eventsPath();
+        const eventsPath = newEventsPath(this.options.store.runsDir);
         mkdirSync(dirname(eventsPath));
-        prepared.set(sessionId, { harness, sessionId, path, dshCwd, title: item.title, prompt, summary: truncateSummary(summary), usage, eventsPath, saved: false });
+        prepared.set(sessionId, { harness, sessionId, path, dshCwd, dshResumable, title: item.title, prompt, summary: truncateSummary(summary), usage, eventsPath, saved: false });
         // Parsers already assign contiguous indices. No other writer can see this new file before commit.
         const fd = openSync(eventsPath, 'wx');
         try {
@@ -985,8 +1059,7 @@ export class HarnessRunner implements HarnessRunnerLike {
     } finally {
       for (const session of prepared.values()) {
         if (committed && session.saved) continue;
-        try { rmSync(dirname(session.eventsPath), { recursive: true, force: true }); }
-        catch (error) { console.error('Failed to clean up staged native session', error); }
+        removeRunEvents(this.options.store.runsDir, session.eventsPath);
       }
     }
   }
@@ -994,19 +1067,19 @@ export class HarnessRunner implements HarnessRunnerLike {
   private saveNativeSession(goalId: string, taskId: string, session: PreparedSession) {
     const { store } = this.options;
     const { harness, sessionId, path, title, prompt, summary, eventsPath } = session;
-    if (session.dshCwd) {
-      const cwd = store.getGoal(goalId)?.cwd;
-      if (!cwd || (cwd !== session.dshCwd && (!statSync(cwd, { throwIfNoEntry: false }) || realpathSync(cwd) !== session.dshCwd))) {
-        throw new InvalidNativeSessionError('DSH sessions require the original workspace');
-      }
-    }
+    const goalCwd = store.getGoal(goalId)?.cwd;
+    const resumable = path !== null && (
+      harness === 'cursor' ? Boolean(goalCwd && hasCursorChatStore(sessionId, goalCwd))
+        : harness === 'dsh' ? Boolean(session.dshResumable && sameWorkspace(goalCwd, session.dshCwd))
+          : true
+    );
     const { point } = store.createPoint({ goalId, taskId, harness, title: title?.trim() || prompt.slice(0, 100), prompt });
-    const native = { nativeSessionId: path === null ? null : sessionId, nativeSessionPath: path };
+    const native = { nativeSessionId: resumable ? sessionId : null, nativeSessionPath: path };
     const run = store.createRun({ goalId, pointId: point.id, harness, model: 'native', mode: 'fresh',
       eventsPath, compiledPrompt: prompt, ...native });
     const endedAt = now();
     const imported = this.runtime(point.id, {
-      ...native, lastRunId: run.id, status: 'done', sessionVersion: path === null ? null : 0,
+      ...native, lastRunId: run.id, status: 'done', sessionVersion: resumable ? 0 : null,
       conclusion: { summary, artifacts: [], highlights: [], updatedAt: endedAt, source: 'native_import' },
     });
     session.saved = true;

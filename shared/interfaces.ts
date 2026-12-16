@@ -228,6 +228,7 @@ export interface HarnessRunnerLike {
     maxConcurrency?: number;
   }): Promise<{ startedRuns: Run[]; skippedPointIds: string[] }>;
   maybeAutoAdvance(goalId: string): Promise<{ startedRuns: Run[]; pausedReason?: string }>;
+  withoutAutoAdvance?<T>(goalId: string, work: () => Promise<T>): Promise<T>;
   planGraph(args: {
     goalId: string;
     instruction: string;

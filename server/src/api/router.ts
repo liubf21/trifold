@@ -312,6 +312,19 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
   const { store, eventBus, runner, staticDir } = deps;
   const configuredHostname = parseUrl(deps.apiUrl ?? '')?.hostname;
 
+  const withoutAutoAdvance = <T>(goalId: string, work: () => Promise<T>) =>
+    runner.withoutAutoAdvance ? runner.withoutAutoAdvance(goalId, work) : work();
+
+  async function stopForCascade(goalId: string, taskId?: string) {
+    const affected = () => store.listPoints(goalId).filter(p => !taskId || p.taskId === taskId);
+    await Promise.all(affected().map(p => runner.stopPointRun(p.id)));
+    // A new writer can start while the original workers are exiting.
+    const live = new Set(runner.getLiveRunIds());
+    if (live.size && affected().some(p => p.activeRunId && live.has(p.activeRunId))) {
+      throw new WorkerConflictError('A new run started during deletion; stop it and retry');
+    }
+  }
+
   function publishGraphOp(run: Run, event: Pick<SessionEvent, 'title' | 'text' | 'targetPointId'>, timestamp = new Date().toISOString()) {
     const payload = eventBus.appendSessionEvent(run.eventsPath, { timestamp, kind: 'graph_op', status: 'ok', ...event });
     eventBus.publish({ type: 'run.event', goalId: run.goalId, pointId: run.pointId, runId: run.id, payload });
@@ -599,14 +612,11 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
         }
 
         if (!sub && method === 'DELETE') {
-          // Off first, or a run that ends meanwhile could start the next Point.
-          if (!store.updateGoal(goalId, { autoAdvance: false })) return sendError(res, 404, 'Goal not found');
-          await Promise.all(store.listPoints(goalId).map(point => runner.stopPointRun(point.id)));
-          // Deleting now would leave a worker that nothing tracks.
-          if (store.listPoints(goalId).some(point => point.activeRunId)) {
-            return sendError(res, 409, 'A run started while this goal was being deleted. Try again');
-          }
-          store.deleteGoal(goalId);
+          const ok = await withoutAutoAdvance(goalId, async () => {
+            await stopForCascade(goalId);
+            return store.deleteGoal(goalId);
+          });
+          if (!ok) return sendError(res, 404, 'Goal not found');
           eventBus.publish({ type: 'graph.changed', goalId });
           sendJson(res, 200, { ok: true });
           return;
@@ -837,10 +847,10 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           return;
         }
         if (method === 'DELETE') {
-          for (const point of store.listPoints(existing.goalId)) {
-            if (point.taskId === taskId) await runner.stopPointRun(point.id);
-          }
-          store.deleteTask(taskId);
+          await withoutAutoAdvance(existing.goalId, async () => {
+            await stopForCascade(existing.goalId, taskId);
+            store.deleteTask(taskId);
+          });
           eventBus.publish({ type: 'graph.changed', goalId: existing.goalId });
           sendJson(res, 200, { ok: true });
           return;
@@ -998,8 +1008,10 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
         if (!existing) return sendError(res, 404, 'Point not found');
 
         if (!sub && method === 'DELETE') {
-          await runner.stopPointRun(pointId);
-          store.deletePoint(pointId);
+          await withoutAutoAdvance(existing.goalId, async () => {
+            await runner.stopPointRun(pointId);
+            store.deletePoint(pointId);
+          });
           eventBus.publish({ type: 'graph.changed', goalId: existing.goalId, pointId });
           sendJson(res, 200, { ok: true });
           return;
