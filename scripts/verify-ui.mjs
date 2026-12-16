@@ -130,10 +130,6 @@ function seed({ store, eventBus }) {
   store.updatePoint(stale.id, {
     harness: 'cursor', status: 'stale', staleReason: 'Exposure limits changed', conclusion: conclusion('Previous hedge ratio: 0.8'),
   });
-  store.updatePoint(gate.id, {
-    status: 'needs_human',
-    pendingQuestion: { question: 'Approve the revised risk budget?', options: ['Approve', 'Revise'], askedAt: now },
-  });
   let parent = gate;
   for (const title of ['Stress test', 'Rebalance', 'Reconcile', 'Validate', 'Publish', 'Monitor']) {
     parent = point(title, delivery, parent);
@@ -151,6 +147,10 @@ function seed({ store, eventBus }) {
     nativeSessionId, compiledPrompt: p.prompt, eventsPath: join(store.runsDir, p.id, `${++runNumber}.jsonl`),
   });
   const question = run(gate, 'fixture-question');
+  store.updatePoint(gate.id, {
+    status: 'needs_human',
+    pendingQuestion: { question: 'Approve the revised risk budget?', options: ['Approve', 'Revise'], askedAt: now, runId: question.id },
+  });
   store.updateRun(question.id, { status: 'done', endedAt: now });
   store.updatePointRuntime(gate.id, { lastRunId: question.id, nativeSessionId: question.nativeSessionId });
   const orphan = run(interrupted, 'fixture-interrupted');
@@ -225,7 +225,9 @@ function seed({ store, eventBus }) {
     status: 'done', lastRunId: trace.id, nativeSessionId: trace.nativeSessionId, conclusion: conclusion('Trials complete'),
   });
   return {
-    target, destination, rich, spawned, interrupted, failed, stale, blocked, gate, session, priorRunId: prior.id,
+    target, destination, rich, spawned, interrupted, failed, stale, blocked, gate, session,
+    questionId: store.getGoalGraphSnapshot(main.id, []).points.find(p => p.id === gate.id).questionId,
+    priorRunId: prior.id,
     history, size, count: store.listPoints(main.id).length,
   };
 }
@@ -233,15 +235,18 @@ function seed({ store, eventBus }) {
 async function connect(browser, profile, report) {
   const file = join(profile, 'DevToolsActivePort');
   let url;
-  for (let attempt = 0; attempt < 150 && !url; attempt++) {
+  // A cold CI runner can take over 15 seconds to start Chrome.
+  for (const deadline = Date.now() + 60_000; Date.now() < deadline && !url;) {
     if (browser.exitCode !== null || browser.signalCode) {
       throw new Error(`Chrome exited before CDP startup (${browser.signalCode ?? browser.exitCode}). Check CHROME_PATH and host permissions.`);
     }
     if (existsSync(file)) {
       const port = Number(readFileSync(file, 'utf8').split('\n')[0]);
       if (port) {
-        const response = await fetch(`http://${host}:${port}/json/list`, { signal: AbortSignal.timeout(3000) });
-        url = (await response.json()).find(page => page.type === 'page')?.webSocketDebuggerUrl;
+        try {
+          const response = await fetch(`http://${host}:${port}/json/list`, { signal: AbortSignal.timeout(3000) });
+          url = (await response.json()).find(page => page.type === 'page')?.webSocketDebuggerUrl;
+        } catch { /* Chrome can open its port before it answers. Try again. */ }
       }
     }
     if (!url) await sleep(100);
@@ -282,7 +287,7 @@ async function connect(browser, profile, report) {
     const reply = Promise.withResolvers();
     pending.set(id, reply);
     ws.send(JSON.stringify({ id, method, params }));
-    const timer = setTimeout(() => reply.reject(new Error('CDP timeout: ' + method)), 90_000);
+    const timer = setTimeout(() => reply.reject(new Error('CDP timeout: ' + method)), 180_000);
     try {
       return await reply.promise;
     } finally {
@@ -626,6 +631,8 @@ function createPageChecks(fixture, width, height) {
     await wait(() => !!$(`.tf-sidebar button[title="Live selected goal"]`), 'second external goal appears');
     await click('.tf-sidebar button[title="Live selected goal"]');
     await wait(() => selectedGoal() === 'Live selected goal', 'selected external goal');
+    const usage = new URL('/api/goals/' + tempGoal.id + '/usage', location.href);
+    await wait(() => performance.getEntriesByName(usage.href).length > 0, 'selected goal usage loaded');
     const delSelectedRes = await fetch(`/api/goals/${encodeURIComponent(tempGoal.id)}`, { method: 'DELETE' });
     check(delSelectedRes.status === 200, `external delete selected goal returned ${delSelectedRes.status}`);
     await wait(
@@ -1340,38 +1347,42 @@ function createPageChecks(fixture, width, height) {
         return Response.json(graph);
       }
       if (!/\/(answer|run|stop)$/.test(url)) return fetch(url, init);
-      live = url.endsWith('/run');
+      live = requests.length === 2 && url.endsWith('/answer');
       requests.push({ url, ...JSON.parse(init.body ?? '{}') });
       return Response.json({ staledPointIds: [] });
     };
     try {
       run.click();
       await frame();
-      check(warning.includes('额度') && !requests.length && $(decision + ' textarea').value === 'Approve',
-        'declining a manual run must preserve the decision without spending credits');
+      check(run.disabled && !warning && !requests.length && $(decision + ' textarea').value === 'Approve',
+        'direct Run must not bypass the decision');
+      setVal($('#drawer-prompt'), 'Unsaved changes');
+      await wait(() => !!find(decision, '请先撤销'), 'explain dirty prompt');
+      check(all(decision + ' button').every(button => button.disabled), 'do not save edited instructions with an answer');
+      await click('.tf-drawer button', '撤销');
+      await wait(() => !$(decision + ' button[type="submit"]').disabled, 'decision enabled after undo');
       $(decision).requestSubmit();
       await wait(() => !$(decision + ' textarea').value, 'decision submitted');
       await click(decision + ' button', 'Revise');
       await click(decision + ' button[type="button"]', '只保存并结束本步');
       await wait(() => !$(decision + ' textarea').value, 'explicit save only');
       check(!!find('.tf-toast', '请手动运行就绪步骤'), 'explain manual dispatch when auto-advance is off');
-      check(requests.length === 2 && requests.every(r => r.url === `/api/points/${fixture.gate.id}/answer`) &&
+      check(requests.length === 2 && requests.every(r => r.url === `/api/points/${fixture.gate.id}/answer` && r.questionId === fixture.questionId) &&
         requests[0].answer === 'Approve' && requests[0].rerunPoint === true &&
         requests[1].answer === 'Revise' && requests[1].rerunPoint === false,
         'unexpected decision requests: ' + JSON.stringify(requests));
-      window.confirm = () => true;
-      choose('.tf-drawer [aria-label="下次运行模式"]', 'resume');
-      await click('.tf-point-actions button', '重跑');
+      await click(decision + ' button', 'Revise');
+      $(decision).requestSubmit();
       await audit('live gate', () => !!find('.tf-point-actions button:enabled', '停止'));
       await click(decision + ' button', 'Approve');
       check($(decision + ' button[type="submit"]').disabled &&
         !!find(decision, '请等当前运行结束'), 'do not start a second run while the worker exits');
       await click('.tf-point-actions button', '停止');
-      await wait(() => !!find('.tf-point-actions button:enabled', '重跑'), 'stopped gate');
+      await wait(() => !!find('.tf-point-actions button:disabled', '重跑') && !$(decision + ' button[type="submit"]').disabled, 'stopped gate');
       check(!$(decision + ' button[type="submit"]').disabled &&
         $(decision + ' textarea').value === 'Approve', 'enable continuation without losing the draft after exit');
-      check(requests[2]?.url === `/api/points/${fixture.gate.id}/run` && requests[2].mode === 'resume' &&
-        requests[3]?.url === `/api/points/${fixture.gate.id}/stop`, 'explicit resume or stop failed');
+      check(requests[2]?.url === `/api/points/${fixture.gate.id}/answer` && requests[2].rerunPoint &&
+        requests[3]?.url === `/api/points/${fixture.gate.id}/stop`, 'answer-and-continue or stop failed');
     } finally { Object.assign(window, { fetch, confirm }); }
     await closeDrawer();
   });
@@ -1576,7 +1587,8 @@ function createPageChecks(fixture, width, height) {
       warning = '';
       find(rows, fixture.gate.title).querySelector('button').click();
       await frame();
-      check(warning.includes('跳过本次拍板') && !runs.length, 'list Run button must confirm before skipping a human decision');
+      check(!warning && !runs.length && find(rows, fixture.gate.title).querySelector('button').disabled,
+        'list Run must not bypass a human decision');
       await expectRun(find(rows, fixture.spawned.title).querySelector('button'), fixture.spawned, 'auto');
       await view('待拍板');
       const failed = 'section[aria-label="执行失败"]';
@@ -1649,7 +1661,7 @@ function createPageChecks(fixture, width, height) {
     const { confirm, fetch } = window;
     const answers = [];
     let asked = 0, runs = 0;
-    window.confirm = message => { asked += message.includes('Publish'); return false; };
+    window.confirm = message => { asked += message.includes(fixture.failed.title); return false; };
     window.fetch = (url, init) => {
       runs += /\/run$/.test(url);
       if (!/\/answer$/.test(url)) return fetch(url, init);
@@ -1663,44 +1675,72 @@ function createPageChecks(fixture, width, height) {
       await click(form + ' button', button);
       return input;
     };
+    const goal = '/api/goals/' + fixture.gate.goalId;
+    const graph = await (await fetch(goal + '/graph')).json();
+    const publish = graph.points.find(p => p.title === 'Publish');
+    const setStatus = status => fetch('/api/points/' + publish.id, { method: 'PATCH', body: JSON.stringify({ status }) });
+    let edge;
     try {
       await drawer({ title: 'Monitor' });
-      const form = '.tf-drawer form:has(button[type="submit"])';
+      const form = '.tf-drawer .tf-point-decision';
+      check(!$(form) && !!$('.tf-point-actions button:disabled'), 'future gate must offer neither answer nor Run');
+      await closeDrawer();
+      for (const tab of ['待拍板', '全局']) {
+        await view(tab);
+        await wait(() => !!find('form', 'Approve the revised risk budget?'), tab + ' worker question');
+        check(!find('form', 'Keep monitoring?'), tab + ' must hide the future decision');
+      }
+      await view('图谱');
+      await wait(() => cards() === fixture.count, 'graph');
+      await setStatus('done');
+      await drawer({ title: 'Monitor' });
+      await wait(() => !!$(form), 'planned decision due after Publish');
       check($(form + ' button[type="submit"].tf-btn-primary')?.textContent === '确认决定' &&
         $(form).textContent.includes('没有后续步骤'), 'planned leaf should explain the end of this branch');
-      const input = await submit(form, '确认并继续执行');
-      check(asked === 1 && answers.length === 0 && runs === 0,
-        `declined drawer answer: asked=${asked}, answers=${answers.length}, runs=${runs}`);
-      check(input.value === 'Yes', 'declining should keep the typed answer');
-      await submit(form, '确认决定');
+      const input = await submit(form, '确认决定');
       await wait(() => input.value === '', 'saved answer cleared');
       check(!!find('.tf-toast', '本分支已结束'), 'saved leaf should not promise future work');
-      check(asked === 1 && answers.length === 1 && answers[0].rerunPoint === false,
-        `saving only should not warn: asked=${asked}, answers=${JSON.stringify(answers)}`);
+      check(!asked && answers.length === 1 && !answers[0].rerunPoint && answers[0].questionId,
+        'save a due decision without a Run');
       await closeDrawer();
       await view('待拍板');
       const monitor = find('form', 'Keep monitoring?');
-      monitor.dataset.test = 'monitor';
-      const inboxInput = await submit('form[data-test="monitor"]', '确认并继续执行');
-      check(asked === 2 && answers.length === 1 && runs === 0 && inboxInput.value === 'Yes',
-        `declined inbox answer: asked=${asked}, answers=${answers.length}, runs=${runs}`);
       check(monitor.querySelector('button[type="submit"].tf-btn-primary')?.textContent === '确认决定',
         'planned inbox gate must default to saving');
+      setVal(monitor.querySelector('textarea'), 'Yes');
+      await frame();
       monitor.requestSubmit();
-      await wait(() => !inboxInput.value, 'planned inbox decision');
+      await wait(() => answers.length === 2, 'planned inbox decision');
+      await view('图谱');
+      await wait(() => cards() === fixture.count, 'graph');
+      ({ edge } = await (await fetch(goal + '/edges', { method: 'POST', body: JSON.stringify({
+        fromPointId: fixture.failed.id, toPointId: fixture.gate.id,
+      }) })).json());
+      await drawer(fixture.gate);
+      await wait(() => !!find('.tf-drawer .tf-badge button', fixture.failed.title), 'worker has unfinished prerequisite');
+      const draft = await submit(form, '确认并继续执行');
+      check(asked === 1 && answers.length === 2 && !runs && draft.value === 'Yes', 'declined drawer answer');
+      await closeDrawer();
+      await view('待拍板');
       const worker = find('form', 'Approve the revised risk budget?');
+      worker.dataset.test = 'worker';
+      const inboxInput = await submit('form[data-test="worker"]', '确认并继续执行');
+      check(asked === 2 && answers.length === 2 && !runs && inboxInput.value === 'Yes', 'declined inbox answer');
       check(worker.querySelector('button[type="submit"].tf-btn-primary')?.textContent === '确认并继续执行',
         'inbox worker question should prioritize continuation');
-      setVal(worker.querySelector('textarea'), 'Proceed');
-      await frame();
+      window.confirm = () => true;
       worker.requestSubmit();
-      await wait(() => !worker.querySelector('textarea').value, 'worker inbox decision');
-      check(asked === 2 && runs === 0 && answers.length === 3 &&
-        answers[1].rerunPoint === false && answers[2].rerunPoint === true,
+      await wait(() => !inboxInput.value, 'worker inbox decision');
+      check(!runs && answers.length === 3 && answers[1].rerunPoint === false && answers[2].rerunPoint === true &&
+        answers[2].questionId && answers[2].questionId !== fixture.questionId,
         'unexpected inbox decision requests: ' + JSON.stringify(answers));
       await view('图谱');
       await wait(() => cards() === fixture.count, 'graph');
-    } finally { Object.assign(window, { confirm, fetch }); }
+    } finally {
+      Object.assign(window, { confirm, fetch });
+      if (edge) await fetch('/api/edges/' + edge.id, { method: 'DELETE' });
+      await setStatus(publish.status);
+    }
   });
 
   scenarios.set('plan preview after goal switch', async () => {
@@ -2439,10 +2479,11 @@ async function main() {
       await exited;
       clearTimeout(timer);
     }
-    rmSync(home, { recursive: true, force: true, maxRetries: 3 });
+    for (const message of failures) console.error(message);
+    // Chrome helpers can still be flushing profile files after the parent exits.
+    rmSync(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 250 });
   }
   if (failures.size) {
-    for (const message of failures) console.error(message);
     throw new Error(`UI verification failed: ${failures.size} distinct findings.`);
   }
   console.log(`UI verification passed: ${selected.length} scenarios at ${viewports.map(v => v.join('x')).join(', ')}.`);

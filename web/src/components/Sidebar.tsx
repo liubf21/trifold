@@ -406,13 +406,13 @@ export function Sidebar({
           const archived = archivedTaskIds(graph.tasks);
           const done = graph.points.filter(p => p.status === 'done' && !isArchivedConclusion(p, archived)).length;
           const questions = graph.points.filter(p =>
-            p.status === 'needs_human' && hasGateWork(p) &&
-            !graph.edges.some(e => e.toPointId === p.id && byId.get(e.fromPointId)?.status !== 'done'),
+            p.status === 'needs_human' && (p.pendingQuestion?.runId || (hasGateWork(p) &&
+              !graph.edges.some(e => e.toPointId === p.id && byId.get(e.fromPointId)?.status !== 'done'))),
           ).length;
           const warning = questions > 0
             ? done > 0
-              ? tr('修改目标背景会让 {0} 个已完成步骤和 {1} 个进行中的人工提问过期，需要重新运行。仍要保存吗？', done, questions)
-              : tr('修改目标背景会让 {0} 个进行中的人工提问过期（需重新运行）。仍要保存吗？', questions)
+              ? tr('修改目标背景会让 {0} 个已完成步骤过期，{1} 个进行中的人工提问需要回答后重跑。仍要保存吗？', done, questions)
+              : tr('修改目标背景会让 {0} 个进行中的人工提问需要回答后重跑。仍要保存吗？', questions)
             : tr('修改目标背景会让 {0} 个已完成的步骤过期，需要重新运行。仍要保存吗？', done);
           if (!window.confirm(warning)) return;
           patch.description = description;

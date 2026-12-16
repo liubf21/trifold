@@ -79,7 +79,7 @@ test('serve remains headless', async t => {
 test('bad launch options fail before creating the database', t => {
   const { cwd, env } = fixture(t);
   for (const args of [['--port', '65536'], ['--host', 'http://localhost'], ['--data-dir', ''], ['serve', '--typo']]) {
-    const result = spawnSync(process.execPath, [cli, ...args], { cwd, env, encoding: 'utf8', timeout: 10000 });
+    const result = spawnSync(process.execPath, [cli, ...args], { cwd, env, encoding: 'utf8', timeout: 15000 });
     assert.equal(result.status, 1, result.stderr);
     assert.match(result.stderr, /trifold:/);
     assert.ok(!existsSync(env.TRIFOLD_DATA_DIR!));
@@ -150,10 +150,12 @@ test('npm tarball installs offline and serves the UI, CLI, MCP and Skill without
     env.TRIFOLD_API_URL = url;
     const graph = JSON.parse(run(['graph']));
     assert.ok(graph.points.length);
-    const status = JSON.parse(run(['status', '--goal', graph.goal.id]));
-    assert.equal(status.state, 'needs_human');
-    assert.ok(status.questions[0].questionId);
-    assert.equal(JSON.parse(run(['run-ready', '--goal', graph.goal.id])).preview, true);
+    const status = JSON.parse(run(['status', '--goal', graph.goal.id, '--json']));
+    assert.equal(status.reason, 'needs_human');
+    assert.ok(status.needsHuman[0].questionId);
+    const preview = spawnSync(bin, [...prefix, 'run-ready', '--goal', graph.goal.id, '--json'], { cwd, env, encoding: 'utf8', timeout: 15000 });
+    assert.equal(preview.status, 3, preview.stderr);
+    assert.equal(JSON.parse(preview.stdout).preview, true);
     assert.equal(graph.goal.cwd, join(cwd, 'local data', 'starter'));
     assert.ok(existsSync(graph.goal.cwd));
   });

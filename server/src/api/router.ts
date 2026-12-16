@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -26,7 +25,7 @@ import {
   propagateGoalStale,
   propagateStale,
   propagateTaskStale,
-  runConclusionPatch, runDriftReason,
+  gateNotDueReason, questionId, runConclusionPatch, runDriftReason,
   TASK_DESCRIPTION_CHANGED,
   EdgeConflictError,
   isGraphPatchOp,
@@ -311,16 +310,8 @@ function isTrustedRequest(headers: http.IncomingHttpHeaders, configuredHostname?
   return headers.origin === undefined || headers.origin === host?.origin;
 }
 
-// A decision refers to the question the operator saw, not just its reusable Point ID.
-function questionId(p: Point, edges: Edge[], byId: ReadonlyMap<string, Point>) {
-  const inputs = edges.filter(e => e.toPointId === p.id).map(e => [e.fromPointId, byId.get(e.fromPointId)?.version]);
-  return 'q_' + createHash('sha256').update(JSON.stringify([
-    p.goalId, p.id, p.version, p.activeRunId ?? p.lastRunId, p.pendingQuestion, p.title, p.prompt, inputs,
-  ])).digest('base64url');
-}
-
-function pointSummary({ id, taskId, title, status, harness, model, reasoningEffort }: Point) {
-  return { id, taskId, title, status, harness, model, reasoningEffort };
+function pointSummary({ id, taskId, title, status, harness, model, effort }: Point) {
+  return { id, taskId, title, status, harness, model, effort };
 }
 
 export function createRequestHandler(deps: RouterDeps): http.RequestListener {
@@ -342,8 +333,10 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
 
   function deleteIdle<T>(affected: () => Point[], remove: () => T) {
     return store.transaction(() => {
-      if (affected().some(p => p.activeRunId || p.status === 'running' || runner.isLaunching(p.id))) {
-        throw new WorkerConflictError('Stop the active run or pending launch before deleting');
+      const live = new Set(runner.getLiveRunIds());
+      if (affected().some(p => p.activeRunId || p.status === 'running' || runner.isLaunching(p.id) ||
+          (live.size && store.listRunsForPoint(p.id).some(run => live.has(run.id))))) {
+        throw new WorkerConflictError('A run is still live or launching. Stop it before deleting');
       }
       return remove();
     });
@@ -358,7 +351,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
     const method = req.method || 'GET';
     const url = new URL(req.url || '/', 'http://127.0.0.1');
     const pathname = url.pathname;
-    const idleOnly = url.searchParams.get('ifIdle') === 'true';
+    const idleOnly = url.searchParams.get('refuseLive') === 'true';
 
     if (!pathname.startsWith('/api')) {
       serveStatic(res, staticDir, pathname);
@@ -667,7 +660,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           const running = points.filter(p => p.activeRunId && live.has(p.activeRunId));
           const launching = points.filter(p => runner.isLaunching(p.id));
           const questions = active.filter(p => isActiveHumanGate(p, byId, edges)).map(p => ({
-            ...pointSummary(p), questionId: questionId(p, edges, byId), question: p.pendingQuestion?.question ?? p.prompt,
+            ...pointSummary(p), questionId: questionId(p, goal, edges, byId), question: p.pendingQuestion?.question ?? p.prompt,
             options: p.pendingQuestion?.options ?? [],
           }));
           const state = questions.length ? 'needs_human' : failed.length ? 'failed'
@@ -750,7 +743,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             const created = store.createPoint({
               goalId, taskId, title, prompt,
               harness: body.harness,
-              model: body.model ?? null, reasoningEffort: body.reasoningEffort, lockedByHuman: body.lockedByHuman,
+              model: body.model ?? null, effort: body.effort, lockedByHuman: body.lockedByHuman,
               dependsOn: body.dependsOn, insertBefore: body.insertBefore, spawnedByRunId: run?.id,
             });
             return { created, run };
@@ -955,6 +948,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             const conflict = activeMoveConflict(existing, runner);
             if (conflict) return sendError(res, 409, conflict);
           }
+          if (body.pendingQuestion) body.pendingQuestion = { ...body.pendingQuestion, runId: existing.pendingQuestion?.runId ?? null };
           const promptChanged = typeof body.prompt === 'string' && body.prompt !== existing.prompt;
           const conclusionChanged =
             body.conclusion !== undefined &&
@@ -1018,29 +1012,38 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           if (body.rerunPoint !== undefined && typeof body.rerunPoint !== 'boolean') {
             return sendError(res, 400, 'rerunPoint must be a boolean');
           }
-          const selected = store.getPoint(pointId);
-          if (!selected) return sendError(res, 404, 'Point not found');
+          if (body.questionId !== undefined && typeof body.questionId !== 'string') {
+            return sendError(res, 400, 'questionId must be a string');
+          }
+          const openGate = () => {
+            const point = store.getPoint(pointId);
+            if (!point) throw new TargetGoalNotFoundError('Point not found');
+            if (point.status !== 'needs_human') {
+              throw new WorkerConflictError('This Point is not waiting for a decision. It may already have been answered');
+            }
+            const notDue = gateNotDueReason(store, point);
+            if (notDue) throw new WorkerConflictError(notDue);
+            if (body.questionId !== undefined) {
+              const goal = store.getGoal(point.goalId)!;
+              const byId = new Map(store.listPoints(goal.id).map(p => [p.id, p]));
+              if (body.questionId !== questionId(point, goal, store.listEdges(goal.id), byId)) {
+                throw new WorkerConflictError('The question has changed. Read it again before answering');
+              }
+            }
+            return point;
+          };
+          const selected = openGate();
           const answer = body.answer.trim();
           let staledPointIds: string[] = [];
           const applyAnswer = () => store.transaction(() => {
-            const existing = store.getPoint(pointId);
-            if (!existing || existing.status !== 'needs_human') {
-              throw new WorkerConflictError('Point is not waiting for an answer');
-            }
-            const byId = new Map(store.listPoints(existing.goalId).map(p => [p.id, p]));
-            const edges = store.listEdges(existing.goalId);
-            if (!isActiveHumanGate(existing, byId, edges)) {
-              throw new WorkerConflictError('Human gate is waiting for its inputs');
-            }
-            if (body.questionId !== undefined && body.questionId !== questionId(existing, edges, byId)) {
-              throw new WorkerConflictError('Question changed; refresh status');
-            }
+            // A decision can change during SSH preflight.
+            const existing = openGate();
             if (!body.rerunPoint) {
               if (body.allowAutoAdvance === false && store.getGoal(existing.goalId)?.autoAdvance) {
                 throw new WorkerConflictError('Answer may start automatic work; confirm with --yes');
               }
-              const runId = existing.activeRunId ?? existing.lastRunId;
-              const drift = runDriftReason(store, existing, existing.pendingQuestion && runId ? store.getRun(runId) : null);
+              const runId = existing.pendingQuestion?.runId;
+              const drift = runId && runDriftReason(store, existing, store.getRun(runId));
               if (drift) throw new WorkerConflictError(drift + '; answer and rerun instead');
             }
             const question = existing.pendingQuestion?.question;
@@ -1050,7 +1053,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
               lockedByHuman: true,
               pendingQuestion: null,
               status: body.rerunPoint ? 'pending' : 'done',
-              staleReason: null,
+              staleReason: body.rerunPoint ? existing.staleReason : null,
               conclusion: {
                 summary: [existing.conclusion?.summary, decision].filter(Boolean).join('\n\n'),
                 artifacts: existing.conclusion?.artifacts ?? [],
@@ -1321,6 +1324,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             const updated = store.updatePoint(pointId, {
               status: 'needs_human',
               pendingQuestion: {
+                runId: run.id,
                 question: body.question!.trim(),
                 options: Array.isArray(body.options) ? body.options.filter(Boolean) : [],
                 askedAt: now,

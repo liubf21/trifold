@@ -22,7 +22,7 @@ import { HarnessRunner } from '../server/src/harnesses/runner.ts';
 import { listSshHosts } from '../server/src/harnesses/ssh.ts';
 import { InvalidEdgeEndpointError, TrifoldStore } from '../server/src/core/store.ts';
 import {
-  applyGraphPatch, EdgeConflictError, forkPoint, getDownstreamPointIds, getReadyPoints,
+  applyGraphPatch, EdgeConflictError, forkPoint, getDownstreamPointIds, getReadyPoints, isGraphPatchOp,
   propagateGoalStale, propagateStale, wouldCreateCycle,
 } from '../server/src/core/graph.ts';
 import { compilePointPrompt, isTrifoldSkillInstalled, planPointContext } from '../server/src/core/context-compiler.ts';
@@ -237,8 +237,8 @@ test('editing a future human gate does not mark it active before all direct inpu
   assert.equal(active(gate), false);
   const edited = store.updatePoint(gate.id, { prompt: 'Check the release version', bumpVersion: true })!;
   assert.equal(active(edited), false);
-  for (const change of [{ lastRunId: 'previous' }, { activeRunId: 'asking' }, { conclusion }]) {
-    assert.equal(active({ ...gate, ...change }), true);
+  for (const change of [{ lastRunId: 'previous' }, { activeRunId: 'running' }, { conclusion }]) {
+    assert.equal(active({ ...gate, ...change }), false);
   }
   points.set(b.id, { ...b, status: 'done' });
   assert.equal(active(gate), true);
@@ -1154,17 +1154,17 @@ test('status CLI returns only the selected Goal summary with the measured cache 
   const p = point('Read');
   store.updateRun(run(p).id, { status: 'done', usage: { inputTokens: 20, cachedInputTokens: 15 } });
   const apiUrl = await serveApi(t, handle);
-  const { stdout } = await promisify(execFile)(process.execPath, ['bin/trifold.mjs', 'status', '--goal', goalId], {
+  const { stdout } = await promisify(execFile)(process.execPath, ['bin/trifold.mjs', 'status', '--goal', goalId, '--json'], {
     env: { TRIFOLD_API_URL: apiUrl, TRIFOLD_GOAL_ID: 'wrong' },
   });
   const { usage } = await request('GET', 'goals/' + goalId + '/usage');
   assert.equal(usage.hitRate, 0.75);
   assert.equal(usage.reasoningTokens, null);
   const status = JSON.parse(stdout);
-  assert.equal(status.goalId, goalId);
-  assert.equal(status.title, goal.title);
+  assert.equal(status.goal.id, goalId);
+  assert.equal(status.goal.title, goal.title);
   assert.deepEqual(status.usage, usage);
-  assert.equal(status.state, 'idle');
+  assert.equal(status.phase, 'idle');
 });
 
 test('API rejects cross-origin and DNS-rebinding requests but keeps local clients working', async t => {
@@ -1367,7 +1367,7 @@ test('settings CLI reads and updates the global spawn limit', async t => {
   t.mock.method(runner, 'detectHarnesses', async () => []);
   const apiUrl = await serveApi(t, handle);
   const settings = async (...args: string[]) => {
-    const { stdout } = await promisify(execFile)(process.execPath, ['bin/trifold.mjs', 'settings', ...args], {
+    const { stdout } = await promisify(execFile)(process.execPath, ['bin/trifold.mjs', 'settings', '--json', ...args], {
       env: { TRIFOLD_API_URL: apiUrl },
     });
     return JSON.parse(stdout).settings;
@@ -1946,7 +1946,11 @@ test('API locks prompt edits and decisions, supports explicit unlock and stales 
   await request('POST', path + '/agent/ask-human', { question: 'Which zone?', runId: askRun.id });
   store.updateRun(askRun.id, { status: 'done' });
   store.updatePointRuntime(a.id, { activeRunId: null, lastRunId: askRun.id });
-  const { point: answered } = await request('POST', path + '/answer', { answer: 'UTC' });
+  const gate = store.getPoint(a.id)!;
+  await request('POST', path + '/answer', { answer: 'UTC', questionId: 'v1' }, 409);
+  await request('POST', path + '/answer', { answer: 'UTC', questionId: 1 }, 400);
+  assert.deepEqual(store.getPoint(a.id), gate);
+  const { point: answered } = await request('POST', path + '/answer', { answer: 'UTC', questionId: store.getGoalGraphSnapshot(gate.goalId, [])!.points.find(p => p.id === gate.id)!.questionId });
   assert.equal(answered.lockedByHuman, true);
   assert.match(answered.prompt, /^Revised[\s\S]*Which zone\?[\s\S]*UTC/);
   assert.match(answered.conclusion.summary, /Validated the data[\s\S]*UTC/);
@@ -1961,6 +1965,8 @@ test('API locks prompt edits and decisions, supports explicit unlock and stales 
   await request('PATCH', path, { lockedByHuman: false });
   const startMock = t.mock.method(runner, 'startPointRun', async (_args: Parameters<HarnessRunner['startPointRun']>[0], applyAnswer: () => Point) =>
     ({ point: applyAnswer(), run: null }));
+  await request('POST', path + '/answer', { answer: 'No weekends', rerunPoint: true }, 409);
+  assert.equal(startMock.mock.calls.length, 0, 'a settled Point does not start');
   store.updatePoint(a.id, { status: 'needs_human' });
   const rerun = await request('POST', path + '/answer', { answer: 'No weekends', rerunPoint: true });
   assert.equal(rerun.point.lockedByHuman, true);
@@ -1969,9 +1975,65 @@ test('API locks prompt edits and decisions, supports explicit unlock and stales 
   assert.equal(startMock.mock.calls.length, 1);
   assert.equal(startMock.mock.calls[0]?.arguments[0]?.extraInstruction, undefined);
   store.updatePoint(a.id, { status: 'needs_human' });
-  await request('POST', path + '/answer', { answer: 'First' });
-  await request('POST', path + '/answer', { answer: 'Second' }, 409);
-  assert.doesNotMatch(store.getPoint(a.id)!.prompt, /Second/);
+  const both = await Promise.allSettled(['First', 'Second'].map(answer => request('POST', path + '/answer', { answer })));
+  assert.deepEqual(both.map(r => r.status).sort(), ['fulfilled', 'rejected'], 'only one of two answers wins');
+  await request('POST', 'points/missing/answer', { answer: 'A' }, 404);
+});
+
+test('a decision stays with the Goal where its question was read', async t => {
+  const { store, goalId, task, point, request } = apiFixture(t);
+  const other = store.createGoal({ title: 'Other' });
+  store.createTask({ goalId: other.id, title: 'Task' });
+  for (const pendingQuestion of [null, { question: 'Ship?', options: [], askedAt: '2026-01-01T00:00:00.000Z' }]) {
+    const gate = store.updatePoint(point('Ship?').id, { status: 'needs_human', pendingQuestion })!;
+    const old = store.getGoalGraphSnapshot(gate.goalId, [])!.points.find(p => p.id === gate.id)!.questionId;
+    await request('POST', `points/${gate.id}/move`, { targetGoalId: other.id });
+    const moved = store.getPoint(gate.id)!;
+    assert.deepEqual([moved.goalId, moved.status], [other.id, 'needs_human']);
+    await request('POST', `points/${gate.id}/answer`, { answer: 'Yes', questionId: old }, 409);
+    assert.deepEqual(store.getPoint(gate.id), moved);
+    assert.deepEqual(store.listRunsForPoint(gate.id), []);
+    assert.equal((await request('POST', `points/${gate.id}/answer`, { answer: 'Yes', questionId: store.getGoalGraphSnapshot(moved.goalId, [])!.points.find(p => p.id === moved.id)!.questionId })).point.status, 'done');
+  }
+  assert.ok(store.getTask(task.id)?.goalId === goalId);
+});
+
+test('a planned gate must be due when its answer is saved, but a worker question is due at once', async t => {
+  const { store, goalId, point, request, runner } = apiFixture(t);
+  const review = point('Review'), gate = point('Gate', review);
+  store.updatePoint(review.id, { status: 'done', conclusion });
+  const open = store.updatePoint(gate.id, { status: 'needs_human' })!;
+  const path = `points/${gate.id}/answer`;
+  const body = { answer: 'Ship', questionId: store.getGoalGraphSnapshot(open.goalId, [])!.points.find(p => p.id === open.id)!.questionId };
+
+  store.updatePoint(review.id, { status: 'stale' });
+  assert.match((await request('POST', path, body, 409)).error, /not due yet.*Review/);
+
+  // The input changes while the SSH check runs.
+  store.updatePoint(review.id, { status: 'done' });
+  store.updateGoal(goalId, { remote: { sshTarget: 'host', remoteCwd: '/work' } });
+  body.questionId = store.getGoalGraphSnapshot(goalId, [])!.points.find(p => p.id === gate.id)!.questionId;
+  const preflight = t.mock.method(runner as unknown as { preflight: (remote: unknown, points: Point[]) => Promise<Point[]> },
+    'preflight', async (_remote: unknown, points: Point[]) => {
+      store.updatePoint(review.id, { status: 'stale' });
+      return points;
+    });
+  assert.match((await request('POST', path, { ...body, rerunPoint: true }, 409)).error, /not due yet/);
+  assert.equal(preflight.mock.callCount(), 1);
+  assert.deepEqual(store.getPoint(gate.id), open, 'the question stays open and no decision is recorded');
+  assert.deepEqual(store.listRunsForGoal(goalId), []);
+
+  const worker = point('Worker', review);
+  const asking = store.createRun({
+    goalId, pointId: worker.id, harness: 'codex', model: 'm', mode: 'fresh',
+    eventsPath: join(store.runsDir, 'ask.jsonl'), compiledPrompt: 'p',
+  });
+  store.updatePointRuntime(worker.id, { status: 'running', activeRunId: asking.id });
+  await request('POST', `points/${worker.id}/agent/ask-human`, { question: 'Which zone?', runId: asking.id });
+  await request('PATCH', `points/${gate.id}`, { pendingQuestion: { question: 'Ready?', options: [], askedAt: '', runId: asking.id } });
+  await request('POST', path, { answer: 'Ship' }, 409); // An edit cannot pass a planned gate off as a worker question.
+  assert.match((await request('POST', `points/${worker.id}/answer`, { answer: 'UTC' }, 409)).error, /rerun instead/);
+  assert.equal(store.getPoint(worker.id)?.pendingQuestion?.runId, asking.id);
 });
 
 test('planPointContext distinguishes KV-cache fork/append, inline human decision, and cross-harness read', t => {
@@ -2235,6 +2297,20 @@ test('PATCH task validates title and trims fields; DELETE task stops points in t
   assert.equal(store.getTask(task.id), null);
   assert.equal(store.getPoint(a.id), null);
   assert.deepEqual(store.listTasks(goalId), []);
+});
+
+test('DELETE goal stops its runs and keeps the Goal if another run starts meanwhile', async t => {
+  const { store, goalId, point, request, runner } = apiFixture(t);
+  const ids = [point('A').id, point('B').id];
+  const stopMock = t.mock.method(runner, 'stopPointRun', async () => null);
+  const liveMock = t.mock.method(runner, 'getLiveRunIds', () => ['late']);
+  store.updatePointRuntime(ids[1], { activeRunId: 'late' });
+  await request('DELETE', `goals/${goalId}`, undefined, 409);
+  assert.ok(store.getGoal(goalId));
+  liveMock.mock.mockImplementation(() => []);
+  await request('DELETE', `goals/${goalId}`);
+  assert.deepEqual(stopMock.mock.calls.map(c => c.arguments[0]), [...ids, ...ids]);
+  assert.equal(store.getGoal(goalId), null);
 });
 
 test('POST points accepts title-only or prompt-only briefs and rejects when both are blank', async t => {
@@ -2564,6 +2640,20 @@ test('Task archive keeps implicit destinations visible without overriding explic
   assert.equal(store.listTasks(goalId).length, 2);
 });
 
+test('archived native inputs pass on a revised Goal brief without reopening the Task', async t => {
+  const { store, goalId, task, point, request } = apiFixture(t);
+  const a = point('History');
+  store.updatePointRuntime(a.id, { status: 'done', conclusion, nativeSessionId: 'fixture-archived', sessionVersion: 1 });
+  store.updateTask(task.id, { archived: true });
+  const taskId = store.createTask({ goalId, title: 'Active' }).id;
+  const b = store.createPoint({ goalId, taskId, title: 'Next', prompt: 'Build', dependsOn: [a.id] }).point;
+  await request('PATCH', 'goals/' + goalId, { description: 'Use the revised brief' });
+  assert.equal(store.getPoint(a.id)?.status, 'done');
+  const plan = await request('GET', 'points/' + b.id + '/context');
+  assert.equal(plan.sessionStrategy, 'fork_upstream');
+  assert.match(plan.compiledPrompt, /Use the revised brief/);
+});
+
 test('operator gates reject early, replayed, moved and outdated decisions', async t => {
   const { store, goalId, point, request, run } = apiFixture(t);
   const input = point('Input'), gate = point('Choice', input);
@@ -2573,7 +2663,7 @@ test('operator gates reject early, replayed, moved and outdated decisions', asyn
   await request('POST', path + '/answer', answer, 409);
   store.updatePoint(gate.id, { status: 'needs_human' });
   await request('POST', path + '/answer', answer, 409);
-  await request('POST', path + '/run', { force: true }, 409);
+  await request('POST', path + '/run', { force: true, refuseNeedsHuman: false }, 409);
   assert.deepEqual((await status()).questions, []);
   store.updatePoint(input.id, { status: 'done' });
   const questionId = (await status()).questions[0].questionId;
@@ -2583,6 +2673,12 @@ test('operator gates reject early, replayed, moved and outdated decisions', asyn
   const standalone = point('Standalone');
   store.updatePoint(standalone.id, { status: 'needs_human' });
   const beforeMove = (await status()).questions.find((q: Point) => q.id === standalone.id).questionId;
+  const movedTask = store.createTask({ goalId, title: 'Other task' });
+  store.movePoint(standalone.id, { targetTaskId: movedTask.id });
+  await request('POST', 'points/' + standalone.id + '/answer', { ...answer, questionId: beforeMove }, 409);
+  const beforeBrief = (await status()).questions.find((q: Point) => q.id === standalone.id).questionId;
+  await request('PATCH', 'goals/' + goalId, { description: 'Different instructions' });
+  await request('POST', 'points/' + standalone.id + '/answer', { ...answer, questionId: beforeBrief }, 409);
   const other = store.createGoal({ title: 'Other' });
   store.movePoint(standalone.id, { targetGoalId: other.id });
   await request('POST', 'points/' + standalone.id + '/answer', { ...answer, questionId: beforeMove }, 409);
@@ -2590,10 +2686,16 @@ test('operator gates reject early, replayed, moved and outdated decisions', asyn
   const r = run(second);
   store.updateRun(r.id, { status: 'done' });
   store.updatePointRuntime(second.id, { lastRunId: r.id, status: 'needs_human',
-    pendingQuestion: { askedAt: r.startedAt, question: 'OK?', options: [] } });
+    pendingQuestion: { askedAt: r.startedAt, question: 'OK?', options: [], runId: r.id } });
   store.updatePoint(input.id, { bumpVersion: true, prompt: 'Changed' });
   await request('POST', 'points/' + second.id + '/answer', answer, 409);
+  await request('PATCH', 'goals/' + goalId, { description: 'Changed again' });
   assert.equal(store.getPoint(second.id)?.status, 'needs_human');
+  const planned = point('Plan');
+  store.updatePointRuntime(planned.id, { lastRunId: run(planned).id });
+  await request('PATCH', 'points/' + planned.id, { status: 'needs_human', prompt: 'Edited',
+    pendingQuestion: { question: 'Plan?', askedAt: '', options: [] } });
+  await request('POST', 'points/' + planned.id + '/answer', answer);
 });
 
 test('operator CLI covers editing, effort, settings, guarded deletion and worker restrictions', async t => {
@@ -2601,28 +2703,30 @@ test('operator CLI covers editing, effort, settings, guarded deletion and worker
   t.mock.method(runner, 'detectHarnesses', async () => []);
   const env = { TRIFOLD_API_URL: await serveApi(t, handle), TRIFOLD_GOAL_ID: goalId };
   const cli = async (...args: string[]) => JSON.parse((await promisify(execFile)(process.execPath,
-    ['bin/trifold.mjs', ...args], { env })).stdout);
+    ['bin/trifold.mjs', ...args, ...(args[0] === 'spawn-point' ? [] : ['--json'])], { env })).stdout);
   const { point: p } = await cli('spawn-point', '--task', task.id, '--title', 'Start', '--prompt', 'Start', '--effort', 'low');
-  assert.equal(p.reasoningEffort, 'low');
+  assert.equal(p.effort, 'low');
   const other = (await cli('create-goal', '--title', 'Other', '--cwd', store.dataDir)).goal;
-  const { createdPointIds: [id] } = await cli('apply', '--ops', JSON.stringify([
-    { op: 'create_point', title: 'Next', prompt: 'Next', taskId: task.id, dependsOn: [p.id], reasoningEffort: 'low' },
+  const file = join(store.dataDir, 'ops.json');
+  writeFileSync(file, JSON.stringify([
+    { op: 'create_point', title: 'Next', prompt: 'Next', taskId: task.id, dependsOn: [p.id], effort: 'low' },
   ]));
-  assert.equal(store.getPoint(id)?.reasoningEffort, 'low');
+  const { points: [{ id }] } = await cli('apply', '--goal', goalId, '--file', file);
+  assert.equal(store.getPoint(id)?.effort, 'low');
   await cli('edit', id, '--effort', 'medium');
   const { point: fork } = await cli('fork', id);
-  assert.equal(fork.reasoningEffort, 'medium');
-  await cli('unlink', store.listEdges(goalId).find(e => e.toPointId === fork.id)!.id);
-  await cli('move', fork.id, '--target-goal', other.id);
+  assert.equal(fork.effort, 'medium');
+  await cli('unlink', p.id, fork.id);
+  await cli('move', fork.id, '--goal', other.id);
   assert.equal(store.getPoint(fork.id)?.goalId, other.id);
-  await request('PATCH', 'points/' + id, { reasoningEffort: 'unknown' }, 400);
-  await request('PATCH', 'points/' + id, { harness: 'cursor', reasoningEffort: 'low' }, 400);
-  assert.equal((await cli('edit', id, '--harness', 'cursor')).point.reasoningEffort, null);
-  assert.equal((await cli('settings', '--default-effort', 'medium')).settings.defaultEffort, 'medium');
-  assert.equal((await cli('delete', task.id)).preview, true);
+  await request('PATCH', 'points/' + id, { effort: 'unknown' }, 400);
+  await request('PATCH', 'points/' + id, { harness: 'cursor', effort: 'low' }, 400);
+  assert.equal((await cli('edit', id, '--harness', 'cursor')).point.effort, null);
+  assert.equal((await cli('settings', '--effort', 'medium')).settings.defaultEffort, 'medium');
+  await assert.rejects(cli('delete', task.id), { code: 3 });
   store.updatePointRuntime(p.id, { activeRunId: 'r_busy', status: 'running' });
   for (const target of [p.id, task.id, goalId]) {
-    await request('DELETE', (target === p.id ? 'points/' : target === task.id ? 'tasks/' : 'goals/') + target + '?ifIdle=true', {}, 409);
+    await request('DELETE', (target === p.id ? 'points/' : target === task.id ? 'tasks/' : 'goals/') + target + '?refuseLive=true', {}, 409);
   }
   assert.equal(store.getPoint(p.id)?.activeRunId, 'r_busy');
   await cli('delete', id, '--yes');
@@ -2632,45 +2736,31 @@ test('operator CLI covers editing, effort, settings, guarded deletion and worker
   assert.equal(store.getGoal(goalId)?.autoAdvance, false);
 });
 
-test('operator CLI waits for an active question, binds its identity and previews SSH launches', async t => {
-  const { store, goalId, point, handle } = apiFixture(t);
-  const env = { TRIFOLD_API_URL: await serveApi(t, handle), TRIFOLD_GOAL_ID: goalId };
-  const cli = async (...args: string[]) => JSON.parse((await promisify(execFile)(process.execPath,
-    ['bin/trifold.mjs', ...args], { env })).stdout);
-  const p = point('Work'), gate = point('Choice');
-  const remote = { sshTarget: 'devbox', remoteCwd: '/repo' };
-  store.updateGoal(goalId, { remote });
-  store.updatePoint(gate.id, { status: 'needs_human' });
-  for (const args of [['run', p.id], ['run-ready'], ['auto', 'on']]) {
-    const preview = await cli(...args);
-    assert.equal(preview.preview, true);
-    assert.deepEqual(preview.remote, remote);
-    assert.deepEqual(preview.points.map((p: Point) => p.id), [p.id]);
-  }
-  assert.deepEqual(store.listRunsForGoal(goalId), []);
-  const { questions: [{ questionId }] } = await cli('wait', '--timeout', '2');
-  const args = ['answer', gate.id, '--answer', 'Yes', '--question', questionId];
-  assert.deepEqual((await cli(...args, '--rerun')).remote, remote);
-  store.updateGoal(goalId, { autoAdvance: true });
-  assert.equal((await cli(...args)).preview, true);
-  assert.equal(store.getPoint(gate.id)?.status, 'needs_human');
-  store.updateGoal(goalId, { autoAdvance: false });
-  await cli(...args);
-  await assert.rejects(cli(...args), /trifold:/);
-  assert.equal(store.getPoint(gate.id)?.status, 'done');
-});
+test('a Point keeps its own effort through the API, patches, forks and migration', async t => {
+  const { store, goalId, task, request } = apiFixture(t);
+  const { point } = await request('POST', `goals/${goalId}/points`, { taskId: task.id, title: 'A', effort: 'low' }, 201);
+  assert.equal(point.effort, 'low');
+  await request('POST', `goals/${goalId}/points`, { taskId: task.id, title: 'B', effort: 'huge' }, 400);
+  await request('PATCH', `points/${point.id}`, { effort: 'huge' }, 400);
+  assert.equal((await request('PATCH', `points/${point.id}`, { title: 'A2' })).point.effort, 'low');
+  assert.equal(forkPoint(store, point.id).point.effort, 'low');
+  applyGraphPatch(store, goalId, [{ op: 'update_point', pointId: point.id, effort: 'max' }]);
+  assert.deepEqual([store.getPoint(point.id)?.effort, store.getPoint(point.id)?.version], ['max', point.version]);
+  assert.equal(isGraphPatchOp({ op: 'update_point', pointId: point.id, effort: null }), true);
+  assert.equal(isGraphPatchOp({ op: 'update_point', pointId: point.id, effort: 'huge' }), false);
+  assert.equal((await request('PATCH', `points/${point.id}`, { effort: null })).point.effort, null);
 
-test('operator wait never returns a previous idle observation when the confirmation request times out', async t => {
-  let reads = 0;
-  const server = createServer((_req, res) => {
-    if (++reads === 1) res.end(JSON.stringify({ state: 'idle' }));
-  }).listen(0, '127.0.0.1');
-  t.after(() => server.close());
-  await once(server, 'listening');
-  const address = server.address();
-  assert.ok(address && typeof address !== 'string');
-  await assert.rejects(promisify(execFile)(process.execPath, ['bin/trifold.mjs', 'wait', '--goal', 'g_test', '--timeout', '1'], {
-    env: { TRIFOLD_API_URL: 'http://127.0.0.1:' + address.port },
-  }), { code: 124, stdout: '{\n  "state": "timeout"\n}\n' });
-  assert.equal(reads, 2);
+  const dir = mkdtempSync(join(tmpdir(), 'trifold-effort-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const old = new TrifoldStore(dir);
+  const goal = old.createGoal({ title: 'Old', cwd: dir });
+  const id = old.createPoint({ goalId: goal.id, taskId: old.createTask({ goalId: goal.id, title: 'T' }).id, title: 'P', prompt: 'P' }).point.id;
+  old.close();
+  const db = new DatabaseSync(join(dir, 'trifold.sqlite'));
+  db.exec('ALTER TABLE points DROP COLUMN effort');
+  db.close();
+  const migrated = new TrifoldStore(dir);
+  assert.equal(migrated.getPoint(id)?.effort, null);
+  assert.equal(migrated.updatePoint(id, { effort: 'high' })?.effort, 'high');
+  migrated.close();
 });

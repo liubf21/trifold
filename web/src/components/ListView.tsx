@@ -492,7 +492,7 @@ export function ListView({
                               <button
                                 type="button"
                                 className="tf-btn tf-btn-sm"
-                                disabled={isBusy}
+                                disabled={isBusy || point.status === 'needs_human'}
                                 onClick={async () => {
                                   setBusyId(point.id);
                                   try {

@@ -15,7 +15,7 @@ import {
 } from '../../../shared/types.ts';
 import { InvalidRemoteConfigError, normalizeGoalRemote } from '../harnesses/ssh.ts';
 import { hasCompactionEvent, removeRunEvents } from './events.ts';
-import { EdgeConflictError, invalidateAddedPrerequisite, propagateStale, wouldCreateCycle } from './graph.ts';
+import { EdgeConflictError, invalidateAddedPrerequisite, propagateStale, questionId, wouldCreateCycle } from './graph.ts';
 
 export { InvalidRemoteConfigError };
 
@@ -27,7 +27,7 @@ export class InvalidPointEffortError extends Error {}
 function pointEffort(harness: HarnessKind, effort?: ReasoningEffort | null) {
   if (effort == null) return null;
   if (!isReasoningEffort(effort) || !supportsSeparateEffort(harness)) {
-    throw new InvalidPointEffortError('Invalid reasoningEffort for ' + harness);
+    throw new InvalidPointEffortError('Invalid effort for ' + harness);
   }
   return effort;
 }
@@ -243,7 +243,7 @@ export class TrifoldStore implements StoreLike {
     if (!goalColumns.has('remote')) this.db.exec('ALTER TABLE goals ADD COLUMN remote TEXT');
     if (goalColumns.has('version')) this.db.exec('ALTER TABLE goals DROP COLUMN version');
     const pointColumns = this.columns('points');
-    if (!pointColumns.has('reasoningEffort')) this.db.exec('ALTER TABLE points ADD COLUMN reasoningEffort TEXT');
+    if (!pointColumns.has('effort')) this.db.exec('ALTER TABLE points ADD COLUMN effort TEXT');
     if (!pointColumns.has('spawnedByRunId')) this.db.exec('ALTER TABLE points ADD COLUMN spawnedByRunId TEXT');
     if (!pointColumns.has('locked_by_human')) {
       this.db.exec('ALTER TABLE points ADD COLUMN locked_by_human INTEGER NOT NULL DEFAULT 0');
@@ -265,6 +265,13 @@ export class TrifoldStore implements StoreLike {
     }
     this.updateHarnessCheck('points');
     this.updateHarnessCheck('runs');
+    // Older ask-human questions predate runId, including runs already recovered after a crash.
+    this.db.exec(`
+      UPDATE points AS p SET pendingQuestion = json_set(p.pendingQuestion, '$.runId', r.id)
+      FROM runs AS r WHERE p.id = r.pointId AND p.status = 'needs_human'
+        AND json_type(p.pendingQuestion, '$.runId') IS NULL
+        AND p.pendingQuestion ->> '$.askedAt' BETWEEN r.startedAt AND coalesce(r.endedAt, p.updatedAt)
+    `);
     // A failed resume can echo the requested ID. Prefer the last successful owner of this session.
     this.db.exec(`
       UPDATE points SET nativeSessionId = NULL, nativeSessionPath = NULL, sessionVersion = NULL
@@ -625,9 +632,9 @@ export class TrifoldStore implements StoreLike {
       const timestamp = now();
       const harness = input.harness ?? this.getSettings().defaultHarness;
       const point = this.one<Point>(`
-        INSERT INTO points (id, goalId, taskId, title, prompt, harness, model, reasoningEffort, locked_by_human, createdAt, updatedAt, spawnedByRunId)
+        INSERT INTO points (id, goalId, taskId, title, prompt, harness, model, effort, locked_by_human, createdAt, updatedAt, spawnedByRunId)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`, id('p'), input.goalId, input.taskId,
-        input.title, input.prompt, harness, input.model ?? null, pointEffort(harness, input.reasoningEffort),
+        input.title, input.prompt, harness, input.model ?? null, pointEffort(harness, input.effort),
         Number(input.lockedByHuman ?? false), timestamp, timestamp, input.spawnedByRunId ?? null)!;
       const edges: Edge[] = [];
       for (const fromPointId of input.dependsOn ?? []) {
@@ -642,19 +649,19 @@ export class TrifoldStore implements StoreLike {
 
   updatePoint(key: string, input: UpdatePointInput): Point | null {
     const fields: (keyof Point)[] = [
-      'title', 'prompt', 'harness', 'model', 'reasoningEffort', 'lockedByHuman', 'taskId',
+      'title', 'prompt', 'harness', 'model', 'effort', 'lockedByHuman', 'taskId',
       'status', 'conclusion', 'pendingQuestion', 'staleReason',
     ];
     return this.transaction(() => {
-      const current = input.harness !== undefined || input.reasoningEffort !== undefined ? this.getPoint(key) : null;
-      if (current) pointEffort(input.harness ?? current.harness, input.reasoningEffort);
+      const current = input.harness !== undefined || input.effort !== undefined ? this.getPoint(key) : null;
+      if (current) pointEffort(input.harness ?? current.harness, input.effort);
       if (current && input.harness !== undefined && current.harness !== input.harness) {
         // A live worker can still bind its session after an early commit.
         if (current.activeRunId || current.status === 'running') {
           throw new PointRunConflictError('Cannot change harness while a run is active');
         }
         return this.update<Point>('points', key, {
-          ...input, model: input.model ?? null, reasoningEffort: input.reasoningEffort ?? null,
+          ...input, model: input.model ?? null, effort: input.effort ?? null,
           nativeSessionId: null, nativeSessionPath: null, sessionVersion: null,
         }, [...fields, 'nativeSessionId', 'nativeSessionPath', 'sessionVersion'], input.bumpVersion);
       }
@@ -836,6 +843,11 @@ export class TrifoldStore implements StoreLike {
       const goal = this.getGoal(goalId);
       if (!goal) return null;
       const points = this.listPoints(goalId);
+      const edges = this.listEdges(goalId);
+      const byId = new Map(points.map(p => [p.id, p]));
+      for (const p of points) {
+        if (p.status === 'needs_human') p.questionId = questionId(p, goal, edges, byId);
+      }
       const runsByPoint: Record<string, Run[]> = {};
       for (const point of points) runsByPoint[point.id] = [];
       const live = new Set(liveRunIds);
@@ -845,7 +857,7 @@ export class TrifoldStore implements StoreLike {
         if (live.has(run.id)) active.push(run.id);
       }
       return {
-        goal, tasks: this.listTasks(goalId), points, edges: this.listEdges(goalId),
+        goal, tasks: this.listTasks(goalId), points, edges,
         runsByPoint, crossReads: this.listCrossReadsForGoal(goalId), liveRunIds: active,
       };
     }, 'read');

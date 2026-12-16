@@ -9,9 +9,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [0.10.0] - 2026-12-17
 
 ### Changed
+- **Breaking change from #32:** `POST /api/points/:id/run` always returns 409 on `needs_human`, even with `refuseNeedsHuman: false` or `force: true`. Use `answer` instead. An answer to a closed or not-yet-due gate returns 409.
 - **Auto-advance can start paid work while a human decision is pending.** A human gate now blocks only its downstream Points. To hold an entire wave, link the gate to every entry Point or turn auto-advance off. A failed Point in an active Task still pauses automatic starts across the Goal.
 - Choose the default harness for new Points and AI planning in Settings. Trifold starts with Codex and no longer silently substitutes another available harness. Existing bindings are unchanged. Set a default worker-spawn limit for new Goals without changing existing quotas.
-- Run [focused checks locally](./CONTRIBUTING.md#before-opening-a-pull-request). CI now targets Ubuntu, macOS and Windows on Node 22.18.0 and 24, including offline package installation and three browser sizes. Windows uses portable test and browser subsets. The [tag workflow](./CONTRIBUTING.md#release-from-a-tag) checks the version and runs CI before packaging for GitHub Releases and npm.
+- Run [focused checks locally](./CONTRIBUTING.md#make-a-change). CI now targets Ubuntu, macOS and Windows on Node 22.18.0 and 24, including offline package installation and three browser sizes. Windows uses portable test and browser subsets. The [tag workflow](./CONTRIBUTING.md#release) checks the version and runs CI before building a draft GitHub Release. Publishing the release submits the same tarball to npm for separate approval with 2FA.
 
 ### Added
 - [Operate Goals from the CLI](./docs/agent-playbook.md#1-operator-workflow): create and edit graphs, preview runs and deletions, control dispatch, inspect settings and answer the current question by ID. `wait` distinguishes idle from done and exits 124 on timeout. Workers keep the same six MCP tools.

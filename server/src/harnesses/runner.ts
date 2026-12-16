@@ -660,6 +660,9 @@ export class HarnessRunner implements HarnessRunnerLike {
     this.checkDispatch();
     const point = store.getPoint(args.pointId);
     if (!point) throw new Error('Point not found');
+    if (!applyAnswer && point.status === 'needs_human') {
+      throw new WorkerConflictError('This Point is waiting for a decision. Answer the human gate before running');
+    }
     if (this.checking.has(point.id) || this.activeProcesses.has(point.id) || point.activeRunId || point.status === 'running') {
       throw new WorkerConflictError('Point is already running');
     }
@@ -686,9 +689,6 @@ export class HarnessRunner implements HarnessRunnerLike {
     if (this.activeProcesses.has(pointId) || current.activeRunId || current.status === 'running') {
       throw new WorkerConflictError('Point is already running');
     }
-    if (!applyAnswer && current.status === 'needs_human') {
-      throw new WorkerConflictError('Answer the human gate before running this Point');
-    }
     const { goalId } = current;
     const task = store.getTask(current.taskId);
     if (!task) throw new Error('Task not found');
@@ -701,8 +701,7 @@ export class HarnessRunner implements HarnessRunnerLike {
     const settings = store.getSettings();
     const explicitEffort = Boolean(args.effort);
     const model = args.model || (point.harness === harness && point.model) || settings.defaultModels[harness] || 'default';
-    const preference = harness === point.harness ? point.reasoningEffort : null;
-    const effort = args.effort ?? resolveEffort(harness, model, preference ?? settings.defaultEffort);
+    const effort = args.effort ?? resolveEffort(harness, model, point.effort ?? settings.defaultEffort);
     const plan = planPointContext({
       goal, task, point, allPoints: store.listPoints(goalId), edges: store.listEdges(goalId),
       previousRuns: store.listRunsForPoint(pointId), apiUrl, cliPath, harness, mode, inheritFromPointId, inheritStrategy, extraInstruction,
@@ -826,7 +825,7 @@ export class HarnessRunner implements HarnessRunnerLike {
     const ids = { goalId, pointId, runId };
     this.activeProcesses.delete(pointId);
     let updated: Run | null = null;
-    let pointDone = false;
+    let advanceAfterExit = false;
     try {
       const endedAt = now();
       const summary = result.message.trim();
@@ -864,7 +863,7 @@ export class HarnessRunner implements HarnessRunnerLike {
         }
         const final = this.runtime(pointId, runtime);
         if (runtime.bumpVersion) propagateStale(store, pointId, `Updated: ${final.title} (v${final.version})`);
-        pointDone = final.status === 'done';
+        advanceAfterExit = final.status === 'done' || final.status === 'needs_human';
         return finished;
       });
       if (updated?.error) this.append(run, { timestamp: endedAt, kind: 'error', title: 'Run failed', text: updated.error, status: 'error' });
@@ -873,7 +872,7 @@ export class HarnessRunner implements HarnessRunnerLike {
       eventBus.publish({ type: 'graph.changed', ...ids });
     }
     // An early commit releases neither the native session nor its slot until exit.
-    if (pointDone) void this.maybeAutoAdvance(goalId);
+    if (advanceAfterExit) void this.maybeAutoAdvance(goalId);
   }
 
   private async stopActive(active: Active) {

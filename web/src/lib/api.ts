@@ -224,7 +224,7 @@ export function createPoint(
     lockedByHuman?: boolean;
     harness?: HarnessKind;
     model?: string | null;
-    reasoningEffort?: ReasoningEffort | null;
+    effort?: ReasoningEffort | null;
     dependsOn?: string[];
     insertBefore?: string[];
   },
@@ -246,7 +246,7 @@ export function updatePoint(
     lockedByHuman?: boolean;
     harness?: HarnessKind;
     model?: string | null;
-    reasoningEffort?: ReasoningEffort | null;
+    effort?: ReasoningEffort | null;
     status?: PointStatus;
     conclusion?: PointConclusion | null;
     taskId?: string;
@@ -281,6 +281,7 @@ export function answerPoint(
   pointId: string,
   body: {
     answer: string;
+    questionId: string;
     rerunPoint?: boolean;
     force?: boolean;
   },
@@ -301,7 +302,7 @@ export function forkPoint(
     prompt?: string;
     harness?: HarnessKind;
     model?: string | null;
-    reasoningEffort?: ReasoningEffort | null;
+    effort?: ReasoningEffort | null;
   },
 ): Promise<{ point: Point; edges: Edge[] }> {
   return requestJson<{ point: Point; edges: Edge[] }>(

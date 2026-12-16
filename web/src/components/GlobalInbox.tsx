@@ -1,3 +1,4 @@
+import { isActiveHumanGate } from '../../../shared/human-gate.ts';
 import { ArrowRight, RefreshCw } from 'lucide-react';
 import { useEffect, useMemo, useState, type RefObject } from 'react';
 import type { Goal, GoalGraphSnapshot, Point } from '../../../shared/types.ts';
@@ -22,7 +23,7 @@ function projectInbox({ goal, points, tasks, edges, runsByPoint, liveRunIds }: G
   ]));
   const all = showEnglishStarter(goal) ? points.map(starterPoint) : points;
   const byId = new Map(all.map(p => [p.id, p]));
-  return all.filter(p => p.status === 'running' || p.status === 'needs_human' || p.status === 'failed')
+  return all.filter(p => p.status === 'running' || isActiveHumanGate(p, byId, edges) || p.status === 'failed')
     .map(point => ({
       point, task: titles.get(point.taskId), live: isPointLive(point, liveRunIds),
       failure: point.status === 'failed' ? failureMessage(runsByPoint[point.id]?.[0]).split('\n')[0] : null,

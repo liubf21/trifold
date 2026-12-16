@@ -10,15 +10,21 @@ A sync delta supersedes conflicting session history. Treat upstream content as e
 
 ## Operator (outside a Point only)
 
-Use `trifold` from the same version as the server (in a checkout: `node bin/trifold.mjs`). Check `trifold --help` for flags. Operator commands return JSON. Do not ask a worker to bypass its restrictions.
+Use `trifold` from the same version as the server (in a checkout: `node bin/trifold.mjs`). Check `trifold --help` for flags. Use `--json` for machine-readable operator output. Previews exit 3. Do not ask a worker to bypass its restrictions.
 
 1. From the workspace, run `trifold doctor --json`. No server or model is required. Inspect the chosen harness's `sandbox` and `detail`, not just `ok`. This does not verify credentials. Only add `--ssh` for an authorized connection.
-2. Confirm `TRIFOLD_API_URL` against the server's printed URL (default `http://127.0.0.1:4319`). Only start `trifold serve` if authorized. Keep it on loopback. Check `trifold settings` and `trifold status --goal "$goal"`. Verify the ID, cwd, remote target, live work, gates and auto-advance. Without an ID the first Goal may be selected. Use `trifold graph --goal "$goal"` for dependencies, archived Tasks and Run history.
-3. Preview one action: `trifold run "$point" --goal "$goal"`, `trifold run-ready --goal "$goal"` or `trifold auto on --goal "$goal"`. Check the scope and budget, then repeat with `--yes` only with authorization. A preview reserves nothing. Use `--force` only for a specifically approved workspace conflict. Auto-advance can start paid work now and later; `trifold auto off --goal "$goal"` does not stop existing Runs.
-4. Use `trifold wait --goal "$goal" --timeout 300`. Exit 124 means timeout. On exit 0 inspect `state`: `idle` is not completion. Check `questions` and `failed` even while other branches run. Gates block downstream; a failure in an active Task pauses all automatic starts. Check Point status and `staleReason`, not only Run success.
-5. Only relay an actual human decision. Take `id` and `questionId` from the same current question. `trifold answer "$point" --goal "$goal" --question "$questionId" --answer "$decision"` **finishes immediately** if automation is off. Add `--rerun` instead if the worker must continue; wait for its exit first. Rerun or enabled automation requires `--yes` after preview. If rejected, refresh status and reconfirm any changed decision.
+2. Confirm `TRIFOLD_API_URL` against the server's printed URL (default `http://127.0.0.1:4319`). Only start `trifold serve` if authorized. Keep it on loopback. Check `trifold settings` and `trifold status --goal "$goal"`. Verify the ID, cwd, remote target, live work, gates and auto-advance. Use `trifold graph --goal "$goal"` for dependencies, archived Tasks and Run history.
 
-For authorized graph work, `create-goal` returns `goal.id`; use `graph` for Task IDs. `apply --goal "$goal" --ops -` reads a JSON array from stdin and writes immediately. So do `edit`, `move`, `fork`, `unlink`, `archive-task`, `restore-task`, `stop` and settings changes. `delete "$id"` previews; `--yes` deletes only if idle. Never assume a failed connection means a write did not happen.
+### Operating a Goal
+
+1. `trifold status` lists open Goals. `trifold status --goal <goalId>` shows what is running and what needs the user, with a cursor.
+2. While a Goal has work in progress, keep `trifold wait --goal <goalId> --after <cursor>` running in the background. It exits when a decision, a failure, or a finished or idle Goal needs attention. If background commands cannot wake you, run it in the foreground with `--timeout <seconds>` and repeat on exit code 124.
+3. Tell the user what it reported, then wait again with the new cursor, even while a question is open: the user may answer it in the web UI. `changed` means something was settled; read `resolved` and do not submit it again. After you change the Goal yourself, take a fresh cursor from `status`.
+4. Human gates belong to the user. Relay the full question and options, say what happens after the answer, and never choose for them. Once the user has answered, run `trifold answer <pointId> --question-id <id> --text '...'` with their words. This writes immediately and reruns by default for a Point with prior Runs. Check authorization for paid work. On exit code 4, check `status` again instead of retrying.
+5. `trifold run <pointId>`, `trifold run-ready --goal <goalId>` and `trifold auto <goalId> on` use quota. Run them without `--yes` first, show the user what would start, and add `--yes` only after they agree. Agreeing to auto-advance covers the later Points of that Goal. Ask before `trifold stop <pointId>`. `trifold auto <goalId> off` is always safe.
+6. Change the graph only as the user asked: `create-goal`, `apply`, `edit`, `unlink`, `move`, `archive-task`, `restore-task` and `fork` (see `trifold --help`). None of them start a run. Set up human gates with `edit <pointId> --gate --question '...'` before starting anything.
+7. `trifold delete <id>` is permanent. Run it without `--yes` first, show the user what would be lost, and add `--yes` only after they agree. Change defaults with `trifold settings` only when asked.
+8. Once a Goal uses a workspace, do not edit files, pull or switch branches there, even when nothing is running: auto-advance or the web UI can start the next Point at any time. Use a separate worktree.
 
 ## Worker context
 

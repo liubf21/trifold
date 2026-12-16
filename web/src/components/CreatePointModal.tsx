@@ -30,7 +30,7 @@ interface CreatePointModalProps {
     prompt: string;
     harness?: HarnessKind;
     model?: string | null;
-    reasoningEffort?: ReasoningEffort | null;
+    effort?: ReasoningEffort | null;
     dependsOn: string[];
     insertBefore: string[];
     autoRun?: boolean;
@@ -74,7 +74,7 @@ export function CreatePointModal({
     harness: continueFromPoint?.harness,
     model: continueFromPoint?.model || 'default',
   });
-  const [reasoningEffort, setEffort] = useState(continueFromPoint?.reasoningEffort ?? null);
+  const [effort, setEffort] = useState(continueFromPoint?.effort ?? null);
   const [dependsOn, setDependsOn] = useState<string[]>(continueFromPoint ? [continueFromPoint.id] : []);
   const [insertBefore, setInsertBefore] = useState<string[]>([]);
   const [linkTab, setLinkTab] = useState<'dependsOn' | 'insertBefore'>('dependsOn');
@@ -135,7 +135,7 @@ export function CreatePointModal({
         prompt: finalPrompt,
         harness,
         model: manualOnly || useDefault ? null : model,
-        reasoningEffort,
+        effort,
         dependsOn,
         insertBefore,
         autoRun,
@@ -304,7 +304,7 @@ export function CreatePointModal({
                     >
                       {!validModel && <option value="" disabled>{tr('请重新选择模型')}</option>}
                       {validDefault && (
-                        <option value="default">{defaultModelLabel(harnessInfo.kind, harnessInfo, defaultEffort, reasoningEffort)}</option>
+                        <option value="default">{defaultModelLabel(harnessInfo.kind, harnessInfo, defaultEffort, effort)}</option>
                       )}
                       {availableModels.map((m) => (
                         <option key={m} value={m}>{harnessInfo.modelLabels?.[m] ?? m}</option>
@@ -313,7 +313,7 @@ export function CreatePointModal({
                   )}
                 </div>
               )}
-              {harnessInfo && <PointEffort harness={harnessInfo.kind} value={reasoningEffort} onChange={setEffort} />}
+              {harnessInfo && <PointEffort harness={harnessInfo.kind} value={effort} onChange={setEffort} />}
             </div>
           </div>
 

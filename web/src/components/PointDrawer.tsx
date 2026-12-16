@@ -1,3 +1,4 @@
+import { isActiveHumanGate } from '../../../shared/human-gate.ts';
 import { PointEffort } from './PointEffort.tsx';
 import { DecisionForm, type AnswerPoint } from './DecisionForm.tsx';
 import { diagnostic, EVENT_KIND_LABEL, terminalResumeCommand } from '../lib/diagnostics.ts';
@@ -104,12 +105,12 @@ interface PointDrawerProps {
       lockedByHuman?: boolean;
       harness?: HarnessKind;
       model?: string | null;
-      reasoningEffort?: ReasoningEffort | null;
+      effort?: ReasoningEffort | null;
       conclusion?: PointConclusion | null;
     },
   ) => Promise<void>;
   onDeletePoint: (pointId: string) => Promise<void>;
-  onAnswerPoint: (pointId: string, body: Parameters<AnswerPoint>[1], savePrompt?: () => Promise<boolean>) => Promise<boolean>;
+  onAnswerPoint: AnswerPoint;
   onRunPoint: (
     pointId: string,
     body?: {
@@ -181,7 +182,7 @@ export function PointDrawer({
 
   const live = isPointLive(point, liveRunIds);
   const runningId = runningRunId(point, liveRunIds);
-  const needsDecision = point.status === 'needs_human';
+  const gated = point.status === 'needs_human';
   const moveBlocked = live || point.status === 'running' || !!point.activeRunId;
   const task = tasks.find((t) => t.id === point.taskId);
   const statusMeta = getStatusPresentation(point.status, live);
@@ -199,6 +200,8 @@ export function PointDrawer({
     () => new Map(allPoints.map((p) => [p.id, p])),
     [allPoints],
   );
+
+  const needsDecision = isActiveHumanGate(point, pointsById, edges);
 
   // Downstream stale blast radius
   const blastIds = useMemo(
@@ -367,7 +370,7 @@ export function PointDrawer({
 
   const harnessInfo = harnesses.find((h) => h.kind === point.harness);
   const modelOptions = harnessInfo?.models ?? [];
-  const defaultModel = defaultModelLabel(point.harness, harnessInfo, defaultEffort, point.reasoningEffort);
+  const defaultModel = defaultModelLabel(point.harness, harnessInfo, defaultEffort, point.effort);
   const modelLabel = (id: string) => harnessInfo?.modelLabels?.[id] ?? id;
 
   const handleToggleLock = async () => {
@@ -399,7 +402,7 @@ export function PointDrawer({
   };
 
   const handleRun = async (mode: PointContextPlan['requestedMode']) => {
-    if (actionBusy || savingPrompt || live) return;
+    if (gated || actionBusy || savingPrompt || live) return;
     setActionBusy('run');
     try {
       await onRunPoint(point.id, { mode }, promptDirty ? handleSavePrompt : undefined);
@@ -639,9 +642,9 @@ export function PointDrawer({
 
           <PointEffort
             harness={point.harness}
-            value={point.reasoningEffort}
+            value={point.effort}
             disabled={live}
-            onChange={reasoningEffort => void onUpdatePoint(point.id, { reasoningEffort })}
+            onChange={effort => void onUpdatePoint(point.id, { effort })}
           />
 
           {!live && (
@@ -650,7 +653,7 @@ export function PointDrawer({
               aria-label={tr('下次运行模式')}
               title={tr('仅影响下次手动运行')}
               value={runContextMode}
-              disabled={actionBusy !== null || savingPrompt}
+              disabled={gated || actionBusy !== null || savingPrompt}
               onChange={(e) => {
                 setNextMode(e.target.value as PointContextPlan['requestedMode']);
                 setPromptSource('next');
@@ -689,7 +692,7 @@ export function PointDrawer({
             <button
               type="button"
               className={needsDecision ? 'tf-btn tf-btn-sm' : 'tf-btn tf-btn-sm tf-btn-primary'}
-              disabled={live || actionBusy !== null || savingPrompt}
+              disabled={gated || live || actionBusy !== null || savingPrompt}
               onClick={() => void handleRun(runContextMode)}
               aria-label={actionLabel}
               title={live ? tr('请等当前运行结束后再继续执行。') : contextPlan ? diagnostic(contextPlan.strategySummary) : undefined}
@@ -805,14 +808,14 @@ export function PointDrawer({
       {/* Contextual State Banners (Shown ONLY when applicable) */}
       {needsDecision && (
         <DecisionForm
-          key={point.id + point.pendingQuestion?.askedAt}
+          key={point.questionId}
           point={point}
           downstreamCount={blastPoints.length}
-          disabled={actionBusy !== null || savingPrompt}
+          disabled={promptDirty || actionBusy !== null || savingPrompt}
           onAnswer={async (id, body) => {
             setActionBusy('answer');
             try {
-              return await onAnswerPoint(id, body, promptDirty ? handleSavePrompt : undefined);
+              return await onAnswerPoint(id, body);
             } finally {
               setActionBusy(null);
             }
@@ -820,6 +823,7 @@ export function PointDrawer({
         >
           <div style={{ fontWeight: 600, fontSize: 'var(--text-caption)', color: 'var(--color-stale)' }}>
             {tr('待人工拍板')}
+            {promptDirty && <div>{tr('请先撤销或保存指令修改再拍板。修改指令后，执行器的问题需要回答并重跑。')}</div>}
           </div>
         </DecisionForm>
       )}
@@ -893,7 +897,7 @@ export function PointDrawer({
                 )}
               </div>
             </div>
-            {canResumeInterrupted && !live && (
+            {canResumeInterrupted && !live && !gated && (
               <button
                 type="button"
                 className="tf-btn tf-btn-sm tf-btn-primary"

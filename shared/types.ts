@@ -119,6 +119,8 @@ export interface PointQuestion {
   question: string;
   options: string[];
   askedAt: string;
+  /** Set by ask-human. Manual questions have no asking Run. */
+  runId?: string | null;
   answeredAt?: string;
   answer?: string;
 }
@@ -140,10 +142,12 @@ export interface Point {
   lockedByHuman: boolean;
   harness: HarnessKind;
   model: string | null;
-  reasoningEffort: ReasoningEffort | null;
+  effort: ReasoningEffort | null;
   status: PointStatus;
   conclusion: PointConclusion | null;
   pendingQuestion: PointQuestion | null;
+  /** Derived for gates in graph snapshots, never stored. */
+  questionId?: string;
   staleReason: string | null;
   version: number;
   activeRunId: string | null;
@@ -412,7 +416,7 @@ export type GraphPatchOp =
       prompt: string;
       harness?: HarnessKind;
       model?: string;
-      reasoningEffort?: ReasoningEffort | null;
+      effort?: ReasoningEffort | null;
       dependsOn?: string[];
     }
   | {
@@ -422,7 +426,7 @@ export type GraphPatchOp =
       prompt?: string;
       harness?: HarnessKind;
       model?: string;
-      reasoningEffort?: ReasoningEffort | null;
+      effort?: ReasoningEffort | null;
     }
   | {
       op: 'add_edge';

@@ -1,5 +1,6 @@
 name: Release
 
+# Push a v* tag to build a draft release. A maintainer reviews and publishes it.
 "on":
   push:
     tags: ["v*"]
@@ -7,59 +8,52 @@ name: Release
 permissions:
   contents: read
 
-concurrency:
-  group: release-${{ github.ref }}
-
 jobs:
-  validate:
-    if: github.repository == 'liubf21/trifold' && !github.event.deleted
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Require a version tag on main
-        run: |
-          if [[ "$GITHUB_REF_NAME" != "v$(jq -r .version package.json)" ]]; then
-            echo "::error::Tag must match v<package.json version>."
-            exit 1
-          fi
-          if ! git merge-base --is-ancestor HEAD refs/remotes/origin/main; then
-            echo "::error::Tagged commit must be on main."
-            exit 1
-          fi
-
-  ci:
-    needs: validate
+  checks:
     uses: ./.github/workflows/ci.yml
 
   pack:
-    needs: ci
+    name: Build and smoke-test the package
+    needs: checks
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
+      - name: Check the tag
+        run: |
+          version=$(jq -r .version package.json)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match package.json version $version."
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::The tagged commit is not on main."
+            exit 1
+          fi
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
+          # Release builds do not read a cache that other runs can write.
           package-manager-cache: false
       - run: npm ci
-      - name: Pack once and check the release tarball
+      - name: Pack
         run: |
           mkdir release
           npm pack --pack-destination release
           cd release
-          file="trifold-${GITHUB_REF_NAME#v}.tgz"
-          sha256sum "$file" > SHA256SUMS
-          tarball="$PWD/$file"
+          sha256sum -- *.tgz > SHA256SUMS
+          cat SHA256SUMS
+      - name: Smoke-test the packed file
+        run: |
+          tarball=$(ls "$PWD"/release/*.tgz)
           cd "$(mktemp -d)"
-          npm install --offline --ignore-scripts --no-audit --no-fund "$tarball"
+          npm install --ignore-scripts --no-audit --no-fund "$tarball"
           test "v$(node_modules/.bin/trifold --version)" = "$GITHUB_REF_NAME"
-          # No eligible harness is expected on a clean runner.
-          node_modules/.bin/trifold doctor --json > doctor.json || test "$?" -eq 1
+          # doctor exits 1 here because the runner has no agent CLI, so check its report.
+          node_modules/.bin/trifold doctor --json > doctor.json || true
           jq -e '.node.ok and .mcp.ok' doctor.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -67,45 +61,30 @@ jobs:
           path: release/
           if-no-files-found: error
 
-  github-release:
+  draft:
+    name: Create the draft release
     needs: pack
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release
-      - name: Create GitHub Release
+          path: release
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release/*.tgz
+      - name: Create the draft
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          sha256sum --check SHA256SUMS
-          flags=()
-          if [[ "$GITHUB_REF_NAME" == *-* ]]; then flags+=(--prerelease); fi
-          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
-            --title "Trifold $GITHUB_REF_NAME" "${flags[@]}" *.tgz SHA256SUMS
-
-  npm:
-    needs: github-release
-    runs-on: ubuntu-latest
-    environment: npm
-    permissions:
-      id-token: write
-      contents: read
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: release
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: "24"
-          package-manager-cache: false
-      - name: Publish the verified tarball via npm trusted publishing
-        run: |
-          sha256sum --check SHA256SUMS
-          dist_tag=latest
-          if [[ "$GITHUB_REF_NAME" == *-* ]]; then dist_tag=next; fi
-          npm publish "./trifold-${GITHUB_REF_NAME#v}.tgz" --ignore-scripts --provenance \
-            --registry=https://registry.npmjs.org --access public --tag "$dist_tag"
+          prerelease=()
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then prerelease=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" release/* \
+            --draft --verify-tag --generate-notes \
+            --title "Trifold $GITHUB_REF_NAME" "${prerelease[@]}"

@@ -1,3 +1,4 @@
+import { isActiveHumanGate } from '../../shared/human-gate.ts';
 import { displayTasks, goalLabel, showEnglishStarter, starterPoint } from './lib/starter.ts';
 import { language, subscribeLanguage, tr } from './lib/i18n.ts';
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, useLayoutEffect } from 'react';
@@ -450,11 +451,11 @@ export function App() {
     () =>
       activePoints.filter(
         (p) =>
-          p.status === 'needs_human' ||
+          isActiveHumanGate(p, pointsById, edges) ||
           p.status === 'stale' ||
           p.status === 'failed',
       ).length,
-    [activePoints],
+    [activePoints, pointsById, edges],
   );
 
   const staleCount = useMemo(
@@ -652,7 +653,7 @@ export function App() {
     prompt: string;
     harness?: HarnessKind;
     model?: string | null;
-    reasoningEffort?: ReasoningEffort | null;
+    effort?: ReasoningEffort | null;
     dependsOn: string[];
     insertBefore: string[];
     autoRun?: boolean;
@@ -673,7 +674,7 @@ export function App() {
         lockedByHuman: true,
         harness: data.harness,
         model: data.model ?? undefined,
-        reasoningEffort: data.reasoningEffort,
+        effort: data.effort,
         dependsOn: data.dependsOn,
         insertBefore: data.insertBefore,
       });
@@ -701,7 +702,7 @@ export function App() {
       lockedByHuman?: boolean;
       harness?: HarnessKind;
       model?: string | null;
-      reasoningEffort?: ReasoningEffort | null;
+      effort?: ReasoningEffort | null;
       conclusion?: PointConclusion | null;
     },
   ) => {
@@ -763,12 +764,10 @@ export function App() {
   const handleAnswerPoint = async (
     pointId: string,
     body: Parameters<AnswerPoint>[1],
-    savePrompt?: () => Promise<boolean>,
     scope?: DecisionScope,
   ) => {
     const goal = scope?.goal ?? snapshot?.goal;
     if (!goal || (body.rerunPoint && !confirmRun(scope?.unfinished ?? unfinishedInputTitles(pointId)))) return false;
-    if (savePrompt && !(await savePrompt())) return false;
     try {
       const res = body.rerunPoint
         ? await confirmWorkspace(force => answerPoint(pointId, { ...body, force }))
@@ -808,10 +807,7 @@ export function App() {
       pushToast(tr('请等当前运行结束后再继续执行。'), 'warning');
       return;
     }
-    if (
-      point?.status === 'needs_human' &&
-      !window.confirm(tr('直接运行会跳过本次拍板，且可能消耗额度。仍要运行吗？'))
-    ) return;
+    if (point?.status === 'needs_human') return;
     if (!confirmRun(unfinishedInputTitles(pointId))) return;
     if (savePrompt && !(await savePrompt())) return;
     try {
@@ -1307,7 +1303,7 @@ export function App() {
           ) : activeView === 'global' ? (
             <GlobalInbox goals={goals} current={snapshot?.goal.id === selectedGoalId ? snapshot : null}
               refreshRef={refreshInbox}
-              onAnswer={(scope, id, body) => handleAnswerPoint(id, body, undefined, scope)}
+              onAnswer={(scope, id, body) => handleAnswerPoint(id, body, scope)}
               onOpen={point => {
                 setFocusedTaskId(null);
                 if (point.goalId === selectedGoalId) handleSelectPoint(point.id);
@@ -1396,6 +1392,7 @@ export function App() {
 
               {activeView === 'inbox' && (
                 <InboxView
+                  pointsById={pointsById}
                   tasks={activeTasks}
                   points={activePoints}
                   edges={edges}

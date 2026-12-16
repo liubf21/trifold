@@ -1,6 +1,8 @@
 # Contributing to Trifold
 
-For a bug, start with the smallest graph that reproduces it. For a feature, describe the workflow you cannot complete today. [Open an issue](https://github.com/liubf21/trifold/issues/new/choose) before changing a public contract, storage format or agent permissions.
+For a bug, start with the smallest graph that reproduces it. For a feature, describe the workflow you cannot complete today. [Open an issue](https://github.com/liubf21/trifold/issues/new/choose) before changing a public contract, storage format or agent permissions. Small fixes can go straight to a pull request.
+
+Report security problems privately, as described in the [security policy](./SECURITY.md).
 
 ## Run a local checkout
 
@@ -14,36 +16,65 @@ TRIFOLD_DATA_DIR="$(mktemp -d)" TRIFOLD_PORT=14319 npm start
 
 Open [the local UI](http://127.0.0.1:14319). The last command uses a disposable store in a POSIX shell. Stop with Ctrl+C. A separate store does **not** isolate your installed CLIs or their native sessions. Use a scratch workspace, leave auto-advance off and avoid planning or starting workers unless you intend to spend credits.
 
-### Claude Code on Linux and Windows
+## Make a change
 
-Run `node bin/trifold.mjs doctor` and check the **Claude** row, not just the exit code. Another eligible harness can make the overall check pass. For installed packages use `trifold doctor --json` and inspect the Claude entry's `sandbox` and `detail`. On Windows, point `TRIFOLD_CLAUDE_BIN` at the native `claude.exe` if it is not on PATH.
-
-Trifold supports Claude Code workers in `workspace-write` only on macOS with a verified CLI (2.1.314 or newer) and compatible settings. Linux and Windows can still use Claude Code for local read-only planning. Prefer another eligible harness for workers. Only for trusted workspaces, an operator can explicitly choose **Settings → Full access**. This removes worker write limits globally, not just for Claude. Trifold never makes that switch automatically. Doctor checks the default sandbox even if you changed the running server's settings.
-
-## Before opening a pull request
-
-- Read the [engineering contract](./AGENTS.md). Keep the server, shared code, CLI and tests on the Node standard library. Frontend dependencies belong under `web/` in the source tree.
-- Add a regression test for behavior changes. Keep test data synthetic and isolated. The regular test suite does not require paid model calls. The [live cache benchmark](./docs/agent-playbook.md#14-kv-cache-comparison) does.
-- Update both READMEs when changing onboarding and the [playbook](./docs/agent-playbook.md) when changing agent contracts.
-- Use Node 24 for local checks. Run typecheck and the affected tests; for UI changes build and run the affected scenarios. For example:
+1. Branch from the latest `main`, or from your fork of it. Keep one topic per pull request.
+2. Read the [engineering contract](./AGENTS.md). Keep the server, shared code, CLI and tests on the Node standard library. Frontend dependencies belong under `web/` in the source tree.
+3. Add a regression test for behavior changes. Keep test data synthetic and isolated. The regular test suite does not require paid model calls. The [live cache benchmark](./docs/agent-playbook.md#14-kv-cache-comparison) does.
+4. Add user-visible changes to `Unreleased` in the [changelog](./CHANGELOG.md). Update both READMEs when changing onboarding and the [playbook](./docs/agent-playbook.md) when changing agent contracts.
+5. Run focused checks on Node 24. For example, for a change to the drawer and gates:
 
 ```bash
 npm run typecheck
-node --experimental-strip-types --test tests/platform.test.ts
-npm run verify:ui -- --list-scenarios
-npm run build:web && npm run verify:ui -- --desktop-only --scenario canvas
+node --experimental-strip-types --test tests/core.test.ts
+npm run build:web
+npm run verify:ui -- --scenario "human gate" --scenario "answer with unfinished upstream"
 ```
 
-Omit `--desktop-only` for responsive or mobile changes. Set `CHROME_PATH` if the [browser gate](./docs/agent-playbook.md#browser-gate) cannot locate Chrome. A blocked check is not a pass. Run `npm run test:pack` for launch or packaging changes; it packs and installs the tarball offline and is separate from `npm test`.
+For launch or packaging changes also run `npm run test:pack`. For CLI changes check `node --check bin/trifold.mjs`.
 
-[CI](./.github/workflows/ci.yml) requires all six combinations of Ubuntu, macOS and Windows with Node 22.18.0 and 24. Every job checks types, CLI syntax, package installation, web build and all three browser sizes. Ubuntu and macOS run the full test and browser suites. Native Windows runs portable core and platform tests and selected browser scenarios; POSIX process groups, shell stubs (including fake SSH), Unix paths and unlinking open databases are not portable. Windows checks headless startup, not the system browser opener. The required `verify` check aggregates the matrix.
+Set `CHROME_PATH` if the [browser gate](./docs/agent-playbook.md#browser-gate) cannot locate Chrome. A blocked check is not a pass.
 
-Keep the diff focused. Link the issue, explain what changes for users and list the checks you ran. Include redacted before/after screenshots for UI changes. Never post credentials, private model IDs, local paths, raw sessions or database dumps. Keep lockfile URLs on the public npm registry.
+### Commits
 
-## Release from a tag
+Write the subject as `<type>(<scope>): <what changes>`, for example `fix(web): keep plans on their Goal`. The scope is optional. Types are `feat`, `fix`, `docs`, `refactor`, `perf`, `test`, `ci` and `chore`. Add `!` before the colon for a breaking change.
 
-**Maintainer setup before the first tag:** protect `v*` tags against unauthorized creation, updates and deletion. Restrict the GitHub `npm` environment to those tags and configure required reviewers for publication approval. In the public `trifold` package's [npm trusted publisher settings](https://docs.npmjs.com/trusted-publishers/), authorize GitHub Actions for `liubf21/trifold`, workflow `release.yml`, environment `npm`, with direct publishing enabled. No npm token is needed. Use GitHub-hosted runners with Node 24 and npm 11.5.1 or newer.
+Sign off every commit with `git commit -s`. The `Signed-off-by` line certifies the [Developer Certificate of Origin](https://developercertificate.org): you wrote the change or have the right to submit it. To add it to commits you already made, run `git rebase --signoff main`, then `git push --force-with-lease`.
 
-1. Merge the version bump, lockfile and changelog through a reviewed PR. Get explicit authorization for tagging and publishing; merging is not release approval.
-2. Pushing an authorized `v<version>` tag starts [Release](./.github/workflows/release.yml). The tag must match `package.json` exactly and point to a commit on `main`. After CI passes, the workflow builds a tarball, installs it offline, checks the CLI version and doctor report, and creates a GitHub Release with the tarball and `SHA256SUMS`.
-3. The `npm` job verifies the same artifact and publishes it with OIDC and provenance after any environment approval. Prereleases (e.g. `v1.0.0-rc.1`) use the `next` dist-tag; stable versions use `latest`. If npm fails, the GitHub Release may already exist. Check the registry before retrying just the failed job; never move a release tag.
+You may use AI tools. You are still responsible for the result: understand the change, run the checks yourself and answer review questions.
+
+## Open a pull request
+
+Link the issue, explain what changes for users and list the checks you ran. Include redacted before/after screenshots for UI changes. Open a draft if you want early feedback.
+
+Never post credentials, private model IDs, local paths, raw sessions or database dumps. Keep lockfile URLs on the public npm registry.
+
+[CI](./.github/workflows/ci.yml) has one required job, `verify`. It requires six combinations of Node 22.18.0 and 24 on Linux, macOS and Windows. All run typecheck, CLI syntax, package acceptance and the web build. Linux and macOS run all non-package tests and browser scenarios; Windows runs the portable subsets listed in the workflow. Linux also checks for private references.
+
+## Review and merging
+
+- A maintainer reviews and merges. Every change reaches `main` through a pull request with a green `verify`, including changes by maintainers. Pull requests are squashed into one commit.
+- A change to a public contract, storage format or agent permissions needs agreement on its issue before review.
+- Push follow-up commits during review instead of rewriting history, so reviewers can see what changed. Adding a missing sign-off is the exception. Resolve a thread once its point is addressed.
+- If `main` breaks, revert first and fix in a new pull request.
+
+## Release
+
+For maintainers. Trifold uses [semantic versioning](https://semver.org). Before 1.0, a minor version may contain breaking changes. List them first in the release notes.
+
+1. Open a pull request that sets the version with `npm version <version> --no-git-tag-version` and moves the `Unreleased` entries in the [changelog](./CHANGELOG.md) under that version. Merge it.
+2. Tag the merged commit on `main` and push the tag:
+
+   ```bash
+   git switch main && git pull
+   git tag v<version> && git push origin v<version>
+   ```
+
+3. The [release workflow](./.github/workflows/release.yml) checks that the tag matches `package.json` and is on `main`, runs CI again, then packs and smoke-tests the CLI. It creates a **draft** release with the package, `SHA256SUMS` and a signed record of the commit and workflow that built it.
+4. Edit the generated notes and publish the draft. Nothing is public before this step.
+5. Publishing the release starts the [npm workflow](./.github/workflows/publish-npm.yml). It checks that the released file came from the release workflow, then submits that same file to npm. Prereleases get the `next` tag.
+6. Approve the version on npmjs.com, or with `npm stage approve <stage-id>`. Both need 2FA. People can install it only after this step.
+
+The npm workflow needs a one-time setup: in the package settings on npmjs.com, add a GitHub Actions trusted publisher for `liubf21/trifold` with the workflow `publish-npm.yml`, and allow only `npm stage publish`. No npm token is stored in this repository.
+
+If the release workflow fails, nothing was published. Delete the draft if there is one, fix the cause on `main`, then delete the tag and tag again. Never move the tag or replace the files of a published release. Ship a new patch version instead.

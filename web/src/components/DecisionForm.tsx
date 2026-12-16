@@ -5,7 +5,7 @@ import { tr } from '../lib/i18n.ts';
 
 export type AnswerPoint = (
   pointId: string,
-  body: { answer: string; rerunPoint: boolean },
+  body: { answer: string; rerunPoint: boolean; questionId: string },
 ) => Promise<boolean>;
 
 export function DecisionForm({
@@ -20,16 +20,16 @@ export function DecisionForm({
   const [draft, setDraft] = useState('');
   const [submitting, setSubmitting] = useState<'save' | 'run' | null>(null);
   const question = point.pendingQuestion;
-  const workerQuestion = Boolean(question && (point.activeRunId || point.lastRunId));
+  const workerQuestion = Boolean(question?.runId);
   const waitingForExit = Boolean(point.activeRunId);
   const answer = draft.trim();
-  const busy = disabled || submitting !== null;
+  const busy = !point.questionId || disabled || submitting !== null;
 
   async function submit(run: boolean) {
-    if (!answer || busy || (run && waitingForExit)) return;
+    if (!point.questionId || !answer || busy || (run && waitingForExit)) return;
     setSubmitting(run ? 'run' : 'save');
     try {
-      if (await onAnswer(point.id, { answer, rerunPoint: run })) setDraft('');
+      if (await onAnswer(point.id, { answer, rerunPoint: run, questionId: point.questionId })) setDraft('');
     } finally {
       setSubmitting(null);
     }

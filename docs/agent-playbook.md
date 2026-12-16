@@ -10,15 +10,15 @@ Use the same version for client and server. The examples use the installed `trif
 
 1. **Check the intended workspace.** Run `trifold doctor --json` there, with the server's environment. No server or model call is needed. Inspect the selected harness's `sandbox` and `detail`: one eligible tool can make the overall check pass. This checks local prerequisites, not login, credits or an actual launch. Only add `--ssh "$target" --remote-cwd "$directory"` for an authorized connection.
 2. **Find the right server.** Use the URL from the handoff. If none is running, [start one](#starting-the-app) only with permission. Set `TRIFOLD_API_URL` to the printed base URL, without `/api`. Keep this unauthenticated service on loopback.
-3. **Confirm identity before writing.** Set the shell variable `goal` to the Goal ID from the handoff, creation result or UI. If absent, ask which Goal to use. Without `--goal` or `TRIFOLD_GOAL_ID`, `status`, `wait` and `graph` can pick the first listed Goal. Never assume it is yours.
+3. **Confirm identity before writing.** Set the shell variable `goal` to the Goal ID from the handoff, creation result or UI. If absent, ask which Goal to use. `status` lists open Goals, `wait` requires `--goal`, and `graph` can pick the first Goal if both `--goal` and `TRIFOLD_GOAL_ID` are missing. Never assume it is yours.
 
 ```bash
-trifold settings
-trifold status --goal "$goal"
+trifold settings --json
+trifold status --goal "$goal" --json
 trifold graph --goal "$goal"
 ```
 
-In the JSON output, check `goalId`, `cwd`, `remote`, live work, archived Tasks, gates, `autoAdvance` and the configured permissions. The graph includes prompts and Run history: keep it private. Stop on a mismatch. If a new command is unavailable, check for an older server before changing anything.
+In the JSON output, check `goal.id`, `goal.cwd`, `goal.remote`, live work, archived Tasks, gates, `autoAdvance` and the configured permissions. The graph includes prompts and Run history: keep it private. Stop on a mismatch. If a new command is unavailable, check for an older server before changing anything.
 
 ### Starting the app
 
@@ -37,24 +37,24 @@ Port 0 selects a free port. Flags override `TRIFOLD_HOST`, `TRIFOLD_PORT` (then 
 This POSIX shell example uses `jq` to capture IDs. Run it once in a trusted workspace **only if authorized to create a Goal**. It writes a Goal, a Task and two Points, but starts no workers. Without `jq`, copy the IDs from the JSON results.
 
 ```bash
-goal=$(trifold create-goal --title 'Review checkout' --cwd "$PWD" | jq -er '.goal.id')
+goal=$(trifold create-goal --title 'Review checkout' --cwd "$PWD" --json | jq -er '.goal.id')
 task=$(trifold graph --goal "$goal" | jq -er '.tasks[0].id')
 audit=$(trifold spawn-point --goal "$goal" --task "$task" --title 'Audit retries' \
   --prompt 'Identify duplicate charge risks. Read only.' | jq -er '.point.id')
 trifold spawn-point --goal "$goal" --task "$task" --title 'Review findings' \
   --prompt 'Check the evidence and list remaining gaps.' --depends-on "$audit"
-trifold run-ready --goal "$goal"
+trifold run-ready --goal "$goal" --json
 ```
 
-Expect `preview: true` and only **Audit retries** in `points`. The second Point waits for the first. See [dispatch and gates](#13-operator-execution-pattern-parallel-waves--gates) before launching. A prompt is not a sandbox; check the actual permission mode. For a remote Goal pass `--ssh "$target" --remote-cwd "$directory"` to `create-goal`. Omit `--cwd` for an isolated local scratch directory. The harness still runs locally; check both paths before dispatch.
+Expect exit code 3, `preview: true` and only **Audit retries** in `points`. The second Point waits for the first. See [dispatch and gates](#13-operator-execution-pattern-parallel-waves--gates) before launching. A prompt is not a sandbox; check the actual permission mode. For a remote Goal pass `--ssh "$target" --remote-cwd "$directory"` to `create-goal`. Supply an existing local directory with `--cwd` even for remote Goals. The harness still runs locally; check both paths before dispatch.
 
 **Batch alternative:** `apply` takes an array, not an envelope. The following **adds** a separate Task to `$goal` immediately. Reference a temporary ID only after declaring it in the same patch. A failed operation rolls back the whole batch.
 
 ```bash
-trifold apply --goal "$goal" --ops - <<'JSON'
+trifold apply --goal "$goal" --file - <<'JSON'
 [
   {"op":"create_task","tempId":"checks","title":"Validation"},
-  {"op":"create_point","taskId":"checks","title":"Coverage","prompt":"List missing tests.","reasoningEffort":"medium"}
+  {"op":"create_point","taskId":"checks","title":"Coverage","prompt":"List missing tests.","effort":"medium"}
 ]
 JSON
 ```
@@ -68,23 +68,23 @@ These operations write immediately unless marked **preview**. Substitute real ID
 | Intent | Command | Consequence |
 | --- | --- | --- |
 | Add a prerequisite | `trifold link "$a" "$b"` | B depends on A. Cycles and duplicates fail. |
-| Remove a dependency | `trifold unlink "$edge"` | Use the Edge ID from `graph`, not a Point ID. |
+| Remove a dependency | `trifold unlink "$a" "$b"` | Remove A → B by Point IDs. |
 | Revise instructions | `trifold edit "$point" --prompt "$brief"` | A changed prompt locks the brief and invalidates completed work downstream. Planner patches cannot rewrite a locked title or prompt. |
 | Try an alternative | `trifold fork "$point" --title 'Alternative'` | Copies the brief and incoming edges, not outgoing edges or Run history. This is not a native session fork. |
-| Reorganize | `trifold move "$point" --target-task "$task"` | Same Goal preserves edges. For another Goal also pass `--target-goal "$other"`. Wait for worker exit first. |
+| Reorganize | `trifold move "$point" --task "$task"` | Same Goal preserves edges. For another Goal also pass `--goal "$other"`. Wait for worker exit first. |
 | Hide or restore a Task | `trifold archive-task "$task"` / `trifold restore-task "$task"` | Archive skips planning and waves; preserves history, edges and active Runs. Unfinished archived inputs can still block consumers. |
-| Archive a Goal | `trifold edit "$goal" --archived true` | Clears pinning and auto-advance, not live work. Restore with `--archived false` before enabling automation again. |
+| Archive a Goal | `trifold edit "$goal" --archive` | Clears pinning and auto-advance, not live work. Restore with `--no-archive` before enabling automation again. |
 | Delete a Goal, Task or Point | `trifold delete "$id"` | **Preview.** Check cascade scope. With `--yes` refuses active Runs and pending launches. Cannot undo workspace edits. |
 
 Cross-Goal moves keep the Point ID and Run history but drop incident edges, cross-reads and the native binding. Check `staledPointIds` in the source and rebuild dependencies in the destination. If only the destination Goal is given, the first active Task is used or created. See [move, deletion and retention rules](http-api.md#goals-tasks-points--edges).
 
 #### Choose a harness and effort
 
-- `trifold settings` reads server defaults. `trifold settings --default-harness codex --default-effort high` changes them. New Points use the configured harness unless explicitly bound. Continuations and forks inherit the source. Never substitute an available tool for an unavailable selection.
-- `trifold settings --harness codex --model "$model"` sets a discovered model; `--model default` clears it. `trifold edit "$point" --harness codex` switches tools, detaching the old native session and clearing model and effort overrides unless replaced. Run history remains.
+- `trifold settings` reads server defaults. `trifold settings --default-harness codex --effort high` changes them. New Points use the configured harness unless explicitly bound. Continuations and forks inherit the source. Never substitute an available tool for an unavailable selection.
+- `trifold settings --model "codex=$model"` sets a discovered model; `--model codex=default` clears it. `trifold edit "$point" --harness codex` switches tools, detaching the old native session and clearing model and effort overrides unless replaced. Run history remains.
 - `trifold edit "$point" --effort medium` persists a preference for manual and automatic runs. Use `--effort default` to clear it. Priority: one-run `run --effort` override, Point preference, global default. Preferences resolve to a supported level; explicit run overrides are passed through. Levels: `low`, `medium`, `high`, `xhigh`, `max`. Cursor and DSH have no separate effort switch.
 - `trifold settings --max-auto-spawns 10` sets the default for **new** Goals. `trifold edit "$goal" --max-auto-spawns 10` changes one Goal. This limits worker-created Points, not concurrent Runs.
-- `settings --permission-mode` affects workers globally. Keep `workspace-write` unless the user explicitly authorizes `full-access`. Planners stay read-only. Review [harness limits](#harness-limits) before spending credits.
+- Change permissions in the web UI, not the CLI. Keep `workspace-write` unless the user explicitly authorizes `full-access`. Planners stay read-only. Review [harness limits](#harness-limits) before spending credits.
 
 <a id="12-context-compilation--kv-cache-reuse-get-apipointsidcontext"></a>
 
@@ -104,7 +104,7 @@ An inherited prefix replaces that input's card. Human decisions without session 
 
 #### Read the ledger
 
-Use `trifold status --goal "$goal"` for `usage` and `graph` for `runsByPoint`. The UI also shows [Task and Point totals](http-api.md#goal-status-and-accounting).
+Use `trifold status --goal "$goal" --json` for `usage` and `graph` for `runsByPoint`. The UI also shows [Task and Point totals](http-api.md#goal-status-and-accounting).
 
 - `Run.sessionStrategy` records the launch, not the next preview. Legacy Runs and imports can have no strategy. `kvCacheAttempted` means intent, not a hit.
 - `hitRate` is total cached input divided by total input for comparable observations, not a mean of per-Run percentages. `null` means unknown. Check `observed` counts before comparing cost or tokens. Reasoning tokens may be included in output. `compactionFallbacks` is a subset of fresh starts.
@@ -131,47 +131,50 @@ Use `dsh` on PATH or `TRIFOLD_DSH_BIN`, version 0.2.2-rc.1 or later (0.3.0-rc.2 
 **Preview first.** Each line below is an alternative, not a sequence. Compare the Goal, cwd, SSH target and directory, selected Points and budget with the user's request. Only after approval repeat the chosen command with `--yes`. A preview is not a reservation; recheck if anything changes.
 
 ```bash
-trifold run "$point" --goal "$goal" --mode auto
+trifold run "$point" --mode auto
 trifold run-ready --goal "$goal"
-trifold auto on --goal "$goal"
+trifold auto "$goal" on
 ```
 
 - **One Point:** `run` targets a Point directly, not just ready work. Check inputs yourself. A human gate requires `answer` instead. If a local Run or Git operation conflicts, wait or isolate the work. Only after explicit confirmation of that conflict may you retry with `--force --yes`. This does not override gate or session conflicts.
-- **One wave:** `run-ready` fills up to three slots with ready `pending` Points. Add `--include-stale` to include ready stale work. Manual waves do not observe the automatic failure pause. Check `startedRuns` and `skippedPointIds`.
-- **Persistent automation:** `auto on` can start paid work immediately and after successful completions, without a planner. It uses up to three live slots per Goal, not a lifetime budget. A setting change does not prove a launch. Graph edits alone do not trigger dispatch. `trifold auto off --goal "$goal"` disables future starts immediately. It does not stop workers. Use `trifold stop "$point"` only when authorized to interrupt that Point.
+- **One wave:** `run-ready` fills up to three slots with ready `pending` Points. Add `--include-stale` to include ready stale work. Manual waves do not observe the automatic failure pause. Check `started` in the JSON result.
+- **Persistent automation:** `auto on` can start paid work immediately and after successful completions or exits at a human gate, without a planner. It uses up to three live slots per Goal, not a lifetime budget. A setting change does not prove a launch. Graph edits alone do not trigger dispatch. `trifold auto "$goal" off` disables future starts immediately. It does not stop workers. Use `trifold stop "$point"` only when authorized to interrupt that Point.
+
+Manual workspace warnings do **not** cover waves or auto-advance. They intentionally allow parallel work in a shared checkout. Resolve Git operations and isolate conflicting edits before dispatch.
 
 A wave requires all direct inputs `done` and their processes exited. A failure in an active Task pauses **automatic** starts across the Goal; it does not clear the flag. A gate blocks only its downstream edges. To hold a whole wave, link the gate to each entry Point or keep automation off.
 
 #### Monitor and recover
 
 ```bash
-trifold wait --goal "$goal" --timeout 300
-trifold status --goal "$goal"
+trifold status [--json]                          # every open Goal (up to 30)
+trifold status --goal <goalId> [--json]          # one Goal, with a cursor
+trifold wait --goal <goalId> [--after <cursor>] [--timeout <seconds>] [--json]
 ```
 
-`wait` returns on a question, failure, completion or confirmed idle. It does not start or stop anything. The timeout is in whole seconds (default 300); exit **124** with `{"state":"timeout"}` means the wait expired. Other errors exit 1. Even on exit 0 inspect `state`, in this priority order:
+Both are read-only. `wait` blocks until something needs the operator, then prints the same view as `status` with a `reason`:
 
-| State | What to do |
+| `reason` | Meaning |
 | --- | --- |
-| `needs_human` | Review `questions`. Other branches can still be running or failed. |
-| `failed` | Inspect `failed`, `runsByPoint` and `trifold read-session "$point" --level slice --max-chars 2000` before retrying. |
-| `running` | `running` lists live processes; `launching` lists SSH preflights. `wait` keeps waiting. |
-| `done` | All Points in active Tasks finished and no launches or workers remain. Verify the deliverable. |
-| `idle` | No current activity, **not proof of completion**. Check `candidates`, empty or archived Tasks, missing inputs and stale work. |
+| `needs_human` | An active human gate is open. Its question and options are never shortened. |
+| `failed` | A Point failed. A Point that Trifold will resume by itself does not count. |
+| `done` | Every active Task’s Point is `done` and no process is running. |
+| `idle` | Nothing is running, but the Goal is not finished. See `stale` and `ready`. |
+| `changed` | Something reported earlier was settled, or work started again. `resolved` shows the outcome, such as an answer given in the web UI. |
 
-A successful Run is not necessarily a completed Point. If the brief, dependencies or input versions drift, the Point can retain a conclusion but become `stale`. Inspect `staleReason`, repair upstream first, then preview a rerun. Never retry a timed-out write blindly.
+- **Cursor:** pass the last cursor to `--after` to hear only about what is new. An open question or failure is reported once; a new question or another failure on the same Point counts as new. After you change the Goal yourself, take a fresh cursor from `status`.
+- **Delivery:** `wait` subscribes to events before reading the graph, so it misses nothing in between. It reconnects after a restart and gives up after two minutes without a server. It cannot report a change that came and went while no `wait` was running.
+- **Exit codes:** `0` something needs attention, `1` other errors, `2` wrong arguments or called by a worker, `3` preview only, `4` conflict, `5` server unreachable, `124` `--timeout` reached. After `124`, run the same command again. `wait` looks twice, 10 seconds apart, before it reports a remote auto-advancing Goal with ready Points as `idle`, so a shorter timeout ends in `124`.
 
 #### Answer a human gate
 
-Use `id` and `questionId` from **the same** `questions[]` entry. Relay only the human's actual decision. Planned gates appear once all direct inputs are done. A worker question can require attention earlier.
-
 ```bash
-trifold answer "$point" --goal "$goal" --question "$questionId" --answer "$decision" --rerun
+trifold answer <pointId> --question-id <id> --text '...' [--rerun | --no-rerun] [--force] [--json]
 ```
 
-- **Resume work:** the example previews a rerun. Wait for the asking process to exit, then add `--yes` with authorization. This resumes the matching session or starts fresh if unbound.
-- **Finish the step:** omit `--rerun` only if the answer itself completes the work. **With auto-advance off this writes immediately.** With automation on it previews first; `--yes` can release paid downstream work.
-- The answer locks the brief. If the question changed, the Point moved or inputs drifted, refresh `status` and reassess. Never substitute a new question ID for an old decision without confirmation.
+Pass on only an answer the user gave. `status` and `wait` print the question ID and what happens after the answer. The ID is required, so an answer meant for an older question is refused. `--text -` reads standard input.
+
+By default, a Point that has run before runs again with the answer, and a gate without runs only records it. Answer writes immediately without a preview. Even a finish-only decision can release paid downstream work with auto-advance on. Wait for worker exit before continuing. If the asking Run’s context has drifted, finish-only returns a conflict; get approval for a rerun. Exit code `4` means the Point was already answered or its question changed: check `status` again instead of retrying.
 
 #### Self-evolving review
 
@@ -233,7 +236,7 @@ The card reports the conclusion and event count. Index searches signals (220-cha
 
 ### 2.4 MCP Stdio Server Contract
 
-`trifold mcp` speaks newline-delimited JSON-RPC 2.0 on stdio. Configure the same server and worker environment. The [registry](../bin/trifold.mjs) exposes only `trifold_graph`, `trifold_read_session`, `trifold_spawn_point`, `trifold_link_points`, `trifold_ask_human` and `trifold_commit`. Discover arguments with `tools/list`. Use native arrays and camelCase keys such as `reasoningEffort`, not delimited CLI strings. Operator commands are not MCP tools.
+`trifold mcp` speaks newline-delimited JSON-RPC 2.0 on stdio. Configure the same server and worker environment. The [registry](../bin/trifold.mjs) exposes only `trifold_graph`, `trifold_read_session`, `trifold_spawn_point`, `trifold_link_points`, `trifold_ask_human` and `trifold_commit`. Discover arguments with `tools/list`. Use native arrays and camelCase keys such as `effort`, not delimited CLI strings. Operator commands are not MCP tools.
 
 ### 2.5 Worker Completion & Lock Rules
 
@@ -270,7 +273,7 @@ For ordinary worker changes use Node 24, `npm run typecheck` and affected tests.
 npm run build:web && npm run verify:ui -- --desktop-only --scenario canvas --scenario "human gate"
 ```
 
-Omit `--desktop-only` for responsive changes. The full gate is `npm run build:web && npm run verify:ui`. Use Chrome or Chromium (or `CHROME_PATH`); a blocked browser is not a pass. See [local checks and CI coverage](../CONTRIBUTING.md#before-opening-a-pull-request).
+Omit `--desktop-only` for responsive changes. The full gate is `npm run build:web && npm run verify:ui`. Use Chrome or Chromium (or `CHROME_PATH`); a blocked browser is not a pass. See [local checks and CI coverage](../CONTRIBUTING.md#make-a-change).
 
 #### Local npm acceptance
 
@@ -279,7 +282,7 @@ Omit `--desktop-only` for responsive changes. The full gate is `npm run build:we
 ### 3.4 End-to-End Verification & Public-Safety Pre-Push Checklist
 
 - Before a milestone commit or push, run the full applicable gates above and review the diff. Exclude local paths, private model names, identifiers, credentials and store files. Use only `https://registry.npmjs.org/` for lockfile URLs.
-- Follow the [PR-only policy](../AGENTS.md#4-public-safety--hygiene-rules-hard-constraints). Obtain independent explicit approval for commit, topic push, PR creation, merge, tagging and publication. Never push directly to `main`. Squash only after [CI](../.github/workflows/ci.yml) passes on the current revision and review threads are resolved. See [tag release requirements](../CONTRIBUTING.md#release-from-a-tag).
+- Follow the [PR-only policy](../AGENTS.md#4-public-safety--hygiene-rules-hard-constraints). Obtain independent explicit approval for commit, topic push, PR creation, merge, tagging and publication. Never push directly to `main`. Squash only after [CI](../.github/workflows/ci.yml) passes on the current revision and review threads are resolved. See [tag release requirements](../CONTRIBUTING.md#release).
 
 ### 3.5 Review limits
 

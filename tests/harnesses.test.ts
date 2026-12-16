@@ -1053,6 +1053,23 @@ test('autoAdvance pauses Goal-wide on an independent failed Point even when a su
   assert.equal(store.getGoal(goalId)?.autoAdvance, true);
 });
 
+test('autoAdvance refills slots when all three workers exit with open questions', { timeout: 15000 }, async t => {
+  const { goalId, store, runner, bin, create } = await httpFixture(t);
+  const ids = ['A', 'B', 'C', 'D'].map(title => create(title));
+  const blocked = create('Blocked', ids[0]);
+  writeFileSync(bin, `#!/usr/bin/env node
+const { TRIFOLD_API_URL, TRIFOLD_POINT_ID, TRIFOLD_RUN_ID } = process.env;
+fetch(TRIFOLD_API_URL + '/api/points/' + TRIFOLD_POINT_ID + '/agent/ask-human', {
+  method: 'POST', body: JSON.stringify({ question: 'Ready?', runId: TRIFOLD_RUN_ID }),
+}).then(res => { if (!res.ok) process.exitCode = 1; });
+`, { mode: 0o755 });
+  store.updateGoal(goalId, { autoAdvance: true });
+  assert.equal((await runner.maybeAutoAdvance(goalId)).startedRuns.length, 3);
+  while (runner.getLiveRunIds().length) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.deepEqual(ids.map(id => store.getPoint(id)?.status), ids.map(() => 'needs_human'));
+  assert.equal(store.getPoint(blocked)?.status, 'pending');
+});
+
 test('autoAdvance continues unrelated branches when an independent Point is needs_human, while blocking its downstream', async t => {
   const { goalId, store, bus, bin, runner, create } = fixture(t);
   const a = create('A'), b = create('B', a), gate = create('IndependentGate'), afterGate = create('AfterGate', gate);
@@ -1077,6 +1094,34 @@ test('autoAdvance continues unrelated branches when an independent Point is need
   assert.equal(store.getPoint(afterGate)?.status, 'pending');
   assert.deepEqual(store.listRunsForPoint(afterGate), []);
   assert.deepEqual(await runner.maybeAutoAdvance(goalId), { startedRuns: [] });
+});
+
+test('answer-and-resume carries a revised Goal brief to the worker that asked', async t => {
+  const { goalId, store, bin, create, apiUrl, completed } = await httpFixture(t);
+  stubSuccessfulWorker(bin);
+  const pointId = create('Confirm');
+  const run = store.createRun({ goalId, pointId, harness: 'codex', mode: 'fresh', model: 'default',
+    nativeSessionId: 'worker-session', compiledPrompt: 'Original', eventsPath: join(store.runsDir, 'ask.jsonl') });
+  store.updateRun(run.id, { status: 'done', endedAt: now });
+  store.updatePointRuntime(pointId, { lastRunId: run.id, nativeSessionId: run.nativeSessionId,
+    sessionVersion: run.pointVersion, status: 'needs_human',
+    pendingQuestion: { askedAt: now, question: 'Which zone?', options: [], runId: run.id } });
+  const change = await fetch(apiUrl + '/api/goals/' + goalId, {
+    method: 'PATCH', body: JSON.stringify({ description: 'Use the revised brief' }),
+  });
+  assert.equal(change.status, 200);
+  const questionId = store.getGoalGraphSnapshot(goalId, [])!.points.find(p => p.id === pointId)!.questionId;
+  assert.ok(questionId);
+  const answer = (rerunPoint: boolean) => fetch(apiUrl + '/api/points/' + pointId + '/answer', {
+    method: 'POST', body: JSON.stringify({ questionId, answer: 'UTC', rerunPoint }),
+  });
+  assert.equal((await answer(false)).status, 409);
+  assert.equal((await answer(true)).status, 200);
+  await completed;
+  const [resumed] = store.listRunsForPoint(pointId);
+  assert.equal(resumed.sessionStrategy, 'resume_self');
+  assert.match(resumed.compiledPrompt, /Use the revised brief/);
+  assert.match(resumed.compiledPrompt, /UTC/);
 });
 
 test('answering the last human gate without rerunning resumes autoAdvance', { timeout: 10000 }, async t => {
@@ -1151,11 +1196,13 @@ for (const source of ['stream_extract', 'agent_commit'] as const) {
       store.updateGoal(goalId, { description: 'SELECT_TEN', autoAdvance: true });
       store.updateTask(taskId, { description: 'TASK_TEN' });
       const a = create('Select'), b = create('Consume', a);
+      const changed = join(store.dataDir, 'description-changed');
       writeFileSync(bin, `#!/usr/bin/env node
 const send = row => console.log(JSON.stringify(row));
 send({type:'thread.started',thread_id:'mid-run-session'});
 async function finish() {
-  await new Promise(r => setTimeout(r, 80));
+  // Finish only after the description has changed, however slow the machine is.
+  while (!require('node:fs').existsSync(${JSON.stringify(changed)})) await new Promise(r => setTimeout(r, 10));
   if (${source === 'agent_commit'}) {
     const url = process.env.TRIFOLD_API_URL + '/api/points/' + process.env.TRIFOLD_POINT_ID + '/agent/commit';
     const res = await fetch(url, {
@@ -1173,6 +1220,7 @@ finish();
       const patchBody = scope === 'goal' ? { description: 'LIMIT_FIVE' } : { description: 'TASK_FIVE' };
       const patchRes = await fetch(patchUrl, { method: 'PATCH', body: JSON.stringify(patchBody) });
       assert.equal(patchRes.status, 200);
+      writeFileSync(changed, '');
       await completed;
       // Allow any erroneous async autoAdvance tick to settle if a regression existed.
       await new Promise(r => setTimeout(r, 40));
@@ -2467,6 +2515,18 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
   await runner.startPointRun({ pointId: p.id });
   await completed;
   assert.match(store.getPoint(p.id)!.conclusion!.summary, /model_reasoning_effort="medium"/);
+
+  // A Point's own effort comes before the default, and an explicit one for this run before both.
+  const used = async (effort?: 'medium') => {
+    await runner.startPointRun({ pointId: p.id, mode: 'fresh', effort });
+    while (runner.getLiveRunIds().length) await new Promise(resolve => setTimeout(resolve, 20));
+    return /model_reasoning_effort="(\w+)"/.exec(store.getPoint(p.id)!.conclusion!.summary)![1];
+  };
+  store.updatePoint(p.id, { effort: 'low' });
+  assert.equal(await used(), 'low');
+  assert.equal(await used('medium'), 'medium');
+  store.updatePoint(p.id, { effort: 'max' });
+  assert.equal(await used(), 'medium', 'lowered to what the model supports');
 });
 
 test('health applies worker restrictions to cached CLI evidence on every permission change', async t => {
@@ -3713,7 +3773,7 @@ test('Task archive CLI sets and restores only the named task without a Goal or w
     env: { TRIFOLD_API_URL: apiUrl },
   });
   for (const archived of [true, true, false]) {
-    const { stdout } = await cli(archived ? 'archive-task' : 'restore-task', taskId);
+    const { stdout } = await cli(archived ? 'archive-task' : 'restore-task', taskId, '--json');
     const task = store.getTask(taskId);
     assert.equal(task?.archived, archived);
     assert.deepEqual(JSON.parse(stdout), { task, staledPointIds: [] });
@@ -3773,29 +3833,29 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
 test('operator CLI dispatches only on confirmation, preserves Point effort and stops a live worker', { timeout: 15000 }, async t => {
   const { store, runner, apiUrl, goalId, bin, create } = await httpFixture(t);
   isolateHome(t, store.dataDir);
-  const cli = async (...args: string[]) => JSON.parse((await promisify(execFile)(process.execPath, ['bin/trifold.mjs', ...args], {
+  const cli = async (...args: string[]) => JSON.parse((await promisify(execFile)(process.execPath, ['bin/trifold.mjs', ...args, '--json'], {
     env: { TRIFOLD_API_URL: apiUrl, TRIFOLD_GOAL_ID: goalId },
   })).stdout);
   const p = create('Check effort');
-  store.updatePoint(p, { reasoningEffort: 'medium' });
+  store.updatePoint(p, { effort: 'medium' });
   writeFileSync(bin, `#!/usr/bin/env node
 console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:process.argv.join(' ')}}));
 `, { mode: 0o755 });
   try {
-    await cli('run-ready', '--yes');
-    assert.equal((await cli('wait', '--timeout', '3')).state, 'done');
+    await cli('run-ready', '--goal', goalId, '--yes');
+    assert.equal((await cli('wait', '--goal', goalId, '--timeout', '5')).phase, 'done');
     assert.match(store.getPoint(p)!.conclusion!.summary, /model_reasoning_effort="medium"/);
     await cli('run', p, '--effort', 'low', '--yes');
-    assert.equal((await cli('wait', '--timeout', '3')).state, 'done');
+    assert.equal((await cli('wait', '--goal', goalId, '--timeout', '5')).phase, 'done');
     assert.match(store.getPoint(p)!.conclusion!.summary, /model_reasoning_effort="low"/);
-    assert.equal(store.getPoint(p)?.reasoningEffort, 'medium');
+    assert.equal(store.getPoint(p)?.effort, 'medium');
     const next = create('Hold open');
     writeFileSync(bin, '#!/usr/bin/env node\nsetInterval(() => {}, 1000);\n');
-    await cli('auto', 'on', '--yes');
-    assert.equal((await cli('status')).running[0].id, next);
-    await assert.rejects(cli('delete', next, '--yes'), /active run/);
+    await cli('auto', goalId, 'on', '--yes');
+    assert.equal((await cli('status', '--goal', goalId)).running[0].id, next);
+    await assert.rejects(cli('delete', next, '--yes'), /still live/);
     assert.equal(runner.getLiveRunIds().length, 1);
-    await cli('auto', 'off');
+    await cli('auto', goalId, 'off');
     await cli('stop', next);
     assert.equal(store.getPoint(next)?.status, 'pending');
   } finally {
