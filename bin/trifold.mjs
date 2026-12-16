@@ -5,7 +5,7 @@ import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parseArgs, promisify } from 'node:util';
+import { parseArgs } from 'node:util';
 
 const entry = fileURLToPath(import.meta.url);
 const isMain = import.meta.main ?? (process.argv[1] && realpathSync(process.argv[1]) === entry);
@@ -149,25 +149,18 @@ export async function callTool(name, args = {}) {
 }
 
 // Avoid model discovery (including 'agy models') and never print raw CLI diagnostics.
-const exec = promisify(execFile);
 async function checkHarness(kind, remote) {
   const {
-    resolveHarnessBin, harnessCommand, withHarnessPath, cliVersion, claudeSandboxError, cursorCliError, cursorSandboxError, dshVersionError,
+    resolveHarnessBin, runCli, cliVersion, claudeSandboxError, cursorCliError, cursorSandboxError, dshVersionError,
   } = await import(`../server/src/harnesses/detect.${ext}`);
   const { isTrifoldSkillInstalled } = await import(`../server/src/core/context-compiler.${ext}`);
   const bin = resolveHarnessBin(kind);
   const skillInstalled = isTrifoldSkillInstalled(process.cwd(), undefined, kind);
   const probe = async (...args) => {
     try {
-      const launch = harnessCommand(bin, args);
-      const { stdout, stderr } = await exec(launch.file, launch.args, {
-        env: withHarnessPath(process.env, bin),
-        windowsVerbatimArguments: launch.windowsVerbatimArguments,
-        timeout: 3000, killSignal: 'SIGKILL', maxBuffer: 256 * 1024,
-      });
       // The runner accepts version evidence only on stdout for Claude Code and DSH.
-      return kind === 'claude' || kind === 'dsh' || (kind === 'cursor' && args[0] === '--help')
-        ? stdout.trim() : stdout.trim() || stderr.trim();
+      const stdoutOnly = kind === 'claude' || kind === 'dsh' || (kind === 'cursor' && args[0] === '--help');
+      return await runCli(bin, args, 3000, { stdoutOnly, maxBuffer: 256 * 1024 });
     } catch {
       return '';
     }

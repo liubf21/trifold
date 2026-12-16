@@ -1,4 +1,4 @@
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { closeSync, mkdirSync, mkdtempSync, openSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -21,7 +21,7 @@ import { buildDeterministicOrganizePlan, buildOrganizePrompt, validateOrganizePl
 import { TargetGoalNotFoundError } from '../core/store.ts';
 import {
   agyModelEffort, claudeSandboxError, cursorCliError, cursorSandboxError, detectHarnesses, dshVersionError,
-  harnessCommand, resolveEffort, resolveHarnessBin, withHarnessPath,
+  harnessCommand, resolveEffort, resolveHarnessBin, terminateProcess, withHarnessPath,
 } from './detect.ts';
 import {
   cursorSessionIdFromPath, dshSessionCompacted, dshSessionIdFromPath, findCursorSessionFile, findDshSessionFile, hasCursorChatStore, readDshSession,
@@ -97,7 +97,7 @@ const AGY_LIMITS = JSON.stringify({
 });
 
 function spawnHarness(bin: string, flags: string[], options: { cwd: string; env: NodeJS.ProcessEnv }) {
-  const launch = harnessCommand(bin, flags);
+  const launch = harnessCommand(bin, flags, options.cwd);
   return spawn(launch.file, launch.args, {
     ...options, detached: processGroups, windowsVerbatimArguments: launch.windowsVerbatimArguments,
   });
@@ -444,33 +444,7 @@ function stream(args: Invocation, markFirstEvent: () => void) {
 // Tool subprocesses can keep the harness pipes open even after the leader exits.
 const processGroups = process.platform !== 'win32';
 function terminate(child: ChildProcess, signal: NodeJS.Signals, sync = false) {
-  if (processGroups && child.pid) {
-    try { process.kill(-child.pid, signal); }
-    catch (error) {
-      // ESRCH: group already gone. EPERM: macOS reports this for a group that only holds a zombie leader.
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code !== 'ESRCH' && code !== 'EPERM') throw error;
-    }
-    return;
-  }
-  if (!processGroups && child.pid) {
-    // Only kill the Windows process tree while the child handle is still live so recycled PIDs are never targeted.
-    if (child.exitCode !== null || child.signalCode !== null) return;
-    const args = ['/PID', String(child.pid), '/T', '/F'];
-    if (sync) {
-      const result = spawnSync('taskkill', args, { stdio: 'ignore', windowsHide: true, timeout: 3000 });
-      if (result.error) child.kill(signal);
-      return;
-    }
-    const killer = spawn('taskkill', args, { stdio: 'ignore', windowsHide: true });
-    killer.unref();
-    killer.once('error', () => child.kill(signal));
-    killer.once('close', code => {
-      if (code !== 0 && child.exitCode === null && child.signalCode === null) child.kill(signal);
-    });
-    return;
-  }
-  child.kill(signal);
+  terminateProcess(child, signal, { detached: processGroups, sync });
 }
 
 async function execute(

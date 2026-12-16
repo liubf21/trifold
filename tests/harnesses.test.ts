@@ -27,8 +27,8 @@ import { cursorWorkspaceSlug, extractNativeSessionDigest, findCodexSessionFile, 
 import { TrifoldStore } from '../server/src/core/store.ts';
 import { TrifoldEventBus } from '../server/src/core/events.ts';
 import {
-  cursorSandboxError, detectHarnesses, discoverCodexModels, harnessCommand, parseAgyModelsOutput,
-  pickDefaultModelForEffort, resolveAgyBin, resolveCodexBin, resolveCursorBin, resolveDshBin, resolveEffort, withHarnessPath,
+  cursorSandboxError, detectHarnesses, discoverCodexModels, harnessCommand, harnessPath, parseAgyModelsOutput,
+  pickDefaultModelForEffort, resolveAgyBin, resolveCodexBin, resolveCursorBin, resolveDshBin, resolveEffort, runCli, withHarnessPath,
 } from '../server/src/harnesses/detect.ts';
 import {
   decodeZstdTranscript, extractJsonFromText, extractUsageFromEvents, parseAgyNativeTranscript, parseAgyStreamLine, parseClaudeStreamLine,
@@ -422,6 +422,44 @@ test('common bin directories resolve harnesses outside PATH', t => {
   assert.equal(resolveCursorBin(options), cursor);
 });
 
+function npmJsShim(rel: string): string {
+  return [
+    '@ECHO off',
+    'GOTO start',
+    ':find_dp0',
+    'SET dp0=%~dp0',
+    'EXIT /b',
+    ':start',
+    'SETLOCAL',
+    'CALL :find_dp0',
+    '',
+    'IF EXIST "%dp0%\\node.exe" (',
+    '  SET "_prog=%dp0%\\node.exe"',
+    ') ELSE (',
+    '  SET "_prog=node"',
+    '  SET PATHEXT=%PATHEXT:;.JS;=;%',
+    ')',
+    '',
+    `endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\\${rel}" %*`,
+    '',
+  ].join('\r\n');
+}
+
+function npmExeShim(rel: string): string {
+  return [
+    '@ECHO off',
+    'GOTO start',
+    ':find_dp0',
+    'SET dp0=%~dp0',
+    'EXIT /b',
+    ':start',
+    'SETLOCAL',
+    'CALL :find_dp0',
+    `"%dp0%\\${rel}"   %*`,
+    '',
+  ].join('\r\n');
+}
+
 test('Windows harness search respects overrides, quoted Path, npm and native extensions', t => {
   const homeDir = mkdtempSync(join(tmpdir(), 'trifold bins '));
   t.after(() => rmSync(homeDir, { recursive: true, force: true }));
@@ -446,10 +484,16 @@ test('Windows harness search respects overrides, quoted Path, npm and native ext
   assert.equal(resolveAgyBin(opts), localAgy);
   const agy = put('.gemini/bin/agy.exe');
   assert.equal(resolveAgyBin(opts), agy);
-  // Standard npm AGY shims bypass cmd.exe and remain eligible.
+  // Standard npm AGY shims (both JS and native .exe) bypass cmd.exe and remain eligible.
   put('my tools/node_modules/agy/cli.js');
-  writeFileSync(join(homeDir, 'my tools/agy.cmd'), '@"%_prog%" "%dp0%\\node_modules\\agy\\cli.js" %*\r\n');
+  writeFileSync(join(homeDir, 'my tools/agy.cmd'), npmJsShim('node_modules\\agy\\cli.js'));
   assert.equal(resolveAgyBin(opts), join(homeDir, 'my tools/agy.cmd'));
+  put('my tools/node_modules/agy/bin/agy.exe');
+  writeFileSync(join(homeDir, 'my tools/agy.cmd'), npmExeShim('node_modules\\agy\\bin\\agy.exe'));
+  assert.equal(resolveAgyBin(opts), join(homeDir, 'my tools/agy.cmd'));
+  // A custom wrapper with extra commands before invoking a bundled .exe must not be treated as a plain npm shim.
+  writeFileSync(join(homeDir, 'my tools/agy.cmd'), '@ECHO off\r\nSET AGY_PROFILE=work\r\n"%~dp0\\node_modules\\agy\\bin\\agy.exe" %*\r\n');
+  assert.equal(resolveAgyBin(opts), agy);
   rmSync(join(homeDir, 'my tools/agy.cmd'));
   const npm = put('roaming/npm/codex.cmd');
   assert.equal(resolveCodexBin(opts), npm);
@@ -478,13 +522,17 @@ test('VS Code Codex and .gemini AGY discovery works across Windows, Linux, and m
     return file;
   };
 
-  // Windows VS Code extensions
+  // Windows VS Code and VS Code Server extensions
   for (const version of ['1.9-win32-x64', '1.10-win32-x64', '2.0-win32-arm64', '3.0-linux-x64']) {
     put(`.vscode/extensions/openai.chatgpt-${version}/bin/codex.exe`);
   }
   const winOpts = { homeDir, platform: 'win32', arch: 'x64', env: {} } as const;
   assert.match(resolveCodexBin(winOpts)!, /1\.10-win32-x64/);
   assert.match(resolveCodexBin({ ...winOpts, arch: 'arm64' })!, /2\.0-win32-arm64/);
+  put('.vscode-server/extensions/openai.chatgpt-1.15-win32-x64/bin/windows-x86_64/codex.exe');
+  assert.match(resolveCodexBin(winOpts)!, /1\.15-win32-x64/);
+  // ~/.gemini/bin must not be prepended ahead of the user's PATH for unrelated binaries.
+  assert.ok(!harnessPath(join(homeDir, 'other/codex'), join(homeDir, 'user-bin')).includes('.gemini'));
 
   // Linux ~/.gemini/bin/agy and VS Code / VS Code Server extensions
   const linuxOpts = { homeDir, platform: 'linux', arch: 'x64', env: {}, systemDirs: false } as const;
@@ -509,13 +557,58 @@ test('VS Code Codex and .gemini AGY discovery works across Windows, Linux, and m
   assert.equal(resolveCodexBin(macOpts), macArm64);
 });
 
+test('Windows harnessCommand bypasses npm JS and native exe shims and rejects unsafe batch inputs', { skip: process.platform !== 'win32' }, t => {
+  const dir = mkdtempSync(join(tmpdir(), 'trifold-cmd-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const cmd = join(dir, 'tool shim.cmd');
+  writeFileSync(cmd, '@"' + process.execPath + '" "%~dp0stub.cjs" %*\r\n');
+  assert.throws(() => harnessCommand(cmd, ['hello\nworld']), /Cannot safely/);
+  assert.throws(() => harnessCommand(cmd, ['--version'], '\\\\wsl.localhost\\Ubuntu\\repo'), /UNC working directory/);
+
+  const entry = join(dir, 'node_modules', 'cli.js');
+  mkdirSync(dirname(entry), { recursive: true });
+  writeFileSync(entry, '');
+  writeFileSync(cmd, npmJsShim('node_modules\\cli.js'));
+  const prompt = '-p=hello\n"world" & %PATH%';
+  assert.deepEqual(harnessCommand(cmd, [prompt], '\\\\wsl.localhost\\Ubuntu\\repo'),
+    { file: process.execPath, args: [entry, prompt], windowsVerbatimArguments: false });
+
+  // Real npm native .exe shims bypass cmd.exe directly too.
+  const nativeExe = join(dir, 'node_modules', '@scope', 'tool', 'bin', 'tool.exe');
+  mkdirSync(dirname(nativeExe), { recursive: true });
+  writeFileSync(nativeExe, '');
+  writeFileSync(cmd, npmExeShim('node_modules\\@scope\\tool\\bin\\tool.exe'));
+  assert.deepEqual(harnessCommand(cmd, [prompt], '\\\\wsl.localhost\\Ubuntu\\repo'),
+    { file: nativeExe, args: [prompt], windowsVerbatimArguments: false });
+
+  // Custom batch wrappers that set env vars or run extra logic must stay on the cmd.exe launch path.
+  writeFileSync(cmd, [
+    '@ECHO off',
+    'SET CODEX_HOME=C:\\custom',
+    '"%~dp0\\node_modules\\@scope\\tool\\bin\\tool.exe" %*',
+    '',
+  ].join('\r\n'));
+  const customLaunch = harnessCommand(cmd, ['--version']);
+  assert.equal(customLaunch.windowsVerbatimArguments, true);
+  assert.match(customLaunch.file, /cmd\.exe$/i);
+  assert.throws(() => harnessCommand(cmd, [prompt]), /Cannot safely/);
+
+  // Path casing variants are collapsed while preserving baseEnv's PATH/Path entries.
+  const customDir = join(dir, 'custom-path-dir');
+  const merged = withHarnessPath({ Path: customDir }, cmd);
+  assert.deepEqual(Object.keys(merged).filter(k => k.toLowerCase() === 'path'), ['PATH']);
+  assert.ok(merged.PATH!.split(';').includes(customDir));
+  const overridden = withHarnessPath({ Path: 'C:\\OldDir', PATH: customDir }, cmd);
+  assert.ok(overridden.PATH!.split(';').includes(customDir));
+  assert.ok(!overridden.PATH!.split(';').includes('C:\\OldDir'));
+});
+
 test('Windows batch probe, Point launch and tree cancellation preserve arguments and clean up children', { skip: process.platform !== 'win32' }, async t => {
   const { bin, runner, create, completed, store } = fixture(t);
   const cmd = bin + ' tools.cmd';
   // Reuse fixture(t)'s TRIFOLD_CODEX_BIN cleanup hook so FIFO t.after() does not restore the deleted stub path.
   process.env.TRIFOLD_CODEX_BIN = cmd;
   writeFileSync(cmd, '@"' + process.execPath + '" "%~dp0stub.cjs" %*\r\n');
-  assert.throws(() => harnessCommand(cmd, ['hello\nworld']), /Cannot safely/);
   writeFileSync(bin + '.cjs', [
     'if (process.argv.includes("--version")) { console.log("stub 1.0.0"); process.exit(0); }',
     'if (!process.argv.includes(\'approval_policy="never"\')) process.exit(2);',
@@ -547,20 +640,37 @@ test('Windows batch probe, Point launch and tree cancellation preserve arguments
   assert.equal(store.getRun(stopRun.id)?.status, 'stopped');
   assert.throws(() => process.kill(childPid, 0), { code: 'ESRCH' });
 
-  const entry = join(dirname(bin), 'node_modules', 'cli.js');
-  mkdirSync(dirname(entry));
-  writeFileSync(entry, '');
-  writeFileSync(cmd, '@"%_prog%" "%dp0%\\node_modules\\cli.js" %*\r\nENDLOCAL\r\n');
-  const prompt = '-p=hello\n"world" & %PATH%';
-  assert.deepEqual(harnessCommand(cmd, [prompt]), { file: process.execPath, args: [entry, prompt], windowsVerbatimArguments: false });
-  // Path casing variants are collapsed while preserving baseEnv's PATH/Path entries.
-  const customDir = join(store.dataDir, 'custom-path-dir');
-  const merged = withHarnessPath({ Path: customDir }, cmd);
-  assert.deepEqual(Object.keys(merged).filter(k => k.toLowerCase() === 'path'), ['PATH']);
-  assert.ok(merged.PATH!.split(';').includes(customDir));
-  const overridden = withHarnessPath({ Path: 'C:\\OldDir', PATH: customDir }, cmd);
-  assert.ok(overridden.PATH!.split(';').includes(customDir));
-  assert.ok(!overridden.PATH!.split(';').includes('C:\\OldDir'));
+  // A timed-out batch probe via runCli must also kill the spawned child tree under cmd.exe.
+  rmSync(childPidFile, { force: true });
+  let probeChildPid: number | undefined;
+  t.after(() => { if (probeChildPid) try { process.kill(probeChildPid, 'SIGKILL'); } catch { /* already gone */ } });
+  await assert.rejects(() => runCli(cmd, ['--version'], 800), /timed out/i);
+  assert.ok(existsSync(childPidFile), 'probe batch child did not start');
+  probeChildPid = Number(readFileSync(childPidFile, 'utf8'));
+  assert.throws(() => process.kill(probeChildPid, 0), { code: 'ESRCH' });
+});
+
+test('runCli rejects promptly on timeout even if a descendant retains stdout/stderr pipes', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'trifold-probe-timeout-'));
+  const pidFile = join(dir, 'grandchild.pid');
+  let grandchildPid: number | undefined;
+  t.after(() => {
+    if (grandchildPid) try { process.kill(grandchildPid, 'SIGKILL'); } catch { /* already gone */ }
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const script = [
+    'const { spawn } = require("node:child_process");',
+    'const fs = require("node:fs");',
+    'const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 10000)"], { stdio: ["ignore", "inherit", "inherit"], detached: true });',
+    `fs.writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));`,
+    'child.unref();',
+    'setTimeout(() => {}, 10000);',
+  ].join('\n');
+  const start = Date.now();
+  await assert.rejects(() => runCli(process.execPath, ['-e', script], 300), /timed out/i);
+  const elapsed = Date.now() - start;
+  if (existsSync(pidFile)) grandchildPid = Number(readFileSync(pidFile, 'utf8'));
+  assert.ok(elapsed < 2500, `expected bounded timeout rejection, took ${elapsed}ms`);
 });
 
 test('discoverCodexModels merges config.toml default with listed models_cache.json entries in priority order', t => {

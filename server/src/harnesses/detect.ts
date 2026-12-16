@@ -1,4 +1,5 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn, spawnSync } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
 import { accessSync, constants, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -23,6 +24,7 @@ interface ResolveBinContext {
 }
 
 const HOST_PLATFORM = process.platform;
+const WINDOWS_SYSTEM32 = join(process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows', 'System32');
 const WIN_EXECUTABLE_EXTENSIONS = ['.exe', '.cmd', '.bat', '.com'] as const;
 const WIN_EXPLICIT_EXT_RE = /\.(exe|cmd|bat|com)$/i;
 const VSCODE_CODEX_EXT_PREFIX = 'openai.chatgpt-';
@@ -203,9 +205,7 @@ function resolveVsCodeCodexBin({ homeDir, arch, platform }: ResolveBinContext): 
   const targetOs = OS_FAMILY[platform] ?? platform;
   const targetArch = normalizeArch(arch);
   const names = executableNames('codex', platform);
-  const roots = platform === 'win32'
-    ? [join(homeDir, '.vscode', 'extensions')]
-    : [join(homeDir, '.vscode', 'extensions'), join(homeDir, '.vscode-server', 'extensions')];
+  const roots = [join(homeDir, '.vscode', 'extensions'), join(homeDir, '.vscode-server', 'extensions')];
 
   const extensions: VsCodeExtension[] = [];
   for (const [rootOrder, extensionsRoot] of roots.entries()) {
@@ -271,7 +271,6 @@ export function harnessPath(bin: string, basePath: string | undefined = process.
     dirname(process.execPath),
     dirname(bin),
     join(home, '.local/bin'),
-    join(home, '.gemini/bin'),
     ...(basePath ?? '').split(delimiter),
     ...(HOST_PLATFORM === 'win32' ? [] : ['/opt/homebrew/bin', '/usr/local/bin']),
   ].filter(Boolean);
@@ -588,28 +587,55 @@ export function resolveEffort(
   return supported.findLast(effort => REASONING_EFFORTS.indexOf(effort) <= rank) ?? supported[0] ?? wanted;
 }
 
-// Standard npm shims forward %* to a JS entry. Bypass cmd so prompts and JSON
-// stay individual arguments, including newlines and shell metacharacters.
-function npmEntry(bin: string): string | null {
+// Standard npm cmd-shim wrappers forward %* directly to a Node JS entry or a bundled .exe
+// without custom wrapper logic. Bypass cmd so prompts and JSON stay individual arguments.
+const NPM_SHIM_HEAD = String.raw`@ECHO[ \t]+off\r?\nGOTO[ \t]+start\r?\n:find_dp0\r?\nSET[ \t]+dp0=%~dp0\r?\nEXIT[ \t]+\/b\r?\n:start\r?\nSETLOCAL\r?\nCALL[ \t]+:find_dp0`;
+const NPM_ENDLOCAL = String.raw`endLocal[ \t]*&[ \t]*goto[ \t]+#_undefined_#[ \t]+2>NUL[ \t]*\|\|[ \t]*title[ \t]+%COMSPEC%[ \t]*&[ \t]*`;
+const NPM_JS_SHIM_RE = new RegExp(
+  String.raw`^${NPM_SHIM_HEAD}\s+`
+  + String.raw`IF[ \t]+EXIST[ \t]+"%dp0%[\\/]node\.exe"[ \t]*\(\s*SET[ \t]+"_prog=%dp0%[\\/]node\.exe"\s*\)[ \t]*`
+  + String.raw`ELSE[ \t]*\(\s*SET[ \t]+"_prog=node"\s+SET[ \t]+PATHEXT=%PATHEXT:;\.JS;=;%\s*\)\s+`
+  + String.raw`(?:${NPM_ENDLOCAL}|@?)"%_prog%"[ \t]+"%(?:dp0%|~dp0)[\\/]*(node_modules[\\/][^"\r\n]+\.[cm]?js)"[ \t]+%\*(?:\s+ENDLOCAL)?$`,
+  'i',
+);
+const NPM_LEGACY_JS_SHIM_RE = new RegExp(
+  String.raw`^(?:@?SETLOCAL\r?\n)?@?IF[ \t]+EXIST[ \t]+"%~dp0[\\/]node\.exe"[ \t]*\(\s*`
+  + String.raw`"%~dp0[\\/]node\.exe"[ \t]+"%~dp0[\\/]*(node_modules[\\/][^"\r\n]+\.[cm]?js)"[ \t]+%\*\s*\)[ \t]*`
+  + String.raw`ELSE[ \t]*\(\s*@?SETLOCAL\s+@?SET[ \t]+PATHEXT=%PATHEXT:;\.JS;=;%\s+`
+  + String.raw`node[ \t]+"%~dp0[\\/]*\1"[ \t]+%\*\s*\)$`,
+  'i',
+);
+const NPM_EXE_SHIM_RE = new RegExp(
+  String.raw`^(?:${NPM_SHIM_HEAD}\s+(?:${NPM_ENDLOCAL})?|(?:@?ECHO[ \t]+off\r?\n)?(?:@?SETLOCAL\r?\n)?@?)`
+  + String.raw`"%(?:dp0%|~dp0)[\\/]*(node_modules[\\/][^"\r\n]+\.exe)"[ \t]+%\*(?:\s+ENDLOCAL)?$`,
+  'i',
+);
+
+function npmEntry(bin: string): { file: string; prefixArgs: string[] } | null {
   try {
     if (statSync(bin).size > 16384) return null;
-    const match = readFileSync(bin, 'utf8').match(
-      /"%_prog%"\s+"%(?:dp0%|~dp0)[\\/]*(node_modules[\\/][^"\r\n]+\.[cm]?js)"\s+%\*[ \t]*$/im,
-    );
-    if (!match || /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(match[1])) return null;
-    const entry = join(dirname(bin), match[1]);
-    return isExecutableFile(entry, 'win32') ? entry : null;
+    const text = readFileSync(bin, 'utf8').replace(/^\uFEFF/, '').trim();
+    const jsMatch = text.match(NPM_JS_SHIM_RE) ?? text.match(NPM_LEGACY_JS_SHIM_RE);
+    const exeMatch = jsMatch ? null : text.match(NPM_EXE_SHIM_RE);
+    const rel = jsMatch?.[1] ?? exeMatch?.[1];
+    if (!rel || /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(rel)) return null;
+    const entry = join(dirname(bin), ...rel.split(/[\\/]+/));
+    if (!isExecutableFile(entry, 'win32')) return null;
+    return jsMatch ? { file: process.execPath, prefixArgs: [entry] } : { file: entry, prefixArgs: [] };
   } catch {
     return null;
   }
 }
 
-export function harnessCommand(bin: string, args: string[]) {
+export function harnessCommand(bin: string, args: string[], cwd?: string) {
   if (HOST_PLATFORM !== 'win32' || !/\.(cmd|bat)$/i.test(bin)) {
     return { file: bin, args, windowsVerbatimArguments: false };
   }
-  const entry = npmEntry(bin);
-  if (entry) return { file: process.execPath, args: [entry, ...args], windowsVerbatimArguments: false };
+  const shim = npmEntry(bin);
+  if (shim) return { file: shim.file, args: [...shim.prefixArgs, ...args], windowsVerbatimArguments: false };
+  if (cwd && /^(?:\\\\|\/\/)/.test(cwd)) {
+    throw new Error('Cannot launch a Windows batch file in a UNC working directory. Select a native executable or npm shim, or use a local drive path.');
+  }
 
   // cmd treats quotes differently from the Windows argv parser. Refuse values
   // that can expand or break quoting when a batch file forwards its arguments.
@@ -620,25 +646,103 @@ export function harnessCommand(bin: string, args: string[]) {
     return '"' + value.replace(/(\\*)"/g, '$1$1\\"').replace(/\\+$/, '$&$&') + '"';
   });
   return {
-    file: process.env.ComSpec || 'cmd.exe',
+    file: process.env.ComSpec || join(WINDOWS_SYSTEM32, 'cmd.exe'),
     args: ['/d', '/v:off', '/s', '/c', '"' + quoted.join(' ') + '"'],
     windowsVerbatimArguments: true,
   };
 }
 
-function runCli(
-  bin: string, args: string[], timeout: number, { input, stdoutOnly }: { input?: string; stdoutOnly?: boolean } = {},
+export function terminateProcess(
+  child: ChildProcess,
+  signal: NodeJS.Signals,
+  { detached = false, sync = false }: { detached?: boolean; sync?: boolean } = {},
+): void {
+  if (HOST_PLATFORM !== 'win32') {
+    if (detached && child.pid) {
+      try { process.kill(-child.pid, signal); }
+      catch (error) {
+        // ESRCH: group already gone. EPERM: macOS reports this for a group that only holds a zombie leader.
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code !== 'ESRCH' && code !== 'EPERM') throw error;
+      }
+      return;
+    }
+    child.kill(signal);
+    return;
+  }
+  if (child.pid) {
+    // Only kill the Windows process tree while the child handle is still live so recycled PIDs are never targeted.
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    const taskkill = join(WINDOWS_SYSTEM32, 'taskkill.exe');
+    const args = ['/PID', String(child.pid), '/T', '/F'];
+    if (sync) {
+      const result = spawnSync(taskkill, args, { stdio: 'ignore', windowsHide: true, timeout: 3000 });
+      if (result.error) child.kill(signal);
+      return;
+    }
+    const killer = spawn(taskkill, args, { stdio: 'ignore', windowsHide: true });
+    killer.unref();
+    killer.once('error', () => child.kill(signal));
+    killer.once('close', code => {
+      if (code !== 0 && child.exitCode === null && child.signalCode === null) child.kill(signal);
+    });
+    return;
+  }
+  child.kill(signal);
+}
+
+export function runCli(
+  bin: string,
+  args: string[],
+  timeout: number,
+  { input, stdoutOnly, maxBuffer = 16 * 1024 * 1024 }: { input?: string; stdoutOnly?: boolean; maxBuffer?: number } = {},
 ): Promise<string> {
   return new Promise((res, rej) => {
-    const launch = harnessCommand(bin, args);
+    let launch;
+    try {
+      launch = harnessCommand(bin, args, process.cwd());
+    } catch (error) {
+      rej(error);
+      return;
+    }
+    let settled = false;
+    let timedOut = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let forceTimer: ReturnType<typeof setTimeout> | undefined;
+    const settle = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      clearTimeout(forceTimer);
+      fn();
+    };
     const child = execFile(launch.file, launch.args, {
       env: withHarnessPath(process.env, bin),
       windowsVerbatimArguments: launch.windowsVerbatimArguments,
-      timeout, killSignal: 'SIGKILL', maxBuffer: 16 * 1024 * 1024,
+      maxBuffer,
     }, (err, stdout, stderr) => {
-      if (err) rej(err);
-      else res(stdoutOnly ? stdout.trim() : stdout.trim() || stderr.trim());
+      settle(() => {
+        if (timedOut) rej(new Error('CLI probe timed out'));
+        else if (err) rej(err);
+        else res(stdoutOnly ? stdout.trim() : stdout.trim() || stderr.trim());
+      });
     });
+    if (timeout > 0) {
+      timer = setTimeout(() => {
+        timedOut = true;
+        child.stdin?.destroy();
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        terminateProcess(child, 'SIGKILL');
+        // Bound rejection even if process-tree termination fails or a process lingers.
+        forceTimer = setTimeout(() => {
+          child.kill('SIGKILL');
+          child.unref();
+          settle(() => rej(new Error('CLI probe timed out')));
+        }, 1000);
+        forceTimer.unref();
+      }, timeout);
+    }
     if (input === undefined) return;
     child.stdin?.on('error', () => { /* The CLI exited before it read its input. */ });
     child.stdin?.end(input);
