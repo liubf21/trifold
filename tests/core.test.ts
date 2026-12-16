@@ -2482,8 +2482,11 @@ test('Task archive migrates old rows once and persists a boolean on reopen', t =
   upgraded.updateTask(id, { archived: true });
   upgraded.close();
   const reopened = new TrifoldStore(dir);
-  t.after(() => reopened.close());
-  assert.equal(reopened.listTasks(goalId)[0].archived, true);
+  try {
+    assert.equal(reopened.listTasks(goalId)[0].archived, true);
+  } finally {
+    reopened.close();
+  }
 });
 
 test('Task archive preserves edges and history on Goal edits, not on explicit input edits', async t => {
