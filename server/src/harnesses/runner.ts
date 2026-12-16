@@ -632,6 +632,9 @@ export class HarnessRunner implements HarnessRunnerLike {
     if (this.activeProcesses.has(pointId) || current.activeRunId || current.status === 'running') {
       throw new WorkerConflictError('Point is already running');
     }
+    if (args.refuseNeedsHuman && current.status === 'needs_human') {
+      throw new WorkerConflictError('This Point is waiting for a decision. Running it would drop the question');
+    }
     const { goalId } = current;
     const task = store.getTask(current.taskId);
     if (!task) throw new Error('Task not found');
