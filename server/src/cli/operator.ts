@@ -67,8 +67,8 @@ async function waitForAttention(goalId: string, after: string | undefined, deadl
     // Checking a remote workspace leaves a gap between two automatic runs. Look twice before reporting idle.
     const blocked = view.needsHuman.length || view.failed.length;
     if (view.reason !== 'idle' || !view.goal.remote || !view.goal.autoAdvance || !view.ready.length || blocked) return view;
-    await sleep(10000, undefined, { signal: deadline }).catch(() => {});
-    return deadline?.aborted ? view : assess();
+    await sleep(10000, undefined, { signal: deadline });
+    return assess();
   };
   let connected = false;
   let lostAt = 0;

@@ -201,8 +201,8 @@ test('wait survives a server restart and sees what changed meanwhile', async t =
   assert.equal(JSON.parse((await result).stdout).reason, 'done');
 });
 
-test('status and wait use distinct exit codes and say what to do next', async t => {
-  const { goalId, store, create, cli } = await serve(t);
+test('status and wait use distinct exit codes and say what to do next', { timeout: 60000 }, async t => {
+  const { goalId, store, create, cli, reads, changed } = await serve(t);
   store.updatePointRuntime(create('A'), { status: 'running' });
   const wait = ['wait', '--goal', goalId];
   const cases: [string[], NodeJS.ProcessEnv, number, RegExp][] = [
@@ -224,9 +224,15 @@ test('status and wait use distinct exit codes and say what to do next', async t 
   }
   store.updateGoal(goalId, { autoAdvance: true, remote: { sshTarget: 'host', remoteCwd: '/work' } });
   store.updatePointRuntime(store.listPoints(goalId)[0].id, { status: 'pending' });
-  const idle = await cli([...wait, '--timeout', '1']);
-  assert.deepEqual([idle.code, /idle/.test(idle.stdout)], [0, true], 'a short timeout still reports an idle Goal');
+  const unconfirmed = await cli([...wait, '--timeout', '1']);
+  assert.deepEqual([unconfirmed.code, unconfirmed.stdout], [124, ''], 'idle is not reported before the second look');
+  const readsBefore = reads();
+  const started = cli([...wait, '--timeout', '3', '--json']);
+  while (reads() === readsBefore) await new Promise(r => setTimeout(r, 20));
   store.updatePointRuntime(store.listPoints(goalId)[0].id, { status: 'running' });
+  changed();
+  const { code, stdout } = await started;
+  assert.deepEqual([code, stdout], [124, ''], 'a Point that started during the delay is not reported as idle');
   const overview = JSON.parse((await cli(['status', '--json'])).stdout);
   assert.deepEqual(overview.goals.map((g: { id: string; phase: string; running: number }) => [g.id, g.phase, g.running]),
     [[goalId, 'active', 1]]);
