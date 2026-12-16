@@ -34,8 +34,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22.18.0"
-      - name: Verify the CLI and npm package on the minimum Node version
-        run: node --test tests/doctor.test.ts tests/package.test.ts
+      - name: Run the full test suite on the minimum Node version
+        run: npm test
       - name: Check tracked files for private references
         if: ${{ !cancelled() }}
         run: |

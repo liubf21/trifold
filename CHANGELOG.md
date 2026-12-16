@@ -23,6 +23,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Collapse the desktop sidebar or mobile planner for more space. Cards and lists show clearer summaries, errors and unfinished prerequisites.
 
 ### Fixed
+- Read all frames of compressed DSH and Codex sessions on older Node.js versions so imports and compaction detection no longer miss later events.
 - New and follow-up Points only offer tools and models available under the current permissions. If a selection disappears, Trifold requires a new choice before running. Manual creation still works without a ready tool.
 - List runs and individual stale reruns in Review now use automatic session selection. Terminal resume commands use the selected historical Run rather than the current Point binding.
 - Editing a planned human gate no longer pauses auto-advance before its inputs are ready or makes the gate go stale when a prerequisite is added.

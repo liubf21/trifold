@@ -3,11 +3,10 @@ import { homedir } from 'node:os';
 import { basename, isAbsolute, join, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
-import { zstdDecompressSync } from 'node:zlib';
 import { HARNESS_NAMES } from '../../../shared/types.ts';
 import type { HarnessKind, NativeSessionSummary } from '../../../shared/types.ts';
 import { codexHome } from './detect.ts';
-import { claudeMessage, hasNativeCompaction, isCodexContext, parseClaudeNativeTranscript, parseNativeTranscript } from './parsers.ts';
+import { claudeMessage, decodeZstdTranscript, hasNativeCompaction, isCodexContext, parseClaudeNativeTranscript, parseNativeTranscript } from './parsers.ts';
 
 const codexRoot = () => join(codexHome(), 'sessions');
 const agyRoot = () => join(homedir(), '.gemini/antigravity');
@@ -315,7 +314,7 @@ function readCompressedRollout(fd: number): string {
   if (fstatSync(fd).size > 32 * 1024 * 1024) throw new Error('Compressed session exceeds 32 MiB limit');
   const compressed = readFileSync(fd);
   if (compressed.length > 32 * 1024 * 1024) throw new Error('Compressed session exceeds 32 MiB limit');
-  return zstdDecompressSync(compressed, { maxOutputLength: 64 * 1024 * 1024 }).toString('utf8');
+  return decodeZstdTranscript(compressed, 64 * 1024 * 1024);
 }
 
 export function* compressedRolloutLines(path: string): Generator<string> {

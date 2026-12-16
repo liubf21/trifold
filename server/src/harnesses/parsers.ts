@@ -1,4 +1,5 @@
 import { closeSync, constants, fstatSync, openSync, readFileSync, readSync } from 'node:fs';
+import { StringDecoder } from 'node:string_decoder';
 import { zstdDecompressSync } from 'node:zlib';
 import { HARNESS_NAMES } from '../../../shared/types.ts';
 import type { HarnessKind, RunUsage, SessionEvent } from '../../../shared/types.ts';
@@ -562,12 +563,28 @@ export function parseDshStreamLine(line: string, now = new Date().toISOString())
   }
 }
 
+export function decodeZstdTranscript(input: Buffer, maxOutputLength: number): string {
+  const decoder = new StringDecoder('utf8');
+  let text = '';
+  // Some supported Node versions stop at the first frame. bytesWritten counts
+  // compressed input consumed; UTF-8 characters and the output budget span frames.
+  do {
+    const { buffer, engine } = zstdDecompressSync(input, { info: true, maxOutputLength }) as unknown as
+      { buffer: Buffer; engine: { bytesWritten: number } };
+    if (!engine.bytesWritten) throw new Error('No Zstd input consumed');
+    text += decoder.write(buffer);
+    maxOutputLength -= buffer.length;
+    input = input.subarray(engine.bytesWritten);
+  } while (input.length);
+  return text + decoder.end();
+}
+
 function readTranscriptText(filePath: string): string {
   const fd = openSync(filePath, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
     const raw = readFileSync(fd);
     return filePath.endsWith('.zst')
-      ? zstdDecompressSync(raw, { maxOutputLength: 128 * 1024 * 1024 }).toString('utf8')
+      ? decodeZstdTranscript(raw, 128 * 1024 * 1024)
       : raw.toString('utf8');
   } finally {
     closeSync(fd);

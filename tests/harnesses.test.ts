@@ -29,7 +29,7 @@ import {
   detectHarnesses, discoverCodexModels, parseAgyModelsOutput, pickDefaultModelForEffort, resolveAgyBin, resolveCodexBin, resolveEffort, resolveHarnessBin,
 } from '../server/src/harnesses/detect.ts';
 import {
-  extractJsonFromText, extractUsageFromEvents, parseAgyNativeTranscript, parseAgyStreamLine, parseClaudeStreamLine,
+  decodeZstdTranscript, extractJsonFromText, extractUsageFromEvents, parseAgyNativeTranscript, parseAgyStreamLine, parseClaudeStreamLine,
   parseCodexNativeRollout, parseCodexStreamLine, parseNativeTranscript, readCodexCumulativeUsage,
 } from '../server/src/harnesses/parsers.ts';
 
@@ -704,6 +704,13 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
 `, { mode: 0o755 });
 }
 
+test('Zstd transcript frames share one UTF-8 stream and one decoded byte limit', () => {
+  const bytes = Buffer.from('a中b');
+  const frames = Buffer.concat([zstdCompressSync(bytes.subarray(0, 2)), zstdCompressSync(bytes.subarray(2))]);
+  assert.equal(decodeZstdTranscript(frames, bytes.length), 'a中b');
+  assert.throws(() => decodeZstdTranscript(frames, bytes.length - 1));
+});
+
 test('legacy Codex .jsonl.zst imports check native compaction before auto preview and launch', async t => {
   const { store, apiUrl, goalId, taskId, bin, runner, completed, create } = await httpFixture(t);
   isolateHome(t, store.dataDir);
@@ -733,10 +740,12 @@ test('legacy Codex .jsonl.zst imports check native compaction before auto previe
   rmSync(path);
 
   // Model an old import: the boundary exists only in the rollout, not the Run events.
-  writeFileSync(path, zstdCompressSync(Buffer.from(rows + '\n{"type":"compacted","payload":{}}')));
+  const boundary = zstdCompressSync('\n{"type":"compacted","payload":{}}');
+  writeFileSync(path, Buffer.concat([clean, boundary]));
   const plan = await preview();
   assert.equal(plan.sessionStrategy, 'fresh');
   assert.match(plan.fallbackReason, /有损压缩/);
+  assert.ok(parseCodexNativeRollout(path).some(event => event.contextCompacted));
   assert.equal(plan.inheritNativeSessionId, null);
   assert.equal(plan.kvCacheAttempted, false);
   assert.equal(plan.upstreams[0].delivery, 'card_and_read');
