@@ -2,6 +2,7 @@ import { readFileSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
+import { isPausingHumanGate } from '../../../shared/human-gate.ts';
 import { AUTO_SPAWNS, HARNESSES, REASONING_EFFORTS } from '../../../shared/types.ts';
 import type {
   Edge, Goal, GoalGraphSnapshot, HarnessKind, Point, PointContextPlan, Run, Task, TrifoldSettings,
@@ -213,10 +214,11 @@ function refuseOverride(harness: HarnessKind, model?: string | null, effort?: st
 }
 
 /** What the server will use for this launch. See launchPointRun. */
-async function launchPlan(points: Point[], override: { harness?: HarnessKind; model?: string; effort?: string } = {}) {
+async function launchPlan({ remote }: Goal, points: Point[], override: { harness?: HarnessKind; model?: string; effort?: string } = {}) {
   const { settings } = await request<{ settings: TrifoldSettings }>('settings');
   return {
     permissionMode: settings.permissionMode,
+    ...(remote && { remote }),
     points: points.map(point => {
       const harness = override.harness ?? point.harness;
       const model = override.model || (point.harness === harness && point.model) || settings.defaultModels[harness] || 'default';
@@ -237,10 +239,14 @@ function showPreview(json: boolean | undefined, data: object, lines: string[]) {
   process.exitCode = EXIT.preview;
 }
 
+/** A remote Goal also has a local folder, which is not where the work happens. */
+const workspace = ({ remote }: Plan, { goal }: GoalGraphSnapshot) => remote
+  ? `remote workspace ${remote.remoteCwd} on ${remote.sshTarget} over SSH (local folder ${goal.cwd})` : `workspace ${goal.cwd}`;
+
 const launchLines = (plan: Plan, graph: GoalGraphSnapshot, explicitEffort = false) => [
   ...plan.points.map(p => `  ${p.id} ${p.title} [${p.harness}, model ${p.model}${p.effort ? `, effort ${p.effort}` : ''}]`),
   ...(explicitEffort ? [] : ['A model that lacks this effort uses the nearest level it supports.']),
-  `Permission ${plan.permissionMode}, workspace ${graph.goal.cwd}`,
+  `Permission ${plan.permissionMode}, ${workspace(plan, graph)}`,
   'This uses model quota.',
 ];
 
@@ -273,10 +279,10 @@ async function run(argv: string[]) {
   if (mode === 'resume' && sessionStrategy !== 'resume_self') {
     throw new CliError('There is no session to resume with this harness. Use --mode auto or fresh.', EXIT.usage);
   }
-  const plan = await launchPlan([point], { harness, model, effort });
+  const plan = await launchPlan(graph.goal, [point], { harness, model, effort });
   if (values.yes) {
     const { run } = await request<{ run: Run }>(
-      `points/${id(pointId)}/run`, { mode, harness, model, effort, extraInstruction }, undefined, LAUNCH,
+      `points/${id(pointId)}/run`, { mode, harness, model, effort, extraInstruction, refuseNeedsHuman: true }, undefined, LAUNCH,
     );
     return printStarted(values.json, [run]);
   }
@@ -320,7 +326,7 @@ async function runReady(argv: string[]) {
     process.exitCode = EXIT.preview;
     return values.json ? printJson({ preview: true, points: [] }) : console.log('No Point is ready, or all slots are in use.');
   }
-  const plan = await launchPlan(wave);
+  const plan = await launchPlan(graph.goal, wave);
   showPreview(values.json, plan, ['Would start:', ...launchLines(plan, graph)]);
 }
 
@@ -335,9 +341,9 @@ async function auto(argv: string[]) {
   if (state === 'on' && !values.yes) {
     const graph = await request<GoalGraphSnapshot>(`${path}/graph`);
     if (graph.goal.archived) throw new CliError('This Goal is archived. Restore it first.', EXIT.error);
-    const { needsHuman, failed } = assessGoal(graph);
-    const blocked = needsHuman.length + failed.length > 0;
-    const plan = await launchPlan(blocked ? [] : nextWave(graph));
+    const byId = new Map(graph.points.map(p => [p.id, p]));
+    const blocked = assessGoal(graph).failed.length > 0 || graph.points.some(p => isPausingHumanGate(p, byId, graph.edges));
+    const plan = await launchPlan(graph.goal, blocked ? [] : nextWave(graph));
     return showPreview(values.json, { ...plan, blocked }, [
       blocked ? 'An open decision or a failure pauses auto-advance, so nothing starts yet.'
         : plan.points.length ? 'Would start now:' : 'Nothing is ready to start now.',
@@ -547,7 +553,8 @@ async function remove(argv: string[]) {
     throw new CliError(`A run is still live on ${live.map(run => run.pointId).join(', ')}. Use \`trifold stop\` first.`, EXIT.conflict);
   }
   if (values.yes) {
-    await request(`${kind}s/${id(target)}`, undefined, undefined, { method: 'DELETE' });
+    // The server checks again: a run can start after the read above.
+    await request(`${kind}s/${id(target)}?refuseLive=true`, undefined, undefined, { method: 'DELETE' });
     if (values.json) return printJson({ deleted: { id: target, title } });
     return console.log(`Deleted ${title} (${target}).`);
   }

@@ -203,6 +203,13 @@ export class TrifoldStore implements StoreLike {
     }
     this.updateHarnessCheck('points');
     this.updateHarnessCheck('runs');
+    // Older ask-human questions predate runId, including runs already recovered after a crash.
+    this.db.exec(`
+      UPDATE points AS p SET pendingQuestion = json_set(p.pendingQuestion, '$.runId', r.id)
+      FROM runs AS r WHERE p.id = r.pointId AND p.status = 'needs_human'
+        AND json_type(p.pendingQuestion, '$.runId') IS NULL
+        AND p.pendingQuestion ->> '$.askedAt' BETWEEN r.startedAt AND coalesce(r.endedAt, p.updatedAt)
+    `);
     // A failed resume can echo the requested ID. Prefer the last successful owner of this session.
     this.db.exec(`
       UPDATE points SET nativeSessionId = NULL, nativeSessionPath = NULL, sessionVersion = NULL
