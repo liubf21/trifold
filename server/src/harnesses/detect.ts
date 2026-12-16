@@ -6,60 +6,335 @@ import type { HarnessDetectionOptions } from '../../../shared/interfaces.ts';
 import { HARNESSES, REASONING_EFFORTS } from '../../../shared/types.ts';
 import type { HarnessKind, HarnessStatus, ReasoningEffort, TrifoldSettings } from '../../../shared/types.ts';
 
-function executable(candidates: (string | undefined)[]): string | null {
-  for (const path of candidates) {
+export interface ResolveBinOptions {
+  platform?: NodeJS.Platform;
+  arch?: string;
+  homeDir?: string;
+  env?: NodeJS.ProcessEnv;
+  systemDirs?: boolean;
+}
+
+interface ResolveBinContext {
+  platform: NodeJS.Platform;
+  arch: string;
+  homeDir: string;
+  env: NodeJS.ProcessEnv;
+  systemDirs: boolean;
+}
+
+const HOST_PLATFORM = process.platform;
+const WIN_EXECUTABLE_EXTENSIONS = ['.exe', '.cmd', '.bat', '.com'] as const;
+const WIN_EXPLICIT_EXT_RE = /\.(exe|cmd|bat|com)$/i;
+const VSCODE_CODEX_EXT_PREFIX = 'openai.chatgpt-';
+const VSCODE_TARGET_RE = /-(win32|windows|darwin|macos|osx|linux|alpine)-(x64|x86_64|amd64|arm64|aarch64|ia32|x86|armhf)$|-(universal|web)$/i;
+const MAX_VSCODE_BIN_DEPTH = 3;
+
+const OS_FAMILY: Record<string, string> = {
+  win32: 'win32', windows: 'win32', win: 'win32', win64: 'win32', msvc: 'win32',
+  darwin: 'darwin', macos: 'darwin', osx: 'darwin', apple: 'darwin',
+  linux: 'linux', alpine: 'linux',
+  freebsd: 'freebsd', openbsd: 'openbsd',
+};
+const ARCH_FAMILY: Record<string, string> = {
+  x64: 'x64', x86_64: 'x64', amd64: 'x64', win64: 'x64',
+  arm64: 'arm64', aarch64: 'arm64',
+  ia32: 'ia32', x86: 'ia32', i386: 'ia32', i686: 'ia32',
+};
+
+function readEnv(env: NodeJS.ProcessEnv, key: string, platform: NodeJS.Platform): string | undefined {
+  const direct = env[key];
+  if (direct !== undefined) return direct;
+  if (platform !== 'win32') return undefined;
+  const target = key.toLowerCase();
+  for (const [k, v] of Object.entries(env)) {
+    if (k.toLowerCase() === target) return v;
+  }
+  return undefined;
+}
+
+function resolveHomeDir(options: ResolveBinOptions | undefined, platform: NodeJS.Platform, env: NodeJS.ProcessEnv): string {
+  const explicit = options?.homeDir?.trim();
+  if (explicit) return explicit;
+  if (platform === 'win32') {
+    const userProfile = readEnv(env, 'USERPROFILE', platform)?.trim();
+    if (userProfile) return userProfile;
+    const drive = readEnv(env, 'HOMEDRIVE', platform)?.trim();
+    const homePath = readEnv(env, 'HOMEPATH', platform)?.trim();
+    if (drive && homePath) return `${drive}${homePath}`;
+  }
+  if (options?.env) {
+    const home = readEnv(env, 'HOME', platform)?.trim();
+    if (home) return home;
+  }
+  return homedir();
+}
+
+function resolveContext(options?: ResolveBinOptions): ResolveBinContext {
+  const platform = options?.platform ?? process.platform;
+  const arch = options?.arch ?? process.arch;
+  const env = options?.env ?? process.env;
+  return { platform, arch, homeDir: resolveHomeDir(options, platform, env), env, systemDirs: options?.systemDirs ?? true };
+}
+
+function executableNames(name: string, platform: NodeJS.Platform): string[] {
+  return platform === 'win32'
+    ? WIN_EXECUTABLE_EXTENSIONS.map(ext => `${name}${ext}`)
+    : [name];
+}
+
+function isExecutableFile(filePath: string, platform: NodeJS.Platform): boolean {
+  try {
+    accessSync(filePath, platform === 'win32' ? constants.R_OK : constants.X_OK);
+    return statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function executable(candidates: (string | undefined)[], platform: NodeJS.Platform): string | null {
+  for (const candidate of candidates) {
+    const path = candidate?.trim();
     if (!path) continue;
-    try {
-      accessSync(path, constants.X_OK);
-      if (statSync(path).isFile()) return resolve(path);
-    } catch { /* Missing or inaccessible candidate. */ }
+    if (isExecutableFile(path, platform)) return resolve(path);
   }
   return null;
 }
 
-function binCandidates(name: string) {
-  const home = homedir();
+function resolveOverride(kind: HarnessKind, ctx: ResolveBinContext): string | null | undefined {
+  const raw = readEnv(ctx.env, 'TRIFOLD_' + kind.toUpperCase() + '_BIN', ctx.platform)?.trim();
+  if (!raw) return undefined;
+  if (ctx.platform !== 'win32') return executable([raw], ctx.platform) ?? undefined;
+  const path = raw.replace(/^"(.*)"$/, '$1').trim();
+  if (!path) return undefined;
+  const candidates = WIN_EXPLICIT_EXT_RE.test(path) ? [path] : WIN_EXECUTABLE_EXTENSIONS.map(ext => path + ext);
+  // An existing unsupported override must not silently launch a different CLI from PATH.
+  return executable(candidates, ctx.platform) ?? (isExecutableFile(path, ctx.platform) ? null : undefined);
+}
+
+function pathDirs(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string[] {
+  const raw = readEnv(env, 'PATH', platform) ?? '';
+  const sep = platform === 'win32' ? ';' : ':';
+  return raw
+    .split(sep)
+    .map(entry => {
+      const trimmed = entry.trim();
+      return platform === 'win32' ? trimmed.replace(/^"(.*)"$/, '$1').trim() : trimmed;
+    })
+    .filter(Boolean);
+}
+
+function localAppData({ homeDir, platform, env }: ResolveBinContext): string {
+  return readEnv(env, 'LOCALAPPDATA', platform)?.trim() || join(homeDir, 'AppData/Local');
+}
+
+function commonBinDirs(ctx: ResolveBinContext): string[] {
+  const { homeDir, platform, env } = ctx;
+  const dirs = ['.local/bin', '.npm-global/bin', '.volta/bin', '.bun/bin', '.cargo/bin']
+    .map(dir => join(homeDir, dir));
+  if (platform !== 'win32') {
+    return [...dirs, join(homeDir, 'Library/pnpm'), join(homeDir, '.local/share/pnpm'),
+      ...(ctx.systemDirs ? ['/opt/homebrew/bin', '/usr/local/bin'] : [])];
+  }
+  const roaming = readEnv(env, 'APPDATA', platform)?.trim() || join(homeDir, 'AppData/Roaming');
+  const local = localAppData(ctx);
+  return [...dirs, join(homeDir, '.local/share/pnpm'), join(roaming, 'npm'), join(local, 'pnpm'),
+    join(local, 'Volta/bin'), join(homeDir, 'scoop/shims')];
+}
+
+function binCandidates(name: string, ctx: ResolveBinContext, extraDirs: string[] = []): string[] {
+  const files = executableNames(name, ctx.platform);
   return [
-    ...(process.env.PATH ?? '').split(delimiter).filter(Boolean),
-    join(home, '.local/bin'), join(home, '.npm-global/bin'), join(home, '.volta/bin'),
-    join(home, '.bun/bin'), join(home, '.cargo/bin'), join(home, 'Library/pnpm'),
-    join(home, '.local/share/pnpm'), '/opt/homebrew/bin', '/usr/local/bin',
-  ].map(dir => join(dir, name));
+    ...pathDirs(ctx.env, ctx.platform),
+    ...commonBinDirs(ctx),
+    ...extraDirs,
+  ].flatMap(dir => files.map(file => join(dir, file)));
+}
+
+function normalizeArch(arch: string): string {
+  const lowered = arch.trim().toLowerCase();
+  return ARCH_FAMILY[lowered] ?? lowered;
+}
+
+function tokenizeSegments(segments: string[]): string[] {
+  return segments.flatMap(seg =>
+    seg.toLowerCase().replace(/x86[-_]64/g, 'x64').split(/[^a-z0-9]+/).filter(Boolean),
+  );
+}
+
+function hasForeignOs(tokens: string[], targetOs: string): boolean {
+  const found = tokens.map(t => OS_FAMILY[t]).filter(Boolean);
+  return found.length > 0 && !found.includes(targetOs);
+}
+
+function rankArch(arches: Set<string>, platform: NodeJS.Platform, targetArch: string): 0 | 1 | 2 | null {
+  if (arches.size === 0) return 1;
+  if (arches.has(targetArch)) return 0;
+  if (platform === 'win32' && targetArch === 'x64' && arches.has('ia32')) return 2;
+  if (platform === 'win32' && targetArch === 'arm64' && (arches.has('x64') || arches.has('ia32'))) return 2;
+  if (platform === 'darwin' && targetArch === 'arm64' && arches.has('x64')) return 2;
+  return null;
+}
+
+interface VsCodeExtension {
+  fullPath: string;
+  version: string;
+  targetOs: string | null;
+  targetArch: string | null;
+  rootOrder: number;
+}
+
+function parseVsCodeExtension(name: string, fullPath: string, rootOrder: number): VsCodeExtension | null {
+  const rest = name.slice(VSCODE_CODEX_EXT_PREFIX.length);
+  const target = rest.match(VSCODE_TARGET_RE);
+  const version = rest.slice(0, target?.index);
+  if (!/^\d+(?:\.\d+)*(?:-[\w.-]+)?$/.test(version) || target?.[3]?.toLowerCase() === 'web') return null;
+  return {
+    fullPath, version, rootOrder,
+    targetOs: target?.[1] ? (OS_FAMILY[target[1].toLowerCase()] ?? target[1].toLowerCase()) : null,
+    targetArch: target?.[2] ? normalizeArch(target[2]) : null,
+  };
+}
+
+function resolveVsCodeCodexBin({ homeDir, arch, platform }: ResolveBinContext): string | null {
+  const targetOs = OS_FAMILY[platform] ?? platform;
+  const targetArch = normalizeArch(arch);
+  const names = executableNames('codex', platform);
+  const roots = platform === 'win32'
+    ? [join(homeDir, '.vscode', 'extensions')]
+    : [join(homeDir, '.vscode', 'extensions'), join(homeDir, '.vscode-server', 'extensions')];
+
+  const extensions: VsCodeExtension[] = [];
+  for (const [rootOrder, extensionsRoot] of roots.entries()) {
+    try {
+      for (const entry of readdirSync(extensionsRoot, { withFileTypes: true })) {
+        if (!entry.isDirectory() || !entry.name.toLowerCase().startsWith(VSCODE_CODEX_EXT_PREFIX)) continue;
+        const ext = parseVsCodeExtension(entry.name, join(extensionsRoot, entry.name), rootOrder);
+        if (ext && (!ext.targetOs || ext.targetOs === targetOs)) extensions.push(ext);
+      }
+    } catch { /* Missing or unreadable extensions directory. */ }
+  }
+  extensions.sort((a, b) =>
+    b.version.localeCompare(a.version, 'en', { numeric: true }) || a.rootOrder - b.rootOrder);
+
+  type Candidate = { fullPath: string; relPath: string; archRank: 0 | 1 | 2; extRank: number; depth: number; osMatch: boolean };
+  let fallback: string | null = null;
+  for (const ext of extensions) {
+    const binRoot = join(ext.fullPath, 'bin');
+    try {
+      if (!statSync(binRoot).isDirectory()) continue;
+    } catch { continue; }
+
+    const candidates: Candidate[] = [];
+    const walk = (dir: string, rel: string[], depth: number) => {
+      let entries;
+      try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+      entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+      for (const entry of entries) {
+        const fullPath = join(dir, entry.name);
+        if (entry.isDirectory()) {
+          if (depth < MAX_VSCODE_BIN_DEPTH && !hasForeignOs(tokenizeSegments([entry.name]), targetOs)) {
+            walk(fullPath, [...rel, entry.name], depth + 1);
+          }
+          continue;
+        }
+        const extRank = names.indexOf(platform === 'win32' ? entry.name.toLowerCase() : entry.name);
+        if (extRank === -1) continue;
+        const tokens = tokenizeSegments(rel);
+        if (hasForeignOs(tokens, targetOs)) continue;
+        const arches = new Set(tokens.map(t => ARCH_FAMILY[t] ?? (t === targetArch ? targetArch : '')).filter(Boolean));
+        if (!arches.size && ext.targetArch) arches.add(ext.targetArch);
+        const archRank = rankArch(arches, platform, targetArch);
+        if (archRank === null || !isExecutableFile(fullPath, platform)) continue;
+        const osMatch = ext.targetOs === targetOs || tokens.some(t => OS_FAMILY[t] === targetOs);
+        candidates.push({ fullPath: resolve(fullPath), relPath: [...rel, entry.name].join('/'), archRank, extRank, depth, osMatch });
+      }
+    };
+    walk(binRoot, [], 0);
+    candidates.sort((a, b) =>
+      a.archRank - b.archRank || a.extRank - b.extRank || a.depth - b.depth
+      || Number(b.osMatch) - Number(a.osMatch)
+      || (a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0));
+    const primary = candidates.find(c => c.archRank <= 1);
+    if (primary) return primary.fullPath;
+    fallback ??= candidates.find(c => c.archRank === 2)?.fullPath ?? null;
+  }
+  return fallback;
 }
 
 export function harnessPath(bin: string): string {
+  const home = homedir();
   const dirs = [
     dirname(process.execPath),
     dirname(bin),
-    join(homedir(), '.local/bin'),
+    join(home, '.local/bin'),
+    join(home, '.gemini/bin'),
     ...(process.env.PATH ?? '').split(delimiter),
-    '/opt/homebrew/bin',
-    '/usr/local/bin',
+    ...(HOST_PLATFORM === 'win32' ? [] : ['/opt/homebrew/bin', '/usr/local/bin']),
   ].filter(Boolean);
   return [...new Set(dirs)].join(delimiter);
 }
 
-export function resolveCodexBin(): string | null {
-  const bin = executable([process.env.TRIFOLD_CODEX_BIN, ...binCandidates('codex'),
-    '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex']);
+export function withHarnessPath(baseEnv: NodeJS.ProcessEnv, bin: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...baseEnv };
+  if (HOST_PLATFORM === 'win32') {
+    for (const key of Object.keys(env)) {
+      if (key.toLowerCase() === 'path' && key !== 'PATH') delete env[key];
+    }
+  }
+  env.PATH = harnessPath(bin);
+  return env;
+}
+
+export function resolveCodexBin(options?: ResolveBinOptions): string | null {
+  const ctx = resolveContext(options);
+  const override = resolveOverride('codex', ctx);
+  if (override !== undefined) return override;
+  const bin = executable([
+    ...binCandidates('codex', ctx),
+    ...(ctx.systemDirs && ctx.platform === 'darwin' ? ['/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex'] : []),
+  ], ctx.platform);
   if (bin) return bin;
-  const root = join(homedir(), '.nvm/versions/node');
-  try {
-    return executable(readdirSync(root).sort((a, b) => b.localeCompare(a, 'en', { numeric: true }))
-      .map(version => join(root, version, 'bin/codex')));
-  } catch { return null; }
+  if (ctx.platform !== 'win32') {
+    const root = join(ctx.homeDir, '.nvm/versions/node');
+    try {
+      const nvmBin = executable(readdirSync(root).sort((a, b) => b.localeCompare(a, 'en', { numeric: true }))
+        .map(version => join(root, version, 'bin/codex')), ctx.platform);
+      if (nvmBin) return nvmBin;
+    } catch { /* No nvm installation. */ }
+  }
+  return resolveVsCodeCodexBin(ctx);
 }
 
-export function resolveAgyBin(): string | null {
-  return executable([process.env.TRIFOLD_AGY_BIN, ...binCandidates('agy')]);
+export function resolveAgyBin(options?: ResolveBinOptions): string | null {
+  const ctx = resolveContext(options);
+  const override = resolveOverride('agy', ctx);
+  if (override !== undefined) return override;
+  const extraDirs = [
+    join(ctx.homeDir, '.gemini/bin'),
+    ...(ctx.platform === 'win32' ? [join(localAppData(ctx), 'agy/bin')] : []),
+  ];
+  return executable(binCandidates('agy', ctx, extraDirs), ctx.platform);
 }
 
-export function resolveClaudeBin(): string | null {
-  return executable([process.env.TRIFOLD_CLAUDE_BIN, ...binCandidates('claude')]);
+export function resolveClaudeBin(options?: ResolveBinOptions): string | null {
+  const ctx = resolveContext(options);
+  const override = resolveOverride('claude', ctx);
+  if (override !== undefined) return override;
+  return executable(binCandidates('claude', ctx), ctx.platform);
 }
 
-export function resolveDshBin(): string | null {
-  return executable([process.env.TRIFOLD_DSH_BIN, ...binCandidates('dsh')]);
+export function resolveDshBin(options?: ResolveBinOptions): string | null {
+  const ctx = resolveContext(options);
+  const override = resolveOverride('dsh', ctx);
+  if (override !== undefined) return override;
+  return executable(binCandidates('dsh', ctx), ctx.platform);
+}
+
+export function resolveCursorBin(options?: ResolveBinOptions): string | null {
+  const ctx = resolveContext(options);
+  const override = resolveOverride('cursor', ctx);
+  if (override !== undefined) return override;
+  return executable(binCandidates('cursor-agent', ctx), ctx.platform);
 }
 
 export function cliVersion(output: string): string | null {
@@ -191,9 +466,9 @@ export function cursorSandboxError(cwd: string): string | undefined {
   }
 }
 
-const resolvers: Record<HarnessKind, () => string | null> = {
+const resolvers: Record<HarnessKind, (options?: ResolveBinOptions) => string | null> = {
   codex: resolveCodexBin, agy: resolveAgyBin, claude: resolveClaudeBin, dsh: resolveDshBin,
-  cursor: () => executable([process.env.TRIFOLD_CURSOR_BIN, ...binCandidates('cursor-agent')]),
+  cursor: resolveCursorBin,
 };
 
 export function resolveHarnessBin(kind: HarnessKind): string | null {
@@ -297,12 +572,54 @@ export function resolveEffort(
   return supported.findLast(effort => REASONING_EFFORTS.indexOf(effort) <= rank) ?? supported[0] ?? wanted;
 }
 
+// Standard npm shims forward %* to a JS entry. Bypass cmd so prompts and JSON
+// stay individual arguments, including newlines and shell metacharacters.
+function npmEntry(bin: string): string | null {
+  try {
+    if (statSync(bin).size > 16384) return null;
+    const match = readFileSync(bin, 'utf8').match(
+      /"%_prog%"\s+"%(?:dp0%|~dp0)[\\/]*(node_modules[\\/][^"\r\n]+\.[cm]?js)"\s+%\*[ \t]*$/im,
+    );
+    if (!match || /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(match[1])) return null;
+    const entry = join(dirname(bin), match[1]);
+    return isExecutableFile(entry, 'win32') ? entry : null;
+  } catch {
+    return null;
+  }
+}
+
+export function harnessCommand(bin: string, args: string[]) {
+  if (HOST_PLATFORM !== 'win32' || !/\.(cmd|bat)$/i.test(bin)) {
+    return { file: bin, args, windowsVerbatimArguments: false };
+  }
+  const entry = npmEntry(bin);
+  if (entry) return { file: process.execPath, args: [entry, ...args], windowsVerbatimArguments: false };
+
+  // cmd treats quotes differently from the Windows argv parser. Refuse values
+  // that can expand or break quoting when a batch file forwards its arguments.
+  const quoted = [bin, ...args].map(value => {
+    if (/[%!\r\n]/.test(value) || (value.includes('"') && (/[&|<>^()]/.test(value) || value.split('"').length % 2 === 0))) {
+      throw new Error('Cannot safely pass this argument through a Windows batch file. Select a native executable or npm shim.');
+    }
+    return '"' + value.replace(/(\\*)"/g, '$1$1\\"').replace(/\\+$/, '$&$&') + '"';
+  });
+  return {
+    file: process.env.ComSpec || 'cmd.exe',
+    args: ['/d', '/v:off', '/s', '/c', '"' + quoted.join(' ') + '"'],
+    windowsVerbatimArguments: true,
+  };
+}
+
 function runCli(
   bin: string, args: string[], timeout: number, { input, stdoutOnly }: { input?: string; stdoutOnly?: boolean } = {},
 ): Promise<string> {
   return new Promise((res, rej) => {
-    const env = { ...process.env, PATH: harnessPath(bin) };
-    const child = execFile(bin, args, { env, timeout, killSignal: 'SIGKILL', maxBuffer: 16 * 1024 * 1024 }, (err, stdout, stderr) => {
+    const launch = harnessCommand(bin, args);
+    const child = execFile(launch.file, launch.args, {
+      env: withHarnessPath(process.env, bin),
+      windowsVerbatimArguments: launch.windowsVerbatimArguments,
+      timeout, killSignal: 'SIGKILL', maxBuffer: 16 * 1024 * 1024,
+    }, (err, stdout, stderr) => {
       if (err) rej(err);
       else res(stdoutOnly ? stdout.trim() : stdout.trim() || stderr.trim());
     });

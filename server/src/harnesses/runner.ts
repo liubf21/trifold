@@ -19,7 +19,10 @@ import {
 } from '../core/graph.ts';
 import { buildDeterministicOrganizePlan, buildOrganizePrompt, validateOrganizePlan } from '../core/session-organizer.ts';
 import { TargetGoalNotFoundError } from '../core/store.ts';
-import { agyModelEffort, claudeSandboxError, cursorCliError, cursorSandboxError, detectHarnesses, dshVersionError, harnessPath, resolveEffort, resolveHarnessBin } from './detect.ts';
+import {
+  agyModelEffort, claudeSandboxError, cursorCliError, cursorSandboxError, detectHarnesses, dshVersionError,
+  harnessCommand, resolveEffort, resolveHarnessBin, withHarnessPath,
+} from './detect.ts';
 import {
   cursorSessionIdFromPath, dshSessionCompacted, dshSessionIdFromPath, findCursorSessionFile, findDshSessionFile, hasCursorChatStore, readDshSession,
   extractNativeSessionDigest, findAgySessionFile, findClaudeSessionFile, findCodexSessionFile, listNativeSessions,
@@ -93,10 +96,17 @@ const AGY_LIMITS = JSON.stringify({
     ...['graph', 'read-session', 'spawn-point', 'link', 'ask-human', 'commit'].map(name => `command(node "$TRIFOLD_CLI" ${name})`)] },
 });
 
+function spawnHarness(bin: string, flags: string[], options: { cwd: string; env: NodeJS.ProcessEnv }) {
+  const launch = harnessCommand(bin, flags);
+  return spawn(launch.file, launch.args, {
+    ...options, detached: processGroups, windowsVerbatimArguments: launch.windowsVerbatimArguments,
+  });
+}
+
 async function cliProbe(
   bin: string, args: Invocation, env: NodeJS.ProcessEnv, flags: string[], input?: string,
 ): Promise<string> {
-  const child = spawn(bin, flags, { cwd: args.cwd, env, detached: processGroups });
+  const child = spawnHarness(bin, flags, { cwd: args.cwd, env });
   const timer = setTimeout(() => terminate(child, 'SIGKILL'), 20_000);
   let output = '';
   child.stdout.setEncoding('utf8').on('data', chunk => { output += chunk; });
@@ -276,10 +286,10 @@ function spawnDsh(bin: string, args: Invocation, env: NodeJS.ProcessEnv) {
     workspaceRoot: !!js process.cwd()
     additionalWritableRoots: []
 `, { mode: 0o600 });
-    const child = spawn(bin, ['--profile', 'headless', '--patch', patch, '--json',
+    const child = spawnHarness(bin, ['--profile', 'headless', '--patch', patch, '--json',
       '--permission-mode', mode, '--approval-policy', 'never',
       ...(args.resumeId ? ['--session-id', args.resumeId] : []), '-'], {
-      cwd: args.cwd, env: { ...env, DSH_PERMISSION_MODE: mode, DSH_TELEMETRY_MODE: 'DISABLED' }, detached: processGroups,
+      cwd: args.cwd, env: { ...env, DSH_PERMISSION_MODE: mode, DSH_TELEMETRY_MODE: 'DISABLED' },
     });
     child.once('close', () => {
       try { rmSync(dir, { recursive: true, force: true }); }
@@ -462,7 +472,7 @@ async function execute(
   }
   const bin = resolveHarnessBin(harness);
   if (!bin) throw new Error(`${harness} executable not found`);
-  const env: NodeJS.ProcessEnv = { ...process.env, ...args.env, PATH: harnessPath(bin) };
+  const env: NodeJS.ProcessEnv = withHarnessPath({ ...process.env, ...args.env }, bin);
   if (planning) {
     for (const key of Object.keys(env)) if (key.startsWith('TRIFOLD_')) delete env[key];
   }
@@ -491,7 +501,7 @@ async function execute(
   }
   const start = retry.start ?? performance.now();
   const child = harness === 'dsh' ? spawnDsh(bin, args, env)
-    : spawn(bin, command(args, plain, noEphemeral), { cwd, env, detached: processGroups });
+    : spawnHarness(bin, command(args, plain, noEphemeral), { cwd, env });
   let stderr = '', output = '', failure = '';
   const timeout = planning ? setTimeout(() => {
     failure = 'Planner timed out';

@@ -27,7 +27,8 @@ import { cursorWorkspaceSlug, extractNativeSessionDigest, findCodexSessionFile, 
 import { TrifoldStore } from '../server/src/core/store.ts';
 import { TrifoldEventBus } from '../server/src/core/events.ts';
 import {
-  cursorSandboxError, detectHarnesses, discoverCodexModels, parseAgyModelsOutput, pickDefaultModelForEffort, resolveAgyBin, resolveCodexBin, resolveEffort, resolveHarnessBin,
+  cursorSandboxError, detectHarnesses, discoverCodexModels, harnessCommand, parseAgyModelsOutput,
+  pickDefaultModelForEffort, resolveAgyBin, resolveCodexBin, resolveCursorBin, resolveDshBin, resolveEffort, withHarnessPath,
 } from '../server/src/harnesses/detect.ts';
 import {
   decodeZstdTranscript, extractJsonFromText, extractUsageFromEvents, parseAgyNativeTranscript, parseAgyStreamLine, parseClaudeStreamLine,
@@ -409,20 +410,124 @@ model = "" # use "default"`);
 test('common bin directories resolve harnesses outside PATH', t => {
   const home = mkdtempSync(join(tmpdir(), 'trifold-bin-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
-  isolateHome(t, home);
-  setEnv(t, 'PATH', '');
-  setEnv(t, 'TRIFOLD_CODEX_BIN', '');
-  setEnv(t, 'TRIFOLD_AGY_BIN', '');
+  const options = { platform: 'linux', homeDir: home, env: {}, systemDirs: false } as const;
   const codex = join(home, '.volta/bin/codex'), agy = join(home, '.local/share/pnpm/agy');
-  setEnv(t, 'TRIFOLD_CURSOR_BIN', '');
   const cursor = join(home, '.local/bin/cursor-agent');
   for (const bin of [codex, agy, cursor]) {
     mkdirSync(dirname(bin), { recursive: true });
     writeFileSync(bin, '', { mode: 0o755 });
   }
-  assert.equal(resolveCodexBin(), codex);
-  assert.equal(resolveAgyBin(), agy);
-  assert.equal(resolveHarnessBin('cursor'), cursor);
+  assert.equal(resolveCodexBin(options), codex);
+  assert.equal(resolveAgyBin(options), agy);
+  assert.equal(resolveCursorBin(options), cursor);
+});
+
+test('Windows harness search respects overrides, quoted Path, npm and native extensions', t => {
+  const homeDir = mkdtempSync(join(tmpdir(), 'trifold bins '));
+  t.after(() => rmSync(homeDir, { recursive: true, force: true }));
+  const put = (name: string) => {
+    const file = join(homeDir, name);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, '');
+    return file;
+  };
+  const env: NodeJS.ProcessEnv = {
+    Path: '"' + join(homeDir, 'my tools') + '";',
+    AppData: join(homeDir, 'roaming'),
+    LocalAppData: join(homeDir, 'local'),
+  };
+  const opts = { homeDir, platform: 'win32', arch: 'x64', env } as const;
+  put('my tools/codex');
+  assert.equal(resolveCodexBin(opts), null);
+  const localAgy = put('local/agy/bin/agy.exe');
+  assert.equal(resolveAgyBin(opts), localAgy);
+  const agy = put('.gemini/bin/agy.exe');
+  assert.equal(resolveAgyBin(opts), agy);
+  const npm = put('roaming/npm/codex.cmd');
+  assert.equal(resolveCodexBin(opts), npm);
+  const cmd = put('my tools/codex.cmd');
+  assert.equal(resolveCodexBin(opts), cmd);
+  const exe = put('my tools/codex.exe');
+  assert.equal(resolveCodexBin(opts), exe);
+  const dsh = put('roaming/npm/dsh.cmd');
+  assert.equal(resolveDshBin(opts), dsh);
+  const cursor = put('my tools/cursor-agent.exe');
+  assert.equal(resolveCursorBin(opts), cursor);
+  env.trifold_codex_bin = put('roaming/npm/codex');
+  assert.equal(resolveCodexBin(opts), npm);
+  // Existing unsupported override must not silently fall back to PATH.
+  env.trifold_codex_bin = put('my tools/codex.ps1');
+  assert.equal(resolveCodexBin(opts), null);
+});
+
+test('VS Code Codex and .gemini AGY discovery works across Windows, Linux, and macOS', t => {
+  const homeDir = mkdtempSync(join(tmpdir(), 'trifold-ext-'));
+  t.after(() => rmSync(homeDir, { recursive: true, force: true }));
+  const put = (rel: string) => {
+    const file = join(homeDir, rel);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, '', { mode: 0o755 });
+    return file;
+  };
+
+  // Windows VS Code extensions
+  for (const version of ['1.9-win32-x64', '1.10-win32-x64', '2.0-win32-arm64', '3.0-linux-x64']) {
+    put(`.vscode/extensions/openai.chatgpt-${version}/bin/codex.exe`);
+  }
+  const winOpts = { homeDir, platform: 'win32', arch: 'x64', env: {} } as const;
+  assert.match(resolveCodexBin(winOpts)!, /1\.10-win32-x64/);
+  assert.match(resolveCodexBin({ ...winOpts, arch: 'arm64' })!, /2\.0-win32-arm64/);
+
+  // Linux ~/.gemini/bin/agy and VS Code / VS Code Server extensions
+  const linuxOpts = { homeDir, platform: 'linux', arch: 'x64', env: {}, systemDirs: false } as const;
+  const linuxAgy = put('.gemini/bin/agy');
+  assert.equal(resolveAgyBin(linuxOpts), linuxAgy);
+  put('.vscode/extensions/openai.chatgpt-1.9-linux-x64/bin/linux-x86_64/codex');
+  put('.vscode-server/extensions/openai.chatgpt-1.12-linux-x64/bin/linux-x86_64/codex');
+  put('.vscode-server/extensions/openai.chatgpt-2.0-linux-arm64/bin/linux-aarch64/codex');
+  assert.match(resolveCodexBin(linuxOpts)!, /1\.12-linux-x64/);
+  assert.match(resolveCodexBin({ ...linuxOpts, arch: 'arm64' })!, /2\.0-linux-arm64/);
+
+  // Standalone nvm CLI takes precedence over VS Code extensions on Linux/macOS
+  const nvmCodex = put('.nvm/versions/node/v24.0.0/bin/codex');
+  assert.equal(resolveCodexBin(linuxOpts), nvmCodex);
+
+  // macOS VS Code extension + Rosetta x64 fallback on arm64
+  rmSync(join(homeDir, '.nvm'), { recursive: true, force: true });
+  const macOpts = { homeDir, platform: 'darwin', arch: 'arm64', env: {}, systemDirs: false } as const;
+  const macX64 = put('.vscode/extensions/openai.chatgpt-1.5-darwin-x64/bin/macos-x86_64/codex');
+  assert.equal(resolveCodexBin(macOpts), macX64);
+  const macArm64 = put('.vscode/extensions/openai.chatgpt-1.4-darwin-arm64/bin/macos-aarch64/codex');
+  assert.equal(resolveCodexBin(macOpts), macArm64);
+});
+
+test('Windows batch probe and Point launch preserve arguments and stdin', { skip: process.platform !== 'win32' }, async t => {
+  const { bin, runner, create, completed, store } = fixture(t);
+  const cmd = bin + ' tools.cmd';
+  setEnv(t, 'TRIFOLD_CODEX_BIN', cmd);
+  writeFileSync(cmd, '@"' + process.execPath + '" "%~dp0stub.cjs" %*\r\n');
+  assert.throws(() => harnessCommand(cmd, ['hello\nworld']), /Cannot safely/);
+  writeFileSync(bin + '.cjs', [
+    'if (process.argv.includes("--version")) { console.log("stub 1.0.0"); process.exit(0); }',
+    'if (!process.argv.includes(\'approval_policy="never"\')) process.exit(2);',
+    'if (!require("node:fs").readFileSync(0,"utf8").includes("hello & goodbye")) process.exit(3);',
+    'console.log(JSON.stringify({type:"item.completed",item:{type:"agent_message",text:"OK"}}));',
+  ].join('\n'));
+  const probe = harnessCommand(cmd, ['--version']);
+  assert.equal((await promisify(execFile)(probe.file, probe.args, { windowsVerbatimArguments: probe.windowsVerbatimArguments })).stdout.trim(), 'stub 1.0.0');
+  const { run } = await runner.startPointRun({ pointId: create('hello & goodbye') });
+  await completed;
+  const saved = store.getRun(run.id)!;
+  assert.equal(saved.status, 'done', saved.error ?? '');
+  const entry = join(dirname(bin), 'node_modules', 'cli.js');
+  mkdirSync(dirname(entry));
+  writeFileSync(entry, '');
+  writeFileSync(cmd, '@"%_prog%" "%dp0%\\node_modules\\cli.js" %*\r\nENDLOCAL\r\n');
+  const prompt = '-p=hello\n"world" & %PATH%';
+  assert.deepEqual(harnessCommand(cmd, [prompt]), { file: process.execPath, args: [entry, prompt], windowsVerbatimArguments: false });
+  // Path casing variants are collapsed so Windows child environments never carry duplicate Path/PATH keys.
+  const merged = withHarnessPath({ Path: 'C:\\Windows' }, cmd);
+  assert.deepEqual(Object.keys(merged).filter(k => k.toLowerCase() === 'path'), ['PATH']);
 });
 
 test('discoverCodexModels merges config.toml default with listed models_cache.json entries in priority order', t => {
@@ -483,6 +588,7 @@ function fixture(t: TestContext, key = 'TRIFOLD_CODEX_BIN', apiUrl = 'http://loc
 
 function isolateHome(t: TestContext, home: string) {
   setEnv(t, 'HOME', home);
+  if (process.platform === 'win32') setEnv(t, 'USERPROFILE', home);
   setEnv(t, 'DSH_HOME', join(home, '.dsh'));
   setEnv(t, 'CURSOR_CONFIG_DIR', join(home, '.cursor'));
   setEnv(t, 'CURSOR_DATA_DIR', '');
@@ -496,9 +602,9 @@ test('install-skill copies the bundled Skill into a custom directory or the isol
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const cli = join(import.meta.dirname, '../bin/trifold.mjs');
   const source = readFileSync(join(import.meta.dirname, '../skills/trifold/SKILL.md'), 'utf8');
-  assert.match(source, /^---\nname: trifold\ndescription: .+\n---/);
+  assert.match(source, /^---\r?\nname: trifold\r?\ndescription: .+\r?\n---/);
   const install = (...args: string[]) => promisify(execFile)(process.execPath, [cli, 'install-skill', ...args], {
-    cwd: home, env: { HOME: home },
+    cwd: home, env: { HOME: home, ...(process.platform === 'win32' ? { USERPROFILE: home } : {}) },
   });
   const custom = join(home, 'custom skills', 'trifold');
   await install('--dir', custom);
