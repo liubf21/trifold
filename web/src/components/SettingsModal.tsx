@@ -12,16 +12,16 @@ import {
   type ReasoningEffort,
 } from '../../../shared/types.ts';
 import type { HealthResponse } from '../lib/api.ts';
-import { getHarnessShortName } from '../lib/layout.ts';
+import { getHarnessShortName, harnessStatusLabel } from '../lib/layout.ts';
 
 const PERMISSION_MODE_META: Record<PermissionMode, { label: Message; title: Message }> = {
   'workspace-write': {
     label: '工作区沙盒',
-    title: '限制在工作区沙盒内执行（Codex workspace-write / AGY --sandbox / Claude Code 沙箱 / DSH workspace-write），规划类调用始终只读。Claude Code 的限制只覆盖 Shell 命令和内置文件工具，不含 hooks 和 MCP，且仅支持 macOS，其他系统会拒绝启动',
+    title: '限制在工作区沙盒内执行（Codex workspace-write / AGY --sandbox / Claude Code 沙箱 / DSH workspace-write / Cursor --sandbox enabled），规划类调用始终只读。Claude Code 的限制只覆盖 Shell 命令和内置文件工具，不含 hooks 和 MCP，且仅支持 macOS，其他系统会拒绝启动',
   },
   'full-access': {
     label: '完全权限',
-    title: '跳过沙盒与命令审批（Codex --dangerously-bypass-approvals-and-sandbox / AGY 无 --sandbox / Claude Code 不启用沙箱 / DSH danger-full-access），允许调用本机 gh / Keychain / 浏览器等；规划类调用仍保持只读',
+    title: '跳过沙盒与命令审批（Codex --dangerously-bypass-approvals-and-sandbox / AGY 无 --sandbox / Claude Code 不启用沙箱 / DSH danger-full-access / Cursor --sandbox disabled --force），允许调用本机 gh / Keychain / 浏览器等；规划类调用仍保持只读',
   },
 };
 
@@ -200,7 +200,7 @@ export function SettingsModal({
         if (e.target === e.currentTarget) handleClose();
       }}
     >
-      <div className="tf-modal" style={{ maxWidth: 540 }}>
+      <div className="tf-modal" style={{ maxWidth: 540, maxHeight: 'min(90dvh, 760px)' }}>
         {/* Header */}
         <div
           style={{
@@ -258,6 +258,9 @@ export function SettingsModal({
                 {tr('重新检测')}
               </button>
             </div>
+            <span style={{ color: 'var(--color-muted)', fontSize: 'var(--text-caption)' }}>
+              {tr('就绪仅表示通过本地检查，未验证登录或额度。')}
+            </span>
             {healthError && (
               <div role="alert" title={healthError} style={{ fontSize: 'var(--text-caption)' }}>
                 {health ? tr('检测失败，以下为上次结果。') : tr('检测失败，请检查后端连接后重试。')}
@@ -274,13 +277,15 @@ export function SettingsModal({
                     {info?.version}
                   </span>
                   <span style={{ flexShrink: 0, color: info?.available ? 'var(--color-ink)' : undefined }}>
-                    {info ? (info.available ? tr('就绪') : tr('离线')) : refreshingHealth ? tr('检测中') : tr('未知')}
+                    {info ? harnessStatusLabel(info) : refreshingHealth ? tr('检测中') : tr('未知')}
                   </span>
                 </div>
                 {info?.available ? (
                   <div className="tf-mono tf-clamp-1" title={info.binaryPath ?? undefined}>
                     {info.binaryPath}
                   </div>
+                ) : info?.detail && info.binaryPath ? (
+                  <div style={{ overflowWrap: 'anywhere' }}>{info.detail}</div>
                 ) : info && (
                   <div title={info.detail}>
                     {kind === 'dsh' ? tr('安装 @deepseek-ai/dsh（推荐 {0}）', '0.3.0-rc.2') : tr('安装 {0} CLI', label)}{tr('，或设置')} <code>TRIFOLD_{kind.toUpperCase()}_BIN</code>
@@ -365,6 +370,11 @@ export function SettingsModal({
                   );
                 })}
               </div>
+              <div role="status" style={{ fontSize: 'var(--text-caption)', color: permissionMode === 'full-access' ? 'var(--color-danger)' : 'var(--color-muted)' }}>
+                {permissionMode === 'full-access'
+                  ? tr('所有目标的新运行都将跳过沙盒与审批，可修改工作区外的文件。')
+                  : tr('限制工作区外写入。完全权限会对所有目标关闭沙盒与审批。')}
+              </div>
             </div>
 
             <div className="tf-settings-field">
@@ -396,8 +406,8 @@ export function SettingsModal({
                       )}
                     </select>
                     {info && !info.available ? (
-                      <button type="button" className="tf-btn tf-btn-sm" aria-label={tr('{0} 离线，查看原因', label)} onClick={() => onTabChange('harnesses')}>
-                        {tr('离线')}
+                      <button type="button" className="tf-btn tf-btn-sm" aria-label={tr('{0} {1}，查看原因', label, harnessStatusLabel(info))} onClick={() => onTabChange('harnesses')}>
+                        {harnessStatusLabel(info)}
                       </button>
                     ) : (
                       <span className="tf-mono">{kind === 'dsh' ? tr('随配置') : info?.defaultEffort ?? '—'}</span>

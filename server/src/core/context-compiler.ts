@@ -35,8 +35,8 @@ export function isTrifoldSkillInstalled(
       homeDir && (process.env.DSH_AGENTS_HOME || join(homeDir, '.agents')),
       join(cwd, '.dsh'), join(cwd, '.agents'),
     ];
-  } else if (harness === 'claude') {
-    roots = [homeDir && join(homeDir, '.claude'), join(cwd, '.claude')];
+  } else if (harness === 'claude' || harness === 'cursor') {
+    roots = [homeDir && join(homeDir, '.' + harness), join(cwd, '.' + harness)];
   } else {
     roots = [homeDir && join(homeDir, '.agents'), join(cwd, '.agents'), cwd];
   }

@@ -1,8 +1,10 @@
 // Trifold canonical shared contract — Occam's Razor V0.2:
 // Four primitives (Goal, Task, Point, Edge), one edge relation, one unified Point brief + human lock.
 
-export const HARNESSES = ['codex', 'agy', 'claude', 'dsh'] as const;
+export const HARNESSES = ['agy', 'claude', 'codex', 'cursor', 'dsh'] as const;
 export type HarnessKind = (typeof HARNESSES)[number];
+
+export const HARNESS_NAMES: Record<HarnessKind, string> = { agy: 'Antigravity', claude: 'Claude Code', codex: 'Codex', cursor: 'Cursor', dsh: 'DSH' };
 
 export function isHarness(value: unknown): value is HarnessKind {
   return (HARNESSES as readonly unknown[]).includes(value);
@@ -243,6 +245,8 @@ export interface SessionView {
 export interface HarnessStatus {
   kind: HarnessKind;
   available: boolean;
+  /** Ready for read-only planning (defaults to `available` when omitted). */
+  plannerAvailable?: boolean;
   binaryPath: string | null;
   version: string | null;
   defaultModel: string;

@@ -9,10 +9,11 @@ import { parseArgs, promisify } from 'node:util';
 
 const entry = fileURLToPath(import.meta.url);
 const isMain = import.meta.main ?? (process.argv[1] && realpathSync(process.argv[1]) === entry);
-const node = { version: process.versions.node, ok: parseInt(process.versions.node, 10) >= 24 };
+const [major, minor] = process.versions.node.split('.').map(Number);
+const node = { version: process.versions.node, ok: (major === 22 && minor >= 18) || major >= 24 };
 // Diagnose old runtimes before Node tries to load any TypeScript.
 if (isMain && !node.ok) {
-  const detail = 'Trifold requires Node 24 or later.';
+  const detail = 'Trifold requires Node 22.18+ (22.x) or 24+. To run the npm release without switching Node globally: npx -p node@24 npx trifold';
   if (process.argv[2] === 'doctor' && process.argv.includes('--json')) {
     console.log(JSON.stringify({ ok: false, node, detail }));
   } else {
@@ -28,7 +29,8 @@ const { version } = createRequire(import.meta.url)('../package.json');
 
 const usage = `Usage: trifold [--host <host>] [--port <port>] [--data-dir <dir>] [--no-open]
   Start the local app and open a browser (default: http://127.0.0.1:4319).
-  serve [same options]  Start without opening a browser
+  serve [same options] [--watch]  Start without opening a browser
+  --watch  Reload backend changes after workers and planners finish
   --help | --version
   doctor [--json] [--ssh <target> [--remote-cwd <dir>]]  Check local setup; SSH is opt-in
   status [--goal <id>] [--json]  Show what is running and what needs you
@@ -143,7 +145,9 @@ export async function callTool(name, args = {}) {
 // Avoid model discovery (including 'agy models') and never print raw CLI diagnostics.
 const exec = promisify(execFile);
 async function checkHarness(kind, remote) {
-  const { resolveHarnessBin, harnessPath, dshVersionError } = await import(`../server/src/harnesses/detect.${ext}`);
+  const {
+    resolveHarnessBin, harnessPath, cliVersion, claudeSandboxError, cursorCliError, cursorSandboxError, dshVersionError,
+  } = await import(`../server/src/harnesses/detect.${ext}`);
   const { isTrifoldSkillInstalled } = await import(`../server/src/core/context-compiler.${ext}`);
   const bin = resolveHarnessBin(kind);
   const skillInstalled = isTrifoldSkillInstalled(process.cwd(), undefined, kind);
@@ -153,28 +157,27 @@ async function checkHarness(kind, remote) {
         env: { ...process.env, PATH: harnessPath(bin) }, timeout: 3000, killSignal: 'SIGKILL', maxBuffer: 256 * 1024,
       });
       // The runner accepts version evidence only on stdout for Claude Code and DSH.
-      return kind === 'claude' || kind === 'dsh' ? stdout.trim() : stdout.trim() || stderr.trim();
+      return kind === 'claude' || kind === 'dsh' || (kind === 'cursor' && args[0] === '--help')
+        ? stdout.trim() : stdout.trim() || stderr.trim();
     } catch {
       return '';
     }
   };
   const output = bin ? await probe('--version') : '';
-  const version = /\bv?(\d+\.\d+(?:\.\d+)?(?:-rc\.\d+)?)\b/.exec(output)?.[1] ?? null;
+  const version = cliVersion(output);
   const result = { kind, version, skillInstalled };
   let detail;
   if (!version) {
     detail = (bin ? 'Cannot verify --version.' : 'Not found.') + ` Check PATH or TRIFOLD_${kind.toUpperCase()}_BIN.`;
   } else if (kind === 'dsh') {
     detail = dshVersionError(output);
-  } else if (remote && (kind === 'agy' || kind === 'claude')) {
+  } else if (remote && (kind === 'agy' || kind === 'claude' || kind === 'cursor')) {
     detail = 'The workspace sandbox blocks SSH. Choose another harness.';
+  } else if (kind === 'cursor') {
+    detail = cursorCliError(await probe('--help')) ?? cursorSandboxError(process.cwd());
   } else if (kind === 'claude') {
     // The runner also verifies merged write grants at launch, not during this local check.
-    const minimum = '2.1.314';
-    if (process.platform !== 'darwin' || !/^(\d+\.\d+\.\d+)(?: \(Claude Code\))?$/.test(output)
-        || version.localeCompare(minimum, 'en', { numeric: true }) < 0) {
-      detail = `Requires macOS and Claude Code ${minimum} or later.`;
-    }
+    detail = claudeSandboxError(output);
   } else {
     const help = kind === 'codex' ? await probe('exec', '--help') : await probe('--help');
     if (!/(?:^|\s)--sandbox(?:\s|=|$)/.test(help) || (kind === 'codex' && !help.includes('workspace-write'))) {
@@ -251,9 +254,9 @@ async function main([command, ...argv]) {
   if (command === undefined || command === 'serve' || command.startsWith('-')) {
     const { values } = parseArgs({
       args: command?.startsWith('-') ? [command, ...argv] : argv,
-      options: { host: string, port: string, 'data-dir': string, 'no-open': { type: 'boolean' } },
+      options: { host: string, port: string, 'data-dir': string, 'no-open': { type: 'boolean' }, watch: { type: 'boolean' } },
     });
-    const { listen } = await import(`../server/src/index.${ext}`);
+    const { listen } = await import(`../server/src/${values.watch ? 'watch' : 'index'}.${ext}`);
     const url = await listen({ host: values.host, port: values.port, dataDir: values['data-dir'] });
     if (command !== 'serve' && !values['no-open']) openBrowser(url);
     return;

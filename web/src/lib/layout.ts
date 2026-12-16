@@ -1,4 +1,5 @@
 import { tr } from './i18n.ts';
+import { HARNESS_NAMES } from '../../../shared/types.ts';
 import type {
   CrossReadRecord,
   Edge,
@@ -159,19 +160,22 @@ export function getStatusPresentation(
   }
 }
 
-const harnessNames: Record<HarnessKind, string> = { codex: 'Codex', agy: 'AGY', claude: 'Claude', dsh: 'DSH' };
-
 export function getHarnessShortName(harness: HarnessKind): string {
-  return harnessNames[harness];
+  return harness === 'claude' ? 'Claude' : getHarnessDisplayName(harness);
+}
+
+export function harnessStatusLabel(info: HarnessStatus): string {
+  return info.available ? tr('就绪') : info.version ? tr('受限') : tr('离线');
 }
 
 export function getHarnessDisplayName(harness: HarnessKind): string {
-  return harness === 'claude' ? 'Claude Code' : harnessNames[harness];
+  return harness === 'agy' ? 'AGY' : HARNESS_NAMES[harness];
 }
 
 export function defaultModelLabel(kind: HarnessKind, info: HarnessStatus | undefined, effort: ReasoningEffort) {
   if (kind === 'dsh') return tr('由 dsh 配置');
   const model = info?.defaultModel;
+  if (kind === 'cursor') return model || tr('自动（CLI 默认）');
   const label = model && (info.modelLabels?.[model] ?? model);
   return tr('默认 ({0}{1})', info?.defaultEffort ?? effort, label ? ' · ' + label : '');
 }
@@ -285,21 +289,6 @@ export function computeFocusLineage(
     unlinkedReadArcKeys,
     unlinkedReadSourceIds,
   };
-}
-
-/** Same rule as isActiveHumanGate in server/src/core/graph.ts: an untouched gate waits for its inputs. */
-export function isActiveHumanGate(
-  point: Point,
-  pointsById: Map<string, Point>,
-  edges: Edge[],
-): boolean {
-  if (point.status !== 'needs_human') return false;
-  const untouched =
-    point.version === 1 && !point.conclusion && !point.lastRunId && !point.activeRunId;
-  return (
-    !untouched ||
-    edges.every((e) => e.toPointId !== point.id || pointsById.get(e.fromPointId)?.status === 'done')
-  );
 }
 
 /**

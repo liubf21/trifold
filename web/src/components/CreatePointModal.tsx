@@ -1,8 +1,7 @@
 import { tr } from '../lib/i18n.ts';
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { Loader2, Play, X } from 'lucide-react';
 import {
-  HARNESSES,
   type HarnessKind,
   type HarnessStatus,
   type Point,
@@ -12,7 +11,9 @@ import {
 import { defaultModelLabel, getHarnessDisplayName } from '../lib/layout.ts';
 
 interface CreatePointModalProps {
-  open: boolean;
+  checking: boolean;
+  checkFailed: boolean;
+  onOpenHarnesses: () => void;
   tasks: Task[];
   points: Point[];
   harnesses: HarnessStatus[];
@@ -45,7 +46,9 @@ function deriveTitleFromPrompt(prompt: string): string {
 }
 
 export function CreatePointModal({
-  open,
+  checking,
+  checkFailed,
+  onOpenHarnesses,
   tasks,
   points,
   harnesses,
@@ -55,39 +58,22 @@ export function CreatePointModal({
   onClose,
   onCreate,
 }: CreatePointModalProps) {
-  const [taskId, setTaskId] = useState('');
-  const [newTaskTitle, setNewTaskTitle] = useState(tr('默认任务'));
+  const ready = checking || checkFailed ? [] : harnesses.filter(h => h.available);
+  const preferredTaskId = continueFromPoint?.taskId ?? defaultTaskId;
+  const [taskId, setTaskId] = useState(
+    tasks.find(t => t.id === preferredTaskId)?.id ?? tasks[0]?.id ?? NEW_TASK_OPTION,
+  );
+  const [newTaskTitle, setNewTaskTitle] = useState(tasks.length ? '' : tr('默认任务'));
   const [title, setTitle] = useState('');
   const [prompt, setPrompt] = useState('');
-  const [chosenHarness, setHarness] = useState<HarnessKind>();
-  const harness = chosenHarness ?? harnesses.find(h => h.available)?.kind ?? HARNESSES[0];
-  const [model, setModel] = useState<string>('');
-  const [dependsOn, setDependsOn] = useState<string[]>([]);
+  const [{ harness, model }, setChoice] = useState({
+    harness: continueFromPoint?.harness ?? ready[0]?.kind,
+    model: continueFromPoint?.model || 'default',
+  });
+  const [dependsOn, setDependsOn] = useState<string[]>(continueFromPoint ? [continueFromPoint.id] : []);
   const [insertBefore, setInsertBefore] = useState<string[]>([]);
   const [linkTab, setLinkTab] = useState<'dependsOn' | 'insertBefore'>('dependsOn');
   const [submittingMode, setSubmittingMode] = useState<'create' | 'run' | null>(null);
-
-  useEffect(() => {
-    if (!open) return;
-    const preferredTaskId = continueFromPoint?.taskId ?? defaultTaskId;
-    if (preferredTaskId && tasks.some((t) => t.id === preferredTaskId)) {
-      setTaskId(preferredTaskId);
-      setNewTaskTitle('');
-    } else if (tasks[0]) {
-      setTaskId(tasks[0].id);
-      setNewTaskTitle('');
-    } else {
-      setTaskId(NEW_TASK_OPTION);
-      setNewTaskTitle(tr('默认任务'));
-    }
-    setTitle('');
-    setPrompt('');
-    setHarness(continueFromPoint?.harness);
-    setModel(continueFromPoint?.model ?? '');
-    setDependsOn(continueFromPoint ? [continueFromPoint.id] : []);
-    setInsertBefore([]);
-    setLinkTab('dependsOn');
-  }, [open, defaultTaskId, continueFromPoint?.id, tasks]);
 
   const orderedPoints = useMemo(() => {
     if (!continueFromPoint) return points;
@@ -96,14 +82,19 @@ export function CreatePointModal({
     return [pinned, ...points.filter((p) => p.id !== continueFromPoint.id)];
   }, [points, continueFromPoint?.id]);
 
-  if (!open) return null;
-
   const submitting = submittingMode !== null;
   const creatingNewTask = tasks.length === 0 || taskId === NEW_TASK_OPTION;
-  const harnessInfo = harnesses.find((h) => h.kind === harness);
-  const availableModels = harnessInfo?.models ?? [];
+  // Never silently redirect a continuation or a paid shortcut after a health refresh.
+  const harnessInfo = harness ? ready.find(h => h.kind === harness) : ready[0];
+  const availableModels = harnessInfo?.models.filter(m => m !== 'default') ?? [];
+  const useDefault = model === 'default';
+  const defaultId = harnessInfo?.defaultModel;
+  const validDefault = !defaultId || defaultId === 'default' || !availableModels.length || availableModels.includes(defaultId);
+  const validModel = useDefault ? validDefault : availableModels.includes(model);
+  const manualOnly = ready.length === 0;
+  const validSelection = Boolean(harnessInfo) && validModel;
   const pointsById = new Map(points.map((p) => [p.id, p]));
-  const canRunNow = dependsOn.every((id) => pointsById.get(id)?.status === 'done');
+  const canRunNow = validSelection && dependsOn.every((id) => pointsById.get(id)?.status === 'done');
   const primaryAutoRun = Boolean(continueFromPoint) && canRunNow;
 
   const toggleLink = (id: string) => {
@@ -123,10 +114,11 @@ export function CreatePointModal({
   const trimmedTitle = title.trim();
   const trimmedPrompt = prompt.trim();
   const hasBrief = Boolean(trimmedTitle || trimmedPrompt);
-  const canSubmit = hasBrief && !(creatingNewTask && !newTaskTitle.trim()) && !submitting;
+  const validTask = creatingNewTask ? Boolean(newTaskTitle.trim()) : tasks.some(t => t.id === taskId);
+  const canSubmit = (manualOnly || validSelection) && hasBrief && validTask && !submitting;
 
   const submitWith = async (autoRun: boolean) => {
-    if (!canSubmit) return;
+    if (!canSubmit || (autoRun && !canRunNow)) return;
     const finalTitle = trimmedTitle || deriveTitleFromPrompt(trimmedPrompt);
     const finalPrompt = trimmedPrompt || finalTitle;
     setSubmittingMode(autoRun ? 'run' : 'create');
@@ -136,8 +128,8 @@ export function CreatePointModal({
         newTaskTitle: creatingNewTask ? newTaskTitle.trim() : undefined,
         title: finalTitle,
         prompt: finalPrompt,
-        harness,
-        model: model || null,
+        harness: harnessInfo?.kind ?? 'codex',
+        model: manualOnly || useDefault ? null : model,
         dependsOn,
         insertBefore,
         autoRun,
@@ -217,7 +209,7 @@ export function CreatePointModal({
             gap: 14,
           }}
         >
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
+          <div className="tf-create-fields">
             <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
               <label
                 htmlFor="cp-task"
@@ -265,43 +257,52 @@ export function CreatePointModal({
             </div>
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-              <label
-                htmlFor="cp-harness"
-                style={{ fontSize: 'var(--text-caption)', color: 'var(--color-body)', fontWeight: 500 }}
-              >
-                {tr('执行器与模型')}
-              </label>
-              <div style={{ display: 'flex', gap: 6 }}>
-                <select
-                  id="cp-harness"
-                  className="tf-select"
-                  style={{ width: 112 }}
-                  value={harness}
-                  onChange={(e) => {
-                    setHarness(e.target.value as HarnessKind);
-                    setModel('');
-                  }}
-                >
-                  {HARNESSES.map((kind) => (
-                    <option key={kind} value={kind}>{getHarnessDisplayName(kind)}</option>
-                  ))}
-                </select>
-                <select
-                  className="tf-select tf-mono"
-                  style={{ flex: 1, fontSize: 'var(--text-caption)' }}
-                  value={model}
-                  onChange={(e) => setModel(e.target.value)}
-                  disabled={harness === 'dsh' && !model}
-                  aria-label={tr('模型')}
-                >
-                  <option value="">{defaultModelLabel(harness, harnessInfo, defaultEffort)}</option>
-                  {availableModels.map((m) => (
-                    <option key={m} value={m}>
-                      {harnessInfo?.modelLabels?.[m] ?? m}
-                    </option>
-                  ))}
-                </select>
+              <div className="tf-settings-label-row">
+                <span>{tr('执行器与模型')}</span>
+                <button type="button" className="tf-btn tf-btn-sm" onClick={onOpenHarnesses}>
+                  {tr('本地执行器')}
+                </button>
               </div>
+              {manualOnly ? (
+                <div role="status" style={{ color: 'var(--color-muted)' }}>
+                  {checking ? tr('正在检测本地执行器') : checkFailed ? tr('执行器未连接') : tr('无可用执行器')}
+                  {tr('。仅创建，不立即运行。默认绑定 Codex，可稍后更改。')}
+                </div>
+              ) : (
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <select
+                    id="cp-harness"
+                    className="tf-select"
+                    aria-label={tr('执行器')}
+                    style={{ width: harnessInfo ? 126 : '100%' }}
+                    value={harnessInfo?.kind ?? ''}
+                    onChange={(e) => setChoice({ harness: e.target.value as HarnessKind, model: 'default' })}
+                  >
+                    {!harnessInfo && <option value="" disabled>{tr('执行器不可用，请重新选择')}</option>}
+                    {ready.map(({ kind }) => (
+                      <option key={kind} value={kind}>{getHarnessDisplayName(kind)}</option>
+                    ))}
+                  </select>
+                  {harnessInfo && (
+                    <select
+                      className="tf-select tf-mono"
+                      style={{ flex: 1, minWidth: 0, fontSize: 'var(--text-caption)' }}
+                      value={validModel ? model : ''}
+                      onChange={(e) => setChoice({ harness: harnessInfo.kind, model: e.target.value })}
+                      disabled={!availableModels.length && validModel}
+                      aria-label={tr('模型')}
+                    >
+                      {!validModel && <option value="" disabled>{tr('请重新选择模型')}</option>}
+                      {validDefault && (
+                        <option value="default">{defaultModelLabel(harnessInfo.kind, harnessInfo, defaultEffort)}</option>
+                      )}
+                      {availableModels.map((m) => (
+                        <option key={m} value={m}>{harnessInfo.modelLabels?.[m] ?? m}</option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+              )}
             </div>
           </div>
 

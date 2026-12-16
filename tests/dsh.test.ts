@@ -9,7 +9,7 @@ import { HARNESSES } from '../shared/types.ts';
 import { planPointContext } from '../server/src/core/context-compiler.ts';
 import { TrifoldEventBus } from '../server/src/core/events.ts';
 import { TrifoldStore } from '../server/src/core/store.ts';
-import { HarnessRunner } from '../server/src/harnesses/runner.ts';
+import { HarnessRunner, nativeSessionPoints } from '../server/src/harnesses/runner.ts';
 import { parseNativeTranscript } from '../server/src/harnesses/parsers.ts';
 import { defaultModelLabel, getHarnessShortName } from '../web/src/lib/layout.ts';
 
@@ -104,7 +104,7 @@ if (test === 'exit') process.exitCode = 1;
 }
 
 test('DSH detects only supported headless versions, on PATH or by explicit override', async t => {
-  const { runner, home, bin, log, create, run } = fixture(t);
+  const { runner, home, bin, log, create, run, store } = fixture(t);
   const probe = async () => (await runner.detectHarnesses(undefined, { forceRefresh: true })).find(h => h.kind === 'dsh')!;
   const status = await probe();
   assert.equal(status.binaryPath, bin);
@@ -112,6 +112,11 @@ test('DSH detects only supported headless versions, on PATH or by explicit overr
   assert.deepEqual([status.version, status.models, status.efforts, status.defaultEffort], ['0.2.2-rc.1', [], [], 'none']);
   assert.equal(getHarnessShortName(status.kind), 'DSH');
   assert.equal(defaultModelLabel(status.kind, status, 'high'), '由 dsh 配置');
+  store.updateSettings({ defaultModels: { dsh: 'unsupported' } });
+  const blocked = (await runner.detectHarnesses()).find(h => h.kind === 'dsh')!;
+  assert.equal(blocked.available, false);
+  assert.match(blocked.detail!, /headless profile/);
+  store.updateSettings({ defaultModels: { dsh: null } });
   delete process.env.TRIFOLD_DSH_BIN;
   process.env.PATH = home + ':' + process.env.PATH;
   assert.equal((await probe()).binaryPath, bin);
@@ -220,48 +225,98 @@ test('DSH only marks matching, successful native compactions', () => {
   assert.equal(has([{ type: 'compaction/prune' }]), false);
 });
 
-test('DSH V4 imports only matching top-level transcripts, with bounded zstd and compaction fallback', async t => {
+test('DSH imports top-level v0-v4 transcripts and binds nativeSessionId only for matching V4 headless sessions', async t => {
   const { root, home, runner, task, goal, create, store, bus } = fixture(t);
-  const write = (id: string, header = {}, compressed = true) => {
-    const path = join(root, 'sessions', 'project', id, 'session.v4.jsonl' + (compressed ? '.zstd' : ''));
+  const write = (
+    id: string,
+    header: Record<string, unknown> = {},
+    { compressed = true, version = 4, extraRows = [], prompt = 'Review', answer = 'Done' }: {
+      compressed?: boolean; version?: number; extraRows?: unknown[]; prompt?: string; answer?: string;
+    } = {},
+  ) => {
+    const filename = (version === 0 ? 'session.jsonl' : `session.v${version}.jsonl`) + (compressed ? '.zstd' : '');
+    const path = join(root, 'sessions', 'project', id, filename);
     mkdirSync(dirname(path), { recursive: true });
+    const baseHeader: Record<string, unknown> = {
+      type: 'session', version, id, cwd: home, createdAt: Date.now(), delegationDepth: 0,
+      ...(version >= 2 ? { isSeeded: false } : {}),
+      ...header,
+    };
     const rows = [
-      { type: 'session', version: 4, id, cwd: home, createdAt: Date.now(), delegationDepth: 0, isSeeded: false, ...header },
-      { type: 'user/message', surfaceOp: 'append', data: { source: {kind: 'user'}, content: [{type: 'text', text: 'Review'}] } },
-      { type: 'assistant/message', data: { stream: 'PRIVATE', message: { content: [{type: 'text', text: 'Done'}] } } },
-      ...compact,
-      { type: 'user/message', surfaceOp: { op: 'replace' }, data: { content: [{type: 'text', text: 'PRIVATE'}] } },
+      baseHeader,
+      { type: 'user/message', surfaceOp: 'append', data: { source: { kind: 'user' }, content: [{ type: 'text', text: prompt }] } },
+      { type: 'assistant/message', data: { stream: 'PRIVATE', message: { content: [{ type: 'text', text: answer }] } } },
+      ...extraRows,
+      { type: 'user/message', surfaceOp: { op: 'replace' }, data: { content: [{ type: 'text', text: 'PRIVATE' }] } },
     ];
     const lines = rows.map(row => JSON.stringify(row) + '\n');
     writeFileSync(path, compressed ? Buffer.concat(lines.map(line => zstdCompressSync(line))) : lines.join(''));
     return path;
   };
-  const path = write('session-1');
+  const path = write('session-1', {}, { extraRows: compact });
+  // Coexisting legacy file must be superseded by v4, never listed twice or fallen back to.
   writeFileSync(join(dirname(path), 'session.jsonl.zstd'), 'legacy');
-  write('session-2', {}, false);
+  const plainV4 = write('session-2', {}, {
+    compressed: false,
+    // Literal text mentioning agent-preset/selected is not a preset-selection event.
+    prompt: 'Check "type":"agent-preset/selected" in docs',
+  });
+  // Interactive TUI/Web V4 preset session with >64 KiB of trailing tool results after the last assistant message.
+  const presetPath = write('session-preset', { agentPreset: 'standard' }, {
+    prompt: 'Inspect interactive preset session',
+    answer: 'Interactive summary',
+    extraRows: [
+      { type: 'agent-preset/selected', data: { preset: 'standard' } },
+      { type: 'tool/result', surfaceOp: 'append', data: { message: { content: [{ type: 'text', text: 'x'.repeat(80 * 1024) }] } } },
+    ],
+  });
+  // Legacy unmigrated V0 interactive session (`session.jsonl.zstd`, no `isSeeded`).
+  const legacyPath = write('session-legacy', { agentPreset: 'standard' }, {
+    version: 0, prompt: 'Inspect legacy v0 session', answer: 'Legacy summary',
+  });
+  // Rejected cases: spoofed ID, subagent, broken, newer unsupported v5 generation, ambiguous generation, symlink escape.
   write('wrong', { id: 'spoof' });
   write('sub', { origin: 'subagent' });
-  write('preset', { agentPreset: 'other' });
+  write('nested', { delegationDepth: 1 });
+  write('planner', {}, { prompt: 'Propose a minimal graph patch only. Do not run tools, modify files or execute tasks.' });
   writeFileSync(write('broken'), 'broken');
   writeFileSync(join(dirname(write('newer')), 'session.v5.jsonl.zstd'), 'unsupported');
+  write('ambiguous', {}, { compressed: true });
+  write('ambiguous', {}, { compressed: false });
   const outside = join(home, 'outside');
   mkdirSync(outside);
   writeFileSync(join(outside, 'session.v4.jsonl.zstd'), readFileSync(path));
   symlinkSync(outside, join(root, 'sessions', 'project', 'escape'));
+
   const sessions = await runner.listNativeSessions({ harness: 'dsh' });
-  assert.deepEqual(sessions.map(s => s.sessionId).sort(), ['session-1', 'session-2']);
+  assert.deepEqual(sessions.map(s => s.sessionId).sort(), ['session-1', 'session-2', 'session-legacy', 'session-preset']);
   const item = sessions.find(s => s.path === path)!;
   assert.deepEqual([item.cwd, item.firstPrompt, item.lastSummary], [home, 'Review', 'Done']);
+  const presetItem = sessions.find(s => s.path === presetPath)!;
+  assert.deepEqual([presetItem.cwd, presetItem.firstPrompt, presetItem.lastSummary],
+    [home, 'Inspect interactive preset session', 'Interactive summary']);
+  const legacyItem = sessions.find(s => s.path === legacyPath)!;
+  assert.deepEqual([legacyItem.cwd, legacyItem.firstPrompt, legacyItem.lastSummary],
+    [home, 'Inspect legacy v0 session', 'Legacy summary']);
+
   const input = { ...item, goalId: goal.id, taskId: task.id };
+  // Cross-workspace import preserves history cleanly with nativeSessionId: null instead of failing.
   const other = store.createGoal({ title: 'Other', cwd: outside });
   const otherTask = store.createTask({ goalId: other.id, title: 'Review' });
-  await assert.rejects(runner.importNativeSession({ ...input, goalId: other.id, taskId: otherTask.id }), /original workspace/);
-  assert.equal(store.listPoints(other.id).length, 0);
+  const crossWs = await runner.importNativeSession({ ...input, goalId: other.id, taskId: otherTask.id });
+  assert.equal(crossWs.point.nativeSessionId, null);
+  assert.equal(crossWs.point.sessionVersion, null);
+  assert.equal(crossWs.point.nativeSessionPath, path);
+  assert.equal(crossWs.point.conclusion?.summary, 'Done');
+  // Security rejections remain enforced.
   await assert.rejects(runner.importNativeSession({ ...input, sessionId: 'escape',
     path: join(root, 'sessions', 'project', 'escape', 'session.v4.jsonl.zstd') }));
   await assert.rejects(runner.importNativeSession({ ...input, sessionId: 'wrong' }));
   await assert.rejects(runner.importNativeSession({ ...input, path: join(home, 'outside') }));
+
+  // Plain V4 headless session in matching workspace binds nativeSessionId and detects compaction.
   const { point, run } = await runner.importNativeSession(input);
+  assert.equal(point.nativeSessionId, 'session-1');
   assert.equal(point.sessionVersion, 0);
   assert.equal(point.conclusion?.summary, 'Done');
   assert.doesNotMatch(JSON.stringify(bus.readSessionEvents(run.eventsPath)), /PRIVATE/);
@@ -270,13 +325,85 @@ test('DSH V4 imports only matching top-level transcripts, with bounded zstd and 
     edges: store.listEdges(goal.id), previousRuns: [], apiUrl: '', cliPath: '' });
   assert.equal(plan.sessionStrategy, 'fresh');
   assert.match(plan.fallbackReason!, /压缩/);
+
+  // Plain V4 headless session quoting "agent-preset/selected" in message text remains resumable.
+  const plainImported = await runner.importNativeSession({
+    goalId: goal.id, taskId: task.id, harness: 'dsh', sessionId: 'session-2', path: plainV4,
+  });
+  assert.equal(plainImported.point.nativeSessionId, 'session-2');
+  assert.equal(plainImported.point.sessionVersion, 0);
+  const plainChild = create(plainImported.point.id);
+  const plainPlan = planPointContext({ goal, task, point: plainChild, allPoints: store.listPoints(goal.id),
+    edges: store.listEdges(goal.id), previousRuns: [], apiUrl: '', cliPath: '' });
+  assert.equal(plainPlan.sessionStrategy, 'append_upstream');
+  assert.equal(plainPlan.inheritNativeSessionId, 'session-2');
+
+  // Interactive preset V4 and legacy V0 sessions import full history with nativeSessionId: null (fresh + card_and_read).
+  const presetImported = await runner.importNativeSession({
+    goalId: goal.id, taskId: task.id, harness: 'dsh', sessionId: 'session-preset', path: presetPath,
+  });
+  assert.equal(presetImported.point.nativeSessionId, null);
+  assert.equal(presetImported.point.sessionVersion, null);
+  assert.equal(presetImported.point.nativeSessionPath, presetPath);
+  assert.equal(presetImported.point.conclusion?.summary, 'Interactive summary');
+  assert.doesNotMatch(JSON.stringify(bus.readSessionEvents(presetImported.run.eventsPath)), /PRIVATE/);
+  const presetChild = create(presetImported.point.id);
+  const presetPlan = planPointContext({ goal, task, point: presetChild, allPoints: store.listPoints(goal.id),
+    edges: store.listEdges(goal.id), previousRuns: [], apiUrl: '', cliPath: '' });
+  assert.equal(presetPlan.sessionStrategy, 'fresh');
+  assert.equal(presetPlan.upstreams[0].delivery, 'card_and_read');
+
+  const legacyImported = await runner.importNativeSession({
+    goalId: goal.id, taskId: task.id, harness: 'dsh', sessionId: 'session-legacy', path: legacyPath,
+  });
+  assert.equal(legacyImported.point.nativeSessionId, null);
+  assert.equal(legacyImported.point.sessionVersion, null);
+  assert.equal(legacyImported.point.nativeSessionPath, legacyPath);
+  assert.equal(legacyImported.point.conclusion?.summary, 'Legacy summary');
+
+  // Non-resumable DSH imports still register as already imported and deduplicate in batch commits.
+  const tracked = nativeSessionPoints(store, goal.id);
+  assert.equal(tracked.get('session-preset'), presetImported.point.id);
+  assert.equal(tracked.get('session-legacy'), legacyImported.point.id);
+  const dedup = await runner.commitOrganizedGoals({
+    sessions: [
+      { harness: 'dsh', sessionId: 'session-preset', path: presetPath },
+      { harness: 'dsh', sessionId: 'session-legacy', path: legacyPath },
+    ],
+    plan: {
+      mode: 'deterministic',
+      warnings: [],
+      goals: [{
+        targetGoalId: goal.id,
+        title: goal.title,
+        cwd: home,
+        tasks: [{ title: 'Dedup', sessionIds: ['session-preset', 'session-legacy'], edges: [] }],
+      }],
+    },
+  });
+  assert.equal(dedup.totalImportedPoints, 0);
+  assert.deepEqual(dedup.goals[0].skippedSessionIds.sort(), ['session-legacy', 'session-preset']);
+
   // Re-check the native compressed generation when there is no persisted Run marker.
   const source = create(), child = create(source.id);
-  store.updatePointRuntime(source.id, { nativeSessionId: 'external', nativeSessionPath: write('external') });
+  store.updatePointRuntime(source.id, { nativeSessionId: 'external', nativeSessionPath: write('external', {}, { extraRows: compact }) });
   const preview = (inheritStrategy: 'auto' | 'append') => planPointContext({
     goal, task, point: child, allPoints: store.listPoints(goal.id), edges: store.listEdges(goal.id),
     previousRuns: [], apiUrl: '', cliPath: '', inheritStrategy,
   });
   assert.match(preview('auto').fallbackReason!, /压缩/);
   assert.equal(preview('append').sessionStrategy, 'append_upstream');
+
+  // If a bound headless session later records a preset-selection event, automatic inheritance falls back to fresh.
+  const mutated = create(), mutatedChild = create(mutated.id);
+  store.updatePointRuntime(mutated.id, {
+    nativeSessionId: 'mutated',
+    nativeSessionPath: write('mutated', {}, { extraRows: [{ type: 'agent-preset/selected', data: { preset: 'standard' } }] }),
+  });
+  const mutatedPlan = planPointContext({
+    goal, task, point: mutatedChild, allPoints: store.listPoints(goal.id), edges: store.listEdges(goal.id),
+    previousRuns: [], apiUrl: '', cliPath: '',
+  });
+  assert.equal(mutatedPlan.sessionStrategy, 'fresh');
+  assert.match(mutatedPlan.fallbackReason!, /无法验证/);
 });
