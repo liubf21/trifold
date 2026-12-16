@@ -439,10 +439,18 @@ test('Windows harness search respects overrides, quoted Path, npm and native ext
   const opts = { homeDir, platform: 'win32', arch: 'x64', env } as const;
   put('my tools/codex');
   assert.equal(resolveCodexBin(opts), null);
+  // Non-npm AGY batch wrappers cannot forward multi-line prompts or JSON settings safely and must be skipped.
+  put('my tools/agy.cmd');
+  assert.equal(resolveAgyBin(opts), null);
   const localAgy = put('local/agy/bin/agy.exe');
   assert.equal(resolveAgyBin(opts), localAgy);
   const agy = put('.gemini/bin/agy.exe');
   assert.equal(resolveAgyBin(opts), agy);
+  // Standard npm AGY shims bypass cmd.exe and remain eligible.
+  put('my tools/node_modules/agy/cli.js');
+  writeFileSync(join(homeDir, 'my tools/agy.cmd'), '@"%_prog%" "%dp0%\\node_modules\\agy\\cli.js" %*\r\n');
+  assert.equal(resolveAgyBin(opts), join(homeDir, 'my tools/agy.cmd'));
+  rmSync(join(homeDir, 'my tools/agy.cmd'));
   const npm = put('roaming/npm/codex.cmd');
   assert.equal(resolveCodexBin(opts), npm);
   const cmd = put('my tools/codex.cmd');
@@ -501,10 +509,11 @@ test('VS Code Codex and .gemini AGY discovery works across Windows, Linux, and m
   assert.equal(resolveCodexBin(macOpts), macArm64);
 });
 
-test('Windows batch probe and Point launch preserve arguments and stdin', { skip: process.platform !== 'win32' }, async t => {
+test('Windows batch probe, Point launch and tree cancellation preserve arguments and clean up children', { skip: process.platform !== 'win32' }, async t => {
   const { bin, runner, create, completed, store } = fixture(t);
   const cmd = bin + ' tools.cmd';
-  setEnv(t, 'TRIFOLD_CODEX_BIN', cmd);
+  // Reuse fixture(t)'s TRIFOLD_CODEX_BIN cleanup hook so FIFO t.after() does not restore the deleted stub path.
+  process.env.TRIFOLD_CODEX_BIN = cmd;
   writeFileSync(cmd, '@"' + process.execPath + '" "%~dp0stub.cjs" %*\r\n');
   assert.throws(() => harnessCommand(cmd, ['hello\nworld']), /Cannot safely/);
   writeFileSync(bin + '.cjs', [
@@ -519,15 +528,39 @@ test('Windows batch probe and Point launch preserve arguments and stdin', { skip
   await completed;
   const saved = store.getRun(run.id)!;
   assert.equal(saved.status, 'done', saved.error ?? '');
+
+  // Stopping a Windows batch worker must terminate its spawned child process, not just cmd.exe.
+  const childPidFile = join(store.dataDir, 'batch-child.pid');
+  writeFileSync(bin + '.cjs', [
+    'require("node:fs").writeFileSync(' + JSON.stringify(childPidFile) + ', String(process.pid));',
+    'setInterval(() => {}, 1000);',
+  ].join('\n'));
+  const stopPointId = create('long batch task');
+  const { run: stopRun } = await runner.startPointRun({ pointId: stopPointId });
+  let childPid: number | undefined;
+  t.after(() => { if (childPid) try { process.kill(childPid, 'SIGKILL'); } catch { /* already gone */ } });
+  const deadline = Date.now() + 5000;
+  while (!existsSync(childPidFile) && Date.now() < deadline) await new Promise(r => setTimeout(r, 25));
+  assert.ok(existsSync(childPidFile), 'batch child did not start');
+  childPid = Number(readFileSync(childPidFile, 'utf8'));
+  await runner.stopPointRun(stopPointId);
+  assert.equal(store.getRun(stopRun.id)?.status, 'stopped');
+  assert.throws(() => process.kill(childPid, 0), { code: 'ESRCH' });
+
   const entry = join(dirname(bin), 'node_modules', 'cli.js');
   mkdirSync(dirname(entry));
   writeFileSync(entry, '');
   writeFileSync(cmd, '@"%_prog%" "%dp0%\\node_modules\\cli.js" %*\r\nENDLOCAL\r\n');
   const prompt = '-p=hello\n"world" & %PATH%';
   assert.deepEqual(harnessCommand(cmd, [prompt]), { file: process.execPath, args: [entry, prompt], windowsVerbatimArguments: false });
-  // Path casing variants are collapsed so Windows child environments never carry duplicate Path/PATH keys.
-  const merged = withHarnessPath({ Path: 'C:\\Windows' }, cmd);
+  // Path casing variants are collapsed while preserving baseEnv's PATH/Path entries.
+  const customDir = join(store.dataDir, 'custom-path-dir');
+  const merged = withHarnessPath({ Path: customDir }, cmd);
   assert.deepEqual(Object.keys(merged).filter(k => k.toLowerCase() === 'path'), ['PATH']);
+  assert.ok(merged.PATH!.split(';').includes(customDir));
+  const overridden = withHarnessPath({ Path: 'C:\\OldDir', PATH: customDir }, cmd);
+  assert.ok(overridden.PATH!.split(';').includes(customDir));
+  assert.ok(!overridden.PATH!.split(';').includes('C:\\OldDir'));
 });
 
 test('discoverCodexModels merges config.toml default with listed models_cache.json entries in priority order', t => {

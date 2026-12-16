@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { closeSync, mkdirSync, mkdtempSync, openSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -443,7 +443,7 @@ function stream(args: Invocation, markFirstEvent: () => void) {
 
 // Tool subprocesses can keep the harness pipes open even after the leader exits.
 const processGroups = process.platform !== 'win32';
-function terminate(child: ChildProcess, signal: NodeJS.Signals) {
+function terminate(child: ChildProcess, signal: NodeJS.Signals, sync = false) {
   if (processGroups && child.pid) {
     try { process.kill(-child.pid, signal); }
     catch (error) {
@@ -451,7 +451,26 @@ function terminate(child: ChildProcess, signal: NodeJS.Signals) {
       const code = (error as NodeJS.ErrnoException).code;
       if (code !== 'ESRCH' && code !== 'EPERM') throw error;
     }
-  } else child.kill(signal);
+    return;
+  }
+  if (!processGroups && child.pid) {
+    // Only kill the Windows process tree while the child handle is still live so recycled PIDs are never targeted.
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    const args = ['/PID', String(child.pid), '/T', '/F'];
+    if (sync) {
+      const result = spawnSync('taskkill', args, { stdio: 'ignore', windowsHide: true, timeout: 3000 });
+      if (result.error) child.kill(signal);
+      return;
+    }
+    const killer = spawn('taskkill', args, { stdio: 'ignore', windowsHide: true });
+    killer.unref();
+    killer.once('error', () => child.kill(signal));
+    killer.once('close', code => {
+      if (code !== 0 && child.exitCode === null && child.signalCode === null) child.kill(signal);
+    });
+    return;
+  }
+  child.kill(signal);
 }
 
 async function execute(
@@ -863,8 +882,8 @@ export class HarnessRunner implements HarnessRunnerLike {
 
   /** Synchronous last resort on process exit: SIGKILL every worker and planner group. */
   killAllNow() {
-    for (const { child } of this.activeProcesses.values()) terminate(child, 'SIGKILL');
-    for (const child of this.plannerProcesses) terminate(child, 'SIGKILL');
+    for (const { child } of this.activeProcesses.values()) terminate(child, 'SIGKILL', true);
+    for (const child of this.plannerProcesses) terminate(child, 'SIGKILL', true);
   }
 
   private checkDispatch() {

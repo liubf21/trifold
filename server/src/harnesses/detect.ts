@@ -91,11 +91,15 @@ function isExecutableFile(filePath: string, platform: NodeJS.Platform): boolean 
   }
 }
 
-function executable(candidates: (string | undefined)[], platform: NodeJS.Platform): string | null {
+function executable(
+  candidates: (string | undefined)[],
+  platform: NodeJS.Platform,
+  accept?: (filePath: string) => boolean,
+): string | null {
   for (const candidate of candidates) {
     const path = candidate?.trim();
     if (!path) continue;
-    if (isExecutableFile(path, platform)) return resolve(path);
+    if (isExecutableFile(path, platform) && (!accept || accept(path))) return resolve(path);
   }
   return null;
 }
@@ -261,14 +265,14 @@ function resolveVsCodeCodexBin({ homeDir, arch, platform }: ResolveBinContext): 
   return fallback;
 }
 
-export function harnessPath(bin: string): string {
+export function harnessPath(bin: string, basePath: string | undefined = process.env.PATH): string {
   const home = homedir();
   const dirs = [
     dirname(process.execPath),
     dirname(bin),
     join(home, '.local/bin'),
     join(home, '.gemini/bin'),
-    ...(process.env.PATH ?? '').split(delimiter),
+    ...(basePath ?? '').split(delimiter),
     ...(HOST_PLATFORM === 'win32' ? [] : ['/opt/homebrew/bin', '/usr/local/bin']),
   ].filter(Boolean);
   return [...new Set(dirs)].join(delimiter);
@@ -276,12 +280,18 @@ export function harnessPath(bin: string): string {
 
 export function withHarnessPath(baseEnv: NodeJS.ProcessEnv, bin: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...baseEnv };
+  let basePath: string | undefined;
   if (HOST_PLATFORM === 'win32') {
-    for (const key of Object.keys(env)) {
-      if (key.toLowerCase() === 'path' && key !== 'PATH') delete env[key];
+    for (const [key, value] of Object.entries(env)) {
+      if (key.toLowerCase() === 'path') {
+        basePath = value;
+        if (key !== 'PATH') delete env[key];
+      }
     }
+  } else {
+    basePath = env.PATH;
   }
-  env.PATH = harnessPath(bin);
+  env.PATH = harnessPath(bin, basePath ?? '');
   return env;
 }
 
@@ -305,6 +315,12 @@ export function resolveCodexBin(options?: ResolveBinOptions): string | null {
   return resolveVsCodeCodexBin(ctx);
 }
 
+// AGY passes multi-line prompts and JSON settings on argv, which non-npm Windows batch files cannot forward safely.
+function isUsableAgyBin(filePath: string, platform: NodeJS.Platform): boolean {
+  if (platform !== 'win32' || !/\.(cmd|bat)$/i.test(filePath)) return true;
+  return Boolean(npmEntry(filePath));
+}
+
 export function resolveAgyBin(options?: ResolveBinOptions): string | null {
   const ctx = resolveContext(options);
   const override = resolveOverride('agy', ctx);
@@ -313,7 +329,7 @@ export function resolveAgyBin(options?: ResolveBinOptions): string | null {
     join(ctx.homeDir, '.gemini/bin'),
     ...(ctx.platform === 'win32' ? [join(localAppData(ctx), 'agy/bin')] : []),
   ];
-  return executable(binCandidates('agy', ctx, extraDirs), ctx.platform);
+  return executable(binCandidates('agy', ctx, extraDirs), ctx.platform, path => isUsableAgyBin(path, ctx.platform));
 }
 
 export function resolveClaudeBin(options?: ResolveBinOptions): string | null {
