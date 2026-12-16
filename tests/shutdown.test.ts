@@ -245,7 +245,8 @@ test('no new run starts once shutdown begins, including auto-advance and planner
   await shutdown;
   assert.equal(runner.getLiveRunIds().length, 0);
   assert.equal(alive(leader), false);
-  assert.equal(alive(child), false);
+  // The group is already killed, but the system may take a moment to reap the orphaned child.
+  await until(() => !alive(child), 'tool child to be cleaned', 3000);
   assert.equal(store.getPoint(b)!.status, 'pending');
   assert.equal(store.listRunsForPoint(b).length, 0);
   assert.equal(store.listRunsForPoint(a)[0].status, 'stopped');
