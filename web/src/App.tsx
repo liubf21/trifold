@@ -62,7 +62,8 @@ import {
   type HealthResponse,
 } from './lib/api.ts';
 import { isActiveHumanGate } from '../../shared/human-gate.ts';
-import { computeReadyPointIds, getHarnessShortName, harnessStatusLabel, isPointLive } from './lib/layout.ts';
+import { getReadyPoints } from '../../shared/ready-points.ts';
+import { getHarnessShortName, harnessStatusLabel, isPointLive } from './lib/layout.ts';
 import { Sidebar, TrifoldLogo, type GoalEditor } from './components/Sidebar.tsx';
 import { CommandBar } from './components/CommandBar.tsx';
 import type { AnswerPoint } from './components/DecisionForm.tsx';
@@ -386,7 +387,7 @@ export function App() {
   );
 
   const readyPointIds = useMemo(
-    () => computeReadyPointIds(points, edges),
+    () => getReadyPoints(points, edges).map((p) => p.id),
     [points, edges],
   );
 

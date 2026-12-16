@@ -31,7 +31,8 @@ function formatGoal(view: GoalAttention) {
     `Workspace: ${goal.cwd}`,
     ...list('Settled since the cursor', view.resolved, p => ` [${p.status}]` + detail(p.outcome)),
     ...list('Needs a decision', view.needsHuman, p => detail(p.question) +
-      p.options.map(o => '\n    - ' + o).join('') + `\n    Question ID: ${p.questionId}` + '\n    After the answer: ' +
+      p.options.map(o => '\n    - ' + o).join('') +
+      detail(p.askedAgain && `Asked again: ${p.askedAgain}`) + detail(p.previousAnswer && `Previous decision: ${p.previousAnswer}`) + `\n    Question ID: ${p.questionId}` + '\n    After the answer: ' +
       (p.rerunsAfterAnswer ? 'this Point runs again and uses quota' : 'the decision is recorded') +
       (goal.autoAdvance ? '; auto-advance may start more Points' : '')),
     ...list('Failed', view.failed, p => detail(p.error)),

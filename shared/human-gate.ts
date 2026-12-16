@@ -6,8 +6,12 @@ export function isActiveHumanGate(point: Point, pointsById: ReadonlyMap<string, 
     edges.every(e => e.toPointId !== point.id || pointsById.get(e.fromPointId)?.status === 'done'));
 }
 
-/** A gate with earlier work pauses auto-advance for the whole Goal even before it is due. */
+/**
+ * A gate with earlier work pauses auto-advance for the whole Goal even before it is due. A decision that is asked
+ * again does not: the work before it has to run first.
+ */
 export function isPausingHumanGate(point: Point, pointsById: ReadonlyMap<string, Point>, edges: readonly Edge[]): boolean {
-  return point.status === 'needs_human' && Boolean(point.activeRunId || point.lastRunId || point.conclusion) ||
+  return point.status === 'needs_human' && Boolean(
+    point.activeRunId || point.lastRunId || (point.conclusion && !point.pendingQuestion?.answeredAt)) ||
     isActiveHumanGate(point, pointsById, edges);
 }

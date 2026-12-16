@@ -28,6 +28,7 @@ const explanations = new Map([
   ['Agent 添加依赖边 (link)', 'Agent added a dependency (link)'],
   ['Agent 提交节点结论 (commit)', 'Agent submitted a result (commit)'],
   ['发起人类拍板请求 (ask-human)', 'Decision requested (ask-human)'],
+  ['节点指令已更新', 'Brief changed'],
   ['节点指令已更新，建议重跑本节点', 'Brief changed. Rerun this point.'],
   ['目标描述已变更', 'Goal description changed'],
   ['目标工作目录已变更', 'Working directory changed'],

@@ -118,7 +118,8 @@ function seed({ store, eventBus }) {
     if (title === 'Validate') asking = parent;
   }
   store.updatePoint(point('Sign off notes', delivery).id, {
-    status: 'needs_human', pendingQuestion: { question: 'Publish the notes?', options: [], askedAt: now },
+    status: 'needs_human', staleReason: '上游节点「Draft」提交了新结论 (v3)',
+    pendingQuestion: { question: 'Publish the notes?', options: [], askedAt: now, answeredAt: now, answer: 'Publish today' },
   });
   // An edited future gate with unfinished inputs must not count as pausing auto-advance.
   store.updatePoint(parent.id, {
@@ -1410,6 +1411,28 @@ async function inspectPage(fixture, width, height) {
       'Review should list only the gates that are due');
     await view('图谱');
     await wait(() => cards() === fixture.count, 'graph');
+  });
+
+  await scenario('decision asked again', async () => {
+    const { fetch } = window;
+    const answers = [];
+    window.fetch = (url, init) => {
+      if (!/\/answer$/.test(url)) return fetch(url, init);
+      answers.push(JSON.parse(init.body));
+      return Promise.resolve(Response.json({ point: { status: 'done' }, staledPointIds: [] }));
+    };
+    try {
+      await view('待拍板');
+      await audit('decision asked again', () => !!find('.tf-decision-previous', '你上次的决定：Publish today'));
+      check(!!find('.tf-decision-previous', 'Draft') && all('.tf-decision-previous').length === 1,
+        'only a decision asked again should say what changed');
+      await click('.tf-decision-previous button', '维持原决定');
+      await wait(() => answers.length, 'kept decision');
+      check(answers[0].answer === 'Publish today' && answers[0].rerunPoint === false,
+        'keeping a decision must record it again without a run: ' + JSON.stringify(answers));
+      await view('图谱');
+      await wait(() => cards() === fixture.count, 'graph');
+    } finally { window.fetch = fetch; }
   });
 
   await scenario('answer with unfinished upstream', async () => {

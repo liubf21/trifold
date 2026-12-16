@@ -30,6 +30,7 @@ import {
   EdgeConflictError,
   gateNotDueReason,
   runDriftReason,
+  outdatedPatch,
   isGraphPatchOp,
   type TransactionalStore,
 } from '../core/graph.ts';
@@ -716,7 +717,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             const prevStatus = new Map(store.listPoints(goalId).map(p => [p.id, p.status]));
             const edge = store.createEdge({ goalId, fromPointId, toPointId });
             const staledPointIds = store.listPoints(goalId)
-              .filter(p => p.status === 'stale' && prevStatus.get(p.id) !== 'stale')
+              .filter(p => p.status !== 'done' && prevStatus.get(p.id) === 'done')
               .map(p => p.id);
             return { edge, run, staledPointIds };
           });
@@ -903,12 +904,22 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             JSON.stringify(body.conclusion) !== JSON.stringify(existing.conclusion);
           const semanticChanged = promptChanged || conclusionChanged;
           const invalidate = promptChanged && !conclusionChanged && !body.status && existing.status === 'done';
-          // Editing a question cannot manufacture a worker request.
-          if (body.pendingQuestion) body.pendingQuestion = { ...body.pendingQuestion, runId: existing.pendingQuestion?.runId ?? null };
+          // Editing a question cannot manufacture a worker request or an answer.
+          const asked = existing.pendingQuestion;
+          if (body.pendingQuestion) {
+            const { question, options, askedAt } = body.pendingQuestion;
+            body.pendingQuestion = {
+              question, options, askedAt, runId: asked?.runId ?? null, answeredAt: asked?.answeredAt,
+              answer: question === asked?.question ? asked?.answer : undefined,
+            };
+          } else if (body.pendingQuestion === undefined && asked?.answeredAt && conclusionChanged) {
+            // The recorded answer no longer says what was decided.
+            body.pendingQuestion = { ...asked, answer: undefined };
+          }
           const updated = store.updatePoint(pointId, {
             ...body,
             lockedByHuman: body.lockedByHuman ?? (promptChanged ? true : undefined),
-            ...(invalidate && { status: 'stale', staleReason: '节点指令已更新，建议重跑本节点' }),
+            ...(invalidate && outdatedPatch(existing, '节点指令已更新')),
             bumpVersion: semanticChanged,
           })!;
 
@@ -979,23 +990,35 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           const applyAnswer = () => store.transaction(() => {
             // Someone else may have answered while the SSH check ran.
             const existing = openGate();
+            const now = new Date().toISOString();
             const question = existing.pendingQuestion?.question;
             const askedBy = existing.pendingQuestion?.runId;
             // A decision about old inputs is kept but must not release later work.
             const drift = body.rerunPoint ? null : runDriftReason(store, existing, askedBy ? store.getRun(askedBy) : null);
-            const decision = `${question ? question + ' → ' : ''}拍板决定：${answer}`;
+            const decisionText = (text: string) => `${question ? question + ' → ' : ''}拍板决定：${text}`;
+            const decision = decisionText(answer);
+            const { answeredAt, answer: previous } = existing.pendingQuestion ?? {};
+            // A new decision replaces the one it corrects, so later steps never read both. Highlights keep the record.
+            const replaced = answeredAt && previous ? decisionText(previous) : null;
+            const decide = (text = '') => [replaced && text.endsWith(replaced) ? text.slice(0, -replaced.length).trimEnd() : text, decision]
+              .filter(Boolean).join('\n\n');
+            // Only a person decides a Point that no worker ran, so keep its question to ask again if its inputs change.
+            const kept = !body.rerunPoint && !askedBy && !existing.activeRunId && !existing.lastRunId;
             const updated = store.updatePoint(pointId, {
-              prompt: [existing.prompt, decision].filter(Boolean).join('\n\n'),
+              prompt: decide(existing.prompt),
               lockedByHuman: true,
-              pendingQuestion: null,
+              pendingQuestion: kept ? {
+                question: question ?? '', options: existing.pendingQuestion?.options ?? [],
+                askedAt: existing.pendingQuestion?.askedAt ?? now, answeredAt: now, answer,
+              } : null,
               status: body.rerunPoint ? 'pending' : drift ? 'stale' : 'done',
               // A rerun still has to tell the resumed session what changed while it waited.
               staleReason: body.rerunPoint ? existing.staleReason : drift,
               conclusion: {
-                summary: [existing.conclusion?.summary, decision].filter(Boolean).join('\n\n'),
+                summary: decide(existing.conclusion?.summary),
                 artifacts: existing.conclusion?.artifacts ?? [],
                 highlights: [...(existing.conclusion?.highlights ?? []), decision],
-                updatedAt: new Date().toISOString(),
+                updatedAt: now,
                 source: 'human_edit',
               },
               bumpVersion: true,

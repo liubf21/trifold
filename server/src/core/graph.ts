@@ -4,6 +4,8 @@ import type { StoreLike, UpdatePointRuntimeInput } from '../../../shared/interfa
 import { isHarness, REASONING_EFFORTS } from '../../../shared/types.ts';
 import type { Edge, GraphPatchOp, HarnessKind, Point, PointConclusion, Run } from '../../../shared/types.ts';
 
+export { getReadyPoints } from '../../../shared/ready-points.ts';
+
 export class EdgeConflictError extends Error {}
 
 function* downstream(edges: Edge[], start: string): Generator<string> {
@@ -66,15 +68,24 @@ export function gateNotDueReason(store: StoreLike, point: Point): string | null 
 /** Names one question of a gate, so an answer to an older question, or for another Goal, can be refused. */
 export function questionId({ goalId, pendingQuestion: asked, version }: Point): string {
   // Covers the text too: editing a question keeps its askedAt. A gate made by hand may carry its question in the prompt only.
-  const parts = asked ? [goalId, asked.question, asked.options, asked.askedAt] : [goalId, version];
+  const parts = asked ? [goalId, asked.question, asked.options, asked.askedAt, ...(asked.question ? [] : [version])] : [goalId, version];
   return createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, 12);
+}
+
+/** What a finished Point becomes when its inputs or brief change: a person's decision is asked again, other work goes stale. */
+export function outdatedPatch({ pendingQuestion: asked }: Point, staleReason: string) {
+  return asked?.answeredAt
+    ? { status: 'needs_human' as const, staleReason, pendingQuestion: { ...asked, askedAt: new Date().toISOString() } }
+    : { status: 'stale' as const, staleReason };
 }
 
 function markStale(store: StoreLike, points: Point[], reason: string): string[] {
   // An unanswered question is not a completed result to invalidate.
-  const changed = points.filter(point => point.status === 'done');
+  // One that is being asked again gets a new ID, so an answer meant for the previous change is refused.
+  const changed = points.filter(point => point.status === 'done' ||
+    (point.status === 'needs_human' && point.pendingQuestion?.answeredAt));
   for (const point of changed) {
-    store.updatePoint(point.id, { status: 'stale', staleReason: reason });
+    store.updatePoint(point.id, outdatedPatch(point, reason));
   }
   return changed.map(point => point.id);
 }
@@ -196,16 +207,6 @@ export function runConclusionPatch(
   };
 }
 
-export function getReadyPoints(points: Point[], edges: Edge[], includeStale = false): Point[] {
-  const done = new Set(points.filter(p => p.status === 'done').map(p => p.id));
-  const blocked = new Set<string>();
-  for (const edge of edges) {
-    if (!done.has(edge.fromPointId)) blocked.add(edge.toPointId);
-  }
-  return points.filter(p => !blocked.has(p.id) &&
-    (p.status === 'pending' || (includeStale && p.status === 'stale')));
-}
-
 export function forkPoint(
   store: StoreLike,
   sourcePointId: string,
@@ -286,7 +287,7 @@ export function applyGraphPatch(store: TransactionalStore, goalId: string, ops: 
           const prevStatus = new Map(store.listPoints(goalId).map(p => [p.id, p.status]));
           store.createEdge({ goalId, fromPointId: resolve(op.fromPointId), toPointId: resolve(op.toPointId) });
           for (const p of store.listPoints(goalId)) {
-            if (p.status === 'stale' && prevStatus.get(p.id) !== 'stale') staled.add(p.id);
+            if (p.status !== 'done' && prevStatus.get(p.id) === 'done') staled.add(p.id);
           }
           break;
         }
@@ -304,7 +305,7 @@ export function applyGraphPatch(store: TransactionalStore, goalId: string, ops: 
           const invalidate = changed && point.status === 'done';
           store.updatePoint(point.id, {
             title, prompt, harness: op.harness, model: op.model, effort: op.effort,
-            bumpVersion: changed, ...(invalidate && { status: 'stale', staleReason: reason }),
+            bumpVersion: changed, ...(invalidate && outdatedPatch(point, reason)),
           });
           if (invalidate) staled.add(point.id);
           if (changed) {

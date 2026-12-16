@@ -91,6 +91,7 @@ export interface PointQuestion {
   askedAt: string;
   /** Set by ask-human. Manual questions have no asking Run. */
   runId?: string | null;
+  /** Both are set once a person decides on a Point that no worker ran. The question is kept so it can be asked again. */
   answeredAt?: string;
   answer?: string;
 }

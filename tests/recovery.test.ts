@@ -282,6 +282,23 @@ test('the third failure in a row stays failed, and a run by a person starts the 
   assert.equal(calls(a).length, 5);
 });
 
+test('a failed run is not resumed while work before it is being redone', { timeout: 20000 }, async t => {
+  const { store, goalId, create, steps, runs, status, afterRun, newRunner } = fixture(t);
+  const code = create('Code'), review = create('Review', code), publish = create('Publish', review);
+  for (const id of [code, review]) store.updatePoint(id, { status: 'done' });
+  steps(publish, 'rate');
+  const runner = newRunner([40, 40]);
+  afterRun(publish, () => store.updatePoint(code, { status: 'running' }));
+  await runner.maybeAutoAdvance(goalId);
+  await until(() => status(publish) === 'failed', 'the failure');
+  await sleep(300);
+  assert.deepEqual([runs(publish).length, status(publish)], [1, 'failed']);
+  store.updatePoint(code, { status: 'done' });
+  await runner.maybeAutoAdvance(goalId);
+  await until(() => status(publish) === 'done', 'the resumed run');
+  assert.equal(runs(publish).length, 2);
+});
+
 test('other errors, a missing session, a closed switch, DSH and Cursor are never resumed', { timeout: 20000 }, async t => {
   const { store, goalId, taskId, dir, create, steps, calls, runs, status, newRunner } = fixture(t);
   const runner = newRunner();

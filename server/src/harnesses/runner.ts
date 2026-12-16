@@ -6,6 +6,7 @@ import { basename, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { isDeepStrictEqual } from 'node:util';
 import { isPausingHumanGate } from '../../../shared/human-gate.ts';
+import { blockedPointIds } from '../../../shared/ready-points.ts';
 import type { EventBusLike, HarnessRunnerLike, UpdatePointRuntimeInput } from '../../../shared/interfaces.ts';
 import { HARNESSES, HARNESS_NAMES, isHarness } from '../../../shared/types.ts';
 import type {
@@ -693,6 +694,9 @@ export class HarnessRunner implements HarnessRunnerLike {
     }
     // The switch can close while a remote workspace is being checked.
     if (autoResumeOf && !goal.autoAdvance) throw new WorkerConflictError('Auto-advance was turned off');
+    if (autoResumeOf && blockedPointIds(store.listPoints(goal.id), store.listEdges(goal.id)).has(pointId)) {
+      throw new WorkerConflictError('Earlier work is unfinished. The resume is considered again when it is done');
+    }
     if (args.refuseNeedsHuman && current.status === 'needs_human') {
       throw new WorkerConflictError('This Point is waiting for a decision. Running it would drop the question');
     }

@@ -121,12 +121,18 @@ test('assessGoal reports each question and failure once per cursor', t => {
   assert.equal(asked.reason, 'needs_human');
   assert.deepEqual(asked.needsHuman, [{
     id: gate, title: 'Gate', questionId: questionId(store.getPoint(gate)!),
-    question: 'Which one?', options: ['A', 'B'], rerunsAfterAnswer: false,
+    question: 'Which one?', options: ['A', 'B'], previousAnswer: null, askedAgain: null, rerunsAfterAnswer: false,
   }]);
   assert.equal(assessGoal(graph(), asked.cursor).reason, null);
 
   ask(gate, '2026-01-02T00:00:00.000Z');
   assert.equal(assessGoal(graph(), asked.cursor).reason, 'needs_human', 'a new question counts as new');
+
+  store.updatePoint(gate, { staleReason: 'Input changed', pendingQuestion: {
+    ...store.getPoint(gate)!.pendingQuestion!, answer: 'A', answeredAt: '2026-01-02T01:00:00.000Z',
+  } });
+  const [{ previousAnswer, askedAgain }] = assessGoal(graph()).needsHuman;
+  assert.deepEqual([previousAnswer, askedAgain], ['A', 'Input changed'], 'a decision asked again says why');
 
   const b = create('B');
   const run = createRun(b);
