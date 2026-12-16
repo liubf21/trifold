@@ -60,6 +60,12 @@ All IDs use prefixed 8-hex-char tokens: `g_` (Goal), `t_` (Task), `p_` (Point), 
 | `POST /api/system/ssh-directories` | `{ sshTarget, remoteCwd }` | `200 { path, directories, truncated }`: absolute path and up to 100 immediate, non-hidden child directory names. Invalid inputs return `400`; SSH, directory access or response errors return `502`. |
 | `POST /api/system/test-ssh` | `{ sshTarget, remoteCwd }` | `200 SshTestResult` (`ok`, `sshTarget`, `remoteCwd`, `resolvedRemoteCwd?`, `error?`, `latencyMs`, `reuse?`). Validates target/path (`400` on invalid input) and runs non-interactive `ssh -o BatchMode=yes -o ConnectTimeout=5 -- <sshTarget> "cd ... && pwd"`. |
 
+**Worker readiness.** Health applies the current permission mode to cached local CLI probes. Use `GET /api/health?refresh=true` to recheck installed tools and models. Under `workspace-write`, an unsupported Claude Code platform or version and a blocked Cursor approval mode make the corresponding tool unavailable. Switching permissions recomputes availability without launching a model. Inspect `detail` in Settings. This is not a login, credit, workspace or launch guarantee; the runner still checks the actual invocation.
+
+Use `harnesses[].available` for worker selection, not a nonempty `binaryPath` or model list. A blocked tool can still report models; a ready Cursor CLI can have none. DSH uses its headless profile and a configured model override blocks readiness. Doctor evaluates the default sandbox, not the server's saved permission mode.
+
+New and continuation dialogs list only ready tools. If a selection disappears, choose again before running. With no confirmed tools you can still create a Point bound to Codex without starting a run. This does not turn off Goal auto-advance or change existing bindings. The starter selects the first executable before asynchronous health checks; verify its bindings separately.
+
 #### SSH directory selection
 
 When creating or editing a Goal, select the SSH target first. The directory field suggests distinct paths from existing Goals with the same target, including archived Goals. These are saved values, not proof of connectivity. Typing sends no SSH requests.
@@ -111,6 +117,8 @@ For both POST requests, send **1–50** items as `{ harness, sessionId, path, ti
 **Review.** A Goal draft contains `title`, `cwd`, optional `description` and `tasks`. Each Task has a `title`, optional `description`, and `sessionIds`. Optional `edges: [{ from, to }]` use session IDs: the destination builds on the source. Optional `followUps: [{ title, prompt, dependsOn? }]` require nonblank text; `dependsOn` lists session IDs in the same Goal. References may cross Tasks, never Goals.
 
 The validator keeps the first placement of each selected ID, removes unknown IDs and empty groups, and recovers omissions in a matching directory or a new fallback Goal. **To exclude a session, remove it from the selection as well as the draft.** A proposed directory must match a member session or the validator uses the most common member directory, then the server working directory. Invalid, duplicate, self-referencing and cyclic edges are dropped.
+
+When removing a session, also drop its incident edges and follow-ups that require it. Simply shortening `dependsOn` can make a suggestion runnable without its intended input. The web preview prunes these references without another planning call.
 
 **Commit.** Send the reviewed nonempty `goals` array, not the enclosing plan, alongside `sessions`. The server validates the drafts again. Omit `targetGoalId` to create a Goal or set it to append Tasks to an existing Goal (`404` if missing, `400` if archived). Existing native IDs in that Goal are skipped and can still be referenced by dependencies. A conflict with the existing graph can return `409`.
 
@@ -209,6 +217,8 @@ In auto mode, `planPointContext` considers direct upstreams with the selected ha
 
 **History vs preview.** Read `Run.sessionStrategy` for the strategy used at launch. For legacy runs and native imports it is `null`: report only the coarse `Run.mode` (fresh or inheritance/resume). Never infer history from a new context preview. The drawer's mode selector applies to the next manual run only.
 
+List runs, individual stale reruns in Review and **Create & run** request `auto`. This does not guarantee inheritance. A terminal resume command in Session refers to the selected historical Run, not the Point's current binding. It runs outside Trifold. The UI omits the command for DSH and for missing or unsafe IDs.
+
 Upstream delivery mode (`UpstreamContextItem.delivery`) for each direct upstream:
 - `inherited_prefix`: the chosen `inheritFromPointId` base; already in session prefix, omitted from L0 cards.
 - `inline_text`: upstream has no `nativeSessionId` and no historical `lastRunId` (e.g., human-answered decision gate); inlined as `decision/inline` text (zero cross-read cost).
@@ -271,7 +281,7 @@ The minimum is `0.2.2-rc.1`: Trifold needs [explicit permission and approval opt
 4. **Monitor without busy-spinning**: Subscribe to `GET /api/events?goalId=<id>` (wait for `run.completed` / `graph.changed`), or poll `GET /api/goals/:id/graph` checking `liveRunIds` and per-point `status`.
 5. **Resolve gates (`needs_human`)**:
    - Decision-only gate (point exists solely to collect a human choice): `POST /api/points/:id/answer` with `{ "answer": "...", "rerunPoint": false }` -> sets `done` and checks automatic dispatch if enabled.
-   - Mid-execution worker question (worker paused to ask): `POST /api/points/:id/answer` with `{ "answer": "...", "rerunPoint": true }` -> resumes the worker's native session with the decision injected.
+   - Mid-execution worker question: if further execution is authorized, explicitly choose **Save & run** or send `{ "answer": "...", "rerunPoint": true }` to the same endpoint. This resumes the worker with the decision or starts fresh if there is no native session. The default **Save decision** marks the Point done even for a worker question.
 6. **Recover failures / stale nodes**:
    - Inspect failure logs via `GET /api/points/:id/session?level=slice&from=0&limit=60` and `runsByPoint[pointId]`.
    - Finish missing inputs before rerunning a stale Point. Use `POST /api/points/:id/run` (default `mode: "auto"`, optional `extraInstruction`) or request a wave via `POST /api/goals/:id/run-ready` with `{ "includeStale": true }`. For failure recovery, choose `resume` only with a matching session or `fresh` to start over.
@@ -463,7 +473,9 @@ Note: Frontend-only edits (`web/**`) require `npm run build:web` to update `dist
 
 Run `npm run build:web && npm run verify:ui` for **every change under `web/**`**. CI runs this gate after the production build. Install Chrome or Chromium on the host. Set `CHROME_PATH` to its executable if it is not in the standard macOS location or on `PATH`.
 
-The check serves `dist/web` on ephemeral loopback ports with disposable data and a fresh Chrome profile. It exercises the canvas, sidebar, drawers, session paging, views and dialogs at 1440×900, 1080×760 and 390×844. It verifies quota persistence, the spawned Point badge, parent and event navigation, and the fallback when the parent leaves the Goal. Synthetic sessions in a temporary home exercise import filtering, directory grouping, preview edits and commit. The gate also checks Markdown and math rendering, button and panel geometry, console errors, uncaught exceptions and network failures. No live server, personal native sessions or paid runs are required.
+The check serves `dist/web` on ephemeral loopback ports with disposable data and a fresh Chrome profile. It exercises the canvas, sidebar, drawers, session paging, views and dialogs at 1440×900, 1080×760 and 390×844. Layout checks cover English and Chinese in light and dark themes, including split-panel overlap, control reachability and mobile planner collapse. The gate also checks Markdown and math rendering, console errors, uncaught exceptions and network failures.
+
+Synthetic tool probes exercise permission changes and selection invalidation. The gate inspects outgoing run and decision requests without invoking a model. It verifies quota persistence, spawn lineage, parent and event navigation, and the fallback when the parent leaves the Goal. Synthetic local transcripts exercise preview removal and real commits to both new and existing Goals. This is not a test of provider accounts, terminal resume or physical devices.
 
 On failure, report the viewport, UI state, selector and measured dimensions. If the execution sandbox blocks Chrome, run the same gate on a capable host before sign-off; a syntax check or unit test cannot substitute for browser verification.
 

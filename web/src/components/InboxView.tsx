@@ -1,4 +1,4 @@
-import { diagnostic } from '../lib/diagnostics.ts';
+import { diagnostic, failureMessage } from '../lib/diagnostics.ts';
 import { tr } from '../lib/i18n.ts';
 import { useMemo, useState } from 'react';
 import {
@@ -30,7 +30,8 @@ interface InboxViewProps {
       rerunPoint?: boolean;
     },
   ) => Promise<boolean>;
-  onRunPoint: (pointId: string, mode?: 'fresh' | 'resume') => Promise<void>;
+  unfinishedInputTitles: (pointId: string) => string[];
+  onRunPoint: (pointId: string, options?: { mode: 'fresh' | 'resume' }) => Promise<void>;
   onRunAllStale: () => Promise<void>;
   onSelectPoint: (pointId: string, tab?: 'overview' | 'session') => void;
   onReturnToGraph: () => void;
@@ -42,6 +43,7 @@ export function InboxView({
   edges,
   runsByPoint,
   onAnswerPoint,
+  unfinishedInputTitles,
   onRunPoint,
   onRunAllStale,
   onSelectPoint,
@@ -111,13 +113,7 @@ export function InboxView({
   }
 
   return (
-    <div
-      style={{
-        flex: 1,
-        overflowY: 'auto',
-        padding: '24px 24px 48px',
-      }}
-    >
+    <div className="tf-inbox-view">
       <div
         style={{
           maxWidth: 840,
@@ -168,6 +164,7 @@ export function InboxView({
             <div
               style={{
                 display: 'flex',
+                flexWrap: 'wrap',
                 alignItems: 'center',
                 justifyContent: 'space-between',
                 gap: 12,
@@ -210,14 +207,16 @@ export function InboxView({
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
               {stalePoints.map((point) => {
+                const unfinished = unfinishedInputTitles(point.id);
                 const downstreamCount = computeStaleBlastRadius(
                   point.id,
                   edges,
                 ).size;
                 const busy = runningId === point.id;
                 return (
-                  <div
+                  <article
                     key={point.id}
+                    aria-label={point.title}
                     style={{
                       padding: '14px 16px',
                       borderRadius: 'var(--radius-card)',
@@ -271,6 +270,11 @@ export function InboxView({
                       >
                         {tr('过期原因：')}{point.staleReason ? diagnostic(point.staleReason) : tr('上游探索点已变更')}
                       </div>
+                      {unfinished.length > 0 && (
+                        <div style={{ fontSize: 'var(--text-caption)', overflowWrap: 'anywhere' }}>
+                          {tr('等待前置：{0}', unfinished.join(tr('，')))}
+                        </div>
+                      )}
                       {downstreamCount > 0 && (
                         <div
                           style={{
@@ -283,7 +287,7 @@ export function InboxView({
                       )}
                     </div>
 
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
                       <button
                         type="button"
                         className="tf-btn tf-btn-sm"
@@ -293,12 +297,12 @@ export function InboxView({
                       </button>
                       <button
                         type="button"
-                        className="tf-btn tf-btn-sm tf-btn-primary"
+                        className={unfinished.length ? 'tf-btn tf-btn-sm' : 'tf-btn tf-btn-sm tf-btn-primary'}
                         disabled={busy}
                         onClick={async () => {
                           setRunningId(point.id);
                           try {
-                            await onRunPoint(point.id, 'fresh');
+                            await onRunPoint(point.id);
                           } finally {
                             setRunningId(null);
                           }
@@ -309,10 +313,10 @@ export function InboxView({
                         ) : (
                           <RefreshCw size={13} />
                         )}
-                        <span>{tr('立即重跑')}</span>
+                        <span>{unfinished.length ? tr('仍要重跑') : tr('立即重跑')}</span>
                       </button>
                     </div>
-                  </div>
+                  </article>
                 );
               })}
             </div>
@@ -414,15 +418,11 @@ export function InboxView({
                           wordBreak: 'break-word',
                         }}
                       >
-                        {latestRun?.status === 'interrupted'
-                          ? point.nativeSessionId
-                            ? tr('上次执行被意外中断（如服务重启）。中断前上下文与文件进度已保留，可直接从断点续跑。')
-                            : tr('上次执行被意外中断（如服务重启），尚未生成会话记录，可直接重新运行。')
-                          : latestRun?.error || tr('运行异常终止，请打开 Session 轨迹检查原始日志。')}
+                        {failureMessage(latestRun)}
                       </div>
                     </div>
 
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
                       <button
                         type="button"
                         className="tf-btn tf-btn-sm"
@@ -441,7 +441,7 @@ export function InboxView({
                               latestRun?.status === 'interrupted' && point.nativeSessionId
                                 ? 'resume'
                                 : 'fresh';
-                            await onRunPoint(point.id, mode);
+                            await onRunPoint(point.id, { mode });
                           } finally {
                             setRunningId(null);
                           }
@@ -625,7 +625,7 @@ function NeedsHumanCard({
             : tr('决定将锁定。「继续执行」会让 AI 运行这一步。')}
         </span>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
           <button
             type="button"
             className={point.lastRunId ? 'tf-btn' : 'tf-btn tf-btn-primary'}

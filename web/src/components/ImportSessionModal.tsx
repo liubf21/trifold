@@ -10,13 +10,15 @@ import {
   fetchNativeSessions, fetchRemoteSessions, previewRemoteSession, formatBytes, formatRelativeTime, getErrorMessage, organizeNativeSessions,
   type commitOrganizedGoals,
 } from '../lib/api.ts';
-import { getHarnessShortName } from '../lib/layout.ts';
+import { getHarnessDisplayName, getHarnessShortName } from '../lib/layout.ts';
+import { diagnostic } from '../lib/diagnostics.ts';
+import { goalLabel } from '../lib/starter.ts';
 
 export type ImportMode = 'organize' | 'single' | 'remote';
 export type ImportSelection = (OrganizeSessionItem | { remoteKey: string }) & { taskId?: string; newTaskTitle?: string };
 type Action = OrganizeSessionsPlan['mode'] | 'commit' | 'read' | `import:${string}`;
 type Preview = Awaited<ReturnType<typeof organizeNativeSessions>>;
-type Commit = (body: Parameters<typeof commitOrganizedGoals>[0]) => Promise<void>;
+type Commit = (body: Parameters<typeof commitOrganizedGoals>[0], omittedDuplicates: number) => Promise<void>;
 
 interface ImportSessionModalProps {
   mode: ImportMode;
@@ -58,7 +60,7 @@ function SessionInfo({ session, single }: { session: NativeSessionSummary; singl
         {sizeBytes !== undefined && <span>{formatBytes(sizeBytes)}</span>}
         {!importable(session) && <span className="tf-badge">{tr('仅元数据')}</span>}
         {alreadyImported && (
-          <span className="tf-import-pill tf-clamp-1" title={importedGoalTitles?.join('、')}>
+          <span className="tf-import-pill tf-clamp-1" title={importedGoalTitles?.join(tr('、'))}>
             {importedGoalTitles?.length ? tr('已在「{0}」', importedGoalTitles[0]) : tr('已导入')}
           </span>
         )}
@@ -135,6 +137,7 @@ export function ImportSessionModal({
   const [loading, setLoading] = useState(true);
   const [scanError, setScanError] = useState('');
   const [error, setError] = useState('');
+  const [lastImport, setLastImport] = useState('');
   const [taskId, setTaskId] = useState(defaultTaskId);
   const [newTaskTitle, setNewTaskTitle] = useState(tr('导入的原生会话'));
   const [planner, setPlanner] = useState<HarnessKind>('codex');
@@ -162,7 +165,17 @@ export function ImportSessionModal({
     setScanError('');
     const scan = remoteGoalId
       ? fetchRemoteSessions(remoteGoalId).then(({ sessions }) => { if (active) setRemoteRows(sessions); })
-      : fetchNativeSessions({ harness: localFilter, limit: 600 }).then(({ sessions }) => { if (active) setSessions(sessions); });
+      : fetchNativeSessions({ harness: localFilter, limit: 600 }).then(({ sessions }) => {
+          if (!active) return;
+          setSessions(sessions);
+          // A single import in another tab can change the batch's duplicate badges.
+          setSelected(prev => {
+            if (!prev.size) return prev;
+            const next = new Map(prev);
+            for (const s of sessions) if (next.has(s.path)) next.set(s.path, s);
+            return next;
+          });
+        });
     scan.catch(err => { if (active) setScanError(getErrorMessage(err)); })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
@@ -221,7 +234,7 @@ export function ImportSessionModal({
     setBusy(action);
     setError('');
     try { await work(); }
-    catch (err) { setError(getErrorMessage(err)); }
+    catch (err) { setError(diagnostic(getErrorMessage(err))); }
     finally { setBusy(null); }
   }
 
@@ -234,11 +247,15 @@ export function ImportSessionModal({
 
   function importOne(session: NativeSessionSummary | RemoteSessionSummary) {
     return run(`import:${'key' in session ? session.key : session.path}`, async () => {
+      setLastImport('');
       await onImport({
         ...('key' in session ? { remoteKey: session.key } : sessionItem(session)), taskId: target?.id,
         newTaskTitle: target ? undefined : newTaskTitle.trim() || tr('导入的原生会话'),
       });
-      onClose();
+      if ('key' in session) return onClose();
+      setLastImport(session.title || session.sessionId);
+      setLoading(true);
+      setRefresh(n => n + 1);
     });
   }
 
@@ -255,9 +272,9 @@ export function ImportSessionModal({
             {(['organize', 'single', 'remote'] as const).filter(tab => tab !== 'remote' || goal?.remote).map(tab => (
               <button key={tab} type="button" role="tab" className="tf-segmented-item"
                 data-active={mode === tab} aria-selected={mode === tab}
-                disabled={!!busy || (tab === 'single' && !goal)}
+                disabled={!!busy || (tab === 'single' && (!goal || goal.archived))}
                 onClick={() => { if (tab === 'remote') setFilter('all'); onModeChange(tab); setError(''); }}>
-                {tab === 'remote' ? tr('SSH 会话') : tab === 'organize' ? tr('组织成 Goal') : tr('导入到当前目标')}
+                {tab === 'remote' ? tr('SSH 会话') : tab === 'organize' ? tr('批量导入') : tr('导入到当前目标')}
               </button>
             ))}
           </div>
@@ -312,7 +329,7 @@ export function ImportSessionModal({
               <RemoteSessions key={JSON.stringify([refresh, filter, search])} goalId={goal.id} source={`${remote.sshTarget}:${remote.remoteCwd}`}
                 sessions={loading ? undefined : remoteRows} error={scanError} filter={filter} search={search}
                 busy={busy} run={run} onImport={goal.archived ? undefined : importOne} />
-            ) : <fieldset className="tf-import-scroll" key={mode + filter} disabled={!!busy}>
+            ) : <fieldset className="tf-import-scroll" key={mode + filter} disabled={!!busy || (!batch && (!goal || goal.archived))}>
               {loading ? (
                 <div className="tf-import-empty" role="status"><Loader2 size={16} className="animate-spin" />{tr('正在扫描本地会话…')}</div>
               ) : scanError ? (
@@ -349,7 +366,7 @@ export function ImportSessionModal({
                   {visibleSessions.map(s => (
                     <div className="tf-import-row" key={s.path}>
                       <SessionInfo session={s} single />
-                      <button className="tf-btn tf-btn-sm" disabled={!importable(s)} onClick={() => importOne(s)}>
+                      <button className="tf-btn tf-btn-sm" disabled={goal && s.importedGoalIds?.includes(goal.id)} onClick={() => importOne(s)}>
                         {busy === 'import:' + s.path ? <Loader2 size={13} className="animate-spin" /> : <Download size={13} />}
                         {tr('导入')}
                       </button>
@@ -367,6 +384,14 @@ export function ImportSessionModal({
         )}
 
         {error && <div className="tf-import-error" role="alert">{error}</div>}
+        {mode === 'single' && (
+          <footer className="tf-import-footer">
+            <span className="tf-import-meta tf-clamp-1" role="status">
+              {lastImport ? tr('已导入原生 Session「{0}」', lastImport) : goal && goalLabel(goal)}
+            </span>
+            <button className="tf-btn" disabled={writing} onClick={onClose}>{tr('完成')}</button>
+          </footer>
+        )}
         {batch && !preview && (
           <footer className="tf-import-footer">
             <div className="tf-import-line">
@@ -396,9 +421,13 @@ export function ImportSessionModal({
           </footer>
         )}
         {preview && (
-          <PreviewEditor preview={preview} active={editing} saving={busy === 'commit'}
+          <PreviewEditor preview={preview} active={editing} saving={busy === 'commit'} currentGoal={goal}
+            selected={selected} onRemove={id => {
+              setSelected(prev => new Map([...prev].filter(([, s]) => s.sessionId !== id)));
+              setError('');
+            }}
             onBack={() => { setPreview(null); setError(''); }} onClose={onClose}
-            onCommit={body => run('commit', () => onCommit(body))} />
+            onCommit={(body, omitted) => run('commit', () => onCommit(body, omitted))} />
         )}
       </div>
     </dialog>
@@ -481,17 +510,99 @@ function RemoteSessions({ goalId, source, sessions, error, filter, search, busy,
   );
 }
 
-function PreviewEditor({ preview, active, saving, onBack, onClose, onCommit }: {
+// Initialize editable defaults once. Only the directory organizer (including its
+// recovered groups) owns these labels; never translate free-form AI or user text.
+function previewDraft({ plan, digests }: Preview) {
+  const draft = structuredClone(plan.goals);
+  for (const goal of draft) {
+    for (const task of goal.tasks) {
+      if (plan.mode !== 'deterministic' && !plan.warnings.includes(`已补回遗漏会话：${task.sessionIds.join('、')}`)) continue;
+      if (task.title === '历史会话') task.title = tr('历史会话');
+      if (goal.description && goal.title === '未分组历史会话' &&
+          !digests.some(s => task.sessionIds.includes(s.sessionId) && s.cwd)) {
+        goal.title = tr('未分组历史会话');
+      }
+    }
+  }
+  return draft;
+}
+
+function historyDescription(sessions: NativeSessionSummary[]) {
+  const tools = [...new Set(sessions.map(s => getHarnessDisplayName(s.harness)))].join(tr('、'));
+  return sessions.length === 1 ? tr('1 个历史会话（{0}）', tools) : tr('{0} 个历史会话（{1}）', sessions.length, tools);
+}
+
+function projectPreview(
+  { plan, digests }: Preview, draft: OrganizedGoalDraft[], selected: Map<string, NativeSessionSummary>,
+  unchecked: Set<string>, target?: Goal,
+) {
+  const chosen = digests.filter(s => selected.has(s.path));
+  const duplicates = new Set(chosen.filter(s => target && selected.get(s.path)?.importedGoalIds?.includes(target.id))
+    .map(s => s.sessionId));
+  const sessions = new Map(chosen.map(s => [s.sessionId, s]));
+  const edges = plan.goals.flatMap(goal => goal.tasks.flatMap(task => task.edges ?? []));
+  const cards = draft.map((goal, i) => {
+    // The server creates a task before skipping duplicates. Omit duplicate-only
+    // groups, but keep existing IDs in mixed tasks available for dependencies.
+    // Keep move destinations and original edit indices stable.
+    const groups = goal.tasks.map((task, j) => ({
+      task, j, sessionIds: task.sessionIds.filter(id => sessions.has(id)),
+    })).filter(({ task, sessionIds }) => !task.sessionIds.length || sessionIds.some(id => !duplicates.has(id)));
+    const ids = new Set(groups.flatMap(group => group.sessionIds));
+    const original = plan.goals[i];
+    const originalIds = original.tasks.flatMap(task => task.sessionIds);
+    const moved = ids.size !== originalIds.length || originalIds.some(id => !ids.has(id));
+    const members = [...ids].map(id => sessions.get(id)!);
+    const directories = new Set(members.map(s => s.cwd).filter((cwd): cwd is string => !!cwd));
+    // The server normalizes its suggested directory (e.g. a trailing slash in a transcript).
+    if (!moved || !directories.size || plan.mode === 'deterministic' && members.every(s => originalIds.includes(s.sessionId))) {
+      directories.add(original.cwd);
+    }
+    const cwd = goal.cwd.trim();
+    const rows = groups.map(({ task, j, sessionIds }) => ({
+      task, j, sessionIds,
+      steps: (task.followUps ?? []).map((step, k) => ({ step, key: `${i}:${j}:${k}` }))
+        .filter(({ step }) => sessionIds.length && !step.dependsOn?.some(id => !ids.has(id))),
+    }));
+    const tasks = rows.filter(row => row.sessionIds.length).map(({ task, sessionIds, steps }) => ({
+      title: task.title.trim(), sessionIds,
+      edges: edges.filter(edge => ids.has(edge.from) && sessionIds.includes(edge.to)),
+      followUps: steps.filter(({ key }) => !unchecked.has(key)).map(({ step }) => step),
+    }));
+    const edgeCount = tasks.reduce((n, task) => n + task.edges.length +
+      task.followUps.reduce((sum, step) => sum + (step.dependsOn?.length ?? 0), 0), 0);
+    const output = {
+      title: goal.title.trim(), cwd, tasks, targetGoalId: target?.id,
+      description: !target && original.description && members.length ? historyDescription(members) : undefined,
+    };
+    return { output, rows, directories: [...directories], validCwd: directories.has(cwd), count: ids.size, edgeCount, moved };
+  });
+  const goals = cards.filter(card => card.count).map(card => card.output);
+  // Validation recovers every selected ID missing from the drafts.
+  const tasks = goals.flatMap(goal => goal.tasks);
+  const retained = tasks.flatMap(task => task.sessionIds.map(id => sessionItem(sessions.get(id)!)));
+  const omitted = chosen.length - retained.length;
+  const pointCount = chosen.length - duplicates.size + tasks.reduce((n, task) => n + task.followUps.length, 0);
+  const invalid = cards.some(({ count, output, validCwd }) => count &&
+    ((!target && (!validCwd || !output.title)) || output.tasks.some(task => !task.title)));
+  return { cards, sessions, duplicates, goals, retained, omitted, pointCount, invalid };
+}
+
+function PreviewEditor({ preview, active, saving, currentGoal, selected, onRemove, onBack, onClose, onCommit }: {
   preview: Preview;
   active: boolean;
   saving: boolean;
+  currentGoal?: Goal;
+  selected: Map<string, NativeSessionSummary>;
+  onRemove: (id: string) => void;
   onBack: () => void;
   onClose: () => void;
   onCommit: Commit;
 }) {
-  const { plan, digests } = preview;
-  const [draft, setDraft] = useState(plan.goals);
+  const { plan } = preview;
+  const [draft, setDraft] = useState(() => previewDraft(preview));
   const [unchecked, setUnchecked] = useState(new Set<string>());
+  const [append, setAppend] = useState(false);
   if (!active) return null;
 
   function edit(change: (goals: OrganizedGoalDraft[]) => void) {
@@ -509,44 +620,13 @@ function PreviewEditor({ preview, active, saving, onBack, onClose, onCommit }: {
     });
   }
 
-  const sessions = new Map(digests.map(s => [s.sessionId, s]));
-  const destinations = draft.flatMap((goal, i) => goal.tasks.map((task, j) => ({
-    value: `${i}:${j}`, label: `${goal.title} / ${task.title}`,
+  const canAppend = currentGoal && !currentGoal.archived;
+  const target = append ? currentGoal : undefined;
+  const { cards, sessions, duplicates, goals, retained, omitted, pointCount, invalid } =
+    projectPreview(preview, draft, selected, unchecked, target);
+  const destinations = cards.flatMap(({ rows }, i) => rows.map(({ task, j }) => ({
+    value: `${i}:${j}`, label: `${draft[i].title} / ${task.title}`,
   })));
-  // Keep empty destinations available for moving back. Only count and submit non-empty tasks.
-  const edges = plan.goals.flatMap(goal => goal.tasks.flatMap(task => task.edges ?? []));
-  const cards = draft.map((goal, i) => {
-    const ids = new Set(goal.tasks.flatMap(task => task.sessionIds));
-    const original = plan.goals[i];
-    const originalIds = original.tasks.flatMap(task => task.sessionIds);
-    const moved = ids.size !== originalIds.length || originalIds.some(id => !ids.has(id));
-    const directories = new Set([...ids].map(id => sessions.get(id)?.cwd).filter((cwd): cwd is string => !!cwd));
-    // The server normalizes its suggested directory (e.g. a trailing slash in a transcript).
-    if (!moved || !directories.size) directories.add(original.cwd);
-    const cwd = goal.cwd.trim();
-    const tasks = goal.tasks.map((task, j) => ({
-      ...task,
-      title: task.title.trim(),
-      description: undefined,
-      edges: edges.filter(edge => ids.has(edge.from) && task.sessionIds.includes(edge.to)),
-      followUps: (task.followUps ?? []).flatMap((step, k) => {
-        if (unchecked.has(`${i}:${j}:${k}`) || !task.sessionIds.length) return [];
-        return [{ ...step, dependsOn: step.dependsOn?.filter(id => ids.has(id)) }];
-      }),
-    }));
-    const edgeCount = tasks.reduce((n, task) => n + task.edges.length +
-      task.followUps.reduce((sum, step) => sum + (step.dependsOn?.length ?? 0), 0), 0);
-    const output = {
-      ...goal, title: goal.title.trim(), cwd, tasks: tasks.filter(task => task.sessionIds.length),
-      description: plan.mode === 'deterministic' && !moved ? goal.description : undefined,
-    };
-    return { output, directories: [...directories], validCwd: directories.has(cwd), count: ids.size, edgeCount, moved };
-  });
-  const goals = cards.filter(card => card.count).map(card => card.output);
-  const pointCount = goals.reduce((n, goal) =>
-    n + goal.tasks.reduce((sum, task) => sum + task.sessionIds.length + task.followUps.length, 0), 0);
-  const invalid = cards.some(({ count, output, validCwd }) => count &&
-    (!validCwd || !output.title || output.tasks.some(task => !task.title)));
 
   return (
     <>
@@ -554,36 +634,55 @@ function PreviewEditor({ preview, active, saving, onBack, onClose, onCommit }: {
         <button className="tf-btn tf-btn-ghost tf-btn-sm" disabled={saving} onClick={onBack}>
           <ArrowLeft size={14} />{tr('返回重选')}
         </button>
-        <span className="tf-import-meta">{plan.mode === 'ai' ? tr('AI 智能整理') : tr('按目录组织')} · {tr('{0} 条会话', digests.length)}</span>
+        <span className="tf-import-meta">{plan.mode === 'ai' ? tr('AI 智能整理') : tr('按目录组织')} · {tr('{0} 条会话', retained.length)}</span>
       </div>
       <fieldset className="tf-import-scroll tf-import-preview" disabled={saving}>
+        <div className="tf-import-notice">
+          <div className="tf-segmented">
+            <button className="tf-segmented-item" aria-pressed={!append} data-active={!append}
+              onClick={() => setAppend(false)}>{tr('新建目标')}</button>
+            <button className="tf-segmented-item" aria-pressed={append} data-active={append} disabled={!canAppend}
+              onClick={() => setAppend(true)}>{tr('追加到当前目标')}</button>
+          </div>
+          {!canAppend ? <p>{tr('请先选择未归档的目标才能追加。')}</p> : target && (
+            <>
+              <p><strong>{goalLabel(target)}</strong> · {tr('将新建任务，保留目标原有的标题、背景和工作目录。')}</p>
+              {duplicates.size > 0 && <p>{tr('跳过重复会话 {0} 条', duplicates.size)} · {tr('不追加仅含重复会话的任务。')}</p>}
+              {target.autoAdvance && <p>{tr('已开启自动推进，待办可能自动运行并产生费用。')}</p>}
+            </>
+          )}
+        </div>
         {plan.warnings.length > 0 && (
           <div className="tf-import-notice" role="status">
-            {plan.warnings.map((warning, i) => <p key={i}>{warning}</p>)}
+            {plan.warnings.map((warning, i) => <p key={i}>{diagnostic(warning)}</p>)}
           </div>
         )}
-        {cards.some((card, i) => card.moved || card.output.tasks.length !== draft[i].tasks.length) && (
-          <div className="tf-import-notice">{tr('空任务和空目标不会创建，跨目标的依赖会自动移除。')}</div>
-        )}
+        {!retained.length ? <div className="tf-import-empty">{tr('没有可导入的会话，请返回重选。')}</div>
+          : cards.some((card, i) => card.moved || card.output.tasks.length !== draft[i].tasks.length) && (
+            <div className="tf-import-notice">{tr('空分组不会创建，缺少前置会话的依赖和待办会移除。')}</div>
+          )}
         {draft.map((goal, i) => {
-          const { count, edgeCount, validCwd, directories } = cards[i];
+          const { count, edgeCount, validCwd, directories, rows, output } = cards[i];
+          if (!rows.length || !retained.length) return null;
           return (
             <section className="tf-import-card" key={i}>
               <div className="tf-import-fields">
                 <div className="tf-import-line">
-                  <input className="tf-input" aria-label={tr('目标标题')} placeholder={tr('目标标题')} value={goal.title}
-                    onChange={e => edit(goals => { goals[i].title = e.target.value; })} />
+                  {target ? <strong className="tf-clamp-1">{goal.title}</strong> :
+                    <input className="tf-input" aria-label={tr('目标标题')} placeholder={tr('目标标题')} value={goal.title}
+                      onChange={e => edit(goals => { goals[i].title = e.target.value; })} />}
                   <span className="tf-badge">{tr('{0} 条会话 · 依赖边 {1} 条', count, edgeCount)}</span>
                 </div>
-                <label className="tf-import-line tf-import-meta">
+                {output.description && <span className="tf-import-meta">{output.description}</span>}
+                {!target && <label className="tf-import-line tf-import-meta">
                   {tr('工作目录')}
                   <input className="tf-input tf-mono" aria-label={tr('工作目录')} list={`import-dirs-${i}`} value={goal.cwd}
                     aria-invalid={!!count && !validCwd} onChange={e => edit(goals => { goals[i].cwd = e.target.value; })} />
-                </label>
+                </label>}
                 <datalist id={`import-dirs-${i}`}>
                   {directories.map(path => <option key={path} value={path} />)}
                 </datalist>
-                {!!count && !validCwd && (
+                {!target && !!count && !validCwd && (
                   <div className="tf-import-line tf-import-meta" role="alert">
                     {tr('请选择本组会话的工作目录')}
                     <button className="tf-btn tf-btn-sm" onClick={() => edit(goals => {
@@ -592,19 +691,23 @@ function PreviewEditor({ preview, active, saving, onBack, onClose, onCommit }: {
                   </div>
                 )}
               </div>
-              {goal.tasks.map((task, j) => (
+              {rows.map(({ task, j, sessionIds, steps }) => (
                 <div className="tf-import-task" key={j}>
                   <label className="tf-import-line tf-import-meta">
                     {tr('任务')}
                     <input className="tf-input" aria-label={tr('任务标题')} placeholder={tr('任务标题')} value={task.title}
                       onChange={e => edit(goals => { goals[i].tasks[j].title = e.target.value; })} />
                   </label>
-                  {task.sessionIds.map(id => {
+                  {sessionIds.map(id => {
                     const session = sessions.get(id)!;
                     return (
                       <div className="tf-import-assignment" key={id}>
                         <span className="tf-badge tf-mono">{getHarnessShortName(session.harness)}</span>
-                        <span className="tf-clamp-1" title={session.title}>{session.title}</span>
+                        <span className="tf-clamp-1" title={session.title}>
+                          {duplicates.has(id) && <span className="tf-import-pill">{tr('已导入')}</span>} {session.title}
+                        </span>
+                        <button className="tf-icon-btn" aria-label={tr('移除会话：{0}', session.title)}
+                          title={tr('移除会话：{0}', session.title)} onClick={() => onRemove(id)}><X size={15} /></button>
                         {destinations.length > 1 && (
                           <select className="tf-select" aria-label={tr('调整会话归属：{0}', session.title)}
                             value={`${i}:${j}`} onChange={e => move(id, i, j, e.target.value)}>
@@ -614,20 +717,17 @@ function PreviewEditor({ preview, active, saving, onBack, onClose, onCommit }: {
                       </div>
                     );
                   })}
-                  {!!task.sessionIds.length && task.followUps?.map((step, k) => {
-                    const key = `${i}:${j}:${k}`;
-                    return (
-                      <label className="tf-import-follow" key={key}>
-                        <input type="checkbox" checked={!unchecked.has(key)} onChange={e => {
-                          const next = new Set(unchecked);
-                          if (e.target.checked) next.delete(key);
-                          else next.add(key);
-                          setUnchecked(next);
-                        }} />
-                        <span>{tr('待办 ·')} {step.title}<span className="tf-import-meta">{step.prompt}</span></span>
-                      </label>
-                    );
-                  })}
+                  {steps.map(({ step, key }) => (
+                    <label className="tf-import-follow" key={key}>
+                      <input type="checkbox" checked={!unchecked.has(key)} onChange={e => {
+                        const next = new Set(unchecked);
+                        if (e.target.checked) next.delete(key);
+                        else next.add(key);
+                        setUnchecked(next);
+                      }} />
+                      <span>{tr('待办 ·')} {step.title}<span className="tf-import-meta">{step.prompt}</span></span>
+                    </label>
+                  ))}
                 </div>
               ))}
             </section>
@@ -636,10 +736,10 @@ function PreviewEditor({ preview, active, saving, onBack, onClose, onCommit }: {
       </fieldset>
       <footer className="tf-import-footer">
         <button className="tf-btn" disabled={saving} onClick={onClose}>{tr('取消')}</button>
-        <button className="tf-btn tf-btn-primary" disabled={invalid || saving || !goals.length}
-          onClick={() => onCommit({ goals, sessions: digests.map(sessionItem) })}>
+        <button className="tf-btn tf-btn-primary" disabled={invalid || saving || !goals.length || (append && !canAppend)}
+          onClick={() => onCommit({ goals, sessions: retained }, omitted)}>
           {saving && <Loader2 size={14} className="animate-spin" />}
-          {tr('确认创建 {0} 个 Goal（共 {1} 个点）', goals.length, pointCount)}
+          {append ? tr('确认追加（共 {0} 个新点）', pointCount) : tr('确认创建 {0} 个 Goal（共 {1} 个点）', goals.length, pointCount)}
         </button>
       </footer>
     </>

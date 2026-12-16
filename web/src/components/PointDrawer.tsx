@@ -1,4 +1,5 @@
-import { diagnostic } from '../lib/diagnostics.ts';
+import { diagnostic, terminalResumeCommand } from '../lib/diagnostics.ts';
+import { displayTasks, goalLabel } from '../lib/starter.ts';
 import { tr, type Message } from '../lib/i18n.ts';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -183,6 +184,7 @@ export function PointDrawer({
   }, [point.id, initialTab]);
 
   const live = isPointLive(point, liveRunIds);
+  const needsDecision = point.status === 'needs_human';
   const moveBlocked = live || point.status === 'running' || !!point.activeRunId;
   const task = tasks.find((t) => t.id === point.taskId);
   const statusMeta = getStatusPresentation(point.status, live);
@@ -373,6 +375,8 @@ export function PointDrawer({
 
   const harnessInfo = harnesses.find((h) => h.kind === point.harness);
   const modelOptions = harnessInfo?.models ?? [];
+  const defaultModel = defaultModelLabel(point.harness, harnessInfo, defaultEffort);
+  const modelLabel = (id: string) => harnessInfo?.modelLabels?.[id] ?? id;
 
   const handleToggleLock = async () => {
     if (togglingLock) return;
@@ -435,15 +439,13 @@ export function PointDrawer({
     }
   };
 
+  const answer = answerDraft.trim();
+  const canAnswer = !!answer && answeringMode === null && actionBusy === null;
   const handleSubmitAnswer = async (rerunPoint: boolean) => {
-    const text = answerDraft.trim();
-    if (!text || answeringMode !== null) return;
+    if (!canAnswer) return;
     setAnsweringMode(rerunPoint ? 'rerun' : 'save');
     try {
-      const submitted = await onAnswerPoint(point.id, {
-        answer: text,
-        rerunPoint,
-      });
+      const submitted = await onAnswerPoint(point.id, { answer, rerunPoint });
       if (submitted) setAnswerDraft('');
     } finally {
       setAnsweringMode(null);
@@ -598,8 +600,7 @@ export function PointDrawer({
           </button>
         </div>
 
-        {/* Row 2: Harness & Model Switcher + Execution Controls */}
-        <div className="tf-point-actions">
+        <div className="tf-point-config">
           <select
             className="tf-select tf-mono"
             value={point.harness}
@@ -620,7 +621,8 @@ export function PointDrawer({
           <select
             className="tf-select tf-mono tf-point-model"
             value={point.model ?? ''}
-            disabled={live || (point.harness === 'dsh' && !point.model)}
+            title={point.model ? modelLabel(point.model) : defaultModel}
+            disabled={live || (!modelOptions.length && !point.model)}
             onChange={(e) =>
               void onUpdatePoint(point.id, {
                 model: e.target.value || null,
@@ -628,17 +630,37 @@ export function PointDrawer({
             }
             aria-label={tr('选择模型')}
           >
-            <option value="">{defaultModelLabel(point.harness, harnessInfo, defaultEffort)}</option>
+            <option value="">{defaultModel}</option>
             {modelOptions.map((m) => (
               <option key={m} value={m}>
-                {harnessInfo?.modelLabels?.[m] ?? m}
+                {modelLabel(m)}
               </option>
             ))}
             {point.model && !modelOptions.includes(point.model) && (
-              <option value={point.model}>{point.model}</option>
+              <option value={point.model}>{modelLabel(point.model)}</option>
             )}
           </select>
 
+          {!live && (
+            <select
+              className="tf-select"
+              aria-label={tr('下次运行模式')}
+              title={tr('仅影响下次手动运行')}
+              value={runContextMode}
+              disabled={actionBusy !== null}
+              onChange={(e) => {
+                setNextMode(e.target.value as PointContextPlan['requestedMode']);
+                setPromptSource('next');
+              }}
+            >
+              <option value="auto">{tr('自动')}</option>
+              <option value="fresh">{tr('洁净新建')}</option>
+              <option value="resume" disabled={!point.nativeSessionId}>{tr('续跑本点')}</option>
+            </select>
+          )}
+        </div>
+
+        <div className="tf-point-actions">
           {live ? (
             <button
               type="button"
@@ -661,45 +683,29 @@ export function PointDrawer({
               <span>{tr('停止')}</span>
             </button>
           ) : (
-            <>
-              <select
-                className="tf-select"
-                aria-label={tr('下次运行模式')}
-                title={tr('仅影响下次手动运行')}
-                value={runContextMode}
-                disabled={actionBusy !== null}
-                onChange={(e) => {
-                  setNextMode(e.target.value as PointContextPlan['requestedMode']);
-                  setPromptSource('next');
-                }}
-              >
-                <option value="auto">{tr('自动')}</option>
-                <option value="fresh">{tr('洁净新建')}</option>
-                <option value="resume" disabled={!point.nativeSessionId}>{tr('续跑本点')}</option>
-              </select>
-              <button
-                type="button"
-                className="tf-btn tf-btn-sm tf-btn-primary"
-                disabled={actionBusy !== null}
-                onClick={async () => {
-                  setActionBusy('run');
-                  try {
-                    await onRunPoint(point.id, { mode: runContextMode });
-                  } finally {
-                    setActionBusy(null);
-                  }
-                }}
-                aria-label={latestRun ? tr('重跑') : tr('运行')}
-                title={contextPlan ? diagnostic(contextPlan.strategySummary) : undefined}
-              >
-                {actionBusy === 'run' ? (
-                  <Loader2 size={12} className="animate-spin" />
-                ) : (
-                  <Play size={12} />
-                )}
-                <span>{latestRun ? tr('重跑') : tr('运行')}</span>
-              </button>
-            </>
+            <button
+              type="button"
+              className={needsDecision ? 'tf-btn tf-btn-sm' : 'tf-btn tf-btn-sm tf-btn-primary'}
+              disabled={actionBusy !== null || answeringMode !== null}
+              onClick={async () => {
+                if (needsDecision && !window.confirm(tr('直接运行会跳过本次拍板，且可能消耗额度。仍要运行吗？'))) return;
+                setActionBusy('run');
+                try {
+                  await onRunPoint(point.id, { mode: runContextMode });
+                } finally {
+                  setActionBusy(null);
+                }
+              }}
+              aria-label={latestRun ? tr('重跑') : tr('运行')}
+              title={contextPlan ? diagnostic(contextPlan.strategySummary) : undefined}
+            >
+              {actionBusy === 'run' ? (
+                <Loader2 size={12} className="animate-spin" />
+              ) : (
+                <Play size={12} />
+              )}
+              <span>{latestRun ? tr('重跑') : tr('运行')}</span>
+            </button>
           )}
 
           <button
@@ -802,11 +808,12 @@ export function PointDrawer({
       )}
 
       {/* Contextual State Banners (Shown ONLY when applicable) */}
-      {point.status === 'needs_human' && (
+      {needsDecision && (
         <form
+          className="tf-point-decision"
           onSubmit={(e) => {
             e.preventDefault();
-            void handleSubmitAnswer(true);
+            void handleSubmitAnswer(false);
           }}
           style={{
             padding: '12px 16px',
@@ -830,7 +837,8 @@ export function PointDrawer({
                 <button
                   key={i}
                   type="button"
-                  className={`tf-btn tf-btn-sm ${answerDraft === opt ? 'tf-btn-primary' : ''}`}
+                  className="tf-btn tf-btn-sm"
+                  aria-pressed={answerDraft === opt}
                   onClick={() => setAnswerDraft(opt)}
                 >
                   {opt}
@@ -865,12 +873,11 @@ export function PointDrawer({
                 ? tr('确认后锁定，影响后续 {0} 步。「继续执行」会让 AI 运行这一步。', blastPoints.length)
                 : tr('决定将锁定。「继续执行」会让 AI 运行这一步。')}
             </span>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
               <button
-                type="button"
-                className={point.lastRunId ? 'tf-btn tf-btn-sm' : 'tf-btn tf-btn-sm tf-btn-primary'}
-                disabled={!answerDraft.trim() || answeringMode !== null}
-                onClick={() => void handleSubmitAnswer(false)}
+                type="submit"
+                className="tf-btn tf-btn-sm tf-btn-primary"
+                disabled={!canAnswer}
               >
                 {answeringMode === 'save' ? (
                   <Loader2 size={12} className="animate-spin" />
@@ -878,9 +885,10 @@ export function PointDrawer({
                 <span>{tr('确认决定')}</span>
               </button>
               <button
-                type="submit"
-                className={point.lastRunId ? 'tf-btn tf-btn-sm tf-btn-primary' : 'tf-btn tf-btn-sm'}
-                disabled={!answerDraft.trim() || answeringMode !== null}
+                type="button"
+                className="tf-btn tf-btn-sm"
+                disabled={!canAnswer}
+                onClick={() => void handleSubmitAnswer(true)}
               >
                 {answeringMode === 'rerun' ? (
                   <Loader2 size={12} className="animate-spin" />
@@ -1247,7 +1255,7 @@ export function PointDrawer({
                   color: 'var(--color-muted)',
                 }}
               >
-                {point.status === 'needs_human'
+                {needsDecision
                   ? tr('请在上方回答问题，确认后会在这里显示你的决定。')
                   : tr('点击上方「运行」，完成后在这里查看结果。')}
               </div>
@@ -1468,7 +1476,7 @@ export function PointDrawer({
               >
                 <select
                   className="tf-select"
-                  style={{ width: 72, flexShrink: 0, height: 30, fontSize: 'var(--text-caption)', padding: '0 6px' }}
+                  style={{ width: 'auto', flexShrink: 0, height: 30, fontSize: 'var(--text-caption)', padding: '0 6px' }}
                   value={linkDirection}
                   onChange={(e) => {
                     setLinkDirection(e.target.value as 'upstream' | 'downstream');
@@ -1481,8 +1489,9 @@ export function PointDrawer({
                 </select>
                 <select
                   className="tf-select"
-                  style={{ flex: 1, minWidth: 0, height: 30, fontSize: 'var(--text-caption)' }}
+                  style={{ flex: 1, minWidth: 0, height: 30, fontSize: 'var(--text-caption)', textOverflow: 'ellipsis' }}
                   value={selectedPeerId}
+                  title={pointsById.get(selectedPeerId)?.title}
                   onChange={(e) => setSelectedPeerId(e.target.value)}
                   disabled={linkCandidates.length === 0}
                   aria-label={linkDirection === 'upstream' ? tr('选择前置探索点') : tr('选择下游探索点')}
@@ -1546,7 +1555,7 @@ function MovePointBar({
   const crossGoal = goalId !== point.goalId;
   const destinations = goals.filter((g) => !g.archived || g.id === point.goalId);
   const goal = destinations.find((g) => g.id === goalId);
-  const options = crossGoal ? remoteTasks : tasks;
+  const options = crossGoal ? goal && remoteTasks && displayTasks(goal, remoteTasks) : tasks;
   const task = options?.find((t) => t.id === taskId) ?? options?.[0];
 
   useEffect(() => {
@@ -1575,7 +1584,7 @@ function MovePointBar({
           }}
         >
           {destinations.map((g) => (
-            <option key={g.id} value={g.id}>{g.title}{g.archived ? tr('（已归档）') : ''}</option>
+            <option key={g.id} value={g.id}>{goalLabel(g)}{g.archived ? tr('（已归档）') : ''}</option>
           ))}
         </select>
         <select
@@ -1847,14 +1856,7 @@ function SessionPanel({
     };
   }, [crossReads, point.id]);
 
-  const effectiveNativeSessionId =
-    run ? run.nativeSessionId : point.nativeSessionId;
-  const effectiveHarness = run?.harness ?? point.harness;
-  const resumeCliCmd = effectiveNativeSessionId
-    ? effectiveHarness === 'codex'
-      ? `codex resume ${effectiveNativeSessionId}`
-      : `${effectiveHarness} -r ${effectiveNativeSessionId}`
-    : null;
+  const resumeCliCmd = terminalResumeCommand(run);
 
   const handleCopyCmd = async () => {
     if (!resumeCliCmd) return;
@@ -2010,7 +2012,6 @@ function SessionPanel({
           }}
         >
           <div
-            className="tf-mono tf-clamp-1"
             style={{
               display: 'flex',
               alignItems: 'center',
@@ -2019,10 +2020,9 @@ function SessionPanel({
               color: 'var(--color-body)',
               minWidth: 0,
             }}
-            title={resumeCliCmd}
           >
             <Terminal size={12} style={{ flexShrink: 0, color: 'var(--color-muted)' }} />
-            <span className="tf-clamp-1">{resumeCliCmd}</span>
+            <code className="tf-mono" style={{ overflowWrap: 'anywhere' }}>{resumeCliCmd}</code>
           </div>
           <button
             type="button"
@@ -2125,6 +2125,14 @@ const EVENT_KIND_LABEL: Record<SessionEvent['kind'], Message> = {
   error: '错误',
   usage: '用量',
 };
+
+function eventHeading(event: SessionEvent) {
+  const key = event.contextCompacted ? '压缩' : EVENT_KIND_LABEL[event.kind];
+  const label = tr(key);
+  const title = event.kind === 'cross_read' || event.kind === 'graph_op'
+    ? diagnostic(event.title) : event.title;
+  return { label, title: [title, event.toolName].find(text => text && text !== label && text !== key) };
+}
 
 function useSessionTimeline(
   pointId: string, runId: string | undefined, scope: TimelineScope, query: string, refresh: number,
@@ -2288,8 +2296,7 @@ function SessionReplyCard({
   const [error, setError] = useState<string | null>(null);
   const current = detail ?? event;
   const isUser = event.kind === 'user';
-  const label = tr(EVENT_KIND_LABEL[event.kind]);
-  const title = event.title && event.title !== label ? event.title : '';
+  const { label, title } = eventHeading(event);
 
   const loadDetail = async (includeRaw: boolean) => {
     if (loading) return;
@@ -2383,8 +2390,7 @@ function SessionEventRow({
   const badgeClass = event.contextCompacted ? 'tf-badge-needs_human'
     : isError ? 'tf-badge-failed' : isCrossRead ? 'tf-badge-xread' : '';
   const preview = event.text;
-  const title = event.title && (isCrossRead || event.kind === 'graph_op')
-    ? diagnostic(event.title) : event.title || event.toolName;
+  const { label, title } = eventHeading(event);
 
   const loadDetail = async (includeRaw: boolean) => {
     if (loading) return;
@@ -2416,11 +2422,9 @@ function SessionEventRow({
       <button type="button" className="tf-event-row" aria-expanded={expanded} onClick={toggle}>
         {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
         <span className="tf-mono">#{event.index}</span>
-        <span className={`tf-badge ${badgeClass}`}>
-          {event.contextCompacted ? tr('压缩') : tr(EVENT_KIND_LABEL[event.kind])}
-        </span>
+        <span className={`tf-badge ${badgeClass}`}>{label}</span>
         <span className="tf-clamp-1" title={title}>
-          <strong>{title}</strong>
+          {title && <strong>{title}</strong>}
           {!expanded && preview && preview !== title && (
             <> {event.kind === 'message' ? markdownPreview(preview) : preview}</>
           )}
