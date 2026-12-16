@@ -1,10 +1,14 @@
 import { readFileSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
-import type { Goal, GoalGraphSnapshot, Point, Run } from '../../../shared/types.ts';
+import { isPausingHumanGate } from '../../../shared/human-gate.ts';
+import { HARNESSES, REASONING_EFFORTS } from '../../../shared/types.ts';
+import type {
+  Goal, GoalGraphSnapshot, HarnessKind, Point, PointContextPlan, Run, TrifoldSettings,
+} from '../../../shared/types.ts';
 import { assessGoal, isCursor } from '../core/attention.ts';
 import type { GoalAttention } from '../core/attention.ts';
-import { questionId } from '../core/graph.ts';
+import { getReadyPoints, questionId } from '../core/graph.ts';
 import { apiBase, CliError, connect, EXIT, id, request } from './client.ts';
 
 const string = { type: 'string' } as const;
@@ -188,7 +192,171 @@ async function answer(argv: string[]) {
     (result.staledPointIds.length ? `\nNow stale: ${result.staledPointIds.join(', ')}` : ''));
 }
 
-const commands: Record<string, (argv: string[]) => Promise<void>> = { status, wait, answer };
+function oneOf<T extends string>(flag: string, value: string | undefined, allowed: readonly T[]): T | undefined {
+  if (value === undefined || allowed.includes(value as T)) return value as T | undefined;
+  throw new CliError(`--${flag} must be one of: ${allowed.join(', ')}.`, EXIT.usage);
+}
+
+/** DSH reads both from its own profile, and Cursor has no effort switch. The server fails a run that overrides them. */
+function refuseOverride(harness: HarnessKind, model?: string | null, effort?: string) {
+  if (harness === 'dsh' && ((model && model !== 'default') || effort)) {
+    throw new CliError('DSH takes its model and effort from the headless profile.', EXIT.usage);
+  }
+  if (harness === 'cursor' && effort) throw new CliError('Cursor has no separate effort setting.', EXIT.usage);
+}
+
+/** What the server will use for this launch. See launchPointRun. */
+async function launchPlan({ remote }: Goal, points: Point[], override: { harness?: HarnessKind; model?: string; effort?: string } = {}) {
+  const { settings } = await request<{ settings: TrifoldSettings }>('settings');
+  return {
+    permissionMode: settings.permissionMode,
+    ...(remote && { remote }),
+    effort: override.effort ?? settings.defaultEffort,
+    points: points.map(point => {
+      const harness = override.harness ?? point.harness;
+      const model = override.model || (point.harness === harness && point.model) || settings.defaultModels[harness] || 'default';
+      refuseOverride(harness, model, override.effort);
+      return { id: point.id, title: point.title, harness, model };
+    }),
+  };
+}
+
+type Plan = Awaited<ReturnType<typeof launchPlan>>;
+
+/** Commands that spend quota or delete data only show what they would do until `--yes` is added. */
+function showPreview(json: boolean | undefined, data: object, lines: string[]) {
+  if (json) printJson({ preview: true, ...data });
+  else console.log([...lines, 'Nothing has changed yet. Add --yes to go ahead.'].join('\n'));
+  process.exitCode = EXIT.preview;
+}
+
+/** A remote Goal also has a local folder, which is not where the work happens. */
+const workspace = ({ remote }: Plan, { goal }: GoalGraphSnapshot) => remote
+  ? `remote workspace ${remote.remoteCwd} on ${remote.sshTarget} over SSH (local folder ${goal.cwd})` : `workspace ${goal.cwd}`;
+
+const launchLines = (plan: Plan, graph: GoalGraphSnapshot) => [
+  ...plan.points.map(p => `  ${p.id} ${p.title} [${p.harness}, model ${p.model}]`),
+  `Effort ${plan.effort} or the nearest level the model supports, permission ${plan.permissionMode}, ${workspace(plan, graph)}`,
+  'This uses model quota.',
+];
+
+const printStarted = (json: boolean | undefined, runs: Run[]) => json
+  ? printJson({ started: runs.map(run => ({ pointId: run.pointId, runId: run.id, harness: run.harness, model: run.model })) })
+  : console.log((runs.map(run => `Started ${run.pointId} [${run.harness}, model ${run.model}] as ${run.id}.`).join('\n') || 'Nothing started.'));
+
+async function run(argv: string[]) {
+  const { values, positionals } = parseArgs({
+    args: argv, allowPositionals: true,
+    options: { mode: string, harness: string, model: string, effort: string, extra: string, yes: boolean, json: boolean },
+  });
+  const [pointId] = positionals;
+  if (positionals.length !== 1) {
+    throw new CliError('Usage: trifold run <pointId> [--mode auto|fresh|resume] [--harness <kind>] [--model <id>] ' +
+      "[--effort <level>] [--extra '...'] [--yes]", EXIT.usage);
+  }
+  const mode = oneOf('mode', values.mode, ['auto', 'fresh', 'resume']) ?? 'auto';
+  const harness = oneOf('harness', values.harness, HARNESSES);
+  const effort = oneOf('effort', values.effort, REASONING_EFFORTS);
+  const { model } = values;
+  const extraInstruction = values.extra && readText(values.extra);
+  const { point, graph } = await findPoint(pointId);
+  if (point.status === 'needs_human') {
+    throw new CliError('This Point is waiting for a decision. Running it would drop the question. Use `trifold answer`.', EXIT.conflict);
+  }
+  if (point.activeRunId || point.status === 'running') throw new CliError('This Point is already running.', EXIT.conflict);
+  const query = new URLSearchParams({ mode, ...(harness && { harness }) });
+  const { sessionStrategy } = await request<PointContextPlan>(`points/${id(pointId)}/context?${query}`);
+  if (mode === 'resume' && sessionStrategy !== 'resume_self') {
+    throw new CliError('There is no session to resume with this harness. Use --mode auto or fresh.', EXIT.usage);
+  }
+  const plan = await launchPlan(graph.goal, [point], { harness, model, effort });
+  if (values.yes) {
+    const { run } = await request<{ run: Run }>(
+      `points/${id(pointId)}/run`, { mode, harness, model, effort, extraInstruction, refuseNeedsHuman: true }, undefined, LAUNCH,
+    );
+    return printStarted(values.json, [run]);
+  }
+  const statusOf = new Map(graph.points.map(p => [p.id, p]));
+  const unfinished = graph.edges.filter(e => e.toPointId === pointId).map(e => statusOf.get(e.fromPointId)!)
+    .filter(p => p.status !== 'done').map(({ id, title, status }) => ({ id, title, status }));
+  showPreview(values.json, { ...plan, sessionStrategy, unfinishedInputs: unfinished }, [
+    'Would start:', ...launchLines(plan, graph), `Session: ${sessionStrategy}`,
+    ...(unfinished.length ? ['Warning: these inputs are not done, so the result will end up stale:',
+      ...unfinished.map(p => `  ${p.id} ${p.title} [${p.status}]`)] : []),
+  ]);
+}
+
+/** The Points one wave would start, as in runReadyPoints. */
+function nextWave(graph: GoalGraphSnapshot, includeStale = false, max = 3): Point[] {
+  const live = new Set(graph.liveRunIds);
+  const busy = new Set(graph.points.filter(p => graph.runsByPoint[p.id]?.some(r => live.has(r.id))).map(p => p.id));
+  return getReadyPoints(graph.points, graph.edges, includeStale)
+    .filter(p => !graph.edges.some(e => e.toPointId === p.id && busy.has(e.fromPointId)))
+    .slice(0, Math.max(0, max - busy.size));
+}
+
+async function runReady(argv: string[]) {
+  const { values } = parseArgs({
+    args: argv, options: { goal: string, 'include-stale': boolean, max: string, yes: boolean, json: boolean },
+  });
+  if (!values.goal) throw new CliError('run-ready requires --goal <id>.', EXIT.usage);
+  const max = Number(values.max ?? 3);
+  if (!Number.isInteger(max) || max < 1) throw new CliError('--max must be a whole number above 0.', EXIT.usage);
+  const path = `goals/${id(values.goal)}`;
+  const includeStale = values['include-stale'];
+  if (values.yes) {
+    const { startedRuns } = await request<{ startedRuns: Run[] }>(
+      `${path}/run-ready`, { includeStale, maxConcurrency: max }, undefined, LAUNCH,
+    );
+    return printStarted(values.json, startedRuns);
+  }
+  const graph = await request<GoalGraphSnapshot>(`${path}/graph`);
+  const wave = nextWave(graph, includeStale, max);
+  if (!wave.length) {
+    process.exitCode = EXIT.preview;
+    return values.json ? printJson({ preview: true, points: [] }) : console.log('No Point is ready, or all slots are in use.');
+  }
+  const plan = await launchPlan(graph.goal, wave);
+  showPreview(values.json, plan, ['Would start:', ...launchLines(plan, graph)]);
+}
+
+async function auto(argv: string[]) {
+  const { values, positionals: [goalId, state, ...rest] } = parseArgs({
+    args: argv, allowPositionals: true, options: { yes: boolean, json: boolean },
+  });
+  if (!goalId || rest.length || (state !== 'on' && state !== 'off')) {
+    throw new CliError('Usage: trifold auto <goalId> on|off [--yes]', EXIT.usage);
+  }
+  const path = `goals/${id(goalId)}`;
+  if (state === 'on' && !values.yes) {
+    const graph = await request<GoalGraphSnapshot>(`${path}/graph`);
+    if (graph.goal.archived) throw new CliError('This Goal is archived. Restore it first.', EXIT.error);
+    const byId = new Map(graph.points.map(p => [p.id, p]));
+    const blocked = assessGoal(graph).failed.length > 0 || graph.points.some(p => isPausingHumanGate(p, byId, graph.edges));
+    const plan = await launchPlan(graph.goal, blocked ? [] : nextWave(graph));
+    return showPreview(values.json, { ...plan, blocked }, [
+      blocked ? 'An open decision or a failure pauses auto-advance, so nothing starts yet.'
+        : plan.points.length ? 'Would start now:' : 'Nothing is ready to start now.',
+      ...launchLines(plan, graph),
+      'While it is on, every Point starts by itself once its inputs are done, up to three at a time.',
+    ]);
+  }
+  const { goal } = await request<{ goal: Goal }>(path, { autoAdvance: state === 'on' }, undefined, { method: 'PATCH' });
+  if (values.json) return printJson({ goal: { id: goal.id, title: goal.title, autoAdvance: goal.autoAdvance } });
+  console.log(`Auto-advance is ${state} for ${goal.title}.` + (state === 'off' ? ' Live runs continue.' : ''));
+}
+
+async function stop(argv: string[]) {
+  const { values, positionals } = parseArgs({ args: argv, allowPositionals: true, options: { json: boolean } });
+  if (positionals.length !== 1) throw new CliError('Usage: trifold stop <pointId>', EXIT.usage);
+  const { point } = await request<{ point: Point }>(`points/${id(positionals[0])}/stop`, {});
+  if (values.json) return printJson({ point: summary(point) });
+  console.log(`${point.title} (${point.id}) is not running. Its status is ${point.status}.`);
+}
+
+const commands: Record<string, (argv: string[]) => Promise<void>> = {
+  status, wait, answer, run, 'run-ready': runReady, auto, stop,
+};
 
 /** Runs a command meant for the person or agent operating Trifold. Returns false for any other command. */
 export async function runOperatorCommand(name: string, argv: string[]): Promise<boolean> {

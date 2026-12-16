@@ -691,6 +691,9 @@ export class HarnessRunner implements HarnessRunnerLike {
     }
     // The switch can close while a remote workspace is being checked.
     if (autoResumeOf && !goal.autoAdvance) throw new WorkerConflictError('Auto-advance was turned off');
+    if (args.refuseNeedsHuman && current.status === 'needs_human') {
+      throw new WorkerConflictError('This Point is waiting for a decision. Running it would drop the question');
+    }
     const { goalId } = current;
     const task = store.getTask(current.taskId);
     if (!task) throw new Error('Task not found');

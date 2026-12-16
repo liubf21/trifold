@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
-import type { Server, ServerResponse } from 'node:http';
+import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -38,6 +38,13 @@ function fixture(t: TestContext) {
   return { dir, store, goalId, create, createRun, ask, graph };
 }
 
+/** The runner reads these in the test process, which hosts the server. */
+function setEnv(t: TestContext, name: string, value: string) {
+  const before = process.env[name];
+  process.env[name] = value;
+  t.after(() => before === undefined ? delete process.env[name] : process.env[name] = before);
+}
+
 async function serve(t: TestContext) {
   const setup = fixture(t);
   const { store, dir } = setup;
@@ -45,6 +52,7 @@ async function serve(t: TestContext) {
   const streams = new Set<ServerResponse>();
   let graphReads = 0;
   let dropGraph = false;
+  let beforeRequest: ((req: IncomingMessage) => void) | undefined;
   const start = async (port = 0): Promise<Server> => {
     const server = createServer();
     server.listen(port, '127.0.0.1');
@@ -53,6 +61,7 @@ async function serve(t: TestContext) {
     const runner = new HarnessRunner({ store, eventBus, apiUrl, cliPath });
     const handle = createRequestHandler({ store, eventBus, runner, apiUrl, staticDir: dir });
     server.on('request', (req, res) => {
+      beforeRequest?.(req);
       if (req.url?.startsWith('/api/events')) streams.add(res.once('close', () => streams.delete(res)));
       if (req.url?.endsWith('/graph')) {
         graphReads += 1;
@@ -91,7 +100,8 @@ async function serve(t: TestContext) {
     await stop();
     server = await start(port);
   };
-  return { ...setup, eventBus, cli, waiting, reads, changed, restart, dropNextGraph: () => { dropGraph = true; } };
+  return { ...setup, eventBus, cli, waiting, reads, changed, restart, dropNextGraph: () => { dropGraph = true; },
+    onRequest: (handler: typeof beforeRequest) => { beforeRequest = handler; } };
 }
 
 test('assessGoal reports each question and failure once per cursor', t => {
@@ -295,4 +305,107 @@ test('an interrupted reply to an answer says that it may have been recorded', as
   });
   assert.equal(code, 5);
   assert.match(stderr, /may have been applied/);
+});
+
+test('run commands preview without --yes and start what they showed', async t => {
+  const { dir, goalId, store, create, ask, cli } = await serve(t);
+  const bin = join(dir, 'codex');
+  writeFileSync(bin, `#!/usr/bin/env node
+if (process.argv.includes('--version')) { console.log('codex-cli 1.0.0'); process.exit(); }
+console.log(JSON.stringify({ type: 'thread.started', thread_id: 'thread' }));
+console.log(JSON.stringify({ type: 'item.completed', item: { id: '1', type: 'agent_message', text: 'Finished' } }));
+`, { mode: 0o755 });
+  setEnv(t, 'TRIFOLD_CODEX_BIN', bin);
+
+  const a = create('A'), b = create('B', a), c = create('C', b), gate = create('Gate', c);
+  ask(gate, '2026-01-01T00:00:00.000Z');
+  const runs = () => store.listRunsForGoal(goalId).length;
+  const json = async (...args: string[]) => {
+    const { code, stdout, stderr } = await cli([...args, '--json']);
+    return { code, stderr, ...(stdout && JSON.parse(stdout)) };
+  };
+
+  const early = await json('run', b, '--effort', 'low', '--model', 'm1');
+  assert.deepEqual([early.code, early.effort, early.points[0].model, early.unfinishedInputs.map((p: { id: string }) => p.id)],
+    [3, 'low', 'm1', [a]]);
+  const wave = await json('run-ready', '--goal', goalId);
+  assert.deepEqual([wave.code, wave.points.map((p: { id: string }) => p.id)], [3, [a]]);
+  const auto = await json('auto', goalId, 'on');
+  assert.deepEqual([auto.code, auto.blocked, auto.points.length], [3, false, 1]);
+  assert.match((await cli(['auto', goalId, 'on'])).stdout, /Would start now:[\s\S]*uses model quota[\s\S]*Add --yes/);
+  for (const args of [['run', a, '--effort', 'huge'], ['run', a, '--mode', 'x'], ['run'], ['run-ready'],
+    ['run', a, '--mode', 'resume'], ['run', a, '--harness', 'dsh', '--effort', 'low'],
+    ['run', a, '--harness', 'cursor', '--effort', 'low'],
+    ['run-ready', '--goal', goalId, '--max', '0'], ['auto', goalId], ['stop']]) {
+    assert.equal((await cli(args)).code, 2, args.join(' '));
+  }
+  assert.equal((await json('run', a, '--mode', 'resume', '--yes')).code, 2, 'the same checks apply with --yes');
+  const dsh = store.createPoint({ goalId, taskId: store.getPoint(a)!.taskId, title: 'D', prompt: 'D', harness: 'dsh', model: 'm1' }).point.id;
+  assert.equal((await json('run', dsh, '--yes')).code, 2, 'DSH would fail with a saved model');
+  store.deletePoint(dsh);
+  assert.equal((await json('run', gate, '--yes')).code, 4, 'running a gate would drop its question');
+  assert.deepEqual([runs(), store.getGoal(goalId)?.autoAdvance], [0, false], 'nothing has started yet');
+
+  const full = await json('run-ready', '--goal', store.createGoal({ title: 'Empty', cwd: dir }).id);
+  assert.deepEqual([full.code, full.points], [3, []], 'an empty preview is still a preview');
+  store.updateGoal(goalId, { archived: true });
+  assert.equal((await json('auto', goalId, 'on')).code, 1);
+  store.updateGoal(goalId, { archived: false });
+
+  const started = await json('run-ready', '--goal', goalId, '--yes');
+  assert.deepEqual([started.code, started.started.map((r: { pointId: string }) => r.pointId)], [0, [a]]);
+  assert.equal((await json('wait', '--goal', goalId)).reason, 'idle');
+  assert.equal((await json('run', b, '--yes')).started[0].pointId, b);
+  assert.equal((await json('wait', '--goal', goalId)).reason, 'idle');
+  assert.equal((await json('auto', goalId, 'on', '--yes')).goal.autoAdvance, true);
+  assert.equal((await json('wait', '--goal', goalId)).reason, 'needs_human');
+  assert.equal(runs(), 3);
+  assert.equal((await json('auto', goalId, 'off')).goal.autoAdvance, false);
+  assert.equal((await json('stop', c)).point.status, 'done');
+});
+
+test('run refuses to drop a question that opens after the CLI read the Point', async t => {
+  const { dir, goalId, store, create, ask, cli, onRequest } = await serve(t);
+  const a = create('A');
+  onRequest(req => { if (req.url === `/api/points/${a}/run`) ask(a, '2026-01-01T00:00:00.000Z'); });
+  const raced = await cli(['run', a, '--yes']);
+  assert.deepEqual([raced.code, /waiting for a decision/.test(raced.stderr)], [4, true]);
+  const { status, pendingQuestion } = store.getPoint(a)!;
+  assert.deepEqual([status, pendingQuestion?.question], ['needs_human', 'Which one?']);
+  onRequest(undefined);
+
+  // The same over SSH, with the question opening during the connection check.
+  const ssh = join(dir, 'ssh');
+  writeFileSync(ssh, `#!/bin/sh\ntouch '${dir}/checking'\nwhile [ ! -f '${dir}/go' ]; do sleep 0.02; done\necho /work\n`, { mode: 0o755 });
+  setEnv(t, 'TRIFOLD_SSH_BIN', ssh);
+  store.updateGoal(goalId, { remote: { sshTarget: 'host', remoteCwd: '/work' } });
+  const b = create('B');
+  const remote = cli(['run', b, '--yes']);
+  while (!existsSync(join(dir, 'checking'))) await new Promise(r => setTimeout(r, 10));
+  ask(b, '2026-01-01T00:00:00.000Z');
+  writeFileSync(join(dir, 'go'), '');
+  assert.equal((await remote).code, 4);
+  assert.equal(store.getPoint(b)?.pendingQuestion?.question, 'Which one?');
+  assert.equal(store.listRunsForGoal(goalId).length, 0);
+});
+
+test('previews of a remote Goal show where the work runs, without connecting', async t => {
+  const { dir, goalId, store, create, cli } = await serve(t);
+  setEnv(t, 'TRIFOLD_SSH_BIN', join(dir, 'ssh'));
+  writeFileSync(join(dir, 'ssh'), `#!/bin/sh\ntouch '${dir}/connected'\necho /work\n`, { mode: 0o755 });
+  const a = create('A');
+  const remote = { sshTarget: 'host', remoteCwd: '/work' };
+  const commands = [['run', a], ['run-ready', '--goal', goalId], ['auto', goalId, 'on']];
+  for (const command of commands) {
+    assert.equal('remote' in JSON.parse((await cli([...command, '--json'])).stdout), false);
+    assert.ok((await cli(command)).stdout.includes(`permission workspace-write, workspace ${dir}\n`));
+  }
+  store.updateGoal(goalId, { remote });
+  for (const command of commands) {
+    const json = await cli([...command, '--json']);
+    assert.deepEqual([json.code, JSON.parse(json.stdout).remote], [3, remote], command[0]);
+    const { stdout } = await cli(command);
+    assert.ok(stdout.includes(`permission workspace-write, remote workspace /work on host over SSH (local folder ${store.getGoal(goalId)!.cwd})\n`), stdout);
+  }
+  assert.deepEqual([store.listRunsForGoal(goalId), existsSync(join(dir, 'connected'))], [[], false]);
 });

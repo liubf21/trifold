@@ -1071,6 +1071,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             inheritFromPointId?: string | null;
             inheritStrategy?: unknown;
             extraInstruction?: string;
+            refuseNeedsHuman?: boolean;
           }>(req);
           if (!validInheritStrategy(body.inheritStrategy)) {
             return sendError(res, 400, 'inheritStrategy must be one of: auto, append, fork');
@@ -1090,6 +1091,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             inheritFromPointId: body.inheritFromPointId,
             inheritStrategy: body.inheritStrategy,
             extraInstruction: body.extraInstruction,
+            refuseNeedsHuman: body.refuseNeedsHuman,
           });
           sendJson(res, 200, started);
           return;

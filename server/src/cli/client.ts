@@ -1,5 +1,5 @@
 /** Exit codes of the operator commands. Older commands only use 0 and 1. */
-export const EXIT = { error: 1, usage: 2, conflict: 4, unreachable: 5, timeout: 124 } as const;
+export const EXIT = { error: 1, usage: 2, preview: 3, conflict: 4, unreachable: 5, timeout: 124 } as const;
 
 export class CliError extends Error {
   readonly exitCode: number;

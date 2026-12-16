@@ -38,6 +38,12 @@ const usage = `Usage: trifold [--host <host>] [--port <port>] [--data-dir <dir>]
        Block until a decision, a failure, or a finished or idle Goal needs you
   answer <pointId> --question-id <id> --text '...' [--rerun | --no-rerun] [--json]
        Pass on a decision the user made
+  run <pointId> [--mode auto|fresh|resume] [--harness <kind>] [--model <id>] [--effort <level>]
+                [--extra '...'] [--yes]  Start or rerun one Point
+  run-ready --goal <id> [--include-stale] [--max 3] [--yes]  Start the Points whose inputs are done
+  auto <goalId> on|off [--yes]  Start every later Point automatically, or stop doing so
+  stop <pointId>  Stop a live run
+       run, run-ready and auto on use quota. Without --yes they only show what would start.
   graph [--goal <id>]
   read-session <pointId> [--level card|index|slice] [--from 0] [--limit 30] [--query '...']
                          [--max-chars N] [--event-index N] [--include-raw]
