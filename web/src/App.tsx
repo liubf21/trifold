@@ -61,6 +61,7 @@ import {
   useTrifoldEvents,
   type HealthResponse,
 } from './lib/api.ts';
+import { isActiveHumanGate } from '../../shared/human-gate.ts';
 import { computeReadyPointIds, getHarnessShortName, harnessStatusLabel, isPointLive } from './lib/layout.ts';
 import { Sidebar, TrifoldLogo, type GoalEditor } from './components/Sidebar.tsx';
 import { CommandBar } from './components/CommandBar.tsx';
@@ -362,11 +363,11 @@ export function App() {
     () =>
       points.filter(
         (p) =>
-          p.status === 'needs_human' ||
+          isActiveHumanGate(p, pointsById, edges) ||
           p.status === 'stale' ||
           p.status === 'failed',
       ).length,
-    [points],
+    [points, pointsById, edges],
   );
 
   const staleCount = useMemo(

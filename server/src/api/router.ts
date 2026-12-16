@@ -28,6 +28,7 @@ import {
   runConclusionPatch,
   TASK_DESCRIPTION_CHANGED,
   EdgeConflictError,
+  gateNotDueReason,
   isGraphPatchOp,
   type TransactionalStore,
 } from '../core/graph.ts';
@@ -888,6 +889,8 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             JSON.stringify(body.conclusion) !== JSON.stringify(existing.conclusion);
           const semanticChanged = promptChanged || conclusionChanged;
           const invalidate = promptChanged && !conclusionChanged && !body.status && existing.status === 'done';
+          // Editing a question cannot manufacture a worker request.
+          if (body.pendingQuestion) body.pendingQuestion = { ...body.pendingQuestion, runId: existing.pendingQuestion?.runId ?? null };
           const updated = store.updatePoint(pointId, {
             ...body,
             lockedByHuman: body.lockedByHuman ?? (promptChanged ? true : undefined),
@@ -952,6 +955,8 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             if (body.questionId !== undefined && body.questionId !== questionId(point)) {
               throw new PointRunConflictError('The question has changed. Read it again before answering');
             }
+            const notDue = gateNotDueReason(store, point);
+            if (notDue) throw new PointRunConflictError(notDue);
             return point;
           };
           const { goalId, nativeSessionId } = openGate();
@@ -967,7 +972,8 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
               lockedByHuman: true,
               pendingQuestion: null,
               status: body.rerunPoint ? 'pending' : 'done',
-              staleReason: null,
+              // A rerun still has to tell the resumed session what changed while it waited.
+              staleReason: body.rerunPoint ? existing.staleReason : null,
               conclusion: {
                 summary: [existing.conclusion?.summary, decision].filter(Boolean).join('\n\n'),
                 artifacts: existing.conclusion?.artifacts ?? [],
@@ -1238,6 +1244,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             const updated = store.updatePoint(pointId, {
               status: 'needs_human',
               pendingQuestion: {
+                runId: run.id,
                 question: body.question!.trim(),
                 options: Array.isArray(body.options) ? body.options.filter(Boolean) : [],
                 askedAt: now,

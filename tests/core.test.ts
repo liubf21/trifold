@@ -219,7 +219,7 @@ test('insertBefore adds both directions without replacing existing edges and rol
   }
 });
 
-test('editing a future human gate does not pause work before all direct inputs are done', t => {
+test('a human gate waits for all direct prerequisites unless a worker asked', t => {
   const { store, goalId, point } = fixture(t);
   const a = point('A'), b = point('B');
   const gate = store.updatePoint(point('Approve', a, b).id, { status: 'needs_human' })!;
@@ -233,8 +233,8 @@ test('editing a future human gate does not pause work before all direct inputs a
   assert.equal(active(gate), false);
   const edited = store.updatePoint(gate.id, { prompt: 'Check the release version', bumpVersion: true })!;
   assert.equal(active(edited), false);
-  for (const change of [{ lastRunId: 'previous' }, { activeRunId: 'asking' }, { conclusion }]) {
-    assert.equal(active({ ...gate, ...change }), true);
+  for (const change of [{ conclusion }, { lastRunId: 'previous' }, { activeRunId: 'running' }]) {
+    assert.equal(active({ ...gate, ...change }), false);
   }
   points.set(b.id, { ...b, status: 'done' });
   assert.equal(active(gate), true);
@@ -261,7 +261,7 @@ test('staleness crosses pending nodes; goal changes cover all branches', t => {
   assert.deepEqual(store.getPoint(d.id), gate);
 });
 
-test('a previously reached gate only goes stale when all its inputs were ready', t => {
+test('invalidation preserves a manual gate even if the Point ran before', t => {
   const { store, point } = fixture(t);
   const a = point('A'), b = point('B'), gate = point('Gate', a, b);
   store.updatePoint(a.id, { status: 'done' });
@@ -269,8 +269,10 @@ test('a previously reached gate only goes stale when all its inputs were ready',
   assert.deepEqual(propagateStale(store, a.id, 'First input'), []);
   assert.deepEqual(store.getPoint(gate.id), waiting);
   store.updatePoint(b.id, { status: 'done' });
-  assert.deepEqual(propagateStale(store, b.id, 'Second input'), [gate.id]);
-  assert.equal(store.getPoint(gate.id)?.staleReason, 'Second input');
+  assert.deepEqual(propagateStale(store, b.id, 'Edited gate'), [], 'an edited gate keeps its question');
+  store.updatePointRuntime(gate.id, { lastRunId: 'previous' });
+  assert.deepEqual(propagateStale(store, b.id, 'Second input'), []);
+  assert.equal(store.getPoint(gate.id)?.status, 'needs_human');
 });
 
 test('readiness requires every dependency done; stale is opt-in', t => {
@@ -1697,6 +1699,101 @@ test('API locks prompt edits and decisions, supports explicit unlock and stales 
   const both = await Promise.allSettled(['First', 'Second'].map(answer => request('POST', path + '/answer', { answer })));
   assert.deepEqual(both.map(r => r.status).sort(), ['fulfilled', 'rejected'], 'only one of two answers wins');
   await request('POST', 'points/missing/answer', { answer: 'A' }, 404);
+});
+
+test('a gate is answered only when due, but a question from a worker can be answered at once', async t => {
+  const { store, goalId, point, request } = apiFixture(t);
+  const review = point('Review'), gate = point('Gate', review);
+  store.updatePoint(gate.id, { status: 'needs_human' });
+  const before = store.getPoint(gate.id);
+  const answer = (id: string, status?: number) => request('POST', `points/${id}/answer`, { answer: 'Ship' }, status);
+  const { error } = await answer(gate.id, 409);
+  assert.match(error, /not due yet.*Review/);
+  assert.deepEqual(store.getPoint(gate.id), before);
+  await request('PATCH', 'points/' + gate.id, { prompt: 'Check the numbers first' });
+  await request('PATCH', 'points/' + gate.id, { conclusion });
+  const edited = store.getPoint(gate.id);
+  await answer(gate.id, 409);
+  assert.deepEqual(store.getPoint(gate.id), edited, 'preparing a gate does not open it');
+  store.updatePoint(review.id, { status: 'done', conclusion });
+  assert.equal((await answer(gate.id)).point.status, 'done');
+
+  const input = point('Input');
+  const ask = async (title: string) => {
+    const asking = point(title, input);
+    const run = store.createRun({
+      goalId, pointId: asking.id, harness: 'codex', model: 'm', mode: 'fresh',
+      eventsPath: join(store.runsDir, asking.id + '.jsonl'), compiledPrompt: 'p',
+    });
+    store.updatePointRuntime(asking.id, { status: 'running', activeRunId: run.id });
+    await request('POST', `points/${asking.id}/agent/ask-human`, { question: 'Which zone?', runId: run.id });
+    return asking.id;
+  };
+  assert.equal((await answer(await ask('Live worker'))).point.status, 'done');
+  const crashed = await ask('Crashed worker');
+  store.reconcileOrphanedRuns();
+  assert.equal((await answer(crashed)).point.status, 'done', 'a restart keeps the question open');
+  assert.equal(store.getPoint(input.id)?.status, 'pending');
+});
+
+test('a past run does not open a manual gate or let a PATCH claim a worker question', async t => {
+  const { store, point, run, request } = apiFixture(t);
+  const gate = point('Gate', point('Input'));
+  const previous = run(gate);
+  store.updateRun(previous.id, { status: 'done' });
+  store.updatePointRuntime(gate.id, { lastRunId: previous.id, status: 'done' });
+  const path = 'points/' + gate.id;
+  await request('PATCH', path, { status: 'needs_human' });
+  await request('POST', path + '/answer', { answer: 'Early' }, 409);
+  await request('PATCH', path, { pendingQuestion: {
+    question: 'Ready?', options: [], askedAt: previous.startedAt, runId: previous.id,
+  } });
+  await request('POST', path + '/answer', { answer: 'Early' }, 409);
+  await request('DELETE', 'edges/' + store.listEdges(gate.goalId)[0].id);
+  assert.equal((await request('POST', path + '/answer', { answer: 'Yes' })).point.status, 'done');
+});
+
+test('an unanswered worker question survives the last input completing after restart', async t => {
+  const { store, point, run, request } = apiFixture(t);
+  const input = point('Input'), gate = point('Worker', input);
+  const asking = run(gate);
+  store.updatePointRuntime(gate.id, { status: 'running', activeRunId: asking.id });
+  await request('POST', `points/${gate.id}/agent/ask-human`, { question: 'Ship?', runId: asking.id });
+  store.reconcileOrphanedRuns();
+  const upstream = run(input);
+  store.updatePointRuntime(input.id, { status: 'running', activeRunId: upstream.id });
+  const result = await request('POST', `points/${input.id}/agent/commit`, { summary: 'OK', runId: upstream.id });
+  assert.deepEqual(result.staledPointIds, []);
+  assert.equal(store.getPoint(gate.id)?.status, 'needs_human');
+  assert.equal((await request('POST', `points/${gate.id}/answer`, { answer: 'Yes' })).point.status, 'done');
+});
+
+test('a legacy worker question recovered by an older server is still due', t => {
+  const { store, point, run, goalId } = fixture(t);
+  const gate = point('Worker', point('Input'));
+  const previous = run(gate);
+  store.updateRun(previous.id, { status: 'interrupted', endedAt: new Date().toISOString() });
+  store.updatePoint(gate.id, { status: 'needs_human', pendingQuestion: {
+    question: 'Ready?', options: [], askedAt: previous.startedAt,
+  } });
+  const reopened = new TrifoldStore(store.dataDir);
+  t.after(() => reopened.close());
+  assert.deepEqual(reopened.reconcileOrphanedRuns(), []);
+  const points = new Map(reopened.listPoints(goalId).map(p => [p.id, p]));
+  assert.equal(isActiveHumanGate(points.get(gate.id)!, points, reopened.listEdges(goalId)), true);
+});
+
+test('a gate that stops being due before the answer is saved is refused', async t => {
+  const { store, point, request, runner } = apiFixture(t);
+  const review = point('Review'), gate = point('Gate', review);
+  store.updatePoint(review.id, { status: 'done', conclusion });
+  store.updatePoint(gate.id, { status: 'needs_human' });
+  t.mock.method(runner, 'startPointRun', async (_args: unknown, applyAnswer: () => Point) => {
+    store.updatePoint(review.id, { status: 'stale' }); // Changed while the SSH check ran.
+    return { point: applyAnswer(), run: null };
+  });
+  await request('POST', `points/${gate.id}/answer`, { answer: 'Ship', rerunPoint: true }, 409);
+  assert.equal(store.getPoint(gate.id)?.status, 'needs_human');
 });
 
 test('planPointContext distinguishes KV-cache fork/append, inline human decision, and cross-harness read', t => {

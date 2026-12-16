@@ -1,4 +1,5 @@
 import { tr } from './i18n.ts';
+import { isActiveHumanGate } from '../../../shared/human-gate.ts';
 import { HARNESS_NAMES } from '../../../shared/types.ts';
 import type {
   CrossReadRecord,
@@ -103,6 +104,7 @@ export interface StatusPresentation {
 export function getStatusPresentation(
   status: PointStatus,
   isLive: boolean,
+  notDue = false,
 ): StatusPresentation {
   if (status === 'running') {
     if (isLive) {
@@ -122,6 +124,14 @@ export function getStatusPresentation(
   }
   switch (status) {
     case 'needs_human':
+      if (notDue) {
+        return {
+          label: tr('尚未轮到拍板'),
+          shortLabel: tr('尚未轮到拍板'),
+          dotClass: 'tf-dot-pending',
+          badgeClass: '',
+        };
+      }
       return {
         label: tr('待拍板'),
         shortLabel: tr('待拍板'),
@@ -289,6 +299,10 @@ export function computeFocusLineage(
     unlinkedReadArcKeys,
     unlinkedReadSourceIds,
   };
+}
+
+export function isFutureHumanGate(point: Point, pointsById: Map<string, Point>, edges: Edge[]): boolean {
+  return point.status === 'needs_human' && !isActiveHumanGate(point, pointsById, edges);
 }
 
 /**

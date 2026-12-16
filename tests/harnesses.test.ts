@@ -1040,6 +1040,39 @@ for (const status of ['needs_human', 'failed'] as const) {
   });
 }
 
+test('a worker resumed by an answer learns that the Goal changed while it waited', { timeout: 10000 }, async t => {
+  const { store, bin, create, apiUrl, goalId, completed } = await httpFixture(t);
+  const id = create('Ask');
+  store.updatePointRuntime(id, { nativeSessionId: 'thread', sessionVersion: 1 });
+  store.updatePoint(id, { status: 'needs_human', pendingQuestion: { question: 'Ship?', options: [], askedAt: now, runId: 'r' } });
+  stubSuccessfulWorker(bin);
+  const send = (method: string, path: string, body: object) =>
+    fetch(apiUrl + '/api/' + path, { method, body: JSON.stringify(body) });
+  await send('PATCH', 'goals/' + goalId, { description: 'Never ship on Fridays' });
+  assert.equal(store.getPoint(id)?.status, 'needs_human');
+  const { run } = await (await send('POST', `points/${id}/answer`, { answer: 'Yes', rerunPoint: true })).json();
+  await completed;
+  assert.equal(run.sessionStrategy, 'resume_self');
+  assert.match(store.getRun(run.id)!.compiledPrompt, /Never ship on Fridays/);
+  assert.equal(store.getPoint(id)?.staleReason, null);
+});
+
+test('a worker cannot take over a human gate that is not due', { timeout: 10000 }, async t => {
+  const { store, bin, create, apiUrl, goalId } = await httpFixture(t);
+  const review = create('Review'), gate = create('Approve', review);
+  store.updatePoint(gate, { status: 'needs_human' });
+  const before = store.getPoint(gate);
+  stubSuccessfulWorker(bin);
+  const response = await fetch(apiUrl + '/api/points/' + gate + '/run', { method: 'POST', body: '{}' });
+  assert.equal(response.status, 409);
+  assert.match((await response.json()).error, /not due yet.*Review/);
+  setEnv(t, 'TRIFOLD_SSH_BIN', join(store.dataDir, 'missing-ssh'));
+  store.updateGoal(goalId, { remote: { sshTarget: 'devbox', remoteCwd: '/repo' } });
+  assert.equal((await fetch(apiUrl + '/api/points/' + gate + '/run', { method: 'POST', body: '{}' })).status, 409);
+  assert.deepEqual(store.listRunsForPoint(gate), []);
+  assert.deepEqual(store.getPoint(gate), before);
+});
+
 test('answering the last human gate without rerunning resumes autoAdvance', { timeout: 10000 }, async t => {
   const { goalId, store, bin, create, apiUrl, completed } = await httpFixture(t);
   const gate = create('Choose'), next = create('Apply', gate);

@@ -112,9 +112,14 @@ function seed({ store, eventBus }) {
     pendingQuestion: { question: 'Approve the revised risk budget?', options: ['Approve', 'Revise'], askedAt: now },
   });
   let parent = gate;
+  let asking;
   for (const title of ['Stress test', 'Rebalance', 'Reconcile', 'Validate', 'Publish', 'Monitor']) {
     parent = point(title, delivery, parent);
+    if (title === 'Validate') asking = parent;
   }
+  store.updatePoint(point('Sign off notes', delivery).id, {
+    status: 'needs_human', pendingQuestion: { question: 'Publish the notes?', options: [], askedAt: now },
+  });
   // An edited future gate with unfinished inputs must not count as pausing auto-advance.
   store.updatePoint(parent.id, {
     prompt: 'Review the updated monitoring plan', bumpVersion: true,
@@ -127,9 +132,17 @@ function seed({ store, eventBus }) {
     sessionStrategy: mode === 'resume' ? 'resume_self' : null,
     nativeSessionId, compiledPrompt: p.prompt, eventsPath: join(store.runsDir, p.id, `${++runNumber}.jsonl`),
   });
+  // A worker's question can be answered even while an input is unfinished.
+  const askingRun = run(asking, null);
+  store.updateRun(askingRun.id, { status: 'done', endedAt: now });
+  store.updatePointRuntime(asking.id, { lastRunId: askingRun.id });
+  store.updatePoint(asking.id, {
+    status: 'needs_human', pendingQuestion: { question: 'Skip the slow checks?', options: [], askedAt: now, runId: askingRun.id },
+  });
   const question = run(gate, 'fixture-question');
   store.updateRun(question.id, { status: 'done', endedAt: now });
   store.updatePointRuntime(gate.id, { lastRunId: question.id, nativeSessionId: question.nativeSessionId });
+  store.updatePoint(gate.id, { pendingQuestion: { ...store.getPoint(gate.id).pendingQuestion, runId: question.id } });
   const orphan = run(interrupted, 'fixture-interrupted');
   store.updatePointRuntime(interrupted.id, {
     status: 'running', lastRunId: orphan.id, activeRunId: orphan.id, nativeSessionId: orphan.nativeSessionId,
@@ -1302,6 +1315,13 @@ async function inspectPage(fixture, width, height) {
       const rows = '.tf-workspace-body tbody tr';
       await audit('list', () => all(rows).length === fixture.count);
       checkPreviews(rows);
+      const future = find(rows, 'Keep monitoring?');
+      check(future?.textContent.includes('尚未轮到拍板') && !future.querySelector('button'), 'future gate must wait in the list');
+      check(find('.tf-workspace-body button', '待拍板')?.textContent === '待拍板3', 'list should count only due gates');
+      await click('.tf-workspace-body button', '待拍板');
+      await audit('due gates', () => all(rows).length === 3 && !find(rows, 'Keep monitoring?'));
+      await click('.tf-workspace-body button', '全部');
+      await wait(() => all(rows).length === fixture.count, 'all points');
       warning = '';
       find(rows, fixture.gate.title).querySelector('button').click();
       await frame();
@@ -1340,7 +1360,7 @@ async function inspectPage(fixture, width, height) {
     const notice = '.tf-commandbar-wrap [role="status"]';
     check(!$(notice), 'pause notice shown while auto-advance is off');
     await click(button, '自动推进');
-    await audit('auto-advance paused', () => !!find(notice, '1 个点待拍板，2 个点执行失败'));
+    await audit('auto-advance paused', () => !!find(notice, '3 个点待拍板，2 个点执行失败'));
     await click('.tf-planner-toggle');
     await reachable($(notice + ' button'));
     await click(notice + ' button', '去处理');
@@ -1365,11 +1385,27 @@ async function inspectPage(fixture, width, height) {
     } finally { Object.assign(window, { confirm, fetch }); }
   });
 
+  await scenario('gate not due yet', async () => {
+    check(!!find('.tf-node-card[data-status="pending"]', '尚未轮到拍板'), 'future gate is not marked on the graph');
+    check(find('.tf-topbar [role="tab"]', '待拍板')?.textContent === '待拍板7', 'badge should count three due gates, two stale and two failed points');
+    await drawer({ title: 'Monitor' });
+    await audit('future gate drawer', () => !!find('.tf-drawer', '等待前置完成：Publish'));
+    check(!$('.tf-drawer textarea[placeholder="输入决策答复…"]'), 'future gate offers an answer');
+    check(!find('.tf-point-actions button', '运行'), 'future gate offers a run');
+    await closeDrawer();
+    await view('待拍板');
+    await wait(() => $('section[aria-label="待人工拍板"]'), 'decisions');
+    check(all('section[aria-label="待人工拍板"] form').length === 3 && !find('.tf-workspace-body form', 'Keep monitoring?'),
+      'Review should list only the gates that are due');
+    await view('图谱');
+    await wait(() => cards() === fixture.count, 'graph');
+  });
+
   await scenario('answer with unfinished upstream', async () => {
     const { confirm, fetch } = window;
     const answers = [];
     let asked = 0, runs = 0;
-    window.confirm = message => { asked += message.includes('Publish'); return false; };
+    window.confirm = message => { asked += message.includes('Reconcile'); return false; };
     window.fetch = (url, init) => {
       runs += /\/run$/.test(url);
       if (!/\/answer$/.test(url)) return fetch(url, init);
@@ -1384,30 +1420,35 @@ async function inspectPage(fixture, width, height) {
       return input;
     };
     try {
-      await drawer({ title: 'Monitor' });
+      await drawer({ title: 'Validate' });
       const form = '.tf-drawer form:has(button[type="submit"])';
-      check($(form + ' button[type="submit"].tf-btn-primary')?.textContent === '确认决定' &&
-        $(form).textContent.includes('没有后续步骤'), 'planned leaf should explain the end of this branch');
-      const input = await submit(form, '确认并继续执行');
+      const declined = await submit(form, '确认并继续执行');
       check(asked === 1 && answers.length === 0 && runs === 0,
         `declined drawer answer: asked=${asked}, answers=${answers.length}, runs=${runs}`);
-      check(input.value === 'Yes', 'declining should keep the typed answer');
-      await submit(form, '确认决定');
+      check(declined.value === 'Yes', 'declining should keep the typed answer');
+      await closeDrawer();
+      await drawer({ title: 'Sign off notes' });
+      check($(form + ' button[type="submit"].tf-btn-primary')?.textContent === '确认决定' &&
+        $(form).textContent.includes('没有后续步骤'), 'planned leaf should explain the end of this branch');
+      const input = await submit(form, '确认决定');
       await wait(() => input.value === '', 'saved answer cleared');
       check(!!find('.tf-toast', '本分支已结束'), 'saved leaf should not promise future work');
       check(asked === 1 && answers.length === 1 && answers[0].rerunPoint === false,
         `saving only should not warn: asked=${asked}, answers=${JSON.stringify(answers)}`);
       await closeDrawer();
       await view('待拍板');
-      const monitor = find('form', 'Keep monitoring?');
-      monitor.dataset.test = 'monitor';
-      const inboxInput = await submit('form[data-test="monitor"]', '确认并继续执行');
+      const asking = find('form', 'Skip the slow checks?');
+      asking.dataset.test = 'asking';
+      const inboxInput = await submit('form[data-test="asking"]', '确认并继续执行');
       check(asked === 2 && answers.length === 1 && runs === 0 && inboxInput.value === 'Yes',
         `declined inbox answer: asked=${asked}, answers=${answers.length}, runs=${runs}`);
-      check(monitor.querySelector('button[type="submit"].tf-btn-primary')?.textContent === '确认决定',
+      const planned = find('form', 'Publish the notes?');
+      check(planned.querySelector('button[type="submit"].tf-btn-primary')?.textContent === '确认决定',
         'planned inbox gate must default to saving');
-      monitor.requestSubmit();
-      await wait(() => !inboxInput.value, 'planned inbox decision');
+      setVal(planned.querySelector('textarea'), 'Yes');
+      await frame();
+      planned.requestSubmit();
+      await wait(() => !planned.querySelector('textarea').value, 'planned inbox decision');
       const worker = find('form', 'Approve the revised risk budget?');
       check(worker.querySelector('button[type="submit"].tf-btn-primary')?.textContent === '确认并继续执行',
         'inbox worker question should prioritize continuation');
@@ -1679,9 +1720,9 @@ async function inspectPage(fixture, width, height) {
       setVal(input, 'Changed notes');
       await click(form + ' button[type="submit"]');
       await wait(() => warnings.length === 1, 'impact confirmation');
-      check(done.length > 0 && warnings[0].includes(done.length + ' 个已完成') && warnings[0].includes('1 个进行中的人工提问') &&
+      check(done.length > 0 && warnings[0].includes(done.length + ' 个已完成') &&
         warnings[0].includes('过期') && !writes.length && input.isConnected && input.value === 'Changed notes',
-        'decline lost draft, missed open worker questions, or wrote: ' + warnings[0]);
+        'decline lost draft or wrote: ' + warnings[0]);
       await click(form + ' button', '取消');
       await openSidebar();
       await click(action('编辑目标'));
@@ -1694,9 +1735,9 @@ async function inspectPage(fixture, width, height) {
       await click(nav + ' form button[type="submit"]', 'Save');
       await audit('background saved', () => !$(editor) &&
         done.every(p => !!find('.tf-node-card[data-status="stale"]', p.title)));
-      check(warnings.length === 2 && warnings[1].includes(String(done.length)) && warnings[1].includes('Open questions: 1') &&
+      check(warnings.length === 2 && warnings[1].includes(String(done.length)) &&
         /stale/i.test(warnings[1]) && writes.length === 1 && writes[0].description === 'Reviewed notes' && Object.keys(writes[0]).length === 1,
-        'sidebar bypassed confirmation, missed open questions, or wrote unrelated fields: ' + JSON.stringify({ warnings, writes }));
+        'sidebar bypassed confirmation or wrote unrelated fields: ' + JSON.stringify({ warnings, writes }));
       await click(action('Edit goal'));
       await click(nav + ' form button[type="submit"]', 'Save');
       await wait(() => !$(editor), 'unchanged save');

@@ -1,3 +1,4 @@
+import { isActiveHumanGate } from '../../../shared/human-gate.ts';
 import { DecisionForm, type AnswerPoint } from './DecisionForm.tsx';
 import { diagnostic, failureMessage } from '../lib/diagnostics.ts';
 import { tr } from '../lib/i18n.ts';
@@ -47,8 +48,11 @@ export function InboxView({
   const taskMap = useMemo(() => new Map(tasks.map((t) => [t.id, t])), [tasks]);
 
   const needsHumanPoints = useMemo(
-    () => points.filter((p) => p.status === 'needs_human'),
-    [points],
+    () => {
+      const pointsById = new Map(points.map((p) => [p.id, p]));
+      return points.filter((p) => isActiveHumanGate(p, pointsById, edges));
+    },
+    [points, edges],
   );
   const stalePoints = useMemo(
     () => points.filter((p) => p.status === 'stale'),

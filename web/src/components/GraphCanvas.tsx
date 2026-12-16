@@ -27,8 +27,10 @@ import {
   computeGraphLayout,
   getHarnessShortName,
   getStatusPresentation,
+  isFutureHumanGate,
   isPointLive,
 } from '../lib/layout.ts';
+import { isActiveHumanGate } from '../../../shared/human-gate.ts';
 import { pointPreview } from './MarkdownView.tsx';
 
 interface GraphCanvasProps {
@@ -86,6 +88,7 @@ export function GraphCanvas({
   const [hoveredPointId, setHoveredPointId] = useState<string | null>(null);
   const lastFocusedTaskRef = useRef<string | null>(null);
 
+  const pointsById = useMemo(() => new Map(points.map((p) => [p.id, p])), [points]);
   const layout = useMemo(
     () => computeGraphLayout(tasks, points, edges, crossReads),
     [tasks, points, edges, crossReads, language()],
@@ -139,7 +142,7 @@ export function GraphCanvas({
         mode === 'readable'
           ? (selectedPointId ? layout.nodesById.get(selectedPointId) : undefined) ??
             layout.nodes.find((n) => isPointLive(n.point, liveRunIds)) ??
-            layout.nodes.find((n) => n.point.status === 'needs_human') ??
+            layout.nodes.find((n) => isActiveHumanGate(n.point, pointsById, edges)) ??
             layout.nodes.find((n) => n.point.status === 'failed' || n.point.status === 'stale')
           : undefined;
 
@@ -169,7 +172,7 @@ export function GraphCanvas({
 
       setTransform({ x, y, scale });
     },
-    [layout.width, layout.height, layout.nodes, layout.nodesById, selectedPointId, liveRunIds],
+    [layout.width, layout.height, layout.nodes, layout.nodesById, selectedPointId, liveRunIds, pointsById, edges],
   );
 
   const lanesRef = useRef(layout.lanes);
@@ -658,7 +661,8 @@ export function GraphCanvas({
         {layout.nodes.map((node) => {
           const { point } = node;
           const live = isPointLive(point, liveRunIds);
-          const statusMeta = getStatusPresentation(point.status, live);
+          const notDue = isFutureHumanGate(point, pointsById, edges);
+          const statusMeta = getStatusPresentation(point.status, live, notDue);
           const selected = selectedPointId === point.id;
           const xReadCount = crossReadsByCaller.get(point.id)?.size ?? 0;
 
@@ -691,7 +695,7 @@ export function GraphCanvas({
               <button
                 type="button"
                 className="tf-node-card"
-                data-status={point.status}
+                data-status={notDue ? 'pending' : point.status}
                 data-live={live ? 'true' : 'false'}
                 data-selected={selected ? 'true' : 'false'}
                 data-dimmed={isDimmed ? 'true' : 'false'}
@@ -743,7 +747,7 @@ export function GraphCanvas({
                           color:
                             point.status === 'failed'
                               ? 'var(--color-danger)'
-                              : point.status === 'needs_human' ||
+                              : (point.status === 'needs_human' && !notDue) ||
                                   point.status === 'stale'
                                 ? 'var(--color-stale)'
                                 : live

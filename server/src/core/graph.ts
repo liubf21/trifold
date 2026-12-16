@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { hasGateWork } from '../../../shared/human-gate.ts';
+import { isActiveHumanGate } from '../../../shared/human-gate.ts';
 import type { StoreLike, UpdatePointRuntimeInput } from '../../../shared/interfaces.ts';
 import { isHarness } from '../../../shared/types.ts';
 import type { Edge, GraphPatchOp, HarnessKind, Point, PointConclusion, Run } from '../../../shared/types.ts';
@@ -52,6 +52,17 @@ function requirePoint(store: StoreLike, id: string): Point {
   return point;
 }
 
+/** Says why a human gate cannot be answered or run yet, or returns null. */
+export function gateNotDueReason(store: StoreLike, point: Point): string | null {
+  if (point.status !== 'needs_human') return null;
+  const points = new Map(store.listPoints(point.goalId).map(p => [p.id, p]));
+  const edges = store.listEdges(point.goalId);
+  if (isActiveHumanGate(point, points, edges)) return null;
+  const unfinished = edges.filter(e => e.toPointId === point.id).map(e => points.get(e.fromPointId))
+    .filter(p => p?.status !== 'done').map(p => p?.title);
+  return `This decision is not due yet. Unfinished inputs: ${unfinished.join(', ')}`;
+}
+
 /** Names one question of a gate, so an answer to an older question can be refused. */
 export function questionId({ pendingQuestion, version }: Point): string {
   if (!pendingQuestion) return 'v' + version; // A gate made by hand may carry its question in the prompt only.
@@ -60,13 +71,9 @@ export function questionId({ pendingQuestion, version }: Point): string {
   return createHash('sha256').update(JSON.stringify([question, options, askedAt])).digest('hex').slice(0, 12);
 }
 
-function markStale(store: StoreLike, points: Point[], edges: Edge[], reason: string): string[] {
-  // Check readiness before any writes so gate invalidation does not depend on traversal order.
-  const changed = points.filter(point => {
-    if (point.status !== 'needs_human') return point.status === 'done';
-    if (!hasGateWork(point)) return false;
-    return !edges.some(e => e.toPointId === point.id && store.getPoint(e.fromPointId)?.status !== 'done');
-  });
+function markStale(store: StoreLike, points: Point[], reason: string): string[] {
+  // An unanswered question is not a completed result to invalidate.
+  const changed = points.filter(point => point.status === 'done');
   for (const point of changed) {
     store.updatePoint(point.id, { status: 'stale', staleReason: reason });
   }
@@ -78,7 +85,7 @@ export function propagateStale(store: StoreLike, sourcePointId: string, reason: 
     const source = requirePoint(store, sourcePointId);
     const edges = store.listEdges(source.goalId);
     const ids = getDownstreamPointIds(edges, sourcePointId);
-    return markStale(store, ids.map(id => requirePoint(store, id)), edges, reason);
+    return markStale(store, ids.map(id => requirePoint(store, id)), reason);
   });
 }
 
@@ -93,7 +100,7 @@ export function invalidateAddedPrerequisite(
     const to = requirePoint(store, toPointId);
     const reason = `新增前置依赖「${from.title}」`;
     const targets = [to, ...getDownstreamPointIds(edgesBefore, toPointId).map(id => requirePoint(store, id))];
-    return markStale(store, targets, edgesBefore, reason);
+    return markStale(store, targets, reason);
   });
 }
 
@@ -117,7 +124,7 @@ function markContextChanged(store: StoreLike, points: Point[], reason: string): 
     if (!current) continue;
     if (current.status === 'running' || current.activeRunId) {
       store.updatePoint(current.id, { staleReason: mergeReason(current.staleReason, reason), bumpVersion: true });
-    } else if (current.status === 'stale' && current.nativeSessionId) {
+    } else if ((current.status === 'stale' || current.status === 'needs_human') && current.nativeSessionId) {
       const merged = mergeReason(current.staleReason, reason);
       if (merged !== current.staleReason) store.updatePoint(current.id, { staleReason: merged });
     }
@@ -127,7 +134,7 @@ function markContextChanged(store: StoreLike, points: Point[], reason: string): 
 export function propagateGoalStale(store: StoreLike, goalId: string, reason: string): string[] {
   return atomic(store, () => {
     const points = store.listPoints(goalId);
-    const staled = markStale(store, points, store.listEdges(goalId), reason);
+    const staled = markStale(store, points, reason);
     markContextChanged(store, points, reason);
     return staled;
   });
@@ -144,7 +151,7 @@ export function propagateTaskStale(store: StoreLike, goalId: string, taskId: str
       for (const id of getDownstreamPointIds(edges, point.id)) affectedIds.add(id);
     }
     const affected = points.filter(point => affectedIds.has(point.id));
-    const staled = markStale(store, affected, edges, reason);
+    const staled = markStale(store, affected, reason);
     markContextChanged(store, taskPoints, reason);
     return staled;
   });

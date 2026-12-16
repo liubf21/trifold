@@ -89,6 +89,8 @@ export interface PointQuestion {
   question: string;
   options: string[];
   askedAt: string;
+  /** Set by ask-human. Manual questions have no asking Run. */
+  runId?: string | null;
   answeredAt?: string;
   answer?: string;
 }

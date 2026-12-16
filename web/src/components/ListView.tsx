@@ -1,6 +1,6 @@
 import { pointPreview } from './MarkdownView.tsx';
 import { language, tr, type Message } from '../lib/i18n.ts';
-import { useMemo, useRef, useState } from 'react';
+import { useCallback, useMemo, useRef, useState } from 'react';
 import {
   BookOpen,
   Lock,
@@ -20,6 +20,7 @@ import type {
 import {
   getHarnessShortName,
   getStatusPresentation,
+  isFutureHumanGate,
   isPointLive,
 } from '../lib/layout.ts';
 
@@ -130,6 +131,7 @@ export function ListView({
   const [busyId, setBusyId] = useState<string | null>(null);
   const rowRefs = useRef<Map<string, HTMLTableRowElement>>(new Map());
 
+  const pointsById = useMemo(() => new Map(points.map((p) => [p.id, p])), [points]);
   const depCounts = useMemo(() => {
     const incoming = new Map<string, number>();
     const outgoing = new Map<string, number>();
@@ -153,19 +155,22 @@ export function ListView({
     return map;
   }, [crossReads]);
 
+  const filterStatus = useCallback((p: Point) =>
+    isFutureHumanGate(p, pointsById, edges) ? 'pending' : p.status, [pointsById, edges]);
   const statusCounts = useMemo(() => {
     const counts: Record<string, number> = { all: points.length };
     for (const p of points) {
-      counts[p.status] = (counts[p.status] ?? 0) + 1;
+      const status = filterStatus(p);
+      counts[status] = (counts[status] ?? 0) + 1;
     }
     return counts;
-  }, [points]);
+  }, [points, filterStatus]);
 
   const filteredPoints = useMemo(() => {
     const q = search.trim().toLowerCase();
     return points.filter((p) => {
       if (focusedTaskId && p.taskId !== focusedTaskId) return false;
-      if (statusFilter !== 'all' && p.status !== statusFilter) return false;
+      if (statusFilter !== 'all' && filterStatus(p) !== statusFilter) return false;
       if (!q) return true;
       return (
         p.title.toLowerCase().includes(q) ||
@@ -173,7 +178,7 @@ export function ListView({
         (p.conclusion?.summary ?? '').toLowerCase().includes(q)
       );
     });
-  }, [points, focusedTaskId, statusFilter, search]);
+  }, [points, focusedTaskId, statusFilter, search, filterStatus]);
 
   const grouped = useMemo(() => {
     const sortedTasks = [...tasks].sort((a, b) => {
@@ -389,7 +394,8 @@ export function ListView({
                   <tbody>
                     {group.items.map((point) => {
                       const live = isPointLive(point, liveRunIds);
-                      const statusMeta = getStatusPresentation(point.status, live);
+                      const notDue = isFutureHumanGate(point, pointsById, edges);
+                      const statusMeta = getStatusPresentation(point.status, live, notDue);
                       const selected = selectedPointId === point.id;
                       const inCount = depCounts.incoming.get(point.id) ?? 0;
                       const outCount = depCounts.outgoing.get(point.id) ?? 0;
@@ -458,7 +464,7 @@ export function ListView({
                               style={{
                                 fontSize: 'var(--text-caption)',
                                 color:
-                                  point.status === 'needs_human' ||
+                                  (point.status === 'needs_human' && !notDue) ||
                                   point.status === 'stale'
                                     ? 'var(--color-stale)'
                                     : 'var(--color-muted)',
@@ -536,7 +542,7 @@ export function ListView({
                                 <Square size={11} />
                                 <span>{tr('停止')}</span>
                               </button>
-                            ) : (
+                            ) : !notDue && (
                               <button
                                 type="button"
                                 className="tf-btn tf-btn-sm"
