@@ -316,8 +316,13 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
   const withoutAutoAdvance = <T>(goalId: string, work: () => Promise<T>) =>
     runner.withoutAutoAdvance ? runner.withoutAutoAdvance(goalId, work) : work();
 
-  async function stopForCascade(goalId: string, taskId?: string) {
-    const affected = () => store.listPoints(goalId).filter(p => !taskId || p.taskId === taskId);
+  async function stopForCascade(goalId: string, refuseLive: boolean, targetId?: string) {
+    const affected = () => store.listPoints(goalId).filter(p => !targetId || p.taskId === targetId || p.id === targetId);
+    if (refuseLive) {
+      const running = new Set(runner.getLiveRunIds());
+      const busy = affected().filter(p => store.listRunsForPoint(p.id).some(run => running.has(run.id)));
+      if (busy.length) throw new WorkerConflictError(`A run is still live on ${busy.map(p => p.id).join(', ')}. Stop it first`);
+    }
     await Promise.all(affected().map(p => runner.stopPointRun(p.id)));
     // A new writer can start while the original workers are exiting.
     const live = new Set(runner.getLiveRunIds());
@@ -335,6 +340,8 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
     const method = req.method || 'GET';
     const url = new URL(req.url || '/', 'http://127.0.0.1');
     const pathname = url.pathname;
+    // Deleting stops live workers unless the caller asks to be refused instead.
+    const refuseLive = url.searchParams.get('refuseLive') === 'true';
 
     if (!pathname.startsWith('/api')) {
       serveStatic(res, staticDir, pathname);
@@ -614,7 +621,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
 
         if (!sub && method === 'DELETE') {
           const ok = await withoutAutoAdvance(goalId, async () => {
-            await stopForCascade(goalId);
+            await stopForCascade(goalId, refuseLive);
             return store.deleteGoal(goalId);
           });
           if (!ok) return sendError(res, 404, 'Goal not found');
@@ -846,7 +853,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
         }
         if (method === 'DELETE') {
           await withoutAutoAdvance(existing.goalId, async () => {
-            await stopForCascade(existing.goalId, taskId);
+            await stopForCascade(existing.goalId, refuseLive, taskId);
             store.deleteTask(taskId);
           });
           eventBus.publish({ type: 'graph.changed', goalId: existing.goalId });
@@ -1008,7 +1015,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
 
         if (!sub && method === 'DELETE') {
           await withoutAutoAdvance(existing.goalId, async () => {
-            await runner.stopPointRun(pointId);
+            await stopForCascade(existing.goalId, refuseLive, pointId);
             store.deletePoint(pointId);
           });
           eventBus.publish({ type: 'graph.changed', goalId: existing.goalId, pointId });

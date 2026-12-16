@@ -1994,6 +1994,20 @@ test('PATCH task validates title and trims fields; DELETE task stops points in t
   assert.deepEqual(store.listTasks(goalId), []);
 });
 
+test('DELETE goal stops its runs and keeps the Goal if another run starts meanwhile', async t => {
+  const { store, goalId, point, request, runner } = apiFixture(t);
+  const ids = [point('A').id, point('B').id];
+  const stopMock = t.mock.method(runner, 'stopPointRun', async () => null);
+  const liveMock = t.mock.method(runner, 'getLiveRunIds', () => ['late']);
+  store.updatePointRuntime(ids[1], { activeRunId: 'late' });
+  await request('DELETE', `goals/${goalId}`, undefined, 409);
+  assert.ok(store.getGoal(goalId));
+  liveMock.mock.mockImplementation(() => []);
+  await request('DELETE', `goals/${goalId}`);
+  assert.deepEqual(stopMock.mock.calls.map(c => c.arguments[0]), [...ids, ...ids]);
+  assert.equal(store.getGoal(goalId), null);
+});
+
 test('POST points accepts title-only or prompt-only briefs and rejects when both are blank', async t => {
   const { goalId, task, request } = apiFixture(t);
   await request('POST', `goals/${goalId}/points`, { taskId: task.id, title: '  ', prompt: '  ' }, 400);

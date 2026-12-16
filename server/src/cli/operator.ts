@@ -9,7 +9,7 @@ import type {
 } from '../../../shared/types.ts';
 import { assessGoal, isCursor } from '../core/attention.ts';
 import type { GoalAttention } from '../core/attention.ts';
-import { getReadyPoints, questionId } from '../core/graph.ts';
+import { getDownstreamPointIds, getReadyPoints, questionId } from '../core/graph.ts';
 import { apiBase, CliError, connect, EXIT, id, request } from './client.ts';
 
 const string = { type: 'string' } as const;
@@ -153,14 +153,20 @@ const LAUNCH = { method: 'POST', timeoutMs: 60000 };
 const readText = (value: string) => value === '-' ? readFileSync(0, 'utf8') : value;
 
 // ponytail: reads Goals one by one. Add a lookup endpoint if this gets slow with many Goals.
-async function findPoint(pointId: string): Promise<{ point: Point; graph: GoalGraphSnapshot }> {
+async function findGraph(target: string): Promise<GoalGraphSnapshot> {
   const { goals } = await request<{ goals: Goal[] }>('goals');
   for (const goal of goals) {
     const graph = await request<GoalGraphSnapshot>(`goals/${id(goal.id)}/graph`);
-    const point = graph.points.find(p => p.id === pointId);
-    if (point) return { point, graph };
+    if ([...graph.points, ...graph.tasks].some(item => item.id === target)) return graph;
   }
-  throw new CliError(`Point not found: ${pointId}`, EXIT.error);
+  throw new CliError(`Not found: ${target}`, EXIT.error);
+}
+
+async function findPoint(pointId: string): Promise<{ point: Point; graph: GoalGraphSnapshot }> {
+  const graph = await findGraph(pointId);
+  const point = graph.points.find(p => p.id === pointId);
+  if (!point) throw new CliError(`Not a Point: ${pointId}`, EXIT.usage);
+  return { point, graph };
 }
 
 async function answer(argv: string[]) {
@@ -526,9 +532,65 @@ async function fork(argv: string[]) {
   console.log(`Created ${point.title} (${point.id}) [${point.harness}] with the same dependencies. It was not started.`);
 }
 
+async function remove(argv: string[]) {
+  const { values, positionals } = parseArgs({
+    args: argv, allowPositionals: true, options: { yes: boolean, json: boolean },
+  });
+  if (positionals.length !== 1) throw new CliError('Usage: trifold delete <goalId | taskId | pointId> [--yes]', EXIT.usage);
+  const [target] = positionals;
+  const kind = kindOf(target);
+  const graph = kind === 'goal' ? await request<GoalGraphSnapshot>(`goals/${id(target)}/graph`) : await findGraph(target);
+  const { title } = [graph.goal, ...graph.tasks, ...graph.points].find(item => item.id === target)!;
+  const points = graph.points.filter(p => kind === 'goal' || p.id === target || p.taskId === target);
+  const ids = new Set(points.map(p => p.id));
+  const runs = points.flatMap(p => graph.runsByPoint[p.id] ?? []);
+  const live = runs.filter(run => graph.liveRunIds.includes(run.id));
+  if (live.length) {
+    throw new CliError(`A run is still live on ${live.map(run => run.pointId).join(', ')}. Use \`trifold stop\` first.`, EXIT.conflict);
+  }
+  if (values.yes) {
+    // The server checks again: a run can start after the read above.
+    await request(`${kind}s/${id(target)}?refuseLive=true`, undefined, undefined, { method: 'DELETE' });
+    if (values.json) return printJson({ deleted: { id: target, title } });
+    return console.log(`Deleted ${title} (${target}).`);
+  }
+  const edges = graph.edges.filter(e => ids.has(e.fromPointId) || ids.has(e.toPointId)).length;
+  const downstream = new Set(points.flatMap(p => getDownstreamPointIds(graph.edges, p.id)).filter(p => !ids.has(p)));
+  const affected = graph.points.filter(p => downstream.has(p.id)).map(summary);
+  showPreview(values.json, { target: { id: target, title }, points: points.map(summary), runs: runs.length, edges, downstream: affected }, [
+    `Would delete ${kind} ${title} (${target}) with ${points.length} Points, ${runs.length} runs and ${edges} dependencies:`,
+    ...points.map(p => `  ${p.id} ${p.title} [${p.status}]`),
+    ...(affected.length ? ['These Points build on it. They stay, but lose that input:',
+      ...affected.map(p => `  ${p.id} ${p.title} [${p.status}]`)] : []),
+    `This cannot be undone. Files in ${graph.goal.cwd} are not touched.`,
+    ...(kind === 'goal' ? ['To hide a Goal and keep its history, use `trifold edit <goalId> --archive`.'] : []),
+  ]);
+}
+
+async function settings(argv: string[]) {
+  const { values } = parseArgs({ args: argv, options: { model: { type: 'string', multiple: true }, effort: string, json: boolean } });
+  const defaultEffort = oneOf('effort', values.effort, REASONING_EFFORTS);
+  const defaultModels = values.model && Object.fromEntries(values.model.map(pair => {
+    const [, harness, model] = /^([^=]+)=(.+)$/.exec(pair) ?? [];
+    if (!model) throw new CliError('Use --model <harness>=<model>, or <harness>=default to clear it.', EXIT.usage);
+    const kind = oneOf('model', harness, HARNESSES)!;
+    refuseOverride(kind, model);
+    return [kind, model === 'default' ? null : model];
+  }));
+  const { settings } = await request<{ settings: TrifoldSettings }>('settings',
+    defaultEffort || defaultModels ? { defaultEffort, defaultModels } : undefined, undefined,
+    // The server checks every harness again after a change.
+    defaultEffort || defaultModels ? { ...PATCH, timeoutMs: 60000 } : {});
+  if (values.json) return printJson({ settings });
+  console.log([
+    `Default effort: ${settings.defaultEffort}`, `Permission: ${settings.permissionMode} (change it in the web UI)`,
+    ...HARNESSES.map(harness => `Default model for ${harness}: ${settings.defaultModels[harness] ?? 'default'}`),
+  ].join('\n'));
+}
+
 const commands: Record<string, (argv: string[]) => Promise<void>> = {
   status, wait, answer, run, 'run-ready': runReady, auto, stop,
-  'create-goal': createGoal, apply, edit, unlink, move, fork,
+  'create-goal': createGoal, apply, edit, unlink, move, fork, delete: remove, settings,
 };
 
 /** Runs a command meant for the person or agent operating Trifold. Returns false for any other command. */
