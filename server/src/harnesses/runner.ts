@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { isDeepStrictEqual } from 'node:util';
-import { isActiveHumanGate } from '../../../shared/human-gate.ts';
+import { isPausingHumanGate } from '../../../shared/human-gate.ts';
 import type { EventBusLike, HarnessRunnerLike, UpdatePointRuntimeInput } from '../../../shared/interfaces.ts';
 import { HARNESSES, HARNESS_NAMES, isHarness } from '../../../shared/types.ts';
 import type {
@@ -632,6 +632,9 @@ export class HarnessRunner implements HarnessRunnerLike {
     if (this.activeProcesses.has(pointId) || current.activeRunId || current.status === 'running') {
       throw new WorkerConflictError('Point is already running');
     }
+    if (args.refuseNeedsHuman && current.status === 'needs_human') {
+      throw new WorkerConflictError('This Point is waiting for a decision. Running it would drop the question');
+    }
     const { goalId } = current;
     const task = store.getTask(current.taskId);
     if (!task) throw new Error('Task not found');
@@ -920,7 +923,7 @@ export class HarnessRunner implements HarnessRunnerLike {
       const ready = getReadyPoints(points, edges, includeStale);
       if (automatic) {
         const byId = new Map(points.map(p => [p.id, p]));
-        const blocker = points.find(p => p.status === 'failed' || isActiveHumanGate(p, byId, edges));
+        const blocker = points.find(p => p.status === 'failed' || isPausingHumanGate(p, byId, edges));
         if (blocker || !store.getGoal(goalId)?.autoAdvance) return { ready, candidates: [], pausedReason: blocker?.status };
       }
       const waitingForExit = new Set(edges.filter(e => this.activeProcesses.has(e.fromPointId)).map(e => e.toPointId));
