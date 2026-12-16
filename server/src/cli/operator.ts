@@ -549,7 +549,8 @@ async function remove(argv: string[]) {
     throw new CliError(`A run is still live on ${live.map(run => run.pointId).join(', ')}. Use \`trifold stop\` first.`, EXIT.conflict);
   }
   if (values.yes) {
-    await request(`${kind}s/${id(target)}`, undefined, undefined, { method: 'DELETE' });
+    // The server checks again: a run can start after the read above.
+    await request(`${kind}s/${id(target)}?refuseLive=true`, undefined, undefined, { method: 'DELETE' });
     if (values.json) return printJson({ deleted: { id: target, title } });
     return console.log(`Deleted ${title} (${target}).`);
   }

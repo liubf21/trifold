@@ -52,13 +52,14 @@ async function serve(t: TestContext) {
   const streams = new Set<ServerResponse>();
   let graphReads = 0;
   let dropGraph = false;
+  let runner: HarnessRunner;
   let beforeRequest: ((req: IncomingMessage) => void) | undefined;
   const start = async (port = 0): Promise<Server> => {
     const server = createServer();
     server.listen(port, '127.0.0.1');
     await once(server, 'listening');
     const apiUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
-    const runner = new HarnessRunner({ store, eventBus, apiUrl, cliPath });
+    runner = new HarnessRunner({ store, eventBus, apiUrl, cliPath });
     const handle = createRequestHandler({ store, eventBus, runner, apiUrl, staticDir: dir });
     server.on('request', (req, res) => {
       beforeRequest?.(req);
@@ -101,7 +102,7 @@ async function serve(t: TestContext) {
     server = await start(port);
   };
   return { ...setup, eventBus, cli, waiting, reads, changed, restart, dropNextGraph: () => { dropGraph = true; },
-    onRequest: (handler: typeof beforeRequest) => { beforeRequest = handler; } };
+    runner: () => runner, onRequest: (handler: typeof beforeRequest) => { beforeRequest = handler; } };
 }
 
 test('assessGoal reports each question and failure once per cursor', t => {
@@ -451,6 +452,28 @@ test('delete shows what would be lost and settings changes the defaults', async 
   for (const args of [['--effort', 'x'], ['--model', 'm1'], ['--model', 'x=m1'], ['--model', 'dsh=m1']]) {
     assert.equal((await json('settings', ...args)).code, 2, args.join(' '));
   }
+});
+
+test('delete refuses when a run starts after the CLI read the graph', async t => {
+  const { dir, goalId, store, create, cli, onRequest, runner } = await serve(t);
+  const bin = join(dir, 'codex');
+  writeFileSync(bin, '#!/usr/bin/env node\nsetInterval(() => {}, 5000);', { mode: 0o755 });
+  setEnv(t, 'TRIFOLD_CODEX_BIN', bin);
+  const a = create('A');
+  const { taskId } = store.getPoint(a)!;
+  for (const target of [goalId, taskId, a]) {
+    let start: ReturnType<HarnessRunner['startPointRun']> | undefined;
+    // A local launch claims the Point before its first await, so the worker is live when DELETE is handled.
+    onRequest(req => { if (req.method === 'DELETE') start = runner().startPointRun({ pointId: a }); });
+    const { code, stderr } = await cli(['delete', target, '--yes']);
+    assert.deepEqual([code, /still live/.test(stderr)], [4, true], target + stderr);
+    const { run } = await start!;
+    assert.deepEqual(runner().getLiveRunIds(), [run.id], 'the worker is not stopped');
+    assert.equal(store.getPoint(a)?.status, 'running');
+    assert.equal(store.getRun(run.id)?.status, 'running');
+    await runner().stopPointRun(a);
+  }
+  assert.equal(store.listRunsForPoint(a).length, 3, 'the history is kept');
 });
 
 test('run refuses to drop a question that opens after the CLI read the Point', async t => {
