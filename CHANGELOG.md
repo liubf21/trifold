@@ -10,6 +10,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `POST /api/points/:id/answer` now returns `409` when the Point is not waiting for a decision, or when a planned gate still has unfinished inputs. Before, an answer could be recorded twice or on a Point that never asked.
 
 ### Added
+- Pushing a version tag builds a draft GitHub release. Publishing it submits the same file to npm for approval.
 - Added `trifold create-goal`, `apply`, `edit`, `unlink`, `move` and `fork` to build and change a graph from a conversation ([#29](https://github.com/liubf21/trifold/issues/29)).
 - Added `trifold run`, `run-ready`, `auto` and `stop`. Commands that use quota show what would start, and start it only with `--yes` ([#29](https://github.com/liubf21/trifold/issues/29)).
 - Added `trifold answer`, which names the question it answers, so a late answer cannot land on a newer question ([#29](https://github.com/liubf21/trifold/issues/29)).

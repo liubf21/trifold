@@ -1,0 +1,40 @@
+name: Publish to npm
+
+# Runs when a maintainer publishes a GitHub release. It submits the released file to npm,
+# where a maintainer approves it with 2FA before anyone can install it.
+# npm trusts this file by name, so renaming it breaks publishing.
+"on":
+  release:
+    types: [published]
+
+permissions: {}
+
+jobs:
+  stage:
+    name: Submit to npm for approval
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      attestations: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - name: Submit the released file
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          file="trifold-${TAG#v}.tgz"
+          gh release download "$TAG" --pattern "$file"
+          # Accept only the file that the release workflow built from this tag.
+          gh attestation verify "$file" --repo "$GH_REPO" \
+            --signer-workflow "$GH_REPO/.github/workflows/release.yml" --source-ref "refs/tags/$TAG"
+          # Keep prereleases away from people who run a plain "npx trifold".
+          if [[ "$TAG" == *-* ]]; then dist_tag=next; else dist_tag=latest; fi
+          npm stage publish "./$file" --tag "$dist_tag"
