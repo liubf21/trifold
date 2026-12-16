@@ -94,11 +94,15 @@ test('npm tarball installs offline and serves the UI, CLI, MCP and Skill without
   }
   assert.deepEqual([...required], []);
   assert.equal(pack.version, JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version);
-  npm(cwd, ['install', '--ignore-scripts', '--no-audit', '--no-fund', join(cwd, pack.filename)]);
+  npm(cwd, ['install', '--engine-strict', '--ignore-scripts', '--no-audit', '--no-fund', join(cwd, pack.filename)]);
   const bin = join(cwd, 'node_modules/.bin/trifold');
   const run = (args: string[], input?: string) => execFileSync(bin, args, { cwd, env, input, encoding: 'utf8', timeout: 10000 });
   const pkg = JSON.parse(readFileSync(join(cwd, 'node_modules/trifold/package.json'), 'utf8'));
   assert.deepEqual(pkg.dependencies ?? {}, {});
+  const readme = readFileSync(join(cwd, 'node_modules/trifold/README.md'), 'utf8');
+  for (const [, url] of readme.matchAll(/(?:!\[[^\]]*\]\(|\bsrc(?:set)?=")([^")\s]+)/g)) {
+    assert.match(url, /^https:\/\//, 'npm README images must load outside the repository');
+  }
   assert.equal(run(['--version']).trim(), pack.version);
   const init = JSON.parse(run(['mcp'], '{"jsonrpc":"2.0","id":1,"method":"initialize"}\n'));
   assert.equal(init.result.serverInfo.version, pack.version);

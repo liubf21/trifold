@@ -7,7 +7,7 @@ Root architecture & invariants: `AGENTS.md`.
 
 **Already running a Point?** Use the [injected worker environment](#21-worker-skill-and-injected-environment-variables). Do not start another server, install files or replace the caller IDs.
 
-**Setting up as an operator?** Run from the intended local workspace with the server's environment. Use Node 24+. For the npm release, prefix commands with `npx` (for example, `npx trifold doctor --json`) or install once with `npm install -g trifold`. For an unreleased checkout, use `node bin/trifold.mjs` instead of `trifold`; build the UI with `npm ci` and `npm run build:web` before serving.
+**Setting up as an operator?** Run from the intended local workspace with the server's environment. Use Node 22.18+ on the 22.x line or Node 24+. On older runtimes, `npx -p node@24 npx trifold doctor --json` runs the npm release under a temporary Node 24. For the npm release, prefix commands with `npx` (for example, `npx trifold doctor --json`) or install once with `npm install -g trifold`. For an unreleased checkout, use `node bin/trifold.mjs` instead of `trifold`; build the UI with `npm ci` and `npm run build:web` before serving.
 
 ```bash
 trifold doctor                         # human-readable
@@ -416,8 +416,8 @@ Live RSI state lives in `~/.trifold/trifold.sqlite` and `~/.trifold/runs/`.
 - **ALWAYS** isolate test/smoke runs with a temporary directory and ephemeral port:
   ```bash
   TMP_DATA="$(mktemp -d)"
-  TRIFOLD_DATA_DIR="$TMP_DATA" TRIFOLD_PORT=14319 node bin/trifold.mjs serve
-  # ... run verification against http://127.0.0.1:14319 ...
+  TRIFOLD_DATA_DIR="$TMP_DATA" node bin/trifold.mjs serve --host 127.0.0.1 --port 0
+  # ... run verification against the printed loopback URL ...
   # clean up process and rm -rf "$TMP_DATA"
   ```
 - Unit tests (`tests/core.test.ts`, `tests/harnesses.test.ts`) automatically use `mkdtempSync(join(tmpdir(), 'trifold-...'))` and never touch `~/.trifold`. Preserve this invariant in any new tests.
@@ -452,7 +452,7 @@ On failure, report the viewport, UI state, selector and measured dimensions. If 
 
 Run `npm pack --dry-run --json` after the gates and inspect the file list and sizes. The `prepack` script compiles the server and shared modules to JavaScript because Node cannot strip TypeScript inside `node_modules`. It also builds the UI. Use the [manifest allowlist](../package.json); do not ship source, tests, demo builds, private data or runtime dependencies. npm forces root `README.*` files into packages: keep the Chinese edition in [README-zh-CN.md](../README-zh-CN.md) and the dotted path as a relative symlink.
 
-The [package test](../tests/package.test.ts) runs a real pack, installs the tarball offline without lifecycle scripts, and verifies the CLI, web assets, health, MCP and Skill in a temporary home. For manual checks, use `npm pack --pack-destination <temporary-directory>`, install that exact tarball in an empty directory and use the local binary, not an unqualified registry lookup. Local acceptance does not authorize publication.
+The [package test](../tests/package.test.ts) runs a real pack, installs the tarball offline without lifecycle scripts, and verifies the CLI, web assets, health, MCP and Skill in a temporary home. CI also runs the CLI and package tests on Node 22.18.0, the first 22.x release with both the required SQLite transaction support and TypeScript stripping enabled by default. For manual checks, use `npm pack --pack-destination <temporary-directory>`, install that exact tarball in an empty directory and use the local binary, not an unqualified registry lookup. Local acceptance does not authorize publication.
 
 ### 3.4 End-to-End Verification & Public-Safety Pre-Push Checklist
 

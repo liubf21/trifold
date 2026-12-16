@@ -9,10 +9,11 @@ import { parseArgs, promisify } from 'node:util';
 
 const entry = fileURLToPath(import.meta.url);
 const isMain = import.meta.main ?? (process.argv[1] && realpathSync(process.argv[1]) === entry);
-const node = { version: process.versions.node, ok: parseInt(process.versions.node, 10) >= 24 };
+const [major, minor] = process.versions.node.split('.').map(Number);
+const node = { version: process.versions.node, ok: (major === 22 && minor >= 18) || major >= 24 };
 // Diagnose old runtimes before Node tries to load any TypeScript.
 if (isMain && !node.ok) {
-  const detail = 'Trifold requires Node 24 or later.';
+  const detail = 'Trifold requires Node 22.18+ (22.x) or 24+. To run the npm release without switching Node globally: npx -p node@24 npx trifold';
   if (process.argv[2] === 'doctor' && process.argv.includes('--json')) {
     console.log(JSON.stringify({ ok: false, node, detail }));
   } else {

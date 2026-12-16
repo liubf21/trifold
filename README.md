@@ -9,19 +9,23 @@
 
 **Chat was built for humans taking turns. For AI agents tackling complex work, that single thread is the biggest bottleneck.**
 
-Trifold connects your local AI sessions in a task graph. Codex audits webhooks while Antigravity load-tests checkout. When Codex writes the migration runbook, it can read Antigravity’s session directly. You can trace `p99 = 318 ms` in the runbook back to the raw test output, too.
+Trifold connects local sessions from Claude Code, Codex and other AI tools in a single task graph.
 
-![Billing v2 demo: inspect a migration runbook, follow a cross-session read to the checkout benchmark, then revise the webhook audit](./docs/assets/trifold-demo-en.gif)
+In the demo below, Codex audits webhooks while Antigravity load-tests checkout. When Codex writes the migration runbook, it can read Antigravity’s session directly. You can trace `p99 = 318 ms` in the runbook back to the raw test output, too.
+
+![Billing v2 demo: inspect a migration runbook, follow a cross-session read to the checkout benchmark, then revise the webhook audit](https://raw.githubusercontent.com/liubf21/trifold/main/docs/assets/trifold-demo-en.gif)
 
 *Billing v2 · Sample data* — Add one question to the webhook audit: “Could a retry 24 hours later charge the customer twice?” Trifold marks the audit and runbook as stale. **No need to rerun the checkout benchmark.**
 
 ## Quick Start
 
-With **Node.js 24+**, run the npm release without cloning or building anything:
+Run the npm release with **Node.js 22.x (22.18 or later) or 24+**. No clone or build required:
 
 ```bash
 npx trifold
 ```
+
+On Node.js 20 or an older 22.x? Run `npx -p node@24 npx trifold` instead. This uses Node.js 24 for this command without changing your default version.
 
 Your browser opens [the local app](http://127.0.0.1:4319). Keep the terminal running; press Ctrl+C to stop.
 
@@ -76,8 +80,8 @@ The [portable Skill](./skills/trifold/SKILL.md) teaches workers how to read evid
 If an investigation is already underway, select **Import sessions** in the sidebar to import an eligible local Codex, Antigravity, Claude Code or DSH transcript as a Point, inspect past tool calls, and continue the work.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/trifold-hero-dark-en.png">
-  <img src="./docs/assets/trifold-hero-en.png" alt="The Billing v2 graph connects a webhook audit, a checkout benchmark, and a rollout decision to one migration runbook">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/liubf21/trifold/main/docs/assets/trifold-hero-dark-en.png">
+  <img src="https://raw.githubusercontent.com/liubf21/trifold/main/docs/assets/trifold-hero-en.png" alt="The Billing v2 graph connects a webhook audit, a checkout benchmark, and a rollout decision to one migration runbook">
 </picture>
 
 ## Research Directions

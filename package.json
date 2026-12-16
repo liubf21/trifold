@@ -24,7 +24,7 @@
     "trifold": "./bin/trifold.mjs"
   },
   "engines": {
-    "node": ">=24"
+    "node": "^22.18.0 || >=24"
   },
   "files": [
     "bin/trifold.mjs",

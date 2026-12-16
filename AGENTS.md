@@ -13,7 +13,7 @@ Full HTTP API, CLI/MCP, context-compilation, and RSI self-iteration manual: `doc
 - **Unified brief + human lock**: Instructions live in `Goal.description` and `Point.prompt` (no separate `constraints`/`pins` lists). Human authority is represented solely by `Point.lockedByHuman: boolean`.
 
 ### Occam's Razor
-- **Zero external backend runtime dependencies**: `server/`, `shared/`, `bin/`, and `tests/` run strictly on **Node 24 stdlib** (`node:http`, `node:sqlite`, `node:child_process`, `node:test`, `node:util`, `--experimental-strip-types`). Never add npm runtime deps to backend/CLI/MCP.
+- **Zero external backend runtime dependencies**: Use only the Node standard library. Keep the server, CLI and MCP compatible with [the supported Node versions](package.json) (22.18+ on 22.x, or 24+). Use Node 24 for development and verification. Never add npm runtime deps to backend/CLI/MCP.
 - **Frontend isolation**: React 19, Tailwind CSS v4, Lucide, Geist fonts, and Vite 6 live strictly under `web/` and compile to `dist/web/` (`npm run build:web`), served statically by `server/src/api/router.ts`.
 
 ### Antifragility

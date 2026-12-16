@@ -9,19 +9,23 @@
 
 **线性会话（Chat）是为人类的“单线程口语交流”设计的 UI，却成了 AI 推进复杂工作的最大瓶颈。**
 
-Trifold 把本机的 AI 会话连成一张任务图。Codex 审查 Webhook，Antigravity 同时压测结账流程。写迁移手册时，Codex 可以直接查阅 Antigravity 的压测记录，你也能从手册里的 `p99 = 318 ms` 追到原始输出。
+Trifold 把 Claude Code、Codex 等工具的本地会话连成一张任务图。
 
-![Billing v2 演示：查看迁移手册，跳转到压测会话，再修改 Webhook 审查要求](./docs/assets/trifold-demo.gif)
+在下面的演示中，Codex 审查 Webhook，Antigravity 同时压测结账流程。写迁移手册时，Codex 可以直接查阅 Antigravity 的压测记录，你也能从手册里的 `p99 = 318 ms` 追到原始输出。
+
+![Billing v2 演示：查看迁移手册，跳转到压测会话，再修改 Webhook 审查要求](https://raw.githubusercontent.com/liubf21/trifold/main/docs/assets/trifold-demo.gif)
 
 *Billing v2 · 模拟数据* — 给 Webhook 审查加一句「24 小时后重试，会不会重复扣款？」Trifold 自动把审查和迁移手册标为「已过期」，**结账压测不用重跑。**
 
 ## 快速开始
 
-使用 **Node.js 24+**。npm 版无需克隆仓库或构建前端：
+使用 **Node.js 22.x（22.18 起）或 24+**。npm 版无需克隆仓库或构建前端：
 
 ```bash
 npx trifold
 ```
+
+如果默认环境是 Node.js 20 或较早的 22.x，改用 `npx -p node@24 npx trifold`，仅本次使用 Node.js 24，不改全局版本。
 
 浏览器会自动打开 [本地界面](http://127.0.0.1:4319)。保持终端运行，按 Ctrl+C 停止服务。
 
@@ -76,8 +80,8 @@ npx trifold
 如果排查或开发已经进行到一半，可点击侧栏的 **导入本地会话**，把 Codex、Antigravity、Claude Code 或 DSH 的可用历史会话整理为目标，回看记录或接着做。
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/trifold-hero-dark.png">
-  <img src="./docs/assets/trifold-hero.png" alt="Billing v2 任务图：Webhook 审查、结账压测和灰度决策共同支撑一份迁移手册">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/liubf21/trifold/main/docs/assets/trifold-hero-dark.png">
+  <img src="https://raw.githubusercontent.com/liubf21/trifold/main/docs/assets/trifold-hero.png" alt="Billing v2 任务图：Webhook 审查、结账压测和灰度决策共同支撑一份迁移手册">
 </picture>
 
 ## 研究方向
