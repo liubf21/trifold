@@ -7,7 +7,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Changed
-- `POST /api/points/:id/answer` now returns `409` when the Point is not waiting for a decision. Before, an answer could be recorded twice or on a Point that never asked.
+- `POST /api/points/:id/answer` now returns `409` when the Point is not waiting for a decision, or when a planned gate still has unfinished inputs. Before, an answer could be recorded twice or on a Point that never asked.
 
 ### Added
 - Added `trifold run`, `run-ready`, `auto` and `stop`. Commands that use quota show what would start, and start it only with `--yes` ([#29](https://github.com/liubf21/trifold/issues/29)).
