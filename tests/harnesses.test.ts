@@ -1112,11 +1112,13 @@ for (const source of ['stream_extract', 'agent_commit'] as const) {
       store.updateGoal(goalId, { description: 'SELECT_TEN', autoAdvance: true });
       store.updateTask(taskId, { description: 'TASK_TEN' });
       const a = create('Select'), b = create('Consume', a);
+      const changed = join(store.dataDir, 'description-changed');
       writeFileSync(bin, `#!/usr/bin/env node
 const send = row => console.log(JSON.stringify(row));
 send({type:'thread.started',thread_id:'mid-run-session'});
 async function finish() {
-  for (let i = 0; i < 900 && !require('node:fs').existsSync('patched'); i++) await new Promise(r => setTimeout(r, 10));
+  // Finish only after the description has changed, however slow the machine is.
+  while (!require('node:fs').existsSync(${JSON.stringify(changed)})) await new Promise(r => setTimeout(r, 10));
   if (${source === 'agent_commit'}) {
     const url = process.env.TRIFOLD_API_URL + '/api/points/' + process.env.TRIFOLD_POINT_ID + '/agent/commit';
     const res = await fetch(url, {
@@ -1134,7 +1136,7 @@ finish();
       const patchBody = scope === 'goal' ? { description: 'LIMIT_FIVE' } : { description: 'TASK_FIVE' };
       const patchRes = await fetch(patchUrl, { method: 'PATCH', body: JSON.stringify(patchBody) });
       assert.equal(patchRes.status, 200);
-      writeFileSync(join(store.getGoal(goalId)!.cwd, 'patched'), ''); // Let the worker finish only now.
+      writeFileSync(changed, '');
       await completed;
       // Allow any erroneous async autoAdvance tick to settle if a regression existed.
       await new Promise(r => setTimeout(r, 40));
