@@ -306,7 +306,7 @@ Both are read-only. `wait` blocks until something needs the operator, then print
 
 - **Cursor:** pass the last cursor to `--after` to hear only about what is new. An open question or failure is reported once; a new question or another failure on the same Point counts as new. After you change the Goal yourself, take a fresh cursor from `status`.
 - **Delivery:** `wait` subscribes to events before reading the graph, so it misses nothing in between. It reconnects after a restart and gives up after two minutes without a server. It cannot report a change that came and went while no `wait` was running.
-- **Exit codes:** `0` something needs attention, `1` other errors, `2` wrong arguments or called by a worker, `4` conflict, `5` server unreachable, `124` `--timeout` reached. After `124`, run the same command again.
+- **Exit codes:** `0` something needs attention, `1` other errors, `2` wrong arguments or called by a worker, `4` conflict, `5` server unreachable, `124` `--timeout` reached. After `124`, run the same command again. `wait` looks twice, 10 seconds apart, before it reports a remote auto-advancing Goal with ready Points as `idle`, so a shorter timeout ends in `124`.
 
 #### Answering a gate
 
