@@ -4,6 +4,8 @@ import {
   AlertTriangle,
   ArrowRight,
   Check,
+  ChevronDown,
+  ChevronUp,
   Circle,
   Loader2,
   Play,
@@ -22,7 +24,8 @@ import {
   type PlanResult,
   type Point,
 } from '../../../shared/types.ts';
-import { getHarnessShortName, isActiveHumanGate } from '../lib/layout.ts';
+import { isActiveHumanGate } from '../../../shared/human-gate.ts';
+import { getHarnessShortName } from '../lib/layout.ts';
 
 interface CommandBarProps {
   disabled: boolean;
@@ -42,7 +45,7 @@ interface CommandBarProps {
   onPlan: (instruction: string, harness: HarnessKind) => Promise<void>;
   onApplyPreview: (plan: PlanResult) => Promise<void>;
   onDismissPreview: () => void;
-  onOpenInbox: () => void;
+  onOpenInbox?: () => void;
   onOpenCreatePoint: () => void;
   onRunReady: (includeStale: boolean) => Promise<void>;
 }
@@ -70,10 +73,13 @@ export function CommandBar({
   onRunReady,
 }: CommandBarProps) {
   const [instruction, setInstruction] = useState('');
+  const [collapsed, setCollapsed] = useState(false);
+  const plannerAction = collapsed ? tr('展开规划栏') : tr('收起规划栏');
   const [chosenHarness, setHarness] = useState<HarnessKind>();
   const [savingAutoAdvance, setSavingAutoAdvance] = useState(false);
   const available = harnesses?.filter(h => h.available);
-  const harness = chosenHarness ?? available?.[0]?.kind ?? HARNESSES[0];
+  const planners = harnesses?.filter(h => h.plannerAvailable ?? h.available);
+  const harness = planners?.find(h => h.kind === chosenHarness)?.kind ?? planners?.[0]?.kind ?? chosenHarness ?? HARNESSES[0];
   const readyCount = readyPointIds.length;
   const offline = available && readyPointIds.find(id =>
     !available.some(h => h.kind === pointsById.get(id)?.harness),
@@ -91,8 +97,9 @@ export function CommandBar({
     .join(tr('，'));
 
   const gettingStarted = !goal.autoAdvance && !points.some(p => p.lastRunId || p.activeRunId);
-  const noHarness = available?.length === 0;
-  const canSubmit = !disabled && !planning && !noHarness && instruction.trim().length > 0;
+  const noHarness = !available?.length;
+  const noPlanner = !planners?.length;
+  const canSubmit = !disabled && !planning && !noPlanner && instruction.trim().length > 0;
 
   const handleToggleAutoAdvance = async () => {
     setSavingAutoAdvance(true);
@@ -123,6 +130,8 @@ export function CommandBar({
       >
         {/* Natural Language Steering Bar */}
         <form
+          id="tf-planner"
+          hidden={collapsed}
           className="tf-command-form"
           onSubmit={(e) => {
             e.preventDefault();
@@ -164,11 +173,13 @@ export function CommandBar({
             style={{ width: 92, flexShrink: 0, fontSize: 'var(--text-caption)' }}
             value={harness}
             onChange={(e) => setHarness(e.target.value as HarnessKind)}
-            disabled={disabled || planning}
+            disabled={disabled || planning || noPlanner}
             aria-label={tr('规划执行器')}
           >
             {HARNESSES.map((kind) => (
-              <option key={kind} value={kind}>{getHarnessShortName(kind)}</option>
+              <option key={kind} value={kind} disabled={Boolean(planners && !planners.some(h => h.kind === kind))}>
+                {getHarnessShortName(kind)}
+              </option>
             ))}
           </select>
 
@@ -185,6 +196,14 @@ export function CommandBar({
 
         {/* Primary Graph Actions */}
         <div className="tf-graph-actions">
+          <button type="button" className="tf-btn tf-btn-ghost tf-planner-toggle"
+            aria-controls="tf-planner" aria-expanded={!collapsed}
+            aria-label={plannerAction} title={plannerAction}
+            onClick={() => setCollapsed(value => !value)}>
+            {planning && collapsed ? <Loader2 size={14} className="animate-spin" /> :
+              collapsed ? <ChevronDown size={14} /> : <ChevronUp size={14} />}
+            <span>{tr('规划')}</span>
+          </button>
           <button
             type="button"
             className="tf-btn"
@@ -254,16 +273,24 @@ export function CommandBar({
               <span>{tr('每张卡片是一步，箭头指向下一步。点「确认决定」只保存选择，不调用 AI。')}</span>
             </>
           )}
-          {noHarness ? (
+          {!available ? (
+            <span>{tr('检测中')}</span>
+          ) : noHarness ? (
             <>
-              <span>{tr('尚未检测到本地 AI 工具，仍可查看和编辑计划。')}</span>
+              <span>
+                {noPlanner
+                  ? tr('暂无就绪的 AI 工具。可以先用「新建点」手写步骤。')
+                  : tr('暂无就绪的执行器运行步骤，但仍可使用上方 AI 规划或手动「新建点」。')}
+              </span>
               <button type="button" className="tf-btn tf-btn-sm" onClick={onOpenHarnesses}>{tr('查看安装提示')}</button>
             </>
+          ) : !points.length && !collapsed ? (
+            <span>{tr('点「新建点」手写第一步，或在上方输入「帮我把这个目标拆成三步」，点「生成改动预览」。AI 预览可能消耗额度。')}</span>
           ) : offline ? (
             <button type="button" className="tf-btn tf-btn-sm" onClick={() => onOpenPoint(offline)}>
               {tr('有步骤的执行器离线，点此切换')}
             </button>
-          ) : instruction.trim() ? (
+          ) : instruction.trim() && !collapsed ? (
             <span>{tr('AI 会先给出计划，点「应用改动」才会保存。生成预览可能消耗额度。')}</span>
           ) : gettingStarted && !gates.length && readyCount > 0 ? (
             <span>{tr('点开卡片可单独运行，或点「运行就绪步骤」批量开始。完成后点开卡片看结果。运行可能消耗额度。')}</span>
@@ -285,9 +312,11 @@ export function CommandBar({
         >
           <AlertTriangle size={14} style={{ flexShrink: 0 }} />
           <span>{tr('自动推进已暂停：')}{pausedBy}{tr('。处理完才会继续。')}</span>
-          <button type="button" className="tf-btn tf-btn-sm" onClick={onOpenInbox}>
-            {tr('去处理')}
-          </button>
+          {onOpenInbox && (
+            <button type="button" className="tf-btn tf-btn-sm" onClick={onOpenInbox}>
+              {tr('去处理')}
+            </button>
+          )}
         </div>
       )}
 

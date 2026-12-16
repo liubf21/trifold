@@ -9,6 +9,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { Worker } from 'node:worker_threads';
+import { isActiveHumanGate } from '../shared/human-gate.ts';
+import { HARNESSES } from '../shared/types.ts';
 import type {
   GoalRemoteConfig, NativeSessionSummary, Point, PointConclusion, Run, SessionEvent, SshTestResult,
 } from '../shared/types.ts';
@@ -18,7 +20,7 @@ import { HarnessRunner } from '../server/src/harnesses/runner.ts';
 import { listSshHosts } from '../server/src/harnesses/ssh.ts';
 import { InvalidEdgeEndpointError, TrifoldStore } from '../server/src/core/store.ts';
 import {
-  applyGraphPatch, EdgeConflictError, forkPoint, getDownstreamPointIds, getReadyPoints, isActiveHumanGate,
+  applyGraphPatch, EdgeConflictError, forkPoint, getDownstreamPointIds, getReadyPoints,
   propagateGoalStale, propagateStale, questionId, wouldCreateCycle,
 } from '../server/src/core/graph.ts';
 import { compilePointPrompt, isTrifoldSkillInstalled, planPointContext } from '../server/src/core/context-compiler.ts';
@@ -217,7 +219,7 @@ test('insertBefore adds both directions without replacing existing edges and rol
   }
 });
 
-test('only untouched future human gates wait for all direct prerequisites before pausing', t => {
+test('editing a future human gate does not pause work before all direct inputs are done', t => {
   const { store, goalId, point } = fixture(t);
   const a = point('A'), b = point('B');
   const gate = store.updatePoint(point('Approve', a, b).id, { status: 'needs_human' })!;
@@ -229,11 +231,14 @@ test('only untouched future human gates wait for all direct prerequisites before
   assert.equal(active(gate), false);
   points.set(a.id, { ...a, status: 'done' });
   assert.equal(active(gate), false);
-  for (const change of [{ version: 2 }, { lastRunId: 'previous' }, { activeRunId: 'asking' }, { conclusion }]) {
+  const edited = store.updatePoint(gate.id, { prompt: 'Check the release version', bumpVersion: true })!;
+  assert.equal(active(edited), false);
+  for (const change of [{ lastRunId: 'previous' }, { activeRunId: 'asking' }, { conclusion }]) {
     assert.equal(active({ ...gate, ...change }), true);
   }
   points.set(b.id, { ...b, status: 'done' });
   assert.equal(active(gate), true);
+  assert.equal(active(edited), true);
 });
 
 test('staleness crosses pending nodes; goal changes cover all branches', t => {
@@ -860,7 +865,7 @@ test('harness constraint migration keeps every row, index and foreign key while 
   const dir = store.dataDir;
   store.close();
 
-  // Recreate the database as released before DSH support.
+  // Recreate the database as released before Cursor support.
   const path = join(dir, 'trifold.sqlite');
   const db = new DatabaseSync(path, { enableForeignKeyConstraints: false });
   const indexes = () => db.prepare("SELECT name FROM sqlite_schema WHERE type = 'index' ORDER BY name").all();
@@ -868,12 +873,12 @@ test('harness constraint migration keeps every row, index and foreign key while 
   for (const table of ['points', 'runs']) {
     const entries = db.prepare('SELECT type, sql FROM sqlite_schema WHERE tbl_name = ? AND sql IS NOT NULL').all(table);
     const sql = String(entries.find(e => e.type === 'table')!.sql);
-    assert.ok(sql.includes(",'dsh'"));
-    db.exec(sql.replace(",'dsh'", '').replace(/^CREATE TABLE "?\w+"?/, 'CREATE TABLE old'));
+    assert.ok(sql.includes(",'cursor'"));
+    db.exec(sql.replace(",'cursor'", '').replace(/^CREATE TABLE "?\w+"?/, 'CREATE TABLE old'));
     db.exec(`INSERT INTO old SELECT * FROM ${table}; DROP TABLE ${table}; ALTER TABLE old RENAME TO ${table}`);
     for (const e of entries) if (e.type === 'index') db.exec(String(e.sql));
   }
-  assert.throws(() => db.exec("UPDATE points SET harness = 'dsh'"), /CHECK/);
+  assert.throws(() => db.exec("UPDATE points SET harness = 'cursor'"), /CHECK/);
 
   const migrated = new TrifoldStore(dir);
   t.after(() => migrated.close());
@@ -881,10 +886,10 @@ test('harness constraint migration keeps every row, index and foreign key while 
   assert.deepEqual(indexes(), originalIndexes);
   assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
   db.close();
-  assert.equal(migrated.updatePoint(a.id, { harness: 'dsh' })?.harness, 'dsh');
-  const dshRun = migrated.createRun({ goalId: goal.id, pointId: a.id, harness: 'dsh', model: 'default', mode: 'fresh',
-    eventsPath: join(dir, 'dsh.jsonl'), compiledPrompt: 'Test' });
-  assert.equal(migrated.getRun(dshRun.id)?.harness, 'dsh');
+  assert.equal(migrated.updatePoint(a.id, { harness: 'cursor' })?.harness, 'cursor');
+  const cursorRun = migrated.createRun({ goalId: goal.id, pointId: a.id, harness: 'cursor', model: 'default', mode: 'fresh',
+    eventsPath: join(dir, 'cursor.jsonl'), compiledPrompt: 'Test' });
+  assert.equal(migrated.getRun(cursorRun.id)?.harness, 'cursor');
   migrated.deleteGoal(goal.id);
   assert.equal(migrated.getPoint(a.id), null);
   assert.deepEqual(migrated.listRunsForGoal(goal.id), []);
@@ -984,7 +989,7 @@ test('starter is browsable without a CLI and never replaces existing work', t =>
   ensureStarterGoal(store, bus, store.dataDir, () => null);
   const [goal] = store.listGoals();
   const points = store.listPoints(goal.id);
-  assert.ok(points.length && points.every(p => p.harness === 'codex'));
+  assert.ok(points.length && points.every(p => p.harness === HARNESSES[0]));
   ensureStarterGoal(store, bus, store.dataDir, () => assert.fail('should not probe again'));
   assert.deepEqual(store.listGoals(), [goal]);
   assert.deepEqual(store.listPoints(goal.id), points);
@@ -1581,7 +1586,7 @@ test('same-task inheritance and resume send the human decision without replaying
   assert.doesNotMatch(fresh.compiledPrompt, /\[SYNC DELTA/);
 });
 
-for (const harness of ['codex', 'agy', 'dsh'] as const) {
+for (const harness of ['codex', 'agy', 'dsh', 'cursor'] as const) {
   test(`${harness} context isolates fan-out, cross-task dependencies and claimed sessions`, async t => {
     const { store, goalId, task, point, request } = apiFixture(t);
     const other = store.createTask({ goalId, title: 'Other' });
@@ -1850,8 +1855,9 @@ test('adding a prerequisite to a completed Point invalidates it and blocks downs
   assert.ok(!ready(true).includes(c3.id));
   assert.ok(ready(false).includes(inserted.point.id));
 
-  // 4. Untouched future needs_human gate stays needs_human when a new prerequisite is added before it.
+  // 4. Even after a prompt edit, adding a prerequisite must preserve the future gate.
   const gate = store.updatePoint(point('FutureGate').id, { status: 'needs_human' })!;
+  await request('PATCH', 'points/' + gate.id, { prompt: 'Verify the release notes' });
   const beforeGate = point('BeforeGate');
   await request('POST', goalPath + '/edges', { fromPointId: beforeGate.id, toPointId: gate.id }, 201);
   assert.equal(store.getPoint(gate.id)?.status, 'needs_human');

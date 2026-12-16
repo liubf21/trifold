@@ -1,6 +1,6 @@
-import { goalLabel, showEnglishStarter, starterTask } from '../lib/starter.ts';
+import { goalLabel } from '../lib/starter.ts';
 import { languagePreference, setLanguage, tr } from '../lib/i18n.ts';
-import { useState } from 'react';
+import { useImperativeHandle, useRef, useState } from 'react';
 import {
   Archive,
   ArchiveRestore,
@@ -22,7 +22,9 @@ import {
   X,
   type LucideIcon,
 } from 'lucide-react';
+import { hasGateWork } from '../../../shared/human-gate.ts';
 import type { UpdateGoalInput } from '../../../shared/interfaces.ts';
+import { HARNESSES } from '../../../shared/types.ts';
 import type {
   Goal,
   GoalRemoteConfig,
@@ -32,6 +34,7 @@ import type {
   Task,
 } from '../../../shared/types.ts';
 import {
+  fetchGoalGraph,
   fetchSshHosts,
   getErrorMessage,
   pickDirectory,
@@ -39,11 +42,16 @@ import {
   type HealthResponse,
   type SseConnectionState,
 } from '../lib/api.ts';
-import { getHarnessShortName } from '../lib/layout.ts';
+import { getHarnessShortName, harnessStatusLabel } from '../lib/layout.ts';
 import type { SettingsTab } from './SettingsModal.tsx';
 import { SshDirectoryField } from './SshDirectoryField.tsx';
 
+export interface GoalEditor {
+  focusBackground: (goal: Goal) => void;
+}
+
 interface SidebarProps {
+  ref: React.Ref<GoalEditor>;
   open: boolean;
   onCloseMobile: () => void;
   theme: 'light' | 'dark';
@@ -187,6 +195,7 @@ function SshConnectionTest({ sshTarget, remoteCwd }: GoalRemoteConfig) {
 }
 
 export function Sidebar({
+  ref,
   open,
   onCloseMobile,
   theme,
@@ -224,7 +233,9 @@ export function Sidebar({
   const [pickDirError, setPickDirError] = useState<string | null>(null);
   const [sshHosts, setSshHosts] = useState<SshHostEntry[]>([]);
 
-  const [editingGoalId, setEditingGoalId] = useState<string | null>(null);
+  const [editingGoal, setEditingGoal] = useState<Goal | null>(null);
+  const background = useRef<HTMLTextAreaElement>(null);
+  const [impactError, setImpactError] = useState('');
   const [editGoalTitle, setEditGoalTitle] = useState('');
   const [editGoalDesc, setEditGoalDesc] = useState('');
   const [editGoalCwd, setEditGoalCwd] = useState('');
@@ -244,8 +255,9 @@ export function Sidebar({
     }
   };
   const [archiveOpen, setArchiveOpen] = useState(false);
-  const activeGoals = goals.filter((g) => !g.archived).sort((a, b) => Number(b.pinned) - Number(a.pinned));
-  const archivedGoals = goals.filter((g) => g.archived);
+  const visibleGoals = goals.filter(g => !g.archived || g.id === editingGoal?.id)
+    .sort((a, b) => Number(b.pinned) - Number(a.pinned));
+  const archivedGoals = goals.filter(g => g.archived && g.id !== editingGoal?.id);
 
   const [confirmDeleteGoalId, setConfirmDeleteGoalId] = useState<string | null>(
     null,
@@ -256,7 +268,7 @@ export function Sidebar({
   const [taskDesc, setTaskDesc] = useState('');
   const [creatingTask, setCreatingTask] = useState(false);
   const [editingTaskId, setEditingTaskId] = useState<string | null>(null);
-  const [editTaskTitle, setEditTaskTitle] = useState('');
+  const [editTaskTitle, setEditTaskTitle] = useState<string | null>(null);
   const [editTaskDesc, setEditTaskDesc] = useState('');
   const [savingTask, setSavingTask] = useState(false);
   const [confirmDeleteTaskId, setConfirmDeleteTaskId] = useState<string | null>(null);
@@ -334,7 +346,14 @@ export function Sidebar({
   };
 
   const beginEditGoal = (g: Goal) => {
-    setEditingGoalId(g.id);
+    if (g.id === editingGoal?.id) {
+      background.current?.focus();
+      background.current?.scrollIntoView({ block: 'nearest' });
+      return;
+    }
+    setConfirmDeleteGoalId(null);
+    setImpactError('');
+    setEditingGoal(g);
     setEditGoalTitle(g.title);
     setEditGoalDesc(g.description ?? '');
     setEditGoalCwd(g.cwd ?? '');
@@ -351,23 +370,54 @@ export function Sidebar({
     }
   };
 
+  useImperativeHandle(ref, () => ({ focusBackground: beginEditGoal }));
+
   const handleSaveEditGoal = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editingGoalId || !editGoalTitle.trim() || savingGoal) return;
+    if (!editingGoal || !editGoalTitle.trim() || savingGoal) return;
     const isSsh = editGoalWorkspaceMode === 'ssh';
     const sshTarget = editGoalSshTarget.trim();
     const remoteCwd = editGoalRemoteCwd.trim();
     const localCwd = editGoalCwd.trim();
     if (isSsh ? (!sshTarget || !remoteCwd) : !localCwd) return;
+    const patch: UpdateGoalInput = {};
+    if (editGoalTitle.trim() !== editingGoal.title) patch.title = editGoalTitle.trim();
+    if (!isSsh && localCwd !== editingGoal.cwd) patch.cwd = localCwd;
+    const remote = isSsh ? { sshTarget, remoteCwd } : null;
+    if (remote?.sshTarget !== editingGoal.remote?.sshTarget || remote?.remoteCwd !== editingGoal.remote?.remoteCwd) {
+      patch.remote = remote;
+    }
     setSavingGoal(true);
+    setImpactError('');
     try {
-      await onUpdateGoal(editingGoalId, {
-        title: editGoalTitle.trim(),
-        description: editGoalDesc.trim(),
-        ...(isSsh ? {} : { cwd: localCwd }),
-        remote: isSsh ? { sshTarget, remoteCwd } : null,
-      });
-      setEditingGoalId(null);
+      const description = editGoalDesc.trim();
+      if (editGoalDesc !== editingGoal.description && description !== editingGoal.description) {
+        // The sidebar editor can outlive selection changes and completed runs.
+        let graph;
+        try {
+          graph = await fetchGoalGraph(editingGoal.id);
+        } catch (err) {
+          setImpactError(tr('无法检查影响范围：{0}', getErrorMessage(err)));
+          return;
+        }
+        if (description !== graph.goal.description) {
+          const byId = new Map(graph.points.map(p => [p.id, p]));
+          const done = graph.points.filter(p => p.status === 'done').length;
+          const questions = graph.points.filter(p =>
+            p.status === 'needs_human' && hasGateWork(p) &&
+            !graph.edges.some(e => e.toPointId === p.id && byId.get(e.fromPointId)?.status !== 'done'),
+          ).length;
+          const warning = questions > 0
+            ? done > 0
+              ? tr('修改目标背景会让 {0} 个已完成步骤和 {1} 个进行中的人工提问过期，需要重新运行。仍要保存吗？', done, questions)
+              : tr('修改目标背景会让 {0} 个进行中的人工提问过期（需重新运行）。仍要保存吗？', questions)
+            : tr('修改目标背景会让 {0} 个已完成的步骤过期，需要重新运行。仍要保存吗？', done);
+          if (!window.confirm(warning)) return;
+          patch.description = description;
+        }
+      }
+      if (Object.keys(patch).length) await onUpdateGoal(editingGoal.id, patch);
+      setEditingGoal(null);
     } finally {
       setSavingGoal(false);
     }
@@ -394,17 +444,18 @@ export function Sidebar({
   const beginEditTask = (t: Task) => {
     setConfirmDeleteTaskId(null);
     setEditingTaskId(t.id);
-    setEditTaskTitle(t.title);
+    setEditTaskTitle(null);
     setEditTaskDesc(t.description ?? '');
   };
 
   const handleSaveEditTask = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editingTaskId || !editTaskTitle.trim() || savingTask) return;
+    if (!editingTaskId || editTaskTitle?.trim() === '' || savingTask) return;
     setSavingTask(true);
     try {
       await onUpdateTask(editingTaskId, {
-        title: editTaskTitle.trim(),
+        // An untouched title may be a localized display label, not stored text.
+        title: editTaskTitle?.trim(),
         description: editTaskDesc.trim(),
       });
       setEditingTaskId(null);
@@ -414,7 +465,6 @@ export function Sidebar({
   };
 
   const harnesses = health?.harnesses ?? [];
-  const starter = showEnglishStarter(goals.find(g => g.id === selectedGoalId));
 
   return (
     <>
@@ -425,7 +475,7 @@ export function Sidebar({
           aria-hidden="true"
         />
       )}
-      <aside className="tf-sidebar" data-open={open ? 'true' : 'false'}>
+      <aside id="tf-sidebar" className="tf-sidebar" data-open={open ? 'true' : 'false'}>
         {/* Brand Header */}
         <div
           style={{
@@ -771,9 +821,9 @@ export function Sidebar({
                   {tr('暂无目标')}
                 </div>
               ) : (
-                activeGoals.map((g) => {
+                visibleGoals.map((g) => {
                   const selected = g.id === selectedGoalId;
-                  const isEditing = editingGoalId === g.id;
+                  const isEditing = editingGoal?.id === g.id;
                   const isConfirmingDel = confirmDeleteGoalId === g.id;
 
                   if (isEditing) {
@@ -799,14 +849,19 @@ export function Sidebar({
                           placeholder={tr('目标标题')}
                           required
                         />
+                        <label htmlFor="goal-background">{tr('目标背景')}</label>
                         <textarea
+                          id="goal-background"
+                          ref={background}
+                          autoFocus
+                          aria-label={tr('目标背景')}
                           className="tf-textarea"
-                          rows={2}
-                          style={{ fontSize: 'var(--text-caption)' }}
+                          rows={5}
                           value={editGoalDesc}
                           onChange={(e) => setEditGoalDesc(e.target.value)}
-                          placeholder={tr('目标描述（可选）')}
+                          placeholder={tr('目标背景（可选）')}
                         />
+                        {impactError && <span role="alert">{impactError}</span>}
                         <div
                           className="tf-segmented"
                           role="tablist"
@@ -949,9 +1004,8 @@ export function Sidebar({
                           <button
                             type="button"
                             className="tf-btn tf-btn-sm tf-btn-ghost"
-                            onClick={() => {
-                              setEditingGoalId(null);
-                            }}
+                            disabled={savingGoal}
+                            onClick={() => setEditingGoal(null)}
                           >
                             {tr('取消')}
                           </button>
@@ -1228,8 +1282,8 @@ export function Sidebar({
                           <input
                             className="tf-input"
                             placeholder={tr('任务名称')}
-                            value={editTaskTitle}
-                            onChange={(e) => setEditTaskTitle(e.target.value)}
+                            value={editTaskTitle ?? t.title}
+                            onChange={(e) => setEditTaskTitle(e.target.value === t.title ? null : e.target.value)}
                             autoFocus
                             required
                           />
@@ -1251,7 +1305,7 @@ export function Sidebar({
                             <button
                               type="submit"
                               className="tf-btn tf-btn-sm tf-btn-primary"
-                              disabled={!editTaskTitle.trim() || savingTask}
+                              disabled={editTaskTitle?.trim() === '' || savingTask}
                             >
                               {savingTask ? tr('保存…') : tr('保存')}
                             </button>
@@ -1304,7 +1358,7 @@ export function Sidebar({
                               fontWeight: focused ? 500 : 400,
                             }}
                           >
-                            {starter ? starterTask(t).title : t.title}
+                            {t.title}
                           </span>
                           <span
                             className="tf-mono tf-tabular"
@@ -1453,7 +1507,7 @@ function HarnessSummaryBar({
   onOpenSettings: () => void;
 }) {
   const ready = harnesses.filter((h) => h.available);
-  const total = harnesses.length;
+  const total = HARNESSES.length;
   const readyNames = ready.map((h) => getHarnessShortName(h.kind));
 
   let summaryText: string;
@@ -1479,7 +1533,7 @@ function HarnessSummaryBar({
     const label = getHarnessShortName(h.kind);
     return h.available
       ? tr('{0}：就绪{1}{2}', label, h.version ? ` (${h.version})` : '', h.defaultModel ? tr(' · 默认 {0}', h.modelLabels?.[h.defaultModel] ?? h.defaultModel) : '')
-      : tr('{0}：离线{1}', label, h.detail ? `（${h.detail}）` : '');
+      : tr('{0}：{1}{2}', label, harnessStatusLabel(h), h.detail ? `（${h.detail}）` : '');
   });
   const titleText = [
     ...(tooltipLines.length ? tooltipLines : [tr('正在检测本地执行器')]),

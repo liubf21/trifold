@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
-import { accessSync, constants, readdirSync, readFileSync, statSync } from 'node:fs';
+import { accessSync, constants, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { delimiter, dirname, join, resolve } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { HarnessDetectionOptions } from '../../../shared/interfaces.ts';
 import { HARNESSES, REASONING_EFFORTS } from '../../../shared/types.ts';
 import type { HarnessKind, HarnessStatus, ReasoningEffort, TrifoldSettings } from '../../../shared/types.ts';
@@ -17,7 +17,7 @@ function executable(candidates: (string | undefined)[]): string | null {
   return null;
 }
 
-function binCandidates(name: HarnessKind) {
+function binCandidates(name: string) {
   const home = homedir();
   return [
     ...(process.env.PATH ?? '').split(delimiter).filter(Boolean),
@@ -62,6 +62,24 @@ export function resolveDshBin(): string | null {
   return executable([process.env.TRIFOLD_DSH_BIN, ...binCandidates('dsh')]);
 }
 
+export function cliVersion(output: string): string | null {
+  return /\bv?(\d+\.\d+(?:\.\d+)?(?:-rc\.\d+)?)\b/.exec(output)?.[1] ?? null;
+}
+
+// Outside macOS the sandbox has its own loopback. Check this before launching a worker.
+export function claudeSandboxError(output?: string): string | undefined {
+  if (process.platform !== 'darwin') {
+    return 'Claude Code supports Trifold workspace-write only on macOS.';
+  }
+  if (output === undefined) return;
+  // Older versions echo blockWritesOutsideWorkingDirectories without enforcing it.
+  const minimum = '2.1.314';
+  const version = /^(\d+\.\d+\.\d+)(?: \(Claude Code\))?$/.exec(output)?.[1];
+  if (!version || version.localeCompare(minimum, 'en', { numeric: true }) < 0) {
+    return `Claude Code ${minimum} or later is required for workspace-write (detected: ${version ?? 'unknown'}).`;
+  }
+}
+
 // Earlier headless builds lack explicit sandbox and approval switches.
 export function dshVersionError(version: string): string | undefined {
   const minimumRelease = '0.2.2', minimumRc = 1;
@@ -72,8 +90,110 @@ export function dshVersionError(version: string): string | undefined {
   }
 }
 
+// "agent" can also be Grok or an unrelated binary. Never send a prompt based on the name alone.
+export function cursorCliError(help: string): string | undefined {
+  const words = help.split(/\s+/);
+  if (!help.includes('Cursor Agent') || !help.includes('stream-json') ||
+      !['--print', '--output-format', '--sandbox', '--mode', '--resume'].every(flag => words.includes(flag))) {
+    return 'Expected Cursor Agent with stream-json and sandbox support. Check TRIFOLD_CURSOR_BIN.';
+  }
+}
+
+function cursorConfigDir(cwd: string): string {
+  const dir = process.env.CURSOR_CONFIG_DIR?.trim() ||
+    (process.env.XDG_CONFIG_HOME?.trim() ? join(process.env.XDG_CONFIG_HOME, 'cursor') : join(homedir(), '.cursor'));
+  return resolve(cwd, dir);
+}
+
+function cursorSandboxPaths(cwd: string, configDir: string): string[] {
+  return [...new Set([
+    join(homedir(), '.cursor', 'sandbox.json'),
+    join(configDir, 'sandbox.json'),
+    resolve(cwd, '.cursor', 'sandbox.json'),
+  ])];
+}
+
+function resolveRealPath(target: string, depth = 0): string {
+  if (depth > 16) return resolve(target);
+  const abs = resolve(target);
+  try {
+    return realpathSync(abs);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return abs;
+    try {
+      if (lstatSync(abs).isSymbolicLink()) {
+        return resolveRealPath(resolve(dirname(abs), readlinkSync(abs)), depth + 1);
+      }
+    } catch { /* Missing segment; resolve existing ancestor below. */ }
+    const parent = dirname(abs);
+    if (parent === abs) return abs;
+    return join(resolveRealPath(parent, depth), basename(abs));
+  }
+}
+
+function expandHome(entry: string): string {
+  if (entry === '~') return homedir();
+  return /^~[/\\]/.test(entry) ? join(homedir(), entry.slice(2)) : entry;
+}
+
+function isWithinWorkspace(realWorkspace: string, candidate: string): boolean {
+  const rel = relative(realWorkspace, resolveRealPath(candidate));
+  return rel === '' || (rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel));
+}
+
+// Cursor treats Run Everything as unsandboxed even with --sandbox enabled, and merges per-user and per-repo sandbox.json.
+export function cursorSandboxError(cwd: string): string | undefined {
+  const dir = cursorConfigDir(cwd);
+  try {
+    const config: unknown = JSON.parse(readFileSync(join(dir, 'cli-config.json'), 'utf8'));
+    if (!config || typeof config !== 'object' || Array.isArray(config)) {
+      return 'Cannot verify Cursor approvalMode in cli-config.json.';
+    }
+    if ((config as Record<string, unknown>).approvalMode === 'unrestricted') {
+      return 'Cursor approvalMode is unrestricted. Turn off Run Everything in Cursor CLI before using the sandbox.';
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return 'Cannot verify Cursor approvalMode in cli-config.json.';
+  }
+  const realWorkspace = resolveRealPath(cwd);
+  for (const file of cursorSandboxPaths(cwd, dir)) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(readFileSync(file, 'utf8'));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+      return 'Cannot verify Cursor sandbox settings in sandbox.json.';
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return 'Cannot verify Cursor sandbox settings in sandbox.json.';
+    }
+    const sandbox = parsed as Record<string, unknown>;
+    if (sandbox.type !== undefined) {
+      if (typeof sandbox.type !== 'string') return 'Cannot verify Cursor sandbox settings in sandbox.json.';
+      if (sandbox.type === 'insecure_none') {
+        return 'Cursor sandbox.json disables the sandbox (type: insecure_none). Remove it before using the sandbox.';
+      }
+    }
+    if (sandbox.additionalReadwritePaths !== undefined) {
+      if (!Array.isArray(sandbox.additionalReadwritePaths)) {
+        return 'Cannot verify Cursor sandbox settings in sandbox.json.';
+      }
+      for (const entry of sandbox.additionalReadwritePaths) {
+        if (typeof entry !== 'string' || !entry.trim()) {
+          return 'Cannot verify Cursor sandbox settings in sandbox.json.';
+        }
+        const candidate = resolve(cwd, expandHome(entry.trim()));
+        if (!isWithinWorkspace(realWorkspace, candidate)) {
+          return 'Cursor sandbox.json allows writes outside the workspace (additionalReadwritePaths). Remove those paths before using the sandbox.';
+        }
+      }
+    }
+  }
+}
+
 const resolvers: Record<HarnessKind, () => string | null> = {
   codex: resolveCodexBin, agy: resolveAgyBin, claude: resolveClaudeBin, dsh: resolveDshBin,
+  cursor: () => executable([process.env.TRIFOLD_CURSOR_BIN, ...binCandidates('cursor-agent')]),
 };
 
 export function resolveHarnessBin(kind: HarnessKind): string | null {
@@ -153,7 +273,7 @@ export function agyModelEffort(model: string): ReasoningEffort | 'none' | null {
 }
 
 export function supportedEfforts(harness: HarnessKind, model: string, known?: KnownModels): ReasoningEffort[] {
-  if (harness === 'dsh') return []; // Model and reasoning are selected by the headless profile.
+  if (harness === 'dsh' || harness === 'cursor') return []; // No separate effort switch.
   if (harness === 'agy') {
     const fixed = agyModelEffort(model);
     // AGY does not list efforts for other models, and it refuses a run with an unsupported one.
@@ -177,12 +297,14 @@ export function resolveEffort(
   return supported.findLast(effort => REASONING_EFFORTS.indexOf(effort) <= rank) ?? supported[0] ?? wanted;
 }
 
-function runCli(bin: string, args: string[], timeout: number, input?: string): Promise<string> {
+function runCli(
+  bin: string, args: string[], timeout: number, { input, stdoutOnly }: { input?: string; stdoutOnly?: boolean } = {},
+): Promise<string> {
   return new Promise((res, rej) => {
     const env = { ...process.env, PATH: harnessPath(bin) };
     const child = execFile(bin, args, { env, timeout, killSignal: 'SIGKILL', maxBuffer: 16 * 1024 * 1024 }, (err, stdout, stderr) => {
       if (err) rej(err);
-      else res(stdout.trim() || stderr.trim());
+      else res(stdoutOnly ? stdout.trim() : stdout.trim() || stderr.trim());
     });
     if (input === undefined) return;
     child.stdin?.on('error', () => { /* The CLI exited before it read its input. */ });
@@ -204,10 +326,10 @@ interface RawHarnessProbe {
   labels?: Record<string, string>;
   /** Codex and Claude Code models and efforts read with this probe, so cached results need no new reads. */
   known?: KnownModels;
-  available: boolean;
   binaryPath: string | null;
   version: string | null;
   detail?: string;
+  sandboxError?: string;
 }
 
 interface CachedHarnessProbe {
@@ -234,6 +356,10 @@ function cacheKey(kind: HarnessKind, bin: string | null): string {
   if (kind === 'codex') {
     const home = codexHome();
     parts.push(home, fileStamp(join(home, 'config.toml')), fileStamp(join(home, 'models_cache.json')));
+  } else if (kind === 'cursor') {
+    const cwd = process.cwd();
+    const dir = cursorConfigDir(cwd);
+    parts.push(dir, fileStamp(join(dir, 'cli-config.json')), ...cursorSandboxPaths(cwd, dir).map(fileStamp));
   }
   return parts.join('\0');
 }
@@ -267,7 +393,7 @@ async function discoverClaudeModels(bin: string): Promise<KnownModels> {
   try {
     const out = await runCli(bin, ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose',
       '--no-session-persistence', '--settings', '{"disableAllHooks":true}'], 8000,
-    '{"type":"control_request","request_id":"models","request":{"subtype":"initialize"}}\n');
+    { input: '{"type":"control_request","request_id":"models","request":{"subtype":"initialize"}}\n' });
     const reply = out.split('\n').find(line => line.includes('"control_response"'));
     const listed: unknown = reply && JSON.parse(reply).response?.response?.models;
     if (!Array.isArray(listed)) return known;
@@ -286,25 +412,28 @@ async function discoverClaudeModels(bin: string): Promise<KnownModels> {
 async function probeHarness(kind: HarnessKind, bin: string | null): Promise<RawHarnessProbe> {
   const raw: RawHarnessProbe = {
     kind, models: [], ...(kind === 'codex' ? { known: discoverCodexModels() } : {}),
-    available: false, binaryPath: bin, version: null,
+    binaryPath: bin, version: null,
   };
-  const hint = `Check PATH or set TRIFOLD_${kind.toUpperCase()}_BIN to the ${kind} executable.`;
+  const hint = `Check PATH or set TRIFOLD_${kind.toUpperCase()}_BIN to the ${kind === 'cursor' ? 'cursor-agent' : kind} executable.`;
   try {
     if (!bin) return { ...raw, detail: 'Executable not found. ' + hint };
-    const versionOut = await runCli(bin, ['--version'], 3000);
-    raw.version = versionOut.split('\n')[0] || null;
-    raw.available = Boolean(raw.version);
-    if (kind === 'dsh') {
+    const versionOut = await runCli(bin, ['--version'], 3000, { stdoutOnly: kind === 'claude' || kind === 'dsh' });
+    if (!cliVersion(versionOut)) return { ...raw, detail: 'Cannot verify --version. ' + hint };
+    raw.version = versionOut.split('\n')[0];
+    if (kind === 'cursor') {
+      raw.detail = cursorCliError(await runCli(bin, ['--help'], 5000, { stdoutOnly: true }));
+      if (!raw.detail) raw.sandboxError = cursorSandboxError(process.cwd());
+    } else if (kind === 'dsh') {
       raw.detail = dshVersionError(versionOut);
-      raw.available = !raw.detail;
-    } else if (raw.available) {
-      if (kind === 'claude') raw.known = await discoverClaudeModels(bin);
-      ({ models: raw.models, labels: raw.labels } = raw.known ?? await discoverAgyModels(bin));
     } else {
-      raw.detail = 'No output from --version. ' + hint;
+      if (kind === 'claude') {
+        raw.sandboxError = claudeSandboxError(versionOut);
+        raw.known = await discoverClaudeModels(bin);
+      }
+      ({ models: raw.models, labels: raw.labels } = raw.known ?? await discoverAgyModels(bin));
     }
-  } catch (error) {
-    raw.detail = String(error).slice(0, 500) + ' ' + hint;
+  } catch {
+    raw.detail = 'CLI probe failed. ' + hint;
   }
   return raw;
 }
@@ -322,6 +451,15 @@ function runAndCacheProbe(kind: HarnessKind, bin: string | null, key: string): P
 
 function applySettings(raw: RawHarnessProbe, settings?: TrifoldSettings): HarnessStatus {
   const configured = settings?.defaultModels?.[raw.kind] || 'default';
+  const dshModelError = raw.kind === 'dsh' && configured !== 'default'
+    ? 'Clear the DSH model override in Settings. The headless profile controls the model.'
+    : undefined;
+  const detail = raw.detail ?? (settings?.permissionMode === 'full-access' ? undefined : raw.sandboxError) ?? dshModelError;
+  // Claude Code's sandboxError applies to workspace-write workers only; planners run read-only without tools.
+  // Cursor planners always pass --sandbox enabled, so sandbox errors still block planning.
+  const plannerDetail = raw.detail ?? (raw.kind === 'cursor' ? raw.sandboxError : undefined) ?? dshModelError;
+  const available = !detail;
+  const plannerAvailable = !plannerDetail;
   const effort = resolveEffort(raw.kind, configured, settings?.defaultEffort ?? 'high', raw.known);
   const efforts = supportedEfforts(raw.kind, configured, raw.known);
   const discoveredDefault = raw.known
@@ -331,15 +469,16 @@ function applySettings(raw: RawHarnessProbe, settings?: TrifoldSettings): Harnes
   const misleading = raw.kind === 'agy' && (agyModelEffort(discoveredDefault) ?? effort) !== effort;
   return {
     kind: raw.kind,
-    available: raw.available,
+    available,
+    plannerAvailable,
     binaryPath: raw.binaryPath,
     version: raw.version,
     models: raw.models,
     ...(raw.labels ? { modelLabels: raw.labels } : {}),
     defaultEffort: (raw.kind === 'agy' && agyModelEffort(configured)) || (efforts.length ? effort : 'none'),
     efforts,
-    defaultModel: raw.available ? (settings?.defaultModels?.[raw.kind] || (misleading ? '' : discoveredDefault)) : '',
-    ...(raw.detail ? { detail: raw.detail } : {}),
+    defaultModel: available ? (settings?.defaultModels?.[raw.kind] || (misleading ? '' : discoveredDefault)) : '',
+    ...(detail ? { detail } : {}),
   };
 }
 

@@ -1,4 +1,4 @@
-import { diagnostic } from '../lib/diagnostics.ts';
+import { pointPreview } from './MarkdownView.tsx';
 import { language, tr, type Message } from '../lib/i18n.ts';
 import { useMemo, useRef, useState } from 'react';
 import {
@@ -33,7 +33,7 @@ interface ListViewProps {
   selectedPointId: string | null;
   focusedTaskId: string | null;
   onSelectPoint: (pointId: string, tab?: 'overview' | 'session') => void;
-  onRunPoint: (pointId: string, mode?: 'fresh' | 'resume') => Promise<void>;
+  onRunPoint: (pointId: string) => Promise<void>;
   onStopPoint: (pointId: string) => Promise<void>;
 }
 
@@ -212,6 +212,7 @@ export function ListView({
     e: React.KeyboardEvent<HTMLTableRowElement>,
     pointId: string,
   ) => {
+    if (e.target !== e.currentTarget) return;
     const idx = flatOrder.indexOf(pointId);
     if (e.key === 'ArrowDown' && idx >= 0 && idx < flatOrder.length - 1) {
       e.preventDefault();
@@ -228,13 +229,7 @@ export function ListView({
   };
 
   return (
-    <div
-      style={{
-        flex: 1,
-        overflowY: 'auto',
-        padding: '20px 24px 48px',
-      }}
-    >
+    <div className="tf-list-view">
       <div
         style={{
           maxWidth: 1120,
@@ -400,15 +395,8 @@ export function ListView({
                       const outCount = depCounts.outgoing.get(point.id) ?? 0;
                       const xCount = xReadCounts.get(point.id)?.size ?? 0;
                       const isBusy = busyId === point.id;
-                      const usage = summarizeTokens(runsByPoint[point.id] ?? []);
-
-                      const snippet =
-                        point.status === 'needs_human' &&
-                        point.pendingQuestion?.question
-                          ? point.pendingQuestion.question
-                          : point.status === 'stale' && point.staleReason
-                            ? diagnostic(point.staleReason)
-                            : point.conclusion?.summary || point.prompt;
+                      const runs = runsByPoint[point.id] ?? [];
+                      const usage = summarizeTokens(runs);
 
                       return (
                         <tr
@@ -428,7 +416,7 @@ export function ListView({
                               : 'transparent',
                           }}
                         >
-                          <td style={{ padding: '10px 14px', whiteSpace: 'nowrap' }}>
+                          <td>
                             <span
                               style={{
                                 display: 'inline-flex',
@@ -442,8 +430,8 @@ export function ListView({
                             </span>
                           </td>
 
-                          <td style={{ padding: '10px 14px', maxWidth: 420 }}>
-                            <div style={{ display: 'flex', alignItems: 'baseline', gap: 8 }}>
+                          <td className="tf-list-summary">
+                            <div className="tf-list-title">
                               <span
                                 className="tf-clamp-1"
                                 style={{ fontWeight: 500, color: 'var(--color-ink)' }}
@@ -457,7 +445,6 @@ export function ListView({
                                   style={{
                                     marginLeft: 'auto',
                                     flexShrink: 0,
-                                    maxWidth: '60%',
                                     fontSize: 'var(--text-caption)',
                                     color: 'var(--color-muted)',
                                   }}
@@ -478,17 +465,17 @@ export function ListView({
                                 marginTop: 2,
                               }}
                             >
-                              {snippet}
+                              {pointPreview(point, runs[0])}
                             </div>
                           </td>
 
-                          <td style={{ padding: '10px 14px', whiteSpace: 'nowrap' }}>
+                          <td>
                             <span className="tf-badge tf-mono">
                               {getHarnessShortName(point.harness)}
                             </span>
                           </td>
 
-                          <td style={{ padding: '10px 14px', whiteSpace: 'nowrap' }}>
+                          <td>
                             <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                               {point.lockedByHuman && (
                                 <span
@@ -521,8 +508,6 @@ export function ListView({
                           <td
                             className="tf-mono tf-tabular"
                             style={{
-                              padding: '10px 14px',
-                              whiteSpace: 'nowrap',
                               fontSize: 'var(--text-caption)',
                               color: 'var(--color-muted)',
                             }}
@@ -531,11 +516,7 @@ export function ListView({
                           </td>
 
                           <td
-                            style={{
-                              padding: '10px 14px',
-                              textAlign: 'right',
-                              whiteSpace: 'nowrap',
-                            }}
+                            style={{ textAlign: 'right' }}
                             onClick={(e) => e.stopPropagation()}
                           >
                             {live ? (
@@ -563,7 +544,7 @@ export function ListView({
                                 onClick={async () => {
                                   setBusyId(point.id);
                                   try {
-                                    await onRunPoint(point.id, 'fresh');
+                                    await onRunPoint(point.id);
                                   } finally {
                                     setBusyId(null);
                                   }
