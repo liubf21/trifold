@@ -48,16 +48,7 @@ Link the issue, explain what changes for users and list the checks you ran. Incl
 
 Never post credentials, private model IDs, local paths, raw sessions or database dumps. Keep lockfile URLs on the public npm registry.
 
-[CI](./.github/workflows/ci.yml) runs these jobs:
-
-| Job | What it covers |
-| --- | --- |
-| Test | Types and tests on Linux, with the oldest supported Node version and the latest Node 24, and on macOS with the latest Node 24 |
-| Windows startup | Types and server startup. The other tests use POSIX shell stubs and do not run on Windows yet |
-| Build and browser check | Production build and the headless Chrome gate |
-| Repository rules | CLI syntax, private references and commit sign-off |
-
-`verify` succeeds only when every job does. It is the check `main` requires.
+[CI](./.github/workflows/ci.yml) has one required job, `verify`. On Linux it runs the checks above, then the tests again on the oldest supported Node version, and looks for private references. It does not cover macOS or Windows, so say in the pull request if you tested on either.
 
 ## Review and merging
 
@@ -78,7 +69,7 @@ For maintainers. Trifold uses [semantic versioning](https://semver.org). Before 
    git tag v<version> && git push origin v<version>
    ```
 
-3. The [release workflow](./.github/workflows/release.yml) checks that the tag matches `package.json` and is on `main`, runs all CI jobs again, then packs and smoke-tests the CLI. It creates a **draft** release with the package, `SHA256SUMS` and a signed record of the commit and workflow that built it.
+3. The [release workflow](./.github/workflows/release.yml) checks that the tag matches `package.json` and is on `main`, runs CI again, then packs and smoke-tests the CLI. It creates a **draft** release with the package, `SHA256SUMS` and a signed record of the commit and workflow that built it.
 4. Edit the generated notes and publish the draft. Nothing is public before this step.
 5. Publishing the release starts the [npm workflow](./.github/workflows/publish-npm.yml). It checks that the released file came from the release workflow, then submits that same file to npm. Prereleases get the `next` tag.
 6. Approve the version on npmjs.com, or with `npm stage approve <stage-id>`. Both need 2FA. People can install it only after this step.

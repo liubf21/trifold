@@ -7,7 +7,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
-- CI now covers macOS and Windows startup, and checks commit sign-off.
 - Pushing a version tag builds a draft GitHub release. Publishing it submits the same file to npm for approval.
 
 ## [0.9.1] - 2026-12-16
