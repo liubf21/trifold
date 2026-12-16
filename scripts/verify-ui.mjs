@@ -223,7 +223,8 @@ function seed({ store, eventBus }) {
 async function connect(browser, profile, report) {
   const file = join(profile, 'DevToolsActivePort');
   let url;
-  for (let attempt = 0; attempt < 150 && !url; attempt++) {
+  // A cold CI runner can take over 15 seconds to start Chrome.
+  for (let attempt = 0; attempt < 600 && !url; attempt++) {
     if (browser.exitCode !== null || browser.signalCode) {
       throw new Error(`Chrome exited before CDP startup (${browser.signalCode ?? browser.exitCode}). Check CHROME_PATH and host permissions.`);
     }
