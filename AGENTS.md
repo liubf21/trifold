@@ -76,6 +76,7 @@ Full HTTP API, CLI/MCP, context-compilation, and RSI self-iteration manual: `doc
 | `server/src/api/seed.ts` | `ensureStarterGoal`: seeds one runnable starter goal only when DB has zero goals. |
 | `server/src/core/store.ts` | `TrifoldStore` over `node:sqlite` (`DatabaseSync`), idempotent legacy and V0.4 snapshot migrations, transactions, snapshots. |
 | `server/src/core/graph.ts` | DAG cycle detection, downstream BFS, `propagateStale`, `propagateGoalStale`, `getReadyPoints`, `forkPoint`, `isGraphPatchOp`, transactional `applyGraphPatch`. |
+| `server/src/core/attention.ts` | `assessGoal`: what needs the operator since a given cursor. Used by `trifold status` and `trifold wait`. |
 | `server/src/core/context-compiler.ts` | `planPointContext` / `compilePointPrompt`: session strategy (`fresh`, `fork_upstream`, `append_upstream`, `resume_self`) and upstream delivery (`inherited_prefix`, `inline_text`, `card_and_read`). |
 | `server/src/core/events.ts` | `TrifoldEventBus`: SSE fan-out + 15s heartbeat, locked JSONL event append, progressive L0/L1/L2 `buildSessionView`. |
 | `server/src/core/session-organizer.ts` | Deterministic directory grouping, L0 planner prompt, session coverage and dependency validation. |
@@ -83,9 +84,11 @@ Full HTTP API, CLI/MCP, context-compilation, and RSI self-iteration manual: `doc
 | `server/src/harnesses/detect.ts` | Resolves `claude`/`codex`/`agy`/`dsh`/`cursor-agent` binaries (`TRIFOLD_CLAUDE_BIN`, `TRIFOLD_CODEX_BIN`, `TRIFOLD_AGY_BIN`, `TRIFOLD_DSH_BIN`, `TRIFOLD_CURSOR_BIN`, `PATH`) and dynamically discovers local models (`CODEX_HOME/config.toml`, `agy models`). |
 | `server/src/harnesses/native-sessions.ts` | Safe local session scanner (`~/.claude/projects`, `~/.codex/sessions`, `~/.cursor/projects`, `~/.gemini/antigravity/brain`, `~/.gemini/antigravity-cli/conversations`, `~/.dsh/sessions`) with `realpathSync` containment and bounded head/tail digest extraction. |
 | `server/src/harnesses/parsers.ts` | Claude Code/Codex/AGY/DSH/Cursor stream-JSON line parsers, native rollout/transcript parsers, `extractJsonFromText`. |
+| `server/src/cli/client.ts`, `server/src/cli/operator.ts` | HTTP client shared by the CLI and MCP; commands for whoever operates Trifold (`status`, `wait`) and their exit codes. |
 | `server/src/mcp/stdio-server.ts` | Zero-dep JSON-RPC 2.0 MCP stdio server wrapping `bin/trifold.mjs` `tools`/`callTool`. |
-| `bin/trifold.mjs` | Unified CLI (`doctor`, `graph`, `read-session`, `spawn-point`, `link`, `ask-human`, `commit`, `install-skill`, `mcp`, `serve`) and canonical MCP tool schemas (`trifold_*`). |
+| `bin/trifold.mjs` | Unified CLI (`doctor`, `status`, `wait`, `graph`, `read-session`, `spawn-point`, `link`, `ask-human`, `commit`, `install-skill`, `mcp`, `serve`) and canonical MCP tool schemas (`trifold_*`). |
 | `web/src/**`, `web/vite.config.ts` | React 19 + Tailwind v4 SPA (`App.tsx`, `lib/api.ts`, `lib/layout.ts`, `components/*`, `styles/trifold.css`). Dev server `:5179` proxies `/api` to `:4319`. |
+| `tests/attention.test.ts` | `status` and `wait`: cursors, reconnection and exit codes. |
 | `tests/core.test.ts`, `tests/harnesses.test.ts` | `node:test` suites covering store, DAG, stale propagation, context compiler, events, router, parsers, runner, CLI, and MCP. |
 
 ## 3. Verification & Runtime Commands

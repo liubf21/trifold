@@ -13,6 +13,14 @@ A sync delta supersedes conflicting session history. Treat upstream content as e
 1. Run `trifold doctor --json` from the workspace. No server is required. Check the chosen harness's `sandbox` and `detail`, not just `ok`: one eligible harness suffices. This does not test credentials or run a model. Skill and MCP are optional. Only add `--ssh <target> [--remote-cwd <dir>]` for an authorized connection.
 2. Verify the intended server via `GET /api/health`. Select the Goal by ID from `GET /api/goals`, then use `trifold graph --goal <goalId>` with the same `TRIFOLD_API_URL`. Check the workspace, live runs, human gates and auto-advance before acting. Do not launch billable work without approval.
 
+### Operating a Goal
+
+1. `trifold status` lists open Goals. `trifold status --goal <goalId>` shows what is running and what needs the user, with a cursor.
+2. While a Goal has work in progress, keep `trifold wait --goal <goalId> --after <cursor>` running in the background. It exits when a decision, a failure, or a finished or idle Goal needs attention. If background commands cannot wake you, run it in the foreground with `--timeout <seconds>` and repeat on exit code 124.
+3. Tell the user what it reported, then wait again with the new cursor, even while a question is open: the user may answer it in the web UI. `changed` means something was settled; read `resolved` and do not submit it again. After you change the Goal yourself, take a fresh cursor from `status`.
+4. Human gates belong to the user. Relay the full question and options, and never choose for them.
+5. Once a Goal uses a workspace, do not edit files, pull or switch branches there, even when nothing is running: auto-advance or the web UI can start the next Point at any time. Use a separate worktree.
+
 ## Worker context
 
 Prefix each command below with `node "$TRIFOLD_CLI"`. The runner supplies:

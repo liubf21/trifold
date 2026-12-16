@@ -24,6 +24,7 @@ if (isMain && !node.ok) {
 // Node refuses to strip TypeScript inside node_modules. A checkout uses source even after packing.
 const ext = existsSync(new URL('../shared/types.ts', import.meta.url)) ? 'ts' : 'js';
 const { HARNESSES } = await import(`../shared/types.${ext}`);
+const { id, request } = await import(`../server/src/cli/client.${ext}`);
 const { version } = createRequire(import.meta.url)('../package.json');
 
 const usage = `Usage: trifold [--host <host>] [--port <port>] [--data-dir <dir>] [--no-open]
@@ -32,6 +33,9 @@ const usage = `Usage: trifold [--host <host>] [--port <port>] [--data-dir <dir>]
   --watch  Reload backend changes after workers and planners finish
   --help | --version
   doctor [--json] [--ssh <target> [--remote-cwd <dir>]]  Check local setup; SSH is opt-in
+  status [--goal <id>] [--json]  Show what is running and what needs you
+  wait --goal <id> [--after <cursor>] [--timeout <seconds>] [--json]
+       Block until a decision, a failure, or a finished or idle Goal needs you
   graph [--goal <id>]
   read-session <pointId> [--level card|index|slice] [--from 0] [--limit 30] [--query '...']
                          [--max-chars N] [--event-index N] [--include-raw]
@@ -72,24 +76,6 @@ export const tools = [
     summary: string, artifacts: strings, highlights: strings,
   }, ['summary']),
 ];
-
-async function request(path, body) {
-  const base = (process.env.TRIFOLD_API_URL || 'http://127.0.0.1:4319').replace(/\/+$/, '');
-  const response = await fetch(base + '/api/' + path, {
-    method: body ? 'POST' : 'GET',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(30000),
-  });
-  const data = await response.json();
-  if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
-  return data;
-}
-
-function id(value) {
-  if (!value || value === '.' || value === '..') throw new Error('Invalid identifier');
-  return encodeURIComponent(value);
-}
 
 async function resolveGoal(args, caller) {
   const explicit = args.goalId || process.env.TRIFOLD_GOAL_ID;
@@ -268,6 +254,8 @@ async function main([command, ...argv]) {
     return;
   }
   if (command === 'doctor') return doctor(argv);
+  const { runOperatorCommand } = await import(`../server/src/cli/operator.${ext}`);
+  if (await runOperatorCommand(command, argv)) return;
   if (command === 'install-skill') {
     const { values: { dir } } = parseArgs({ args: argv, options: { dir: string } });
     if (dir !== undefined && !dir.trim()) throw new Error('--dir requires a directory');

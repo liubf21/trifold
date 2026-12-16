@@ -293,13 +293,35 @@ A Goal with `autoAdvance` on gets through temporary failures by itself. Other Go
 1. **Create graph**: Create Goal (`POST /api/goals`) -> Tasks (`POST /api/goals/:id/tasks`) -> Points with `lockedByHuman: true` and explicit `dependsOn` (or one atomic `POST /api/goals/:id/apply-patch`).
 2. **Pre-flight context check**: Query `GET /api/points/:id/context` on join/downstream points to verify expected `sessionStrategy` and `upstreams`.
 3. **Dispatch**: Enable automatic dispatch as above or request a single wave via `POST /api/goals/:id/run-ready` with `{ "maxConcurrency": 3, "includeStale": false }`.
-4. **Monitor without busy-spinning**: Subscribe to `GET /api/events?goalId=<id>` (wait for `run.completed` / `graph.changed`), or poll `GET /api/goals/:id/graph` checking `liveRunIds` and per-point `status`.
+4. **Monitor without busy-spinning**: Run [`trifold wait`](#status-and-wait) in the background. Without the CLI, subscribe to `GET /api/events?goalId=<id>` (wait for `run.completed` / `graph.changed`), or poll `GET /api/goals/:id/graph` checking `liveRunIds` and per-point `status`.
 5. **Resolve gates (`needs_human`)**:
    - Decision-only gate (point exists solely to collect a human choice): `POST /api/points/:id/answer` with `{ "answer": "...", "rerunPoint": false }` -> sets `done` and checks automatic dispatch if enabled.
    - Mid-execution worker question: the inbox and drawer prioritize **Save & run**. Wait for the asking process to exit. If further execution is authorized, choose this action or send `{ "answer": "...", "rerunPoint": true }` to the same endpoint. This resumes the worker with the decision or starts fresh if there is no native session. **Save & finish step** marks the Point done instead. The API still defaults to `rerunPoint: false`. Neither action creates downstream Points.
 6. **Recover failures / stale nodes**:
    - Inspect failure logs via `GET /api/points/:id/session?level=slice&from=0&limit=60` and `runsByPoint[pointId]`.
    - Finish missing inputs before rerunning a stale Point. Use `POST /api/points/:id/run` (default `mode: "auto"`, optional `extraInstruction`) or request a wave via `POST /api/goals/:id/run-ready` with `{ "includeStale": true }`. For failure recovery, choose `resume` only with a matching session or `fresh` to start over.
+
+#### Status and wait
+
+```bash
+trifold status [--json]                          # every open Goal (up to 30)
+trifold status --goal <goalId> [--json]          # one Goal, with a cursor
+trifold wait --goal <goalId> [--after <cursor>] [--timeout <seconds>] [--json]
+```
+
+Both are read-only. `wait` blocks until something needs the operator, then prints the same view as `status` with a `reason`:
+
+| `reason` | Meaning |
+| --- | --- |
+| `needs_human` | An active human gate is open. Its question and options are never shortened. |
+| `failed` | A Point failed. A Point that Trifold will resume by itself does not count. |
+| `done` | Every Point is `done` and no process is running. |
+| `idle` | Nothing is running, but the Goal is not finished. See `stale` and `ready`. |
+| `changed` | Something reported earlier was settled, or work started again. `resolved` shows the outcome, such as an answer given in the web UI. |
+
+- **Cursor:** pass the last cursor to `--after` to hear only about what is new. An open question or failure is reported once; a new question or another failure on the same Point counts as new. After you change the Goal yourself, take a fresh cursor from `status`.
+- **Delivery:** `wait` subscribes to events before reading the graph, so it misses nothing in between. It reconnects after a restart and gives up after two minutes without a server. It cannot report a change that came and went while no `wait` was running.
+- **Exit codes:** `0` something needs attention, `1` other errors, `2` wrong arguments or called by a worker, `5` server unreachable, `124` `--timeout` reached. After `124`, run the same command again. `wait` looks twice, 10 seconds apart, before it reports a remote auto-advancing Goal with ready Points as `idle`, so a shorter timeout ends in `124`.
 
 #### Self-evolving review
 

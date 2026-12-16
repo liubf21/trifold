@@ -329,17 +329,17 @@ test('other errors, a missing session, a closed switch, DSH and Cursor are never
   assert.equal(calls().length, 3);
 });
 
-test('a run past the time limit is ended with its whole process group, then resumed within the same budget', { timeout: 30000 }, async t => {
+test('a run past the time limit is ended with its whole process group, then resumed within the same budget', { timeout: 45000 }, async t => {
   const { store, dir, goalId, create, steps, calls, runs, status, newRunner } = fixture(t, [40]);
   // Long enough for a stub on a busy machine to open its session first: a run without one is not resumed.
-  const limit = 1500;
+  const limit = 4000;
   process.env.TRIFOLD_RUN_TIMEOUT_MS = String(limit);
   const a = create('A');
   steps(a, 'hang', 'hang');
   const runner = newRunner();
   await runner.maybeAutoAdvance(goalId);
   await until(() => runs(a).length === 2 && runs(a)[0].status === 'failed', () => 'both runs to time out: ' +
-    JSON.stringify(runs(a).map(run => [run.status, run.error, run.nativeSessionId])));
+    JSON.stringify(runs(a).map(run => [run.status, run.error, run.nativeSessionId])), 20000);
   const [second, first] = runs(a);
   assert.deepEqual([first.error, second.error], ['Run timed out', 'Run timed out']);
   assert.ok(Date.parse(first.endedAt!) - Date.parse(first.startedAt) >= limit);
