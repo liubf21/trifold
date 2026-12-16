@@ -364,6 +364,66 @@ console.log(JSON.stringify({ type: 'item.completed', item: { id: '1', type: 'age
   assert.equal((await json('stop', c)).point.status, 'done');
 });
 
+test('graph commands build and change a Goal without starting anything', async t => {
+  const { dir, store, cli } = await serve(t);
+  const json = async (args: string[], input = '') => {
+    const { code, stdout, stderr } = await cli([...args, '--json'], {}, input);
+    assert.equal(code, 0, stderr);
+    return JSON.parse(stdout);
+  };
+  const { goal } = await json(['create-goal', '--title', 'Import', '--cwd', dir, '--description', '-'], 'Brief');
+  assert.deepEqual([store.getGoal(goal.id)?.cwd, store.getGoal(goal.id)?.description], [dir, 'Brief']);
+  const ops = [
+    { op: 'create_task', tempId: 't', title: 'Work' },
+    { op: 'create_point', tempId: 'plan', taskId: 't', title: 'Plan', prompt: 'Plan it', harness: 'claude', model: 'm1' },
+    { op: 'create_point', tempId: 'gate', taskId: 't', title: 'Gate', prompt: 'Choose', dependsOn: ['plan'] },
+    { op: 'create_point', taskId: 't', title: 'Build', prompt: 'Build it', dependsOn: ['plan', 'gate'] },
+  ];
+  const applied = await json(['apply', '--goal', goal.id, '--file', '-'], JSON.stringify(ops));
+  const [plan, gate, build] = applied.points.map((p: { id: string }) => p.id);
+
+  await json(['edit', gate, '--gate', '--question', 'Which one?', '--options', 'A| B']);
+  assert.deepEqual([store.getPoint(gate)?.status, store.getPoint(gate)?.pendingQuestion?.options], ['needs_human', ['A', 'B']]);
+  await json(['unlink', plan, build]);
+  assert.deepEqual(store.listEdges(goal.id).map(e => [e.fromPointId, e.toPointId]), [[plan, gate], [gate, build]]);
+  await json(['edit', plan, '--prompt', '-', '--model', 'default'], 'New plan');
+  assert.deepEqual([store.getPoint(plan)?.prompt, store.getPoint(plan)?.model, store.getPoint(plan)?.lockedByHuman], ['New plan', null, true]);
+  store.updatePoint(plan, { model: 'm1' });
+  const copy = (await json(['fork', plan, '--harness', 'codex'])).point;
+  assert.deepEqual([copy.harness, copy.model], ['codex', null], 'a model does not follow to another harness');
+
+  store.updatePoint(plan, { status: 'done' });
+  assert.deepEqual((await json(['edit', applied.tasks[0].id, '--description', 'Changed'])).staledPointIds, [plan]);
+  const moved = await json(['move', build, '--goal', store.createGoal({ title: 'Other', cwd: dir }).id]);
+  assert.equal(moved.removedEdgeCount, 1);
+  await json(['edit', goal.id, '--archive']);
+  assert.equal(store.getGoal(goal.id)?.archived, true);
+  await json(['edit', goal.id, '--no-archive', '--max-auto-spawns', '0']);
+  assert.deepEqual([store.getGoal(goal.id)?.archived, store.getGoal(goal.id)?.maxAutoSpawns], [false, 0]);
+  assert.equal(store.listRunsForGoal(goal.id).length, 0);
+
+  const before = store.getGoalGraphSnapshot(goal.id, []);
+  store.updatePoint(plan, { status: 'done' });
+  for (const [args, code, message] of [
+    [['create-goal', '--title', 'X'], 2, /--cwd/],
+    [['create-goal', '--title', 'X', '--cwd', join(dir, 'missing')], 2, /not a directory/],
+    [['apply', '--goal', goal.id, '--file', '-'], 2, /Cannot read/],
+    [['edit', plan], 2, /Nothing to change/],
+    [['edit', goal.id, '--prompt', 'x'], 2, /goal has no --prompt/],
+    [['edit', plan, '--question', 'x'], 2, /needs --gate/],
+    [['edit', plan, '--gate', '--question', ' '], 2, /needs --gate/],
+    [['edit', goal.id, '--max-auto-spawns', '201'], 2, /from 0 to 200/],
+    [['edit', plan, '--gate', '--question', 'x'], 4, /while it is done/],
+    [['edit', 'x_1', '--title', 'x'], 2, /g_\.\.\./],
+    [['move', plan], 2, /Usage/],
+    [['unlink', plan, build], 1, /does not depend/],
+  ] as [string[], number, RegExp][]) {
+    const result = await cli(args);
+    assert.deepEqual([result.code, message.test(result.stderr)], [code, true], args.join(' ') + ': ' + result.stderr);
+  }
+  assert.deepEqual(store.getGoalGraphSnapshot(goal.id, [])?.edges, before?.edges);
+});
+
 test('run refuses to drop a question that opens after the CLI read the Point', async t => {
   const { dir, goalId, store, create, ask, cli, onRequest } = await serve(t);
   const a = create('A');

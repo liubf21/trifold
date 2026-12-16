@@ -44,6 +44,15 @@ const usage = `Usage: trifold [--host <host>] [--port <port>] [--data-dir <dir>]
   auto <goalId> on|off [--yes]  Start every later Point automatically, or stop doing so
   stop <pointId>  Stop a live run
        run, run-ready and auto on use quota. Without --yes they only show what would start.
+  create-goal --title '...' --cwd <dir> [--description '...'] [--max-auto-spawns N]
+  apply --goal <id> --file <ops.json | ->  Create Tasks, Points and links in one step
+  edit <goalId> [--title] [--description] [--max-auto-spawns N] [--archive | --no-archive]
+  edit <taskId> [--title] [--description]
+  edit <pointId> [--title] [--prompt] [--harness] [--model] [--lock | --no-lock]
+                 [--gate --question '...' [--options 'A|B']]
+  unlink <fromPointId> <toPointId>
+  move <pointId> [--task <id>] [--goal <id>]
+  fork <pointId> [--title] [--prompt] [--harness] [--model]  Copy a Point with its dependencies
   graph [--goal <id>]
   read-session <pointId> [--level card|index|slice] [--from 0] [--limit 30] [--query '...']
                          [--max-chars N] [--event-index N] [--include-raw]

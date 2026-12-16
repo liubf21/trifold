@@ -1,10 +1,11 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 import { isPausingHumanGate } from '../../../shared/human-gate.ts';
-import { HARNESSES, REASONING_EFFORTS } from '../../../shared/types.ts';
+import { AUTO_SPAWNS, HARNESSES, REASONING_EFFORTS } from '../../../shared/types.ts';
 import type {
-  Goal, GoalGraphSnapshot, HarnessKind, Point, PointContextPlan, Run, TrifoldSettings,
+  Edge, Goal, GoalGraphSnapshot, HarnessKind, Point, PointContextPlan, Run, Task, TrifoldSettings,
 } from '../../../shared/types.ts';
 import { assessGoal, isCursor } from '../core/attention.ts';
 import type { GoalAttention } from '../core/attention.ts';
@@ -189,7 +190,7 @@ async function answer(argv: string[]) {
   }
   console.log(`Recorded the answer for ${result.point.title} (${pointId}).` +
     (result.run ? ` It is running again (${result.run.id}).` : '') +
-    (result.staledPointIds.length ? `\nNow stale: ${result.staledPointIds.join(', ')}` : ''));
+    staleNote(result.staledPointIds));
 }
 
 function oneOf<T extends string>(flag: string, value: string | undefined, allowed: readonly T[]): T | undefined {
@@ -354,8 +355,180 @@ async function stop(argv: string[]) {
   console.log(`${point.title} (${point.id}) is not running. Its status is ${point.status}.`);
 }
 
+const PATCH = { method: 'PATCH' };
+const staleNote = (ids: string[]) => ids.length ? `\nNow stale: ${ids.join(', ')}` : '';
+
+function spawnLimit(value: string | undefined): number | undefined {
+  if (value === undefined) return undefined;
+  if (!/^\d+$/.test(value) || Number(value) > AUTO_SPAWNS.max) {
+    throw new CliError(`--max-auto-spawns must be a whole number from ${AUTO_SPAWNS.min} to ${AUTO_SPAWNS.max}.`, EXIT.usage);
+  }
+  return Number(value);
+}
+
+async function createGoal(argv: string[]) {
+  const { values } = parseArgs({
+    args: argv, options: { title: string, cwd: string, description: string, 'max-auto-spawns': string, json: boolean },
+  });
+  // The server would fall back to its own folder, which is rarely the intended workspace.
+  if (!values.title?.trim() || !values.cwd?.trim()) {
+    throw new CliError("Usage: trifold create-goal --title '...' --cwd <dir> [--description '...'] [--max-auto-spawns N]", EXIT.usage);
+  }
+  const cwd = resolve(values.cwd);
+  if (!statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) {
+    throw new CliError(`--cwd is not a directory: ${cwd}`, EXIT.usage);
+  }
+  const { goal } = await request<{ goal: Goal }>('goals', {
+    title: values.title, cwd, description: values.description && readText(values.description),
+    maxAutoSpawns: spawnLimit(values['max-auto-spawns']),
+  });
+  if (values.json) return printJson({ goal: { id: goal.id, title: goal.title, cwd: goal.cwd } });
+  console.log(`Created ${goal.title} (${goal.id}) in ${goal.cwd}.`);
+}
+
+async function apply(argv: string[]) {
+  const { values } = parseArgs({ args: argv, options: { goal: string, file: string, json: boolean } });
+  if (!values.goal || !values.file) {
+    throw new CliError('Usage: trifold apply --goal <id> --file <ops.json | ->', EXIT.usage);
+  }
+  let ops: unknown;
+  try {
+    ops = JSON.parse(readFileSync(values.file === '-' ? 0 : values.file, 'utf8'));
+  } catch (error) {
+    throw new CliError(`Cannot read the operations: ${(error as Error).message}`, EXIT.usage);
+  }
+  if (!Array.isArray(ops)) throw new CliError('Expected a JSON array of operations.', EXIT.usage);
+  const { createdTaskIds, createdPointIds, staledPointIds, snapshot } = await request<{
+    createdTaskIds: string[]; createdPointIds: string[]; staledPointIds: string[]; snapshot: GoalGraphSnapshot;
+  }>(`goals/${id(values.goal)}/apply-patch`, { ops });
+  const tasks = snapshot.tasks.filter(t => createdTaskIds.includes(t.id)).map(({ id, title }) => ({ id, title }));
+  const points = snapshot.points.filter(p => createdPointIds.includes(p.id)).map(summary);
+  if (values.json) return printJson({ tasks, points, staledPointIds });
+  console.log([
+    `Applied ${ops.length} operations. Nothing was started.`,
+    ...tasks.map(t => `  Task ${t.id} ${t.title}`), ...points.map(p => `  Point ${p.id} ${p.title} [${p.harness}]`),
+  ].join('\n') + staleNote(staledPointIds));
+}
+
+const EDITS = {
+  goal: ['title', 'description', 'max-auto-spawns', 'archive'],
+  task: ['title', 'description'],
+  point: ['title', 'prompt', 'harness', 'model', 'lock', 'gate', 'question', 'options'],
+};
+
+/** IDs carry their kind: g_, t_ or p_. */
+function kindOf(target: string | undefined): keyof typeof EDITS {
+  const kind = ({ g: 'goal', t: 'task', p: 'point' } as const)[/^([gtp])_/.exec(target ?? '')?.[1] as 'g' | 't' | 'p'];
+  if (!kind) throw new CliError('Expected a Goal, Task or Point ID (g_..., t_... or p_...).', EXIT.usage);
+  return kind;
+}
+
+async function edit(argv: string[]) {
+  const { values, positionals } = parseArgs({
+    args: argv, allowPositionals: true, allowNegative: true,
+    options: {
+      title: string, description: string, prompt: string, 'max-auto-spawns': string, archive: boolean,
+      harness: string, model: string, lock: boolean, gate: boolean, question: string, options: string, json: boolean,
+    },
+  });
+  if (positionals.length !== 1) throw new CliError('Usage: trifold edit <goalId | taskId | pointId> [options]', EXIT.usage);
+  const [target] = positionals;
+  const kind = kindOf(target);
+  const { json, ...changes } = values;
+  const given = Object.keys(changes);
+  const wrong = given.filter(flag => !EDITS[kind].includes(flag));
+  if (!given.length || wrong.length) {
+    throw new CliError((wrong.length ? `A ${kind} has no --${wrong.join(', --')}. ` : 'Nothing to change. ') +
+      `Available: ${EDITS[kind].map(flag => '--' + flag).join(', ')}.`, EXIT.usage);
+  }
+  if (given.includes('title') && !values.title!.trim()) throw new CliError('--title cannot be empty.', EXIT.usage);
+  const body: Record<string, unknown> = {
+    title: values.title?.trim(),
+    description: values.description && readText(values.description),
+    prompt: values.prompt && readText(values.prompt),
+    maxAutoSpawns: spawnLimit(values['max-auto-spawns']),
+    archived: values.archive, lockedByHuman: values.lock,
+    harness: oneOf('harness', values.harness, HARNESSES),
+    // `default` follows the setting for the harness.
+    model: values.model === 'default' ? null : values.model,
+  };
+  const question = values.question && readText(values.question).trim();
+  if (values.gate === false || !values.gate !== !question || (values.options && !values.gate)) {
+    throw new CliError("A gate needs --gate --question '...' [--options 'A|B'].", EXIT.usage);
+  }
+  if (values.gate) {
+    const { point } = await findPoint(target);
+    if (point.activeRunId || point.status === 'running' || point.status === 'done') {
+      throw new CliError(`Cannot turn a Point into a gate while it is ${point.status}.`, EXIT.conflict);
+    }
+    body.status = 'needs_human';
+    body.pendingQuestion = {
+      question, askedAt: new Date().toISOString(),
+      options: (values.options ?? '').split('|').map(option => option.trim()).filter(Boolean),
+    };
+  }
+  const result = await request<{ goal?: Goal; task?: Task; point?: Point; staledPointIds: string[] }>(
+    `${kind}s/${id(target)}`, body, undefined, PATCH,
+  );
+  const { title } = (result.goal ?? result.task ?? result.point)!;
+  if (json) {
+    return printJson({
+      [kind]: result.point ? summary(result.point) : { id: target, title }, staledPointIds: result.staledPointIds,
+    });
+  }
+  console.log(`Updated ${title} (${target}).` + staleNote(result.staledPointIds));
+}
+
+async function unlink(argv: string[]) {
+  const { values, positionals } = parseArgs({ args: argv, allowPositionals: true, options: { json: boolean } });
+  if (positionals.length !== 2) throw new CliError('Usage: trifold unlink <fromPointId> <toPointId>', EXIT.usage);
+  const [from, to] = positionals;
+  const { point, graph } = await findPoint(to);
+  const edge: Edge | undefined = graph.edges.find(e => e.fromPointId === from && e.toPointId === to);
+  if (!edge) throw new CliError(`${point.title} does not depend on ${from}.`, EXIT.error);
+  await request(`edges/${id(edge.id)}`, undefined, undefined, { method: 'DELETE' });
+  if (values.json) return printJson({ removed: { fromPointId: from, toPointId: to } });
+  console.log(`${point.title} (${to}) no longer depends on ${from}.`);
+}
+
+async function move(argv: string[]) {
+  const { values, positionals } = parseArgs({
+    args: argv, allowPositionals: true, options: { task: string, goal: string, json: boolean },
+  });
+  if (positionals.length !== 1 || (!values.task && !values.goal)) {
+    throw new CliError('Usage: trifold move <pointId> [--task <id>] [--goal <id>]', EXIT.usage);
+  }
+  const { point, removedEdgeCount, staledPointIds } = await request<{
+    point: Point; removedEdgeCount: number; staledPointIds: string[];
+  }>(`points/${id(positionals[0])}/move`, { targetTaskId: values.task, targetGoalId: values.goal });
+  if (values.json) {
+    return printJson({ point: { ...summary(point), goalId: point.goalId, taskId: point.taskId }, removedEdgeCount, staledPointIds });
+  }
+  console.log(`Moved ${point.title} (${point.id}) to Task ${point.taskId} in Goal ${point.goalId}.` +
+    (removedEdgeCount ? ` Removed ${removedEdgeCount} dependencies of the old Goal.` : '') + staleNote(staledPointIds));
+}
+
+async function fork(argv: string[]) {
+  const { values, positionals } = parseArgs({
+    args: argv, allowPositionals: true,
+    options: { title: string, prompt: string, harness: string, model: string, json: boolean },
+  });
+  if (positionals.length !== 1) {
+    throw new CliError("Usage: trifold fork <pointId> [--title '...'] [--prompt '...'] [--harness <kind>] [--model <id>]", EXIT.usage);
+  }
+  const harness = oneOf('harness', values.harness, HARNESSES);
+  const { point } = await request<{ point: Point }>(`points/${id(positionals[0])}/fork`, {
+    title: values.title, prompt: values.prompt && readText(values.prompt), harness,
+    // A model belongs to one harness, so do not carry it over to another.
+    model: values.model === 'default' || (harness && !values.model) ? null : values.model,
+  });
+  if (values.json) return printJson({ point: summary(point) });
+  console.log(`Created ${point.title} (${point.id}) [${point.harness}] with the same dependencies. It was not started.`);
+}
+
 const commands: Record<string, (argv: string[]) => Promise<void>> = {
   status, wait, answer, run, 'run-ready': runReady, auto, stop,
+  'create-goal': createGoal, apply, edit, unlink, move, fork,
 };
 
 /** Runs a command meant for the person or agent operating Trifold. Returns false for any other command. */
