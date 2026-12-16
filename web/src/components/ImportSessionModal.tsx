@@ -25,6 +25,7 @@ interface ImportSessionModalProps {
   onModeChange: (mode: ImportMode) => void;
   goal?: Goal;
   harnesses: HarnessStatus[];
+  defaultHarness?: HarnessKind;
   tasks: Task[];
   defaultTaskId?: string | null;
   onClose: () => void;
@@ -122,7 +123,7 @@ function SessionGroup({ cwd, sessions, selected, expanded, onToggleExpand, onCha
 }
 
 export function ImportSessionModal({
-  mode, onModeChange, goal, tasks, harnesses, defaultTaskId, onClose, onImport, onCommit,
+  mode, onModeChange, goal, tasks, harnesses, defaultHarness, defaultTaskId, onClose, onImport, onCommit,
 }: ImportSessionModalProps) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [filter, setFilter] = useState<'all' | HarnessKind>('all');
@@ -150,7 +151,7 @@ export function ImportSessionModal({
   const editing = batch && !!preview;
   const writing = busy === 'commit' || busy?.startsWith('import:');
   const available = harnesses.filter(h => h.plannerAvailable ?? h.available);
-  const harness = available.find(h => h.kind === planner)?.kind ?? available[0]?.kind;
+  const harness = available.find(h => h.kind === (planner ?? defaultHarness))?.kind;
   const target = tasks.find(task => task.id === taskId) ?? tasks[0];
 
   useEffect(() => {
@@ -400,9 +401,10 @@ export function ImportSessionModal({
               {selected.size > 0 && <button className="tf-btn tf-btn-sm tf-btn-ghost" disabled={!!busy}
                 onClick={() => { setSelected(new Map()); setError(''); }}>{tr('清空')}</button>}
             </div>
-            {available.length > 1 && (
-              <select className="tf-select" aria-label={tr('AI 执行器')} value={harness} disabled={!!busy}
+            {available.length > 0 && (
+              <select className="tf-select" aria-label={tr('AI 执行器')} value={harness ?? ''} disabled={!!busy}
                 onChange={e => setPlanner(e.target.value as HarnessKind)}>
+                {!harness && <option value="" disabled>{tr('请选择')}</option>}
                 {available.map(h => <option key={h.kind} value={h.kind}>{getHarnessShortName(h.kind)}</option>)}
               </select>
             )}
@@ -416,7 +418,9 @@ export function ImportSessionModal({
               </button>
             </div>
             <span className="tf-import-hint tf-import-meta">
-              {selected.size === selectionLimit ? tr('已达上限') : tr('每批最多 {0} 条', selectionLimit)} · {harness ? tr('AI 仅向 {0} 发送会话摘要，可能产生费用', getHarnessShortName(harness)) : tr('暂无可用的 AI 执行器')}
+              {selected.size === selectionLimit ? tr('已达上限') : tr('每批最多 {0} 条', selectionLimit)} · {harness
+                ? tr('AI 仅向 {0} 发送会话摘要，可能产生费用', getHarnessShortName(harness))
+                : available.length ? tr('执行器不可用，请重新选择') : tr('暂无可用的 AI 执行器')}
             </span>
           </footer>
         )}

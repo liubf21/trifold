@@ -62,6 +62,7 @@ export interface CreatePointInput {
   lockedByHuman?: boolean;
   harness?: HarnessKind;
   model?: string | null;
+  reasoningEffort?: ReasoningEffort | null;
   dependsOn?: string[];
   insertBefore?: string[];
   spawnedByRunId?: string | null;
@@ -73,6 +74,7 @@ export interface UpdatePointInput {
   lockedByHuman?: boolean;
   harness?: HarnessKind;
   model?: string | null;
+  reasoningEffort?: ReasoningEffort | null;
   status?: PointStatus;
   conclusion?: PointConclusion | null;
   pendingQuestion?: PointQuestion | null;
@@ -142,10 +144,13 @@ export interface EventBusLike {
 }
 
 export interface UpdateSettingsInput {
+  defaultHarness?: HarnessKind;
   defaultEffort?: ReasoningEffort;
   defaultModels?: Partial<Record<HarnessKind, string | null>>;
   permissionMode?: PermissionMode;
 }
+
+export type UpdateTaskInput = Partial<Pick<Task, 'title' | 'description' | 'archived'>>;
 
 export interface StoreLike {
   readonly dataDir: string;
@@ -164,7 +169,7 @@ export interface StoreLike {
   listTasks(goalId: string): Task[];
   getTask(id: string): Task | null;
   createTask(input: CreateTaskInput): Task;
-  updateTask(id: string, input: { title?: string; description?: string }): Task | null;
+  updateTask(id: string, input: UpdateTaskInput): Task | null;
   deleteTask(id: string): boolean;
 
   listPoints(goalId: string): Point[];

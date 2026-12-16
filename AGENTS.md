@@ -23,7 +23,7 @@ Full HTTP API, CLI/MCP, context-compilation, and RSI self-iteration manual: `doc
   - Changing `Goal.description` invalidates completed work goal-wide. Semantic point changes bump `Point.version` and invalidate completed descendants transitively, including across pending nodes. Preserve `needs_human` gates with unfinished inputs or no work history (no conclusion, active Run or last Run).
   - Capture `Run.pointVersion` and direct `upstreamVersions` from the compiled context. Both stream completion and agent commit validate the same snapshot in a SQLite write transaction. Changed point version, dependency set, upstream version or non-`done` input means `stale` with a reason and an auditable conclusion, **not** `done`. Check Point status, not just Run success.
 - **Session fidelity**: `Point.sessionVersion` tracks the native session, not later human edits. A harness switch detaches the native binding but preserves Run history. Read actual launch strategy from `Run.sessionStrategy`, never a new preview. Legacy runs and native imports have no recorded strategy. `kvCacheAttempted` is intent, not a hit. Use measured `Run.usage`; missing counters are not zeros.
-- **Goal auto-advance (V0.8)**: `Goal.autoAdvance` defaults to `false`. Enabling it can immediately launch billable work. Enabling and successful completions fill up to three slots with ready `pending` Points, without a planner. A failure or [active human gate](docs/agent-playbook.md#13-operator-execution-pattern-parallel-waves--gates) pauses new starts Goal-wide without clearing the flag or stopping live runs. A gate with no active Run, last Run or conclusion waits until all direct inputs are `done` (immediately if none), regardless of prompt edits. Gates with work history pause immediately.
+- **Goal auto-advance (V0.8, narrowed in V0.10)**: `Goal.autoAdvance` defaults to `false`. Enabling it can immediately launch billable work. Enabling and successful completions fill up to three slots with ready `pending` Points, without a planner. Any active-Task `failed` Point pauses new starts Goal-wide without clearing the flag or stopping live runs. `needs_human` gates block only their own downstream edges while unrelated branches continue; to gate an entire next wave, wire edges from the gate to its entry Points or disable `autoAdvance`. See [parallel waves & gates](docs/agent-playbook.md#13-operator-execution-pattern-parallel-waves--gates).
 - **Bounded worker changes (V0.8)**: Preserve the injected Point and Run IDs for `spawn-point` and `link`. Check the active Run and mutate in one transaction. `--insert-before` only adds edges. Count current Points with `spawnedByRunId` against `Goal.maxAutoSpawns` (0–200, default 20 for new Goals). Completed Points still count. Preserve existing limits on upgrade. On a quota conflict, use `ask-human` and stop. See [self-evolving review](docs/agent-playbook.md#self-evolving-review).
 - **Goal organization (V0.6)**: `Goal.pinned` and `Goal.archived` default to `false`. Use `PATCH /api/goals/:goalId` with boolean flags. Archiving clears both pinning and auto-advance without stopping live runs. Pinning restores an archived Goal. Never request both flags as `true`; restore an archived Goal before enabling auto-advance in a separate request.
 - **Point moves (V0.6)**: Use `POST /api/points/:pointId/move` with `targetGoalId`, `targetTaskId` or both. Wait for the active run to exit, even after an early commit. A same-Goal move preserves dependencies. A cross-Goal move keeps Point identity and Run history but invalidates completed source descendants and removes incident edges and cross-reads atomically. See [destination and response rules](docs/agent-playbook.md#goals-tasks-points--edges).
@@ -52,7 +52,7 @@ Full HTTP API, CLI/MCP, context-compilation, and RSI self-iteration manual: `doc
 - Reply directly for ordinary conclusions (`stream_extract`). Use Trifold `commit` for structured artifacts/highlights, not as a mandatory final turn; `ask-human` pauses for a genuine decision. Neither command is a Git operation.
 
 ### Canonical Enums & TypeScript Rules
-- `HarnessKind`: `'claude' | 'codex' | 'agy' | 'dsh' | 'cursor'` (default `'codex'`). `HARNESSES` in `shared/types.ts` is the single list; changing it makes the store rebuild the `points` and `runs` CHECK constraints on next start.
+- `HarnessKind`: `'claude' | 'codex' | 'agy' | 'dsh' | 'cursor'` (initial default `'codex'`). New Points and AI planners use `settings.defaultHarness` unless explicitly selected. Continuations inherit the source; never substitute the first available tool. `HARNESSES` in `shared/types.ts` is the single list; changing it makes the store rebuild the `points` and `runs` CHECK constraints on next start.
 - `ReasoningEffort`: `'low' | 'medium' | 'high' | 'xhigh' | 'max'` (default `'high'`, configurable via `PATCH /api/settings` or `TRIFOLD_DEFAULT_EFFORT`). A default the model does not support falls back to the nearest level it does (`resolveEffort` in `detect.ts`).
 - `PermissionMode`: `'workspace-write' | 'full-access'` (default `'workspace-write'`, configurable via `PATCH /api/settings` or `TRIFOLD_PERMISSION_MODE`; planner calls always remain read-only and sandboxed).
 - Claude Code workers follow `permissionMode` too. `workspace-write` covers shell commands and built-in file tools, not hooks or MCP servers. It requires macOS and a verified Claude Code version ≥ 2.1.314, and is refused when the user's own Claude Code settings allow writes outside `goal.cwd`. Like the other harnesses, they load the user's own configuration. See [worker commands](docs/agent-playbook.md#12-context-compilation--kv-cache-reuse-get-apipointsidcontext).
@@ -68,7 +68,7 @@ Full HTTP API, CLI/MCP, context-compilation, and RSI self-iteration manual: `doc
 | Path | Ownership & Responsibility |
 | --- | --- |
 | `shared/types.ts` | Canonical domain types (`Goal`, `Task`, `Point`, `Edge`, `Run`, `SessionEvent`, `CrossReadRecord`, `SessionView`, `GoalGraphSnapshot`, `GraphPatchOp`, `PointContextPlan`, `TrifoldSseEvent`). |
-| `shared/human-gate.ts` | Shared human gate activation and work history checks for scheduling, invalidation and the UI. |
+| `shared/human-gate.ts` | Shared human gate activation and work history checks for invalidation and the UI. |
 | `shared/interfaces.ts` | Internal contracts (`StoreLike`, `EventBusLike`, `HarnessRunnerLike`, CRUD input types). |
 | `server/src/index.ts` | Server bootstrap (`startServer`), env bindings (`TRIFOLD_HOST`, `TRIFOLD_PORT`/`PORT`), orphan reconciliation, starter seeding, static `dist/web` mount. |
 | `server/src/api/router.ts` | HTTP REST + SSE (`/api/events`) handler, static SPA fallback, stale triggers, human-answer and agent `commit`/`ask-human` endpoints. |
@@ -89,15 +89,23 @@ Full HTTP API, CLI/MCP, context-compilation, and RSI self-iteration manual: `doc
 
 ## 3. Verification & Runtime Commands
 
-Run all three verification gates after code changes (requires Node 24+):
+**Workers verify the affected scope locally on Node 24.** Run `npm run typecheck` and the tests that cover the change. For example:
 
 ```bash
-npm run typecheck   # tsc --noEmit (strict, shared + server + web + tests)
-npm test            # node --experimental-strip-types --test tests/*.test.ts
-npm run build:web   # vite build --config web/vite.config.ts -> dist/web/
+npm run typecheck
+node --experimental-strip-types --test tests/core.test.ts
 ```
 
-For **any `web/**` change**, also run `npm run verify:ui` immediately after the build. This mandatory headless Chrome gate checks browser rendering, interaction, geometry and runtime errors against the built app. Install Chrome or Chromium on the host or set `CHROME_PATH` to the executable. A blocked browser is not a pass. See the [browser gate](docs/agent-playbook.md#browser-gate).
+For changes under `web/**`, build first and run the affected browser scenarios. Use `--desktop-only` (1440×900) for desktop iteration; omit it for responsive or mobile changes. Repeat `--scenario` with exact names to combine checks. Required setup runs automatically.
+
+```bash
+npm run verify:ui -- --list-scenarios
+npm run build:web && npm run verify:ui -- --desktop-only --scenario canvas --scenario "human gate"
+```
+
+Install Chrome or Chromium or set `CHROME_PATH` to the executable. A blocked browser is not a pass. Report the scope actually verified. See the [browser gate](docs/agent-playbook.md#browser-gate).
+
+**[GitHub CI](.github/workflows/ci.yml) runs the full regression suite.** It runs `npm test` (all non-package tests) and `npm run test:pack` (CLI launch and offline tarball acceptance) on Node 24 and 22.18.0, plus typecheck, the web build and unfiltered `npm run verify:ui` on Node 24. Workers need not repeat the full suite locally. Run `npm run test:pack` locally when packaging or launch behavior is affected.
 
 The test suite verifies the benchmark with isolated stub executables. For an **authorized, billable** run, see [KV-cache comparison](docs/agent-playbook.md#14-kv-cache-comparison). Keep Claude Code and Codex in fresh → fork → append order and AGY in fresh → append order so a fork never copies an appended seed. Never use stub metrics as evidence.
 

@@ -10,16 +10,27 @@ export function isHarness(value: unknown): value is HarnessKind {
   return (HARNESSES as readonly unknown[]).includes(value);
 }
 
+export function supportsSeparateEffort(harness: HarnessKind): boolean {
+  return harness !== 'cursor' && harness !== 'dsh';
+}
+
 export const REASONING_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
 export type ReasoningEffort = (typeof REASONING_EFFORTS)[number];
+
+export function isReasoningEffort(value: unknown): value is ReasoningEffort {
+  return (REASONING_EFFORTS as readonly unknown[]).includes(value);
+}
 
 export const PERMISSION_MODES = ['workspace-write', 'full-access'] as const;
 export type PermissionMode = (typeof PERMISSION_MODES)[number];
 
 export interface TrifoldSettings {
+  defaultHarness: HarnessKind;
   defaultEffort: ReasoningEffort;
   defaultModels: Partial<Record<HarnessKind, string>>;
   permissionMode: PermissionMode;
+  /** Copied into new Goals unless explicitly overridden. */
+  maxAutoSpawns: number;
 }
 
 export type PointStatus =
@@ -61,6 +72,16 @@ export interface SshTestResult {
 
 export const AUTO_SPAWNS = { min: 0, default: 20, max: 200 } as const;
 
+export function isAutoSpawnLimit(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= AUTO_SPAWNS.min && value <= AUTO_SPAWNS.max;
+}
+
+export function parseAutoSpawnLimit(text: string | undefined): number | undefined {
+  if (!text || !/^\d+$/.test(text)) return undefined;
+  const limit = Number(text);
+  return isAutoSpawnLimit(limit) ? limit : undefined;
+}
+
 export interface Goal {
   id: string;
   title: string;
@@ -75,7 +96,16 @@ export interface Goal {
   updatedAt: string;
 }
 
+export function archivedTaskIds(tasks: readonly Task[]): Set<string> {
+  return new Set(tasks.filter(task => task.archived).map(task => task.id));
+}
+
+export function isArchivedConclusion(point: Point, archived: ReadonlySet<string>): boolean {
+  return point.status === 'done' && !point.activeRunId && archived.has(point.taskId);
+}
+
 export interface Task {
+  archived: boolean;
   id: string;
   goalId: string;
   title: string;
@@ -110,6 +140,7 @@ export interface Point {
   lockedByHuman: boolean;
   harness: HarnessKind;
   model: string | null;
+  reasoningEffort: ReasoningEffort | null;
   status: PointStatus;
   conclusion: PointConclusion | null;
   pendingQuestion: PointQuestion | null;
@@ -142,9 +173,35 @@ export interface RunUsage {
   cachedInputTokens?: number;
   cacheWriteTokens?: number;
   outputTokens?: number;
+  /** Reported separately; may already be included in outputTokens. */
+  reasoningTokens?: number;
+  /** 1 for a fresh launch caused by compaction, 0 for a known other cause; absent if not recorded. */
+  compactionFallbacks?: number;
   ttftMs?: number;
   durationMs?: number;
   costUsd?: number;
+}
+
+type UsageMetric = 'inputTokens' | 'cachedInputTokens' | 'uncachedInputTokens' | 'outputTokens'
+  | 'reasoningTokens' | 'costUsd' | 'hitRate' | 'compactionFallbacks';
+
+/** Sums over observed Runs, null without evidence. hitRate is a token-weighted fraction. */
+export type UsageSummary = Record<UsageMetric, number | null> & {
+  runCount: number;
+  observed: Record<UsageMetric, number>;
+  /** compactionFallbacks is a subset of fresh, never an additional strategy. */
+  strategies: Record<SessionStrategy | 'unknown', number>;
+};
+
+export interface GoalUsageSummary {
+  goalId: string;
+  title: string;
+  usage: UsageSummary;
+}
+
+export interface GoalUsageLedger extends GoalUsageSummary {
+  byTask: Record<string, UsageSummary>;
+  byPoint: Record<string, UsageSummary>;
 }
 
 export interface Run {
@@ -355,6 +412,7 @@ export type GraphPatchOp =
       prompt: string;
       harness?: HarnessKind;
       model?: string;
+      reasoningEffort?: ReasoningEffort | null;
       dependsOn?: string[];
     }
   | {
@@ -364,6 +422,7 @@ export type GraphPatchOp =
       prompt?: string;
       harness?: HarnessKind;
       model?: string;
+      reasoningEffort?: ReasoningEffort | null;
     }
   | {
       op: 'add_edge';
@@ -425,6 +484,7 @@ export interface PointContextPlan {
 
 export interface TrifoldSseEvent {
   type:
+    | 'goals.changed'
     | 'graph.changed'
     | 'run.started'
     | 'run.event'

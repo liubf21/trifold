@@ -52,6 +52,36 @@ export function isTrifoldSkillInstalled(
   });
 }
 
+function sessionConflict(source: Point, target: Point, points: Point[], edges: Edge[]): string | null {
+  const others = points.filter(p =>
+    p.id !== target.id && p.id !== source.id && p.nativeSessionId === source.nativeSessionId,
+  );
+  if (!others.length) return null;
+
+  const active = others.find(p => p.activeRunId || p.status === 'running');
+  if (active) return `「${active.title}」仍在运行，可能继续写入「${source.title}」的会话`;
+  const unfinished = source.status !== 'done' ? source : others.find(p => p.status !== 'done');
+  if (unfinished) {
+    const state = unfinished.status === 'stale' ? '已过期' : '尚未完成';
+    return `「${unfinished.title}」${state}，无法确认共享会话的最新上下文`;
+  }
+
+  // Append leaves earlier bindings intact. Only a single continuous chain ending
+  // at the source is safe: even a fork would copy turns from a sibling or later writer.
+  const history = new Map(others.map(p => [p.id, p]));
+  const previous = new Map<string, string>();
+  for (const { fromPointId, toPointId } of edges) {
+    if (history.get(fromPointId)?.harness !== source.harness) continue;
+    if (toPointId !== source.id && !history.has(toPointId)) continue;
+    if (previous.has(toPointId)) return `「${source.title}」的多个上游共用同一会话，无法确认续接顺序`;
+    previous.set(toPointId, fromPointId);
+  }
+  let parent = previous.get(source.id);
+  while (parent && history.delete(parent)) parent = previous.get(parent);
+  const other = history.values().next().value;
+  return other ? `「${source.title}」与「${other.title}」共享会话，但无法确认两者在同一条续接链上` : null;
+}
+
 function autoInheritanceBlock(source: Point): string | null {
   let compacted = source.sessionCompacted;
   if (!compacted) {
@@ -285,16 +315,11 @@ export function planPointContext(args: {
 
     if (chosen) {
       const upstreamOutDegree = edges.filter((e) => e.fromPointId === chosen.id).length;
-      const sessionAlreadyClaimed = allPoints.some(
-        (p) => p.id !== point.id && p.id !== chosen.id && p.nativeSessionId === chosen.nativeSessionId,
-      );
       const singleLine = chosen.taskId === point.taskId && upstreamOutDegree === 1;
-      const blocked = inheritStrategy === 'auto' && autoInheritanceBlock(chosen);
+      const blocked = (inheritStrategy === 'auto' ? autoInheritanceBlock(chosen) : null)
+        ?? sessionConflict(chosen, point, allPoints, edges);
       if (blocked) {
         fallbackReason = blocked;
-      } else if (sessionAlreadyClaimed) {
-        // Even a fork would inherit turns written by another point.
-        fallbackReason = `「${chosen.title}」的会话已被其他节点占用`;
       } else if (inheritStrategy === 'append' || (inheritStrategy === 'auto' && singleLine)) {
         sessionStrategy = 'append_upstream';
         inheritBase = chosen;

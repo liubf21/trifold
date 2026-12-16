@@ -182,7 +182,7 @@ export class TrifoldEventBus implements EventBusLike {
     }
     const frame = 'data: ' + JSON.stringify({ ...event, timestamp: event.timestamp ?? new Date().toISOString() }) + '\n\n';
     for (const { goalId, res, unsubscribe } of this.subscribers) {
-      if (goalId && event.goalId && event.goalId !== goalId) continue;
+      if (event.type !== 'goals.changed' && goalId && event.goalId && event.goalId !== goalId) continue;
       if (res.destroyed || res.writableEnded) {
         unsubscribe();
         continue;

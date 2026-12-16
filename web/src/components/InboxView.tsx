@@ -465,7 +465,7 @@ export function InboxView({
   );
 }
 
-function NeedsHumanCard({
+export function NeedsHumanCard({
   point,
   taskTitle,
   downstreamCount,

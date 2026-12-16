@@ -34,5 +34,8 @@ export function ensureStarterGoal(
     return goal.id;
   });
 
-  if (goalId) eventBus.publish({ type: 'graph.changed', goalId });
+  if (goalId) {
+    eventBus.publish({ type: 'graph.changed', goalId });
+    eventBus.publish({ type: 'goals.changed' });
+  }
 }

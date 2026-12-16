@@ -35,7 +35,21 @@ npx trifold
 
 [**图文上手：跑完示例、新建自己的目标、排查工具离线**](./docs/getting-started.zh-CN.md) · [从源码启动](./CONTRIBUTING.md#run-a-local-checkout)
 
-要让 AI 规划或执行，先在本机配置 Claude Code、Codex、Antigravity (AGY)、DeepSeek Harness (DSH) 或 [Cursor Agent](docs/agent-playbook.md#cursor-agent) 中的一种。预览和运行可能消耗额度；只选择可信的目录，AI 可以执行命令并修改文件。
+要让 AI 规划或执行，先在本机配置 Claude Code、Codex、Antigravity (AGY)、DeepSeek Harness (DSH) 或 [Cursor Agent](docs/agent-playbook.md#cursor-agent) 中的一种。AI 规划和执行可能消耗额度；只选择可信的目录，AI 可以执行命令并修改文件。
+
+### 用 CLI 操作目标
+
+保持服务运行，在另一个终端使用同版本的 CLI。下文的 `trifold` 也可替换为 `npx trifold`（npm 版）或 `node bin/trifold.mjs`（同一份源码）。用 `trifold --help` 确认支持以下命令。若服务端口不是默认值，将 `TRIFOLD_API_URL` 设为启动时打印的地址。将 `goal` 设为 `trifold create-goal` 返回的目标 ID，或在 `trifold graph` 中核对过的目标 ID。
+
+```bash
+trifold status --goal "$goal"
+trifold run-ready --goal "$goal"
+trifold wait --goal "$goal" --timeout 300
+```
+
+`status` 列出运行中的工作、待拍板问题、失败节点和已上报的 Token、缓存及费用统计。`run-ready` **只预览**下一批就绪步骤。核对工作目录与探索点后，执行 `trifold run-ready --goal "$goal" --yes` 才会启动。`wait` 等待已有工作，`idle` 不代表全部完成，超时退出码为 124。
+
+[建图示例（不调用模型）](./docs/agent-playbook.md#11-build-and-preview-a-graph) · [人工拍板或续跑](./docs/agent-playbook.md#answer-a-human-gate) · [查看用量账本](./docs/agent-playbook.md#read-the-ledger)
 
 ### 自检与常用选项
 
@@ -72,7 +86,9 @@ npx trifold
 
 ### 自动推进与可移植 Skill
 
-[自动推进](./docs/agent-playbook.md#13-operator-execution-pattern-parallel-waves--gates)**默认关闭**，开启后可能立即产生费用。它无需调用规划模型，每个目标最多并发运行三个就绪的 `pending` 探索点。遇到失败或已生效的人工决策关卡，整个目标暂停自动启动新步骤，正在运行的步骤不受影响。
+[自动推进](./docs/agent-playbook.md#13-operator-execution-pattern-parallel-waves--gates)**默认关闭**，开启后可能立即产生费用。它无需调用规划模型，每个目标最多并发运行三个就绪的 `pending` 探索点。未归档任务中有探索点执行失败时，整个目标暂停自动启动新步骤；人工决策关卡（`needs_human`）仅阻断其下游步骤，无关分支可继续推进；正在运行的步骤不受影响。
+
+`trifold archive-task "$task"` 让任务退出规划和就绪调度，不停止已有运行，不删除历史，依赖仍然有效。用 `trifold restore-task "$task"` 恢复。`trifold edit "$point" --effort medium` 设置单个探索点的思考强度偏好，`--effort default` 恢复默认。Cursor 和 DSH 不支持单独设置强度。
 
 [可移植 Skill](./skills/trifold/SKILL.md) 指导 Agent 按需取证、请求人工决策和提交结果。不同工具的安装目录见[各执行器的安装路径](./docs/agent-playbook.md#21-worker-skill-and-injected-environment-variables)。
 
@@ -102,7 +118,7 @@ Trifold 既是可直接使用的本地工具，也是验证“图式 Agent 范�
 
 ## 面向 AI Agent
 
-仓库约定见 [AGENTS.md](./AGENTS.md)，HTTP API、CLI、MCP 与自举迭代（RSI）操作流程见 [Agent 操作手册](./docs/agent-playbook.md)。
+操作目标请从 [CLI 操作手册](./docs/agent-playbook.md) 开始。已在探索点内执行时，请按 [Worker Skill](./skills/trifold/SKILL.md) 使用注入的 CLI 和 ID。仓库约定见 [AGENTS.md](./AGENTS.md)，集成协议见 [HTTP 与 SSE 附录](./docs/http-api.md)。
 
 ## 许可证
 

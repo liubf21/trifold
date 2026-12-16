@@ -1,13 +1,12 @@
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
-import { closeSync, mkdirSync, mkdtempSync, openSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { isDeepStrictEqual } from 'node:util';
-import { isActiveHumanGate } from '../../../shared/human-gate.ts';
 import type { EventBusLike, HarnessRunnerLike, UpdatePointRuntimeInput } from '../../../shared/interfaces.ts';
-import { HARNESSES, HARNESS_NAMES, isHarness } from '../../../shared/types.ts';
+import { archivedTaskIds, HARNESSES, HARNESS_NAMES, isHarness } from '../../../shared/types.ts';
 import type {
   CommitOrganizedGoalsResult, Goal, GoalRemoteConfig, HarnessKind, NativeSessionSummary, OrganizeSessionItem,
   Point, ReasoningEffort, Run, RunUsage, SessionEvent, TrifoldSettings,
@@ -18,7 +17,7 @@ import {
   getReadyPoints, graphPatchFields, isGraphPatchOp, propagateStale, runConclusionPatch, type TransactionalStore,
 } from '../core/graph.ts';
 import { buildDeterministicOrganizePlan, buildOrganizePrompt, validateOrganizePlan } from '../core/session-organizer.ts';
-import { TargetGoalNotFoundError } from '../core/store.ts';
+import { ensureActiveTask, TargetGoalNotFoundError } from '../core/store.ts';
 import { agyModelEffort, claudeSandboxError, cursorCliError, cursorSandboxError, detectHarnesses, dshVersionError, harnessPath, resolveEffort, resolveHarnessBin } from './detect.ts';
 import {
   cursorSessionIdFromPath, dshSessionCompacted, dshSessionIdFromPath, findCursorSessionFile, findDshSessionFile, hasCursorChatStore, readDshSession,
@@ -35,6 +34,24 @@ import { sameGoalRemote, testSshWorkspace } from './ssh.ts';
 export class SshPrecheckError extends Error {}
 export class WorkerConflictError extends Error {}
 
+const gitMarkers = ['rebase-merge', 'rebase-apply', 'MERGE_HEAD', 'index.lock'] as const;
+type WorkspaceConflict =
+  | { kind: 'live_run'; goalId: string; pointId: string; runId: string }
+  | { kind: 'git'; marker: typeof gitMarkers[number] };
+
+export class WorkspaceConflictError extends WorkerConflictError {
+  readonly code = 'WORKSPACE_CONFLICT';
+  readonly cwd: string;
+  readonly conflicts: WorkspaceConflict[];
+
+  constructor(cwd: string, conflicts: WorkspaceConflict[]) {
+    const details = conflicts.map(c => c.kind === 'git' ? c.marker : `live run ${c.runId} (${c.pointId})`);
+    super(`Workspace conflict in ${cwd}: ${details.join(', ')}. Check the workspace before retrying with force: true.`);
+    this.cwd = cwd;
+    this.conflicts = conflicts;
+  }
+}
+
 type Event = Omit<SessionEvent, 'index'>;
 type RunnerOptions = {
   store: TransactionalStore;
@@ -48,7 +65,10 @@ type PreparedSession = Pick<OrganizeSessionItem, 'sessionId' | 'harness' | 'titl
   path: string | null; dshCwd?: string; dshResumable?: boolean;
   eventsPath: string; prompt: string; summary: string; usage?: RunUsage; saved: boolean;
 };
-type Active = { child: ChildProcess; pointId: string; runId: string; stopping: boolean; finished: Promise<void> };
+type Active = {
+  child: ChildProcess; goalId: string; pointId: string; runId: string; localCwd?: string;
+  stopping: boolean; finished: Promise<void>;
+};
 type Result = { message: string; usage?: RunUsage; error?: string; stderr?: string };
 type Invocation = {
   harness: HarnessKind; model: string; effort: ReasoningEffort; explicitEffort?: boolean;
@@ -221,6 +241,25 @@ function sameWorkspace(a: string | undefined, b: string | undefined): boolean {
   if (a === b) return true;
   try { return realpathSync(a) === realpathSync(b); }
   catch { return false; }
+}
+
+function gitDirectory(cwd: string): string | undefined {
+  if (!statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) return;
+  let dir = realpathSync(cwd);
+  while (true) {
+    const path = join(dir, '.git');
+    const entry = statSync(path, { throwIfNoEntry: false });
+    if (entry?.isDirectory()) return path;
+    if (entry) {
+      // Linked worktrees and submodules point at their own Git metadata.
+      if (!entry.isFile() || entry.size > 8192) return;
+      const target = /^gitdir: (.+)$/.exec(readFileSync(path, 'utf8').trimEnd())?.[1];
+      return target ? resolve(dir, target) : undefined;
+    }
+    const parent = dirname(dir);
+    if (parent === dir) return;
+    dir = parent;
+  }
 }
 
 function sessionDigests(sessions: OrganizeSessionItem[]): NativeSessionSummary[] {
@@ -602,7 +641,21 @@ export class HarnessRunner implements HarnessRunnerLike {
     }
   }
 
-  async startPointRun(args: Args<'startPointRun'>, applyAnswer?: () => Point) {
+  private checkWorkspace(cwd: string) {
+    const conflicts: WorkspaceConflict[] = [];
+    for (const { goalId, pointId, runId, localCwd } of this.activeProcesses.values()) {
+      if (sameWorkspace(cwd, localCwd)) conflicts.push({ kind: 'live_run', goalId, pointId, runId });
+    }
+    const gitDir = gitDirectory(cwd);
+    if (gitDir) {
+      for (const marker of gitMarkers) {
+        if (existsSync(join(gitDir, marker))) conflicts.push({ kind: 'git', marker });
+      }
+    }
+    if (conflicts.length) throw new WorkspaceConflictError(cwd, conflicts);
+  }
+
+  async startPointRun(args: Args<'startPointRun'> & { force?: boolean }, applyAnswer?: () => Point) {
     const { store } = this.options;
     this.checkDispatch();
     const point = store.getPoint(args.pointId);
@@ -612,6 +665,7 @@ export class HarnessRunner implements HarnessRunnerLike {
     }
     const goal = store.getGoal(point.goalId);
     if (!goal) throw new Error('Goal not found');
+    if (!goal.remote && args.force !== true) this.checkWorkspace(goal.cwd);
     if (goal.remote && !(await this.preflight(goal.remote, [point])).length) {
       throw new WorkerConflictError('SSH launch cancelled');
     }
@@ -632,6 +686,9 @@ export class HarnessRunner implements HarnessRunnerLike {
     if (this.activeProcesses.has(pointId) || current.activeRunId || current.status === 'running') {
       throw new WorkerConflictError('Point is already running');
     }
+    if (!applyAnswer && current.status === 'needs_human') {
+      throw new WorkerConflictError('Answer the human gate before running this Point');
+    }
     const { goalId } = current;
     const task = store.getTask(current.taskId);
     if (!task) throw new Error('Task not found');
@@ -644,7 +701,8 @@ export class HarnessRunner implements HarnessRunnerLike {
     const settings = store.getSettings();
     const explicitEffort = Boolean(args.effort);
     const model = args.model || (point.harness === harness && point.model) || settings.defaultModels[harness] || 'default';
-    const effort = args.effort ?? resolveEffort(harness, model, settings.defaultEffort);
+    const preference = harness === point.harness ? point.reasoningEffort : null;
+    const effort = args.effort ?? resolveEffort(harness, model, preference ?? settings.defaultEffort);
     const plan = planPointContext({
       goal, task, point, allPoints: store.listPoints(goalId), edges: store.listEdges(goalId),
       previousRuns: store.listRunsForPoint(pointId), apiUrl, cliPath, harness, mode, inheritFromPointId, inheritStrategy, extraInstruction,
@@ -705,7 +763,8 @@ export class HarnessRunner implements HarnessRunnerLike {
       stopped: () => active?.stopping ?? false,
       onSpawn: child => {
         if (!active) {
-          active = { child, pointId, runId: run.id, stopping: false, finished: Promise.resolve() };
+          // A Goal can change directory or switch to SSH while its worker is alive.
+          active = { child, ...ids, localCwd: goal.remote ? undefined : goal.cwd, stopping: false, finished: Promise.resolve() };
           this.activeProcesses.set(pointId, active);
         } else active.child = child;
         // A compatibility retry can respawn after a stop was requested; it must not outlive that stop.
@@ -907,6 +966,27 @@ export class HarnessRunner implements HarnessRunnerLike {
     }
   }
 
+  isLaunching(pointId: string) {
+    return this.checking.has(pointId);
+  }
+
+  selectWave({ goalId, includeStale, maxConcurrency = 3 }: Args<'runReadyPoints'>, automatic = false) {
+    const { store } = this.options;
+    const points = store.listPoints(goalId);
+    const edges = store.listEdges(goalId);
+    const tasks = store.listTasks(goalId);
+    const archived = archivedTaskIds(tasks);
+    // Archived inputs and live workers still count for readiness and capacity.
+    const ready = getReadyPoints(points, edges, includeStale).filter(p => !archived.has(p.taskId));
+    const failed = points.filter(p => !archived.has(p.taskId) && p.status === 'failed');
+    const pausedReason = automatic && failed.length ? 'failed' : undefined;
+    const paused = automatic && (pausedReason || !store.getGoal(goalId)?.autoAdvance);
+    const waitingForExit = new Set(edges.filter(e => this.activeProcesses.has(e.fromPointId)).map(e => e.toPointId));
+    const slots = Math.max(0, Math.floor(maxConcurrency) - points.filter(p => this.activeProcesses.has(p.id)).length);
+    const candidates = paused ? [] : ready.filter(p => !waitingForExit.has(p.id)).slice(0, slots);
+    return { ready, candidates, pausedReason, points, edges, archived, failed, tasks };
+  }
+
   async runReadyPoints(
     { goalId, includeStale, maxConcurrency = 3 }: Args<'runReadyPoints'>, automatic = false,
   ) {
@@ -914,19 +994,7 @@ export class HarnessRunner implements HarnessRunnerLike {
     this.checkDispatch();
     const goal = store.getGoal(goalId);
     if (!goal) throw new Error('Goal not found');
-    const select = () => {
-      const points = store.listPoints(goalId);
-      const edges = store.listEdges(goalId);
-      const ready = getReadyPoints(points, edges, includeStale);
-      if (automatic) {
-        const byId = new Map(points.map(p => [p.id, p]));
-        const blocker = points.find(p => p.status === 'failed' || isActiveHumanGate(p, byId, edges));
-        if (blocker || !store.getGoal(goalId)?.autoAdvance) return { ready, candidates: [], pausedReason: blocker?.status };
-      }
-      const waitingForExit = new Set(edges.filter(e => this.activeProcesses.has(e.fromPointId)).map(e => e.toPointId));
-      const slots = Math.max(0, Math.floor(maxConcurrency) - points.filter(p => this.activeProcesses.has(p.id)).length);
-      return { ready, candidates: ready.filter(p => !waitingForExit.has(p.id)).slice(0, slots) };
-    };
+    const select = () => this.selectWave({ goalId, includeStale, maxConcurrency }, automatic);
     const { ready, candidates, pausedReason } = select();
     let eligible = candidates;
     if (goal.remote && candidates.length) {
@@ -953,11 +1021,18 @@ export class HarnessRunner implements HarnessRunnerLike {
     return { startedRuns, skippedPointIds, ...(pausedReason && { pausedReason }) };
   }
 
-  async planGraph({ goalId, instruction, harness = 'codex' }: Args<'planGraph'>) {
+  async planGraph({ goalId, instruction, harness = this.options.store.getSettings().defaultHarness }: Args<'planGraph'>) {
     const snapshot = this.options.store.getGoalGraphSnapshot(goalId, this.getLiveRunIds());
     if (!snapshot) throw new Error('Goal not found');
     if (!isHarness(harness)) throw new Error('Invalid planner harness');
-    const { goal, tasks, points, edges, liveRunIds } = snapshot;
+    const { goal } = snapshot;
+    const tasks = snapshot.tasks.filter(t => !t.archived);
+    const taskIds = new Set(tasks.map(t => t.id));
+    const points = snapshot.points.filter(p => taskIds.has(p.taskId));
+    const ids = new Set(points.map(p => p.id));
+    const edges = snapshot.edges.filter(e => ids.has(e.fromPointId) && ids.has(e.toPointId));
+    const activeRunIds = new Set(points.map(p => p.activeRunId));
+    const liveRunIds = snapshot.liveRunIds.filter(id => activeRunIds.has(id));
     const prompt = [
       'Propose a minimal graph patch only. Do not run tools, modify files or execute tasks.',
       'Return STRICT JSON only: {"summary":"...","ops":[{"op":"..."}]}. No Markdown.',
@@ -996,7 +1071,7 @@ export class HarnessRunner implements HarnessRunnerLike {
   }
 
   async organizeNativeSessions({
-    sessions, mode = 'deterministic', harness = 'codex', model,
+    sessions, mode = 'deterministic', harness = this.options.store.getSettings().defaultHarness, model,
   }: Args<'organizeNativeSessions'> & { model?: string }) {
     if (mode !== 'deterministic' && mode !== 'ai') throw new InvalidNativeSessionError('Invalid organization mode');
     if (!isHarness(harness)) throw new InvalidNativeSessionError('Invalid planner harness');
@@ -1099,8 +1174,7 @@ export class HarnessRunner implements HarnessRunnerLike {
       if (!goal || !sameGoalRemote(remote, goal.remote)) throw new RemoteSessionChangedError('SSH 工作区已更改，请刷新。');
       if (goal.archived) throw new InvalidNativeSessionError('Cannot import into an archived goal');
       if (taskId && store.getTask(taskId)?.goalId !== goalId) throw new InvalidNativeSessionError('Invalid target task');
-      const target = taskId ?? store.listTasks(goalId)[0]?.id ??
-        store.createTask({ goalId, title: newTaskTitle?.trim() || 'SSH 快照' }).id;
+      const target = taskId ?? ensureActiveTask(store, goalId, newTaskTitle?.trim() || 'SSH 快照').id;
       return this.saveNativeSession(goalId, target, prepared.get(session.sessionId)!);
     });
     eventBus.publish({ type: 'graph.changed', goalId, pointId: result.point.id });
@@ -1181,6 +1255,9 @@ export class HarnessRunner implements HarnessRunnerLike {
     });
     for (const goalId of new Set(result.goals.map(entry => entry.goal.id))) {
       eventBus.publish({ type: 'graph.changed', goalId });
+    }
+    if (result.goals.some(entry => entry.created)) {
+      eventBus.publish({ type: 'goals.changed' });
     }
     return result;
   }

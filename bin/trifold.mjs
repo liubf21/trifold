@@ -1,6 +1,7 @@
 #!/usr/bin/env node
+import { setTimeout as delay } from 'node:timers/promises';
 import { execFile, execFileSync } from 'node:child_process';
-import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, realpathSync, renameSync, rmSync } from 'node:fs';
+import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -23,7 +24,7 @@ if (isMain && !node.ok) {
 }
 // Node refuses to strip TypeScript inside node_modules. A checkout uses source even after packing.
 const ext = existsSync(new URL('../shared/types.ts', import.meta.url)) ? 'ts' : 'js';
-const { HARNESSES } = await import(`../shared/types.${ext}`);
+const { AUTO_SPAWNS, HARNESSES, parseAutoSpawnLimit, REASONING_EFFORTS, supportsSeparateEffort } = await import(`../shared/types.${ext}`);
 const { version } = createRequire(import.meta.url)('../package.json');
 
 const usage = `Usage: trifold [--host <host>] [--port <port>] [--data-dir <dir>] [--no-open]
@@ -33,10 +34,30 @@ const usage = `Usage: trifold [--host <host>] [--port <port>] [--data-dir <dir>]
   --help | --version
   doctor [--json] [--ssh <target> [--remote-cwd <dir>]]  Check local setup; SSH is opt-in
   graph [--goal <id>]
+  settings [--default-harness <kind>] [--default-effort <level>] [--harness <kind> --model <id|default>]
+           [--permission-mode <mode>] [--max-auto-spawns <n>]  Show settings or set the default spawn limit for new Goals (${AUTO_SPAWNS.min}–${AUTO_SPAWNS.max}, initially ${AUTO_SPAWNS.default})
+  status [--goal <id>]  Show active questions, failures, live runs, next wave and usage (unknown metrics are null)
+  wait [--goal <id>] [--timeout <seconds>]  Wait for a question, failure, completion or idle (default 300s, exit 124)
+  answer <pointId> [--goal <id>] --question <questionId> --answer <text> [--rerun] [--yes] [--force]
+  run <pointId> [--goal <id>] [--mode auto|fresh|resume] [--effort <level>] [--force] [--yes]
+  run-ready --goal <id> [--include-stale] [--yes]
+  auto on|off --goal <id> [--yes]
+  stop <pointId>
+  create-goal --title <text> [--description <text>] [--cwd <path>] [--ssh <target> --remote-cwd <path>]
+  apply --goal <id> --ops <JSON array or - for stdin>
+  edit <id> [--title <text>] [--description <text>] [--archived true|false] [--cwd <path>] [--pinned true|false]
+            [--max-auto-spawns <n>] [--prompt <text>] [--harness <kind>] [--model <id|default>] [--effort <level|default>]
+  unlink <edgeId>
+  move <pointId> [--target-goal <id>] [--target-task <id>]
+  fork <pointId> [--title <text>] [--prompt <text>] [--harness <kind>] [--model <id|default>] [--effort <level|default>]
+  delete <id> [--goal <id>] [--yes]  Refuses active runs
+  Operator commands return JSON. run, run-ready, auto on and delete preview unless --yes.
+  archive-task <taskId>  Hide a task from planning and ready waves without stopping live runs
+  restore-task <taskId>  Return a task to the active graph
   read-session <pointId> [--level card|index|slice] [--from 0] [--limit 30] [--query '...']
                          [--max-chars N] [--event-index N] [--include-raw]
   spawn-point --task <id> --title '...' --prompt '...' [--harness ${HARNESSES.join('|')}] [--depends-on id1,id2]
-              [--insert-before id1,id2]
+              [--effort <level>] [--insert-before id1,id2]
   link <fromPointId> <toPointId>
   ask-human --question '...' [--options 'A|B|C']
   commit --summary '...' [--artifacts 'a,b'] [--highlights 'h1|h2']
@@ -62,7 +83,7 @@ export const tools = [
   }, ['pointId']),
   tool('spawn_point', 'Create a point after dependsOn and before insertBefore, preserving existing edges.', {
     goalId: string, taskId: string, title: string, prompt: string, harness: { ...string, enum: HARNESSES },
-    dependsOn: strings, insertBefore: strings,
+    reasoningEffort: { ...string, enum: REASONING_EFFORTS }, dependsOn: strings, insertBefore: strings,
   }, ['taskId', 'title', 'prompt']),
   tool('link_points', 'Link points: toPoint builds on fromPoint.', {
     goalId: string, fromPointId: string, toPointId: string,
@@ -73,13 +94,13 @@ export const tools = [
   }, ['summary']),
 ];
 
-async function request(path, body) {
+async function request(path, body, method = body ? 'POST' : 'GET', signal = AbortSignal.timeout(30000)) {
   const base = (process.env.TRIFOLD_API_URL || 'http://127.0.0.1:4319').replace(/\/+$/, '');
   const response = await fetch(base + '/api/' + path, {
-    method: body ? 'POST' : 'GET',
+    method,
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
-    signal: AbortSignal.timeout(30000),
+    signal,
   });
   const data = await response.json();
   if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
@@ -91,10 +112,10 @@ function id(value) {
   return encodeURIComponent(value);
 }
 
-async function resolveGoal(args, caller) {
+async function resolveGoal(args, caller, signal) {
   const explicit = args.goalId || process.env.TRIFOLD_GOAL_ID;
   if (explicit) return explicit;
-  const { goals } = await request('goals');
+  const { goals } = await request('goals', undefined, 'GET', signal);
   if (!goals.length) throw new Error('No goals found');
   const pointId = args.fromPointId || caller;
   if (goals.length === 1 || (!args.taskId && !pointId)) return goals[0].id;
@@ -254,6 +275,189 @@ function openBrowser(url) {
   });
 }
 
+const bool = { type: 'boolean' };
+const pointFields = { title: string, prompt: string, harness: string, model: string, effort: string };
+const operators = {
+  status: [0, { goal: string }],
+  wait: [0, { goal: string, timeout: string }],
+  answer: [1, { goal: string, question: string, answer: string, rerun: bool, yes: bool, force: bool }],
+  run: [1, { goal: string, mode: string, effort: string, force: bool, yes: bool }],
+  'run-ready': [0, { goal: string, 'include-stale': bool, yes: bool }],
+  auto: [1, { goal: string, yes: bool }],
+  stop: [1, {}],
+  'create-goal': [0, { title: string, description: string, cwd: string, ssh: string, 'remote-cwd': string }],
+  apply: [0, { goal: string, ops: string }],
+  edit: [1, { ...pointFields, description: string, cwd: string, archived: string, pinned: string, 'max-auto-spawns': string }],
+  unlink: [1, {}],
+  move: [1, { 'target-task': string, 'target-goal': string }],
+  fork: [1, pointFields],
+  delete: [1, { goal: string, yes: bool }],
+  settings: [0, { 'max-auto-spawns': string, 'default-harness': string, 'default-effort': string,
+    'permission-mode': string, model: string, harness: string }],
+  'archive-task': [1, {}],
+  'restore-task': [1, {}],
+};
+
+function spawnLimit(value) {
+  const n = parseAutoSpawnLimit(value);
+  if (value !== undefined && n === undefined) throw new Error(`--max-auto-spawns must be an integer from ${AUTO_SPAWNS.min} to ${AUTO_SPAWNS.max}`);
+  return n;
+}
+
+function settingPatch(v) {
+  const patch = { defaultHarness: v['default-harness'], defaultEffort: v['default-effort'],
+    permissionMode: v['permission-mode'], maxAutoSpawns: spawnLimit(v['max-auto-spawns']) };
+  if (v.model !== undefined || v.harness !== undefined) {
+    if (!HARNESSES.includes(v.harness) || !v.model?.trim()) throw new Error('Specify --harness and --model together');
+    patch.defaultModels = { [v.harness]: v.model === 'default' ? null : v.model };
+  }
+  return patch;
+}
+
+function editPatch(kind, v) {
+  const patch = {};
+  for (const [key, value] of Object.entries(v)) {
+    if (key === 'title' || (kind !== 'points' && ['description', 'archived'].includes(key)) ||
+        (kind === 'goals' && ['cwd', 'pinned', 'max-auto-spawns'].includes(key)) ||
+        (kind === 'points' && Object.hasOwn(pointFields, key))) {
+      if (key !== 'description' && !value.trim()) throw new Error('Empty --' + key);
+      if (key === 'archived' || key === 'pinned') {
+        if (!['true', 'false'].includes(value)) throw new Error('--' + key + ' expects true or false');
+        patch[key] = value === 'true';
+      } else if (key === 'max-auto-spawns') patch.maxAutoSpawns = spawnLimit(value);
+      else if (key === 'effort') patch.reasoningEffort = value === 'default' ? null : value;
+      else if (key === 'model') patch.model = value === 'default' ? null : value;
+      else if (key === 'cwd') patch.cwd = resolve(value);
+      else patch[key] = value;
+    } else throw new Error('Invalid option for ' + kind + ': --' + key);
+  }
+  return patch;
+}
+
+async function waitForAttention(goalId, seconds) {
+  if (!Number.isSafeInteger(seconds) || seconds < 1 || seconds > 2147483) {
+    throw new Error('--timeout expects positive whole seconds (max 2147483)');
+  }
+  const deadline = AbortSignal.timeout(seconds * 1000);
+  let idle = false;
+  try {
+    const goal = 'goals/' + id(await resolveGoal({ goalId }, undefined, deadline));
+    for (;;) {
+      const result = await request(goal + '/status', undefined, 'GET', deadline);
+      deadline.throwIfAborted();
+      // A completion and the next dispatch can straddle two status reads.
+      if (result.state !== 'running' && (result.state !== 'idle' || idle)) return result;
+      idle = result.state === 'idle';
+      await delay(500, undefined, { signal: deadline });
+    }
+  } catch (err) {
+    if (!deadline.aborted) throw err;
+    process.exitCode = 124;
+    return { state: 'timeout' };
+  }
+}
+
+// Keep compiled prompts and Run history out of previews, even when locating a Point across Goals.
+async function inspectTarget(kind, target, selected) {
+  const explicit = selected || process.env.TRIFOLD_GOAL_ID;
+  if (kind === 'goals' && selected && selected !== target) throw new Error('Target and --goal do not match');
+  const owner = kind === 'goals' ? target : explicit;
+  const goals = owner ? [{ id: owner }] : (await request('goals')).goals;
+  for (const goal of goals) {
+    const status = await request('goals/' + id(goal.id) + '/status?inventory=true');
+    if (kind === 'goals' || status[kind].some(item => item.id === target)) return status;
+  }
+  throw new Error('Target not found in Goal');
+}
+
+function runSummary({ id, pointId, harness, model, status }) {
+  return { runId: id, pointId, harness, model, status };
+}
+
+async function operate(command, argv) {
+  const [count, options] = operators[command];
+  const { values: v, positionals } = parseArgs({ args: argv, options: { ...options, json: bool }, allowPositionals: true });
+  delete v.json; // Operator output is always JSON.
+  const [target] = positionals;
+  if (positionals.length !== count || (count && !target.trim()) || (v.goal !== undefined && !v.goal.trim())) {
+    throw new Error(usage);
+  }
+  if (command === 'wait') return waitForAttention(v.goal, Number(v.timeout ?? 300));
+  if (command === 'status') return request('goals/' + id(await resolveGoal({ goalId: v.goal })) + '/status?usage=true');
+  if (command === 'settings' && !Object.keys(v).length) return request('settings');
+  if (process.env.TRIFOLD_POINT_ID || process.env.TRIFOLD_RUN_ID) throw new Error('Operator command unavailable inside a Point');
+  if (command === 'settings') return request('settings', settingPatch(v), 'PATCH');
+  if (command === 'archive-task' || command === 'restore-task') {
+    return request('tasks/' + id(target), { archived: command === 'archive-task' }, 'PATCH');
+  }
+  if (command === 'create-goal') {
+    if (!v.title?.trim() || Boolean(v.ssh) !== Boolean(v['remote-cwd'])) throw new Error(usage);
+    return request('goals', { title: v.title, description: v.description, cwd: v.cwd ? resolve(v.cwd) : undefined,
+      remote: v.ssh ? { sshTarget: v.ssh, remoteCwd: v['remote-cwd'] } : undefined });
+  }
+  if (['apply', 'auto', 'run-ready'].includes(command)) {
+    const goal = 'goals/' + id(v.goal || process.env.TRIFOLD_GOAL_ID);
+    if (command === 'apply') {
+      if (!v.ops) throw new Error('Pass --ops with a JSON array or - for stdin');
+      const ops = JSON.parse(v.ops === '-' ? readFileSync(0, 'utf8') : v.ops);
+      const { snapshot, ...changes } = await request(goal + '/apply-patch', { ops });
+      return changes;
+    }
+    if (command === 'auto' && target === 'off') return request(goal, { autoAdvance: false }, 'PATCH');
+    if (command === 'auto' && target !== 'on') throw new Error('Expected auto on or off');
+    const includeStale = v['include-stale'];
+    const status = await request(goal + '/status' + (includeStale ? '?includeStale=true' : ''));
+    if (command === 'auto' && status.archived) throw new Error('Restore the Goal before enabling auto-advance');
+    const paused = command === 'auto' && status.failed.length > 0;
+    if (!v.yes) return { preview: true, command, goalId: status.goalId, cwd: status.cwd, remote: status.remote,
+      points: paused ? [] : status.candidates, paused, autoAdvance: command === 'auto' || status.autoAdvance };
+    if (command === 'auto') return request(goal, { autoAdvance: true }, 'PATCH');
+    const { startedRuns, skippedPointIds } = await request(goal + '/run-ready', { includeStale });
+    return { startedRuns: startedRuns.map(runSummary), skippedPointIds };
+  }
+  if (command === 'unlink') return request('edges/' + id(target), undefined, 'DELETE');
+  const kind = { g: 'goals', t: 'tasks', p: 'points' }[target[0]];
+  if (!kind || target[1] !== '_' || (kind !== 'points' && !['edit', 'delete'].includes(command))) throw new Error(usage);
+  const path = kind + '/' + id(target);
+  if (command === 'stop') return request(path + '/stop', {});
+  if (command === 'move') return request(path + '/move', { targetTaskId: v['target-task'], targetGoalId: v['target-goal'] });
+  if (v.harness && !HARNESSES.includes(v.harness)) throw new Error('Invalid harness');
+  if (command === 'fork') return request(path + '/fork', editPatch(kind, v));
+  if (command === 'edit') {
+    if (!Object.keys(v).length) throw new Error('Specify a field to edit');
+    return request(path, editPatch(kind, v), 'PATCH');
+  }
+  const status = await inspectTarget(kind, target, v.goal);
+  const { goalId, cwd, remote, autoAdvance } = status;
+  const points = status.points.filter(p => kind === 'goals' || (kind === 'tasks' ? p.taskId : p.id) === target);
+  const preview = { preview: true, command, goalId, target, cwd, remote, autoAdvance, points };
+  if (command === 'answer') {
+    if (!v.answer?.trim() || !v.question?.trim()) throw new Error('Pass --question from status and --answer');
+    if (!status.questions.some(q => q.id === target && q.questionId === v.question)) {
+      throw new Error('Question not active or changed; refresh status');
+    }
+    if ((v.rerun || autoAdvance) && !v.yes) return { ...preview, rerunPoint: !!v.rerun };
+    const { point, run, staledPointIds } = await request(path + '/answer', {
+      questionId: v.question, answer: v.answer, rerunPoint: !!v.rerun, force: v.force, allowAutoAdvance: !!v.yes,
+    });
+    return { pointId: point.id, status: point.status, staledPointIds, runId: run?.id };
+  }
+  if (command === 'delete') {
+    if (!v.yes) return { ...preview, tasks: status.tasks.filter(t => kind === 'goals' || t.id === target) };
+    return request(path + '?ifIdle=true', undefined, 'DELETE');
+  }
+  if (command !== 'run') throw new Error(usage);
+  if (points[0].status === 'needs_human') throw new Error('Answer the human gate before running');
+  const run = { mode: v.mode ?? 'auto', effort: v.effort, force: v.force };
+  if (!['auto', 'fresh', 'resume'].includes(run.mode)) throw new Error('Invalid run mode');
+  if (v.effort !== undefined && (!REASONING_EFFORTS.includes(v.effort) || !supportsSeparateEffort(points[0].harness))) {
+    throw new Error('Invalid effort override for ' + points[0].harness);
+  }
+  if (!v.yes) return { ...preview, ...run };
+  const { run: started } = await request(path + '/run', run);
+  return runSummary(started);
+}
+
 async function main([command, ...argv]) {
   if (['--help', '-h', 'help'].includes(command)) return console.log(usage);
   if (command === '--version' || command === '-v') return console.log(version);
@@ -268,6 +472,7 @@ async function main([command, ...argv]) {
     return;
   }
   if (command === 'doctor') return doctor(argv);
+  if (Object.hasOwn(operators, command)) return console.log(JSON.stringify(await operate(command, argv), null, 2));
   if (command === 'install-skill') {
     const { values: { dir } } = parseArgs({ args: argv, options: { dir: string } });
     if (dir !== undefined && !dir.trim()) throw new Error('--dir requires a directory');
@@ -295,7 +500,7 @@ async function main([command, ...argv]) {
   const schema = tools.find(t => t.name === name)?.inputSchema;
   if (!schema) throw new Error(usage);
   const positional = command === 'link' ? ['fromPointId', 'toPointId'] : command === 'read-session' ? ['pointId'] : [];
-  const flags = { goalId: 'goal', taskId: 'task', dependsOn: 'depends-on', insertBefore: 'insert-before',
+  const flags = { reasoningEffort: 'effort', goalId: 'goal', taskId: 'task', dependsOn: 'depends-on', insertBefore: 'insert-before',
     maxChars: 'max-chars', eventIndex: 'event-index', includeRaw: 'include-raw' };
   const options = {};
   const fields = {};

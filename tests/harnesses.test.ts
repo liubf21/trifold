@@ -844,11 +844,11 @@ test('PATCH autoAdvance starts A and each completion launches exactly the next r
   assert.equal(store.getPoint(stale)?.status, 'stale');
 });
 
-test('bounded review: autoAdvance executes CLI-spawned Fix and DeltaReview, then pauses at the human gate',
+test('bounded review: autoAdvance runs CLI-spawned Fix, DeltaReview and unrelated branches while holding gate downstream',
   { timeout: 10000 }, async t => {
     const { store, runner, bus, bin, goalId, taskId, apiUrl, create } = await httpFixture(t);
     const p1 = create('P1'), review = create('Review', p1), gate = create('HumanGate', review);
-    const release = create('Release', review);
+    const ship = create('Ship', gate), release = create('Release', review);
     store.updatePoint(gate, { status: 'needs_human' });
     const edit = await fetch(apiUrl + '/api/points/' + gate, {
       method: 'PATCH', body: JSON.stringify({ prompt: 'Approve the revised release' }),
@@ -880,7 +880,7 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
         if (event.type !== 'run.completed') return;
         const point = store.getPoint(event.pointId!)!;
         if (point.status !== 'done') reject(new Error(`${point.title}: ${store.getRun(event.runId!)?.error ?? point.status}`));
-        if (point.title === 'DeltaReview') resolve();
+        if (point.title === 'Release') resolve();
       };
     });
     const response = await fetch(apiUrl + '/api/goals/' + goalId, {
@@ -892,7 +892,7 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
     const children = store.listPoints(goalId).filter(p => p.spawnedByRunId === run.id);
     assert.deepEqual(children.map(p => p.title), ['Fix', 'DeltaReview']);
     const [fix, delta] = children;
-    assert.deepEqual(starts, [p1, review, fix.id, delta.id]);
+    assert.deepEqual(starts, [p1, review, fix.id, delta.id, release]);
     const edges = store.listEdges(goalId);
     const inputs = (id: string) => edges.filter(e => e.toPointId === id).map(e => e.fromPointId);
     assert.deepEqual(inputs(fix.id), [review]);
@@ -900,9 +900,10 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
     assert.deepEqual(inputs(gate), [review, delta.id]);
     assert.equal(store.getPoint(gate)?.status, 'needs_human');
     assert.deepEqual(store.listRunsForPoint(gate), []);
-    // Release is ready independently of the gate, so an empty queue cannot explain the pause.
-    assert.deepEqual(getReadyPoints(store.listPoints(goalId), edges).map(p => p.id), [release]);
-    assert.deepEqual(await runner.maybeAutoAdvance(goalId), { startedRuns: [], pausedReason: 'needs_human' });
+    assert.equal(store.getPoint(ship)?.status, 'pending');
+    assert.deepEqual(store.listRunsForPoint(ship), []);
+    assert.deepEqual(getReadyPoints(store.listPoints(goalId), edges), []);
+    assert.deepEqual(await runner.maybeAutoAdvance(goalId), { startedRuns: [] });
     assert.equal(store.getGoal(goalId)?.autoAdvance, true);
 
     const session = await fetch(`${apiUrl}/api/points/${review}/session?level=index`);
@@ -930,6 +931,20 @@ async function graphWorkerFixture(t: TestContext) {
     fetch(`${apiUrl}/api/goals/${goalId}/${route}`, { method: 'POST', body: JSON.stringify(body), headers });
   return { ...setup, run, callerPointId, post };
 }
+
+test('spawn-point respects the server default harness and explicit overrides', async t => {
+  const { store, goalId, taskId, run, callerPointId, apiUrl } = await graphWorkerFixture(t);
+  store.updateSettings({ defaultHarness: 'dsh' });
+  async function spawn(...args: string[]) {
+    const { stdout } = await promisify(execFile)(process.execPath, [
+      'bin/trifold.mjs', 'spawn-point', '--task', taskId, '--title', 'Child', '--prompt', 'Test', ...args,
+    ], { env: { ...process.env, TRIFOLD_API_URL: apiUrl, TRIFOLD_GOAL_ID: goalId,
+      TRIFOLD_POINT_ID: callerPointId, TRIFOLD_RUN_ID: run.id } });
+    return JSON.parse(stdout).point.harness;
+  }
+  assert.equal(await spawn(), 'dsh');
+  assert.equal(await spawn('--harness', 'agy'), 'agy');
+});
 
 test('auto-spawn circuit breaker rejects a third child without changing the graph or timeline', async t => {
   const { store, goalId, run, callerPointId, post, bus } = await graphWorkerFixture(t);
@@ -1023,22 +1038,46 @@ if (id === '${a}') {
   assert.equal(store.listRunsForPoint(b).length, 1);
 });
 
-for (const status of ['needs_human', 'failed'] as const) {
-  test(`autoAdvance pauses on an independent ${status} Point even when a successor becomes ready`, async t => {
-    const { goalId, store, bin, runner, create, completed } = fixture(t);
-    const a = create('A'), b = create('B', a), blocker = create('Independent');
-    store.updateGoal(goalId, { autoAdvance: true });
-    stubSuccessfulWorker(bin);
-    await runner.startPointRun({ pointId: a });
-    store.updatePoint(blocker, { status });
-    await completed;
-    assert.equal(store.getPoint(a)?.status, 'done');
-    assert.equal(store.getPoint(b)?.status, 'pending');
-    assert.deepEqual(await runner.maybeAutoAdvance(goalId), { startedRuns: [], pausedReason: status });
-    assert.deepEqual(store.listRunsForPoint(b), []);
-    assert.equal(store.getGoal(goalId)?.autoAdvance, true);
+test('autoAdvance pauses Goal-wide on an independent failed Point even when a successor becomes ready', async t => {
+  const { goalId, store, bin, runner, create, completed } = fixture(t);
+  const a = create('A'), b = create('B', a), blocker = create('Independent');
+  store.updateGoal(goalId, { autoAdvance: true });
+  stubSuccessfulWorker(bin);
+  await runner.startPointRun({ pointId: a });
+  store.updatePoint(blocker, { status: 'failed' });
+  await completed;
+  assert.equal(store.getPoint(a)?.status, 'done');
+  assert.equal(store.getPoint(b)?.status, 'pending');
+  assert.deepEqual(await runner.maybeAutoAdvance(goalId), { startedRuns: [], pausedReason: 'failed' });
+  assert.deepEqual(store.listRunsForPoint(b), []);
+  assert.equal(store.getGoal(goalId)?.autoAdvance, true);
+});
+
+test('autoAdvance continues unrelated branches when an independent Point is needs_human, while blocking its downstream', async t => {
+  const { goalId, store, bus, bin, runner, create } = fixture(t);
+  const a = create('A'), b = create('B', a), gate = create('IndependentGate'), afterGate = create('AfterGate', gate);
+  store.updatePoint(gate, { status: 'needs_human' });
+  store.updatePointRuntime(gate, { lastRunId: 'prior-run' });
+  store.updateGoal(goalId, { autoAdvance: true });
+  stubSuccessfulWorker(bin);
+  const bDone = new Promise<void>(resolve => {
+    const publish = bus.publish.bind(bus);
+    bus.publish = event => {
+      publish(event);
+      if (event.type === 'run.completed' && event.pointId === b) resolve();
+    };
   });
-}
+  await runner.startPointRun({ pointId: a });
+  await bDone;
+  assert.equal(store.getPoint(a)?.status, 'done');
+  assert.equal(store.getPoint(b)?.status, 'done');
+  assert.equal(store.listRunsForPoint(b).length, 1);
+  assert.equal(store.getPoint(gate)?.status, 'needs_human');
+  assert.deepEqual(store.listRunsForPoint(gate), []);
+  assert.equal(store.getPoint(afterGate)?.status, 'pending');
+  assert.deepEqual(store.listRunsForPoint(afterGate), []);
+  assert.deepEqual(await runner.maybeAutoAdvance(goalId), { startedRuns: [] });
+});
 
 test('answering the last human gate without rerunning resumes autoAdvance', { timeout: 10000 }, async t => {
   const { goalId, store, bin, create, apiUrl, completed } = await httpFixture(t);
@@ -2249,7 +2288,13 @@ test('native organizer never invokes the planner by default and sends only compa
   assert.equal(preview.digests.length, 3);
   assert.deepEqual(preview.plan.goals.map(g => g.title), ['alpha', 'beta']);
   assert.ok(!existsSync(bin + '.prompt'));
-  const { plan } = await request<SessionPreview>('/organize', { sessions, mode: 'ai' });
+  const unavailable = join(store.dataDir, 'unavailable-agy');
+  writeFileSync(unavailable, '#!/usr/bin/env node\nprocess.exit(1);', { mode: 0o755 });
+  setEnv(t, 'TRIFOLD_AGY_BIN', unavailable);
+  store.updateSettings({ defaultHarness: 'agy' });
+  await request('/organize', { sessions, mode: 'ai' }, 502);
+  assert.ok(!existsSync(bin + '.prompt'), 'an unavailable default must not redirect digests to Codex');
+  const { plan } = await request<SessionPreview>('/organize', { sessions, mode: 'ai', harness: 'codex' });
   const prompt = readFileSync(bin + '.prompt', 'utf8');
   assert.ok(prompt.length < 4096);
   assert.ok(!prompt.includes('PRIVATE_TOOL_OUTPUT') && !prompt.includes(store.dataDir));
@@ -2267,7 +2312,7 @@ test('native organizer never invokes the planner by default and sends only compa
   assert.deepEqual(plan.goals[0].tasks[0].edges, [{ from: a.sessionId, to: b.sessionId }]);
   assert.ok(plan.warnings.length > 0);
   stubSuccessfulWorker(bin); // Valid stream frame, but not a JSON plan.
-  await request('/organize', { sessions, mode: 'ai' }, 502);
+  await request('/organize', { sessions, mode: 'ai', harness: 'codex' }, 502);
   assert.equal(store.listGoals().length, 1);
   assert.deepEqual(readdirSync(store.runsDir), []);
 });
@@ -2306,7 +2351,9 @@ test('native commit imports multiple goals with cross-task edges and unlocked fo
   const [alpha, beta] = result.goals;
   assert.deepEqual(result.goals.map(g => [g.goal.title, g.created, g.createdEdgeCount]), [['Alpha', true, 2], ['Beta', true, 0]]);
   assert.deepEqual(publish.mock.calls.map(call => call.arguments[0]), [
-    { type: 'graph.changed', goalId: alpha.goal.id }, { type: 'graph.changed', goalId: beta.goal.id },
+    { type: 'graph.changed', goalId: alpha.goal.id },
+    { type: 'graph.changed', goalId: beta.goal.id },
+    { type: 'goals.changed' },
   ]);
   assert.equal(alpha.goal.cwd, '/workspace/alpha');
   assert.deepEqual(store.listTasks(alpha.goal.id).map(task => task.title), ['First', 'Second']);
@@ -2336,11 +2383,15 @@ test('native commit imports multiple goals with cross-task edges and unlocked fo
   const files = readdirSync(store.runsDir).sort();
   assert.equal(files.length, 3);
   store.updatePointRuntime(first.id, { nativeSessionId: null });
+  publish.mock.resetCalls();
   const retry = await request<CommitOrganizedGoalsResult>('/commit-goals', {
     goals: [{ targetGoalId: alpha.goal.id, tasks: [{ sessionIds: [a.sessionId, b.sessionId] }] }], sessions: [a, b],
   }, 201);
   assert.equal(retry.totalImportedPoints, 0);
   assert.equal(retry.goals[0].created, false);
+  assert.deepEqual(publish.mock.calls.map(call => call.arguments[0]), [
+    { type: 'graph.changed', goalId: alpha.goal.id },
+  ]);
   assert.deepEqual(retry.goals[0].skippedSessionIds, [a.sessionId, b.sessionId]);
   assert.equal(store.listPoints(alpha.goal.id).length, 3);
   assert.deepEqual(readdirSync(store.runsDir).sort(), files);
@@ -2826,7 +2877,9 @@ console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', respo
     assert.ok(!fullArgs.includes('--sandbox'));
     assert.ok(fullArgs.includes('--dangerously-skip-permissions'));
 
-    const plan = await runner.planGraph({ goalId, instruction: 'noop', harness: 'agy' });
+    store.updateSettings({ defaultHarness: 'agy' });
+    const plan = await runner.planGraph({ goalId, instruction: 'noop' });
+    assert.equal(plan.plannerHarness, 'agy');
     assert.equal(plan.summary, 'ok');
     const plannerArgs = readFileSync(agyLog, 'utf8').trim().split('\n').map(l => JSON.parse(l) as string[]).at(-1)!;
     assert.ok(plannerArgs.includes('plan'));
@@ -2845,6 +2898,16 @@ function remoteFixture(t: TestContext) {
   stubSuccessfulWorker(bin);
   return setup;
 }
+
+test('SSH launches ignore Git markers in the local scratch directory', async t => {
+  const { runner, create, store, goalId, completed } = remoteFixture(t);
+  const git = join(store.getGoal(goalId)!.cwd, '.git');
+  mkdirSync(git);
+  writeFileSync(join(git, 'MERGE_HEAD'), '');
+  const { run } = await runner.startPointRun({ pointId: create('Remote') });
+  await completed;
+  assert.equal(store.getRun(run.id)?.status, 'done');
+});
 
 test('SSH stop during pre-flight cancels the launch without creating a Run', async t => {
   const { runner, create, store } = remoteFixture(t);
@@ -2911,13 +2974,13 @@ test('SSH waves recheck automatic dispatch and new dependencies before starting 
   assert.deepEqual(store.listRunsForGoal(goalId), []);
 });
 
-test('SSH auto-advance honors a human gate activated during pre-flight', async t => {
+test('SSH auto-advance honors a failure recorded during pre-flight', async t => {
   const { runner, create, goalId, store } = remoteFixture(t);
   const pointId = create('P');
   store.updateGoal(goalId, { autoAdvance: true });
   const wave = runner.maybeAutoAdvance(goalId);
-  store.updatePoint(create('Gate'), { status: 'needs_human' });
-  assert.deepEqual((await wave).startedRuns, []);
+  store.updatePoint(create('Failed'), { status: 'failed' });
+  assert.deepEqual(await wave, { startedRuns: [], pausedReason: 'failed' });
   assert.equal(store.listRunsForPoint(pointId).length, 0);
 });
 
@@ -3487,7 +3550,93 @@ setInterval(() => {}, 1000);
   assert.deepEqual(runner.getLiveRunIds(), []);
 });
 
-test('startPointRun refuses inheriting a live upstream session until exit, while fresh mode still runs', async t => {
+test('workspace conflicts use live launch directories across Goals and require explicit force', async t => {
+  const { store, runner, apiUrl, bin, goalId, create } = await httpFixture(t);
+  writeFileSync(bin, '#!/usr/bin/env node\nsetTimeout(() => {}, 10000);', { mode: 0o755 });
+  const first = create('First'), second = create('Second');
+  const alias = join(store.dataDir, 'alias');
+  symlinkSync(store.dataDir, alias, 'dir');
+  const other = store.createGoal({ title: 'Other', cwd: alias });
+  const taskId = store.createTask({ goalId: other.id, title: 'Other' }).id;
+  const target = store.createPoint({ taskId, goalId: other.id, title: 'Next', prompt: 'Next' }).point.id;
+  const launch = (id: string, force?: unknown) => fetch(apiUrl + '/api/points/' + id + '/run', {
+    method: 'POST', body: JSON.stringify({ force }),
+  });
+  try {
+    const { run } = await runner.startPointRun({ pointId: first });
+    await assert.rejects(runner.startPointRun({ pointId: second }), { code: 'WORKSPACE_CONFLICT' });
+    const moved = join(store.dataDir, 'moved');
+    mkdirSync(moved);
+    store.updateGoal(goalId, { cwd: moved });
+    const blocked = await launch(target);
+    assert.equal(blocked.status, 409);
+    const body = await blocked.json();
+    assert.equal(body.code, 'WORKSPACE_CONFLICT');
+    assert.equal(body.cwd, alias);
+    assert.deepEqual(body.conflicts, [{ kind: 'live_run', goalId, pointId: first, runId: run.id }]);
+    assert.equal((await launch(target, 'true')).status, 409);
+    assert.deepEqual(store.listRunsForPoint(target), []);
+    assert.equal((await launch(second)).status, 200, 'a different cwd is independent');
+    assert.equal((await launch(target, true)).status, 200);
+    assert.equal((await launch(target, true)).status, 409, 'force cannot duplicate a Point');
+    await runner.stopPointRun(target);
+    await runner.stopPointRun(first);
+    assert.equal((await launch(target)).status, 200, 'finished workers no longer conflict');
+  } finally {
+    await runner.shutdown();
+  }
+});
+
+test('workspace conflicts report every Git operation before creating a Run; force leaves markers alone', async t => {
+  const { store, apiUrl, bin, create, completed } = await httpFixture(t);
+  stubSuccessfulWorker(bin);
+  const pointId = create('Check Git');
+  const git = join(store.dataDir, '.git');
+  mkdirSync(git);
+  const markers = ['rebase-merge', 'rebase-apply', 'MERGE_HEAD', 'index.lock'];
+  for (const marker of markers) {
+    if (marker.startsWith('rebase-')) mkdirSync(join(git, marker));
+    else writeFileSync(join(git, marker), '');
+  }
+  const launch = (force?: boolean) => fetch(apiUrl + '/api/points/' + pointId + '/run', {
+    method: 'POST', body: JSON.stringify({ force }),
+  });
+  const res = await launch();
+  assert.equal(res.status, 409);
+  const body = await res.json();
+  assert.equal(body.code, 'WORKSPACE_CONFLICT');
+  assert.match(body.error, /index.lock/);
+  assert.deepEqual(body.conflicts, markers.map(marker => ({ kind: 'git', marker })));
+  assert.equal(store.getPoint(pointId)?.status, 'pending');
+  assert.deepEqual(store.listRunsForPoint(pointId), []);
+  assert.equal((await launch(true)).status, 200);
+  await completed;
+  assert.equal(store.getPoint(pointId)?.status, 'done');
+  assert.deepEqual(readdirSync(git).sort(), markers.sort());
+});
+
+test('workspace conflicts in a linked worktree subdirectory leave a rerun answer unapplied', async t => {
+  const { store, apiUrl, bin, create, goalId, completed } = await httpFixture(t);
+  stubSuccessfulWorker(bin);
+  const cwd = join(store.dataDir, 'src');
+  mkdirSync(cwd);
+  mkdirSync(join(store.dataDir, 'metadata'));
+  writeFileSync(join(store.dataDir, '.git'), 'gitdir: metadata\n');
+  writeFileSync(join(store.dataDir, 'metadata', 'index.lock'), '');
+  store.updateGoal(goalId, { cwd });
+  const id = create('Gate');
+  const gate = store.updatePoint(id, { status: 'needs_human', pendingQuestion: { question: 'Zone?', options: [], askedAt: now } });
+  const answer = (force?: boolean) => fetch(apiUrl + '/api/points/' + id + '/answer', {
+    method: 'POST', body: JSON.stringify({ answer: 'UTC', rerunPoint: true, force }),
+  });
+  assert.equal((await answer()).status, 409);
+  assert.deepEqual(store.getPoint(id), gate);
+  assert.equal((await answer(true)).status, 200);
+  await completed;
+  assert.equal(store.listRunsForPoint(id)[0].compiledPrompt.match(/UTC/g)?.length, 1);
+});
+
+test('workspace force cannot override the live upstream session guard, but allows fresh mode', async t => {
   const { store, runner, apiUrl, bin, goalId, taskId, create } = await httpFixture(t);
   isolateHome(t, store.dataDir);
   const releaseFile = join(store.dataDir, 'release');
@@ -3525,17 +3674,22 @@ if (!isResume && process.env.HOLD_AFTER_COMMIT === pointId) {
   assert.equal(store.getPoint(a)?.status, 'done');
   assert.equal(runner.getLiveRunIds().length, 1);
 
-  // Auto mode wants append_upstream on live A and must be refused with 409.
+  // Even an explicit workspace override cannot share A's live native session.
   const autoRes = await fetch(`${apiUrl}/api/points/${b}/run`, {
-    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ mode: 'auto' }),
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ mode: 'auto', force: true }),
   });
   assert.equal(autoRes.status, 409);
   assert.match(await autoRes.text(), /Upstream session is still active/);
   assert.equal(store.listRunsForPoint(b).length, 0);
 
-  // Fresh mode does not share A's session and is allowed immediately.
+  // A is done but still live. Fresh mode needs explicit workspace confirmation.
+  const conflict = await fetch(`${apiUrl}/api/points/${b}/run`, {
+    method: 'POST', body: JSON.stringify({ mode: 'fresh' }),
+  });
+  assert.equal(conflict.status, 409);
+  assert.equal((await conflict.json()).code, 'WORKSPACE_CONFLICT');
   const freshRes = await fetch(`${apiUrl}/api/points/${b}/run`, {
-    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ mode: 'fresh' }),
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ mode: 'fresh', force: true }),
   });
   assert.equal(freshRes.status, 200, await freshRes.text());
   await waitFor(() => store.getPoint(b)?.status === 'done', 'B fresh done');
@@ -3550,4 +3704,101 @@ if (!isResume && process.env.HOLD_AFTER_COMMIT === pointId) {
   assert.equal(autoAfter.status, 200, await autoAfter.text());
   await waitFor(() => store.listRunsForPoint(b)[0]?.status === 'done' && store.listRunsForPoint(b).length === 2, 'B auto done');
   assert.equal(store.listRunsForPoint(b)[0].sessionStrategy, 'append_upstream');
+});
+
+test('Task archive CLI sets and restores only the named task without a Goal or worker context', async t => {
+  const { store, apiUrl, taskId, goalId } = await httpFixture(t);
+  const other = store.createTask({ goalId, title: 'Other' });
+  const cli = (...args: string[]) => promisify(execFile)(process.execPath, ['bin/trifold.mjs', ...args], {
+    env: { TRIFOLD_API_URL: apiUrl },
+  });
+  for (const archived of [true, true, false]) {
+    const { stdout } = await cli(archived ? 'archive-task' : 'restore-task', taskId);
+    const task = store.getTask(taskId);
+    assert.equal(task?.archived, archived);
+    assert.deepEqual(JSON.parse(stdout), { task, staledPointIds: [] });
+    assert.deepEqual(store.getTask(other.id), other);
+  }
+  await assert.rejects(cli('archive-task'), /archive-task <taskId>/);
+  await assert.rejects(cli('archive-task', taskId, other.id), /archive-task <taskId>/);
+  await assert.rejects(cli('restore-task', 't_missing'), /trifold: Task not found/);
+  assert.equal(store.getTask(taskId)?.archived, false);
+});
+
+for (const automatic of [false, true]) {
+  test('Task archive filters ' + (automatic ? 'autoAdvance' : 'run-ready') + ' without erasing dependencies', async t => {
+    const { store, goalId, taskId, create, bin, runner, completed } = fixture(t);
+    const done = create('Done'), gate = create('Gate'), failed = create('Failed'), hidden = create('Hidden');
+    store.updatePoint(done, { status: 'done' });
+    store.updatePoint(gate, { status: 'needs_human' });
+    store.updatePoint(failed, { status: 'failed' });
+    store.updateTask(taskId, { archived: true });
+    const active = store.createTask({ goalId, title: 'Open' });
+    const next = (id: string) => store.createPoint({
+      goalId, taskId: active.id, title: 'Next', prompt: 'Test', dependsOn: [id],
+    }).point.id;
+    const ready = next(done), blocked = next(hidden);
+    stubSuccessfulWorker(bin);
+    store.updateGoal(goalId, { autoAdvance: automatic });
+    const result = automatic ? await runner.maybeAutoAdvance(goalId) : await runner.runReadyPoints({ goalId, includeStale: true });
+    assert.deepEqual(result.startedRuns.map(r => r.pointId), [ready]);
+    await completed;
+    assert.equal(store.getPoint(blocked)?.status, 'pending');
+    assert.equal(store.listRunsForPoint(hidden).length, 0);
+    store.updateTask(taskId, { archived: false });
+    if (automatic) assert.equal((await runner.maybeAutoAdvance(goalId)).pausedReason, 'failed');
+  });
+}
+
+test('Task archive excludes task, points, incident edges and live IDs from the planner', async t => {
+  const { store, bin, goalId, taskId, runner, create } = fixture(t);
+  const source = create('Old input');
+  store.updateTask(taskId, { archived: true });
+  const active = store.createTask({ goalId, title: 'Current' });
+  const dest = store.createPoint({ goalId, taskId: active.id, title: 'Visible', prompt: 'Show', dependsOn: [source] }).point;
+  const run = store.createRun({ goalId, pointId: source, harness: 'codex', model: 'default', mode: 'fresh',
+    compiledPrompt: '', eventsPath: join(store.runsDir, 'old.jsonl') });
+  store.updatePointRuntime(source, { activeRunId: run.id, status: 'running' });
+  t.mock.method(runner, 'getLiveRunIds', () => [run.id]);
+  writeFileSync(bin, `#!/usr/bin/env node
+const input = require('node:fs').readFileSync(0, 'utf8');
+const text = JSON.stringify({summary:input,ops:[]});
+console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text}}));
+`, { mode: 0o755 });
+  const { summary } = await runner.planGraph({ goalId, instruction: 'Plan' });
+  assert.ok(summary.includes(dest.id));
+  for (const id of [taskId, source, run.id]) assert.ok(!summary.includes(id));
+});
+
+test('operator CLI dispatches only on confirmation, preserves Point effort and stops a live worker', { timeout: 15000 }, async t => {
+  const { store, runner, apiUrl, goalId, bin, create } = await httpFixture(t);
+  isolateHome(t, store.dataDir);
+  const cli = async (...args: string[]) => JSON.parse((await promisify(execFile)(process.execPath, ['bin/trifold.mjs', ...args], {
+    env: { TRIFOLD_API_URL: apiUrl, TRIFOLD_GOAL_ID: goalId },
+  })).stdout);
+  const p = create('Check effort');
+  store.updatePoint(p, { reasoningEffort: 'medium' });
+  writeFileSync(bin, `#!/usr/bin/env node
+console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:process.argv.join(' ')}}));
+`, { mode: 0o755 });
+  try {
+    await cli('run-ready', '--yes');
+    assert.equal((await cli('wait', '--timeout', '3')).state, 'done');
+    assert.match(store.getPoint(p)!.conclusion!.summary, /model_reasoning_effort="medium"/);
+    await cli('run', p, '--effort', 'low', '--yes');
+    assert.equal((await cli('wait', '--timeout', '3')).state, 'done');
+    assert.match(store.getPoint(p)!.conclusion!.summary, /model_reasoning_effort="low"/);
+    assert.equal(store.getPoint(p)?.reasoningEffort, 'medium');
+    const next = create('Hold open');
+    writeFileSync(bin, '#!/usr/bin/env node\nsetInterval(() => {}, 1000);\n');
+    await cli('auto', 'on', '--yes');
+    assert.equal((await cli('status')).running[0].id, next);
+    await assert.rejects(cli('delete', next, '--yes'), /active run/);
+    assert.equal(runner.getLiveRunIds().length, 1);
+    await cli('auto', 'off');
+    await cli('stop', next);
+    assert.equal(store.getPoint(next)?.status, 'pending');
+  } finally {
+    await runner.shutdown();
+  }
 });

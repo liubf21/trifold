@@ -3,7 +3,7 @@ import { accessSync, constants, lstatSync, readdirSync, readFileSync, readlinkSy
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { HarnessDetectionOptions } from '../../../shared/interfaces.ts';
-import { HARNESSES, REASONING_EFFORTS } from '../../../shared/types.ts';
+import { HARNESSES, REASONING_EFFORTS, supportsSeparateEffort } from '../../../shared/types.ts';
 import type { HarnessKind, HarnessStatus, ReasoningEffort, TrifoldSettings } from '../../../shared/types.ts';
 
 function executable(candidates: (string | undefined)[]): string | null {
@@ -55,7 +55,7 @@ export function resolveAgyBin(): string | null {
 }
 
 export function resolveClaudeBin(): string | null {
-  return executable([process.env.TRIFOLD_CLAUDE_BIN, ...binCandidates('claude')]);
+  return executable([process.env.TRIFOLD_CLAUDE_BIN, ...binCandidates(process.platform === 'win32' ? 'claude.exe' : 'claude')]);
 }
 
 export function resolveDshBin(): string | null {
@@ -69,7 +69,12 @@ export function cliVersion(output: string): string | null {
 // Outside macOS the sandbox has its own loopback. Check this before launching a worker.
 export function claudeSandboxError(output?: string): string | undefined {
   if (process.platform !== 'darwin') {
-    return 'Claude Code supports Trifold workspace-write only on macOS.';
+    const os = process.platform === 'win32' ? 'Windows' : process.platform === 'linux' ? 'Linux' : process.platform;
+    const detail = 'Claude Code supports Trifold workspace-write only on macOS. ' +
+      `On ${os}, use another harness for workers or keep Claude Code for read-only planning.`;
+    // The runner appends its own full-access instructions to the pre-launch check.
+    return output === undefined ? detail : detail +
+      ' Choose full-access in Settings only if you trust all Goals: workers run without write limits.';
   }
   if (output === undefined) return;
   // Older versions echo blockWritesOutsideWorkingDirectories without enforcing it.
@@ -273,7 +278,7 @@ export function agyModelEffort(model: string): ReasoningEffort | 'none' | null {
 }
 
 export function supportedEfforts(harness: HarnessKind, model: string, known?: KnownModels): ReasoningEffort[] {
-  if (harness === 'dsh' || harness === 'cursor') return []; // No separate effort switch.
+  if (!supportsSeparateEffort(harness)) return [];
   if (harness === 'agy') {
     const fixed = agyModelEffort(model);
     // AGY does not list efforts for other models, and it refuses a run with an unsupported one.

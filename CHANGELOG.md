@@ -6,6 +6,28 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-17
+
+### Changed
+- **Auto-advance can start paid work while a human decision is pending.** A human gate now blocks only its downstream Points. To hold an entire wave, link the gate to every entry Point or turn auto-advance off. A failed Point in an active Task still pauses automatic starts across the Goal.
+- Choose the default harness for new Points and AI planning in Settings. Trifold starts with Codex and no longer silently substitutes another available harness. Existing bindings are unchanged. Set a default worker-spawn limit for new Goals without changing existing quotas.
+- Run [focused checks locally](./CONTRIBUTING.md#before-opening-a-pull-request). CI now targets Ubuntu, macOS and Windows on Node 22.18.0 and 24, including offline package installation and three browser sizes. Windows uses portable test and browser subsets. The [tag workflow](./CONTRIBUTING.md#release-from-a-tag) checks the version and runs CI before packaging for GitHub Releases and npm.
+
+### Added
+- [Operate Goals from the CLI](./docs/agent-playbook.md#1-operator-workflow): create and edit graphs, preview runs and deletions, control dispatch, inspect settings and answer the current question by ID. `wait` distinguishes idle from done and exits 124 on timeout. Workers keep the same six MCP tools.
+- Archive and restore Tasks in the UI or with `archive-task` and `restore-task`. Archived Tasks leave planning and ready waves without stopping live Runs or losing history. Unfinished inputs still block their consumers.
+- Set a reasoning effort per Point for manual and automatic runs on supported harnesses. A one-run override takes precedence.
+- See live work, failures and human decisions across unarchived Goals in the global inbox. Cards, lists and the drawer show the latest activity, elapsed time and a quiet-time indicator after a minute without events.
+- Inspect [usage by Goal, Task and Point](./docs/agent-playbook.md#read-the-ledger), including reported costs, token-weighted cache hit rates and actual launch strategies. Missing measurements stay unknown rather than counting as zero.
+- Manual local starts and answer-and-rerun now warn about live work in the same directory or Git merge, rebase and index-lock markers. Confirm the conflict before retrying with `--force`.
+
+### Fixed
+- Reuse native sessions across a continuous chain of completed appends instead of starting fresh just because earlier Points retain the same session ID. Competing branches and unfinished owners still prevent inheritance.
+- Reject premature or replayed decisions and prevent a direct run from bypassing a human gate. Planned gates wait for their inputs before requesting a decision.
+- Save edited Point instructions before running. A failed save keeps the draft and cancels the launch. Completed Points no longer show a stale Stop button.
+- Keep plan previews tied to their original Goal, refresh the Goal list without a page reload, and warn before running with unfinished inputs. The new Goal form requires a working directory.
+- Explain Claude Code's macOS-only workspace sandbox on Linux and Windows and detect the native Windows executable.
+
 ## [0.9.1] - 2026-12-16
 
 ### Added

@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
+import { once } from 'node:events';
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { ServerResponse, IncomingMessage } from 'node:http';
+import { createServer, ServerResponse, IncomingMessage } from 'node:http';
 import { Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
+import { promisify } from 'node:util';
 import { Worker } from 'node:worker_threads';
 import { isActiveHumanGate } from '../shared/human-gate.ts';
 import { HARNESSES } from '../shared/types.ts';
@@ -26,6 +28,7 @@ import {
 import { compilePointPrompt, isTrifoldSkillInstalled, planPointContext } from '../server/src/core/context-compiler.ts';
 import { TrifoldEventBus } from '../server/src/core/events.ts';
 import { buildDeterministicOrganizePlan, validateOrganizePlan } from '../server/src/core/session-organizer.ts';
+import { computeGraphLayout, projectTasks } from '../web/src/lib/layout.ts';
 
 const conclusion: PointConclusion = {
   summary: 'Validated the data', artifacts: ['report.csv'], highlights: ['OK'],
@@ -45,8 +48,9 @@ function fixture(t: TestContext) {
   const point = (title: string, ...parents: Point[]) => store.createPoint({
     goalId, taskId: task.id, title, prompt: 'Study ' + title, dependsOn: parents.map(p => p.id),
   }).point;
-  const run = (p: Point) => store.createRun({
-    goalId: p.goalId, pointId: p.id, model: 'test', harness: p.harness, mode: 'fresh',
+  const run = (p: Point, sessionStrategy?: Run['sessionStrategy']) => store.createRun({
+    goalId: p.goalId, pointId: p.id, model: 'test', harness: p.harness, sessionStrategy,
+    mode: sessionStrategy && sessionStrategy !== 'fresh' ? 'resume' : 'fresh',
     eventsPath: join(store.runsDir, p.id, 'events.jsonl'), compiledPrompt: 'Analyze',
   });
   return { store, goal, goalId, task, point, run };
@@ -219,7 +223,7 @@ test('insertBefore adds both directions without replacing existing edges and rol
   }
 });
 
-test('editing a future human gate does not pause work before all direct inputs are done', t => {
+test('editing a future human gate does not mark it active before all direct inputs are done', t => {
   const { store, goalId, point } = fixture(t);
   const a = point('A'), b = point('B');
   const gate = store.updatePoint(point('Approve', a, b).id, { status: 'needs_human' })!;
@@ -761,12 +765,43 @@ test('SSE routes by goal, supports global subscribers and cleans up on close/err
   assert.match(a.frames.join(''), /graph.changed/);
   assert.doesNotMatch(b.frames.join(''), /graph.changed/);
   assert.match(all.frames.join(''), /graph.changed/);
+  bus.publish({ type: 'goals.changed' });
+  assert.match(a.frames.join(''), /goals.changed/);
+  assert.match(b.frames.join(''), /goals.changed/);
+  assert.match(all.frames.join(''), /goals.changed/);
+  const bBefore = b.frames.length;
+  bus.publish({ type: 'goals.changed', goalId: 'a' });
+  assert.equal(b.frames.length, bBefore + 1);
   a.res.emit('close');
   all.res.emit('error', new Error('closed'));
   b.unsubscribe();
   const lengths = [a.frames.length, all.frames.length];
   publish();
   assert.deepEqual([a.frames.length, all.frames.length], lengths);
+});
+
+test('goal CRUD API broadcasts goals.changed globally without leaking other goal graph events', async t => {
+  const { goalId: existingGoalId, request, eventBus } = apiFixture(t);
+  const res = new ServerResponse(new IncomingMessage(new Socket()));
+  const events: Array<{ type: string; goalId?: string }> = [];
+  res.write = (chunk: string) => {
+    const match = String(chunk).match(/^data: (.+)\n\n$/);
+    if (match) events.push(JSON.parse(match[1]));
+    return true;
+  };
+  const unsubscribe = eventBus.subscribe(existingGoalId, res);
+  t.after(unsubscribe);
+
+  const created = await request('POST', 'goals', { title: 'External goal' }, 201);
+  assert.deepEqual(events.map(e => e.type), ['goals.changed']);
+
+  events.length = 0;
+  await request('PATCH', `goals/${created.goal.id}`, { title: 'Renamed external goal', pinned: true }, 200);
+  assert.deepEqual(events.map(e => e.type), ['goals.changed']);
+
+  events.length = 0;
+  await request('DELETE', `goals/${created.goal.id}`, {}, 200);
+  assert.deepEqual(events.map(e => e.type), ['goals.changed']);
 });
 
 function legacyDatabase(t: TestContext) {
@@ -1024,8 +1059,113 @@ function apiFixture(
     assert.equal(res.statusCode, status, JSON.stringify(json));
     return json;
   }
-  return { ...setup, request, runner, eventBus };
+  return { ...setup, request, runner, eventBus, handle };
 }
+
+test('usage ledger weights comparable inputs and counts every persisted Run in its current Task and Goal', async t => {
+  const { store, goalId, task, point, request, run } = apiFixture(t);
+  const a = point('Research'), b = point('Delivery'), empty = point('Waiting');
+  const history = store.createTask({ goalId, title: 'History' });
+  const record = (p: Point, sessionStrategy: Run['sessionStrategy'], usage: Run['usage'], status: Run['status'] = 'done') => {
+    store.updateRun(run(p, sessionStrategy).id, { status, usage });
+  };
+  record(a, 'append_upstream', { inputTokens: 100, cachedInputTokens: 90, outputTokens: 12, reasoningTokens: 5, costUsd: 0.25 });
+  record(a, 'fork_upstream', { inputTokens: 900, cachedInputTokens: 0, outputTokens: 0, costUsd: 0 }, 'failed');
+  record(a, 'resume_self', { inputTokens: 300, outputTokens: 4 }, 'stopped');
+  record(b, 'fresh', { inputTokens: 5, cachedInputTokens: 10, compactionFallbacks: 1 });
+  record(b, 'fresh', { cachedInputTokens: 7, compactionFallbacks: 0 });
+  record(b, null, null, 'interrupted');
+  store.movePoint(a.id, { targetTaskId: history.id });
+  store.updateTask(history.id, { archived: true });
+  const foreign = store.createGoal({ title: 'Other' });
+  const other = store.createTask({ goalId: foreign.id, title: 'Other' });
+  const unrelated = store.createPoint({ goalId: foreign.id, taskId: other.id, title: 'Other', prompt: 'Test' }).point;
+  store.updateRun(run(unrelated).id, { usage: { inputTokens: 9999 } });
+
+  const path = 'goals/' + goalId + '/usage';
+  const ledger = await request('GET', path);
+  assert.equal(ledger.goalId, goalId);
+  assert.deepEqual(ledger.usage, {
+    runCount: 6, inputTokens: 1305, cachedInputTokens: 107, uncachedInputTokens: 910,
+    outputTokens: 16, reasoningTokens: 5, costUsd: 0.25, hitRate: 0.09, compactionFallbacks: 1,
+    strategies: { append_upstream: 1, fork_upstream: 1, resume_self: 1, fresh: 2, unknown: 1 },
+    observed: { inputTokens: 4, cachedInputTokens: 4, uncachedInputTokens: 2, outputTokens: 3,
+      reasoningTokens: 1, costUsd: 2, hitRate: 2, compactionFallbacks: 2 },
+  });
+  assert.deepEqual(ledger.byTask[history.id], ledger.byPoint[a.id]);
+  assert.deepEqual(ledger.byTask[task.id], ledger.byPoint[b.id]);
+  assert.equal(ledger.byPoint[a.id].inputTokens, 1300);
+  assert.equal(ledger.byPoint[b.id].hitRate, null);
+  assert.equal(ledger.byPoint[b.id].uncachedInputTokens, null);
+  assert.equal(ledger.byPoint[empty.id].runCount, 0);
+  assert.equal(ledger.byPoint[unrelated.id], undefined);
+  assert.doesNotMatch(JSON.stringify(ledger), /compiledPrompt|eventsPath/);
+  await request('GET', 'goals/missing/usage', {}, 404);
+});
+
+test('usage ledger distinguishes missing counters, zero and unknown launch history', async t => {
+  const { store, goalId, task, point, run, request } = apiFixture(t);
+  const path = 'goals/' + goalId + '/usage';
+  const initial = await request('GET', path);
+  assert.equal(initial.byTask[task.id].runCount, 0);
+  assert.equal(initial.usage.inputTokens, null);
+  const p = point('Missing');
+  const r = run(p);
+  const missing = (await request('GET', path)).byPoint[p.id];
+  assert.equal(missing.runCount, 1);
+  assert.equal(missing.strategies.unknown, 1);
+  assert.equal(missing.strategies.fresh, 0);
+  for (const key of Object.keys(missing.observed)) {
+    assert.equal(missing[key], null, key);
+    assert.equal(missing.observed[key], 0, key);
+  }
+  store.updateRun(r.id, { status: 'done', usage: {
+    inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, reasoningTokens: 0, costUsd: 0,
+  } });
+  const { usage } = await request('GET', path);
+  for (const key of ['inputTokens', 'cachedInputTokens', 'uncachedInputTokens', 'outputTokens', 'reasoningTokens', 'costUsd']) {
+    assert.equal(usage[key], 0, key);
+    assert.equal(usage.observed[key], 1, key);
+  }
+  assert.equal(usage.hitRate, null);
+  assert.equal(usage.observed.hitRate, 0);
+  assert.equal(usage.compactionFallbacks, null);
+
+  store.updateRun(run(p, 'fresh').id, { status: 'done', usage: { inputTokens: 10, cachedInputTokens: 0 } });
+  const retry = (await request('GET', path)).usage;
+  assert.equal(retry.hitRate, 0);
+  assert.equal(retry.uncachedInputTokens, 10);
+  assert.equal(retry.strategies.fresh, 1);
+  assert.equal(retry.compactionFallbacks, null, 'fresh alone does not establish why the session was new');
+  assert.equal(retry.observed.compactionFallbacks, 0);
+});
+
+async function serveApi(t: TestContext, handle: ReturnType<typeof createRequestHandler>) {
+  const server = createServer(handle).listen(0, '127.0.0.1');
+  t.after(() => server.close());
+  await once(server, 'listening');
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  return 'http://127.0.0.1:' + address.port;
+}
+
+test('status CLI returns only the selected Goal summary with the measured cache ratio', async t => {
+  const { store, goalId, goal, point, run, handle, request } = apiFixture(t);
+  const p = point('Read');
+  store.updateRun(run(p).id, { status: 'done', usage: { inputTokens: 20, cachedInputTokens: 15 } });
+  const apiUrl = await serveApi(t, handle);
+  const { stdout } = await promisify(execFile)(process.execPath, ['bin/trifold.mjs', 'status', '--goal', goalId], {
+    env: { TRIFOLD_API_URL: apiUrl, TRIFOLD_GOAL_ID: 'wrong' },
+  });
+  const { usage } = await request('GET', 'goals/' + goalId + '/usage');
+  assert.equal(usage.hitRate, 0.75);
+  assert.equal(usage.reasoningTokens, null);
+  const status = JSON.parse(stdout);
+  assert.equal(status.goalId, goalId);
+  assert.equal(status.title, goal.title);
+  assert.deepEqual(status.usage, usage);
+  assert.equal(status.state, 'idle');
+});
 
 test('API rejects cross-origin and DNS-rebinding requests but keeps local clients working', async t => {
   const { store } = fixture(t);
@@ -1185,6 +1325,60 @@ test('maxAutoSpawns defaults to 20, persists 0..200 and rejects invalid POST and
   } finally {
     reopened.close();
   }
+});
+
+test('settings persist maxAutoSpawns as a creation default, not a live Goal override', async t => {
+  const { store, goal, request, runner } = apiFixture(t);
+  t.mock.method(runner, 'detectHarnesses', async () => []);
+  assert.equal((await request('GET', 'settings')).settings.maxAutoSpawns, 20);
+  const updated = await request('PATCH', 'settings', { maxAutoSpawns: 0 });
+  assert.equal(updated.settings.maxAutoSpawns, 0);
+  const inherited = await request('POST', 'goals', { title: 'Manual' }, 201);
+  assert.equal(inherited.goal.maxAutoSpawns, 0);
+  await request('PATCH', 'settings', { maxAutoSpawns: 200 });
+  const explicit = await request('POST', 'goals', { title: 'Override', maxAutoSpawns: 0 }, 201);
+  assert.equal(explicit.goal.maxAutoSpawns, 0);
+  await request('PATCH', 'settings', { defaultHarness: 'agy' });
+  assert.equal((await request('GET', 'settings')).settings.maxAutoSpawns, 200);
+
+  const reopened = new TrifoldStore(store.dataDir);
+  try {
+    assert.equal(reopened.createGoal({ title: 'New' }).maxAutoSpawns, 200);
+    assert.equal(reopened.getGoal(inherited.goal.id)?.maxAutoSpawns, 0);
+    assert.deepEqual(reopened.getGoal(goal.id), goal);
+  } finally {
+    reopened.close();
+  }
+});
+
+test('invalid maxAutoSpawns rejects the entire settings patch', async t => {
+  const { store, request, runner } = apiFixture(t);
+  t.mock.method(runner, 'detectHarnesses', async () => []);
+  const before = store.updateSettings({ maxAutoSpawns: 7 });
+  for (const maxAutoSpawns of [-1, 201, 1.5, '4', true, null, [], {}]) {
+    await request('PATCH', 'settings', { defaultHarness: 'agy', maxAutoSpawns }, 400);
+  }
+  assert.throws(() => store.updateSettings({ defaultHarness: 'agy', maxAutoSpawns: 201 }), /maxAutoSpawns/);
+  assert.deepEqual(store.getSettings(), before);
+});
+
+test('settings CLI reads and updates the global spawn limit', async t => {
+  const { handle, runner, store } = apiFixture(t);
+  t.mock.method(runner, 'detectHarnesses', async () => []);
+  const apiUrl = await serveApi(t, handle);
+  const settings = async (...args: string[]) => {
+    const { stdout } = await promisify(execFile)(process.execPath, ['bin/trifold.mjs', 'settings', ...args], {
+      env: { TRIFOLD_API_URL: apiUrl },
+    });
+    return JSON.parse(stdout).settings;
+  };
+  assert.equal((await settings()).maxAutoSpawns, 20);
+  assert.equal((await settings('--max-auto-spawns', '0')).maxAutoSpawns, 0);
+  assert.equal((await settings()).maxAutoSpawns, 0);
+  for (const invalid of ['', '1.5', '201']) {
+    await assert.rejects(settings('--max-auto-spawns', invalid), /trifold: /);
+  }
+  assert.equal(store.getSettings().maxAutoSpawns, 0);
 });
 
 test('point creation rejects malformed insertBefore lists before creating a default task', async t => {
@@ -1561,6 +1755,7 @@ test('same-task inheritance and resume send the human decision without replaying
   assert.equal(before.sessionStrategy, 'append_upstream');
   assert.equal(before.kvCacheAttempted, true);
   assert.doesNotMatch(before.compiledPrompt, /\[SYNC DELTA/);
+  store.updatePoint(a.id, { status: 'needs_human' });
   const { point: answered } = await request('POST', 'points/' + a.id + '/answer', { answer: 'Use UTC only' });
   assert.equal(answered.sessionVersion, a.version);
   assert.equal(answered.version, a.version + 1);
@@ -1583,6 +1778,93 @@ test('same-task inheritance and resume send the human decision without replaying
   const fresh = await request('GET', 'points/' + b.id + '/context?mode=fresh');
   assert.equal(fresh.kvCacheAttempted, false);
   assert.doesNotMatch(fresh.compiledPrompt, /\[SYNC DELTA/);
+});
+
+for (const harness of HARNESSES) {
+  test(`${harness} inherits the tip of an append chain and isolates a subsequent split`, async t => {
+    const { store, point, request } = apiFixture(t);
+    store.updateSettings({ defaultHarness: harness });
+    const context = (p: Point, query = '') => request('GET', `points/${p.id}/context${query}`);
+    let tip = point('Seed');
+    for (let i = 1; i <= 5; i++) {
+      store.updatePointRuntime(tip.id, {
+        status: 'done', nativeSessionId: 'thread', sessionVersion: tip.version, conclusion,
+      });
+      const next = point('Step ' + i, tip);
+      const plan = await context(next);
+      assert.equal(plan.sessionStrategy, 'append_upstream', next.title);
+      assert.equal(plan.inheritFromPointId, tip.id);
+      assert.equal(plan.inheritNativeSessionId, 'thread');
+      assert.equal(plan.kvCacheAttempted, true);
+      assert.equal(plan.fallbackReason, null);
+      assert.equal(plan.upstreams[0].delivery, 'inherited_prefix');
+      assert.doesNotMatch(plan.compiledPrompt, /Goal:|Task:|Upstream L0 cards/);
+      tip = next;
+    }
+    store.updatePointRuntime(tip.id, { status: 'done', nativeSessionId: 'thread', conclusion });
+    const left = point('Left', tip), right = point('Right', tip);
+    const canFork = harness === 'codex' || harness === 'claude';
+    for (const branch of [left, right]) {
+      const plan = await context(branch);
+      assert.equal(plan.sessionStrategy, canFork ? 'fork_upstream' : 'fresh');
+      assert.equal(plan.inheritNativeSessionId, canFork ? 'thread' : null);
+      if (!canFork) assert.match(plan.fallbackReason, /不支持分叉/);
+    }
+    assert.equal((await context(left, '?inheritStrategy=append')).sessionStrategy, 'append_upstream');
+    assert.equal((await context(left, '?mode=fresh')).sessionStrategy, 'fresh');
+    assert.equal((await context(tip, '?mode=resume')).sessionStrategy, 'resume_self');
+  });
+}
+
+test('a shared session stays isolated from live or unfinished ancestors and other branches', async t => {
+  const { store, point, request, run } = apiFixture(t);
+  const a = point('Seed'), b = point('Tip', a), c = point('Next', b);
+  const binding = { status: 'done', nativeSessionId: 'thread', conclusion } as const;
+  store.updatePointRuntime(a.id, { ...binding, activeRunId: run(a).id });
+  store.updatePointRuntime(b.id, binding);
+  const blocked = async (reason: RegExp, target = c) => {
+    for (const strategy of ['auto', 'append', 'fork']) {
+      const plan = await request('GET', `points/${target.id}/context?inheritStrategy=${strategy}`);
+      assert.equal(plan.sessionStrategy, 'fresh');
+      assert.match(plan.fallbackReason, reason);
+      assert.equal(plan.kvCacheAttempted, false);
+      assert.equal(plan.inheritNativeSessionId, null);
+      assert.equal(plan.upstreams[0].delivery, 'card_and_read');
+      assert.match(plan.compiledPrompt, /Goal:[^]*Task:[^]*Validated the data/);
+    }
+  };
+  await blocked(/Seed.*运行/); // Early commit: done does not imply the writer has exited.
+  store.updatePointRuntime(a.id, { status: 'failed', activeRunId: null });
+  await blocked(/Seed.*未完成/);
+  store.updatePointRuntime(a.id, binding);
+  // A resumed ancestor can write after the old tip and invalidate it.
+  store.updatePointRuntime(b.id, { status: 'stale' });
+  await blocked(/Tip.*过期/);
+  store.updatePointRuntime(b.id, binding);
+  const sibling = point('Sibling', a);
+  store.updatePointRuntime(sibling.id, binding);
+  await blocked(/Sibling/);
+  store.createEdge({ goalId: c.goalId, fromPointId: sibling.id, toPointId: c.id });
+  store.updatePointRuntime(c.id, binding);
+  await blocked(/多个/, point('After merge', c)); // Both writers are ancestors, but not one chain.
+});
+
+test('a session cannot be inherited from an earlier branch point or across a break in its chain', async t => {
+  const { store, point, request } = apiFixture(t);
+  const seed = point('Seed'), tip = point('Tip', seed), branch = point('Branch', seed);
+  const binding = { status: 'done', nativeSessionId: 'thread', conclusion } as const;
+  store.updatePointRuntime(seed.id, binding);
+  store.updatePointRuntime(tip.id, binding);
+  const fork = await request('GET', `points/${branch.id}/context?inheritStrategy=fork`);
+  assert.equal(fork.sessionStrategy, 'fresh');
+  assert.match(fork.fallbackReason, /Tip/);
+
+  const later = point('Later', tip), next = point('Next', later);
+  store.updatePointRuntime(tip.id, { nativeSessionId: 'different' });
+  store.updatePointRuntime(later.id, binding);
+  const plan = await request('GET', `points/${next.id}/context`);
+  assert.equal(plan.sessionStrategy, 'fresh');
+  assert.match(plan.fallbackReason, /Seed/);
 });
 
 for (const harness of ['codex', 'agy', 'dsh', 'cursor'] as const) {
@@ -1679,14 +1961,17 @@ test('API locks prompt edits and decisions, supports explicit unlock and stales 
   await request('PATCH', path, { lockedByHuman: false });
   const startMock = t.mock.method(runner, 'startPointRun', async (_args: Parameters<HarnessRunner['startPointRun']>[0], applyAnswer: () => Point) =>
     ({ point: applyAnswer(), run: null }));
+  store.updatePoint(a.id, { status: 'needs_human' });
   const rerun = await request('POST', path + '/answer', { answer: 'No weekends', rerunPoint: true });
   assert.equal(rerun.point.lockedByHuman, true);
   assert.match(rerun.point.prompt, /UTC[\s\S]*No weekends/);
   assert.match(rerun.point.conclusion.summary, /UTC[\s\S]*No weekends/);
   assert.equal(startMock.mock.calls.length, 1);
   assert.equal(startMock.mock.calls[0]?.arguments[0]?.extraInstruction, undefined);
-  await Promise.all(['First', 'Second'].map(answer => request('POST', path + '/answer', { answer })));
-  for (const answer of ['First', 'Second']) assert.ok(store.getPoint(a.id)?.prompt.includes(answer));
+  store.updatePoint(a.id, { status: 'needs_human' });
+  await request('POST', path + '/answer', { answer: 'First' });
+  await request('POST', path + '/answer', { answer: 'Second' }, 409);
+  assert.doesNotMatch(store.getPoint(a.id)!.prompt, /Second/);
 });
 
 test('planPointContext distinguishes KV-cache fork/append, inline human decision, and cross-harness read', t => {
@@ -1743,6 +2028,29 @@ test('planPointContext distinguishes KV-cache fork/append, inline human decision
   assert.equal(agySamePlan.kvCacheAttempted, true);
   assert.equal(agySamePlan.upstreams[0].hasSyncDelta, true, 'unknown session version requires synchronization');
   assert.match(agySamePlan.compiledPrompt, /\[SYNC DELTA[^]*Validated the data/);
+});
+
+test('default harness persists and applies only to new Points without an explicit binding', async t => {
+  const { store, goalId, task, point, request, runner } = apiFixture(t);
+  t.mock.method(runner, 'detectHarnesses', async () => []);
+  const path = 'goals/' + goalId + '/points';
+  const existing = point('Before');
+  assert.equal((await request('GET', 'settings')).settings.defaultHarness, 'codex');
+  await request('PATCH', 'settings', { defaultHarness: 'cursor' });
+  await request('PATCH', 'settings', { defaultHarness: 'unknown' }, 400);
+  await request('POST', path, { title: 'Invalid', harness: 'unknown' }, 400);
+  assert.equal((await request('GET', 'health')).settings.defaultHarness, 'cursor');
+  assert.equal((await request('POST', path, { title: 'Implicit' }, 201)).point.harness, 'cursor');
+  assert.equal((await request('POST', path, { title: 'Explicit', harness: 'agy' }, 201)).point.harness, 'agy');
+  assert.equal(store.getPoint(existing.id)?.harness, 'codex');
+  assert.equal(forkPoint(store, existing.id).point.harness, 'codex');
+
+  const reopened = new TrifoldStore(store.dataDir);
+  try {
+    assert.equal(reopened.createPoint({ goalId, taskId: task.id, title: 'Direct', prompt: 'Test' }).point.harness, 'cursor');
+  } finally {
+    reopened.close();
+  }
 });
 
 test('settings default to high effort, persist updates, and validate API inputs', async t => {
@@ -2157,4 +2465,209 @@ test('remote SSH Goal validates inputs, allocates isolated scratch cwd, propagat
     { alias: 'gpu-01', hostName: '10.0.1.8', user: 'ml' },
     { alias: 'devbox', hostName: '10.0.0.5', user: 'ubuntu' },
   ]);
+});
+
+test('Task archive migrates old rows once and persists a boolean on reopen', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'task-archive-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const initial = new TrifoldStore(dir);
+  const goalId = initial.createGoal({ title: 'History', cwd: dir }).id;
+  const { id } = initial.createTask({ goalId, title: 'Old' });
+  initial.close();
+  const legacy = new DatabaseSync(join(dir, 'trifold.sqlite'));
+  legacy.exec('ALTER TABLE tasks DROP COLUMN archived');
+  legacy.close();
+  const upgraded = new TrifoldStore(dir);
+  assert.equal(upgraded.getTask(id)?.archived, false);
+  upgraded.updateTask(id, { archived: true });
+  upgraded.close();
+  const reopened = new TrifoldStore(dir);
+  t.after(() => reopened.close());
+  assert.equal(reopened.listTasks(goalId)[0].archived, true);
+});
+
+test('Task archive preserves edges and history on Goal edits, not on explicit input edits', async t => {
+  const { store, goalId, task, point, request } = apiFixture(t);
+  const source = point('History');
+  const active = store.createTask({ goalId, title: 'Active' });
+  const { point: consumer } = store.createPoint({
+    goalId, taskId: active.id, title: 'Consumer', prompt: 'Read', dependsOn: [source.id],
+  });
+  for (const p of [source, consumer]) store.updatePoint(p.id, { status: 'done', conclusion });
+  const path = 'tasks/' + task.id;
+  for (const archived of [null, 1, 'false']) await request('PATCH', path, { archived, title: 'invalid' }, 400);
+  assert.deepEqual(store.getTask(task.id), task);
+  const result = await request('PATCH', path, { archived: true });
+  assert.equal(result.task.archived, true);
+  assert.deepEqual(result.staledPointIds, []);
+  assert.equal(store.listEdges(goalId).length, 1);
+  const edit = await request('PATCH', 'goals/' + goalId, { description: 'New brief' });
+  assert.deepEqual(edit.staledPointIds, [consumer.id]);
+  assert.equal(store.getPoint(source.id)?.status, 'done');
+  store.updatePoint(consumer.id, { status: 'done' });
+  await request('PATCH', 'points/' + source.id, { conclusion: { ...conclusion, summary: 'Updated' } });
+  assert.equal(store.getPoint(consumer.id)?.status, 'stale');
+  await request('PATCH', 'goals/' + goalId, { description: 'Another brief', cwd: tmpdir() });
+  assert.equal(store.getPoint(source.id)?.status, 'stale');
+  assert.equal((await request('PATCH', path, { archived: false })).task.archived, false);
+});
+
+test('Task archive leaves space left of each consumer for archived inputs without hiding active edges', t => {
+  const { store, goalId, task, point } = fixture(t);
+  const a = point('History A'), b = point('History B');
+  store.updateTask(task.id, { archived: true });
+  const taskId = store.createTask({ goalId, title: 'Active' }).id;
+  const add = (...dependsOn: string[]) => store.createPoint({
+    goalId, taskId, title: 'Consumer', prompt: 'Read', dependsOn,
+  }).point;
+  const first = add(a.id), next = add(first.id, a.id, b.id);
+  const edges = store.listEdges(goalId);
+  const { activeTasks, activePoints, archivedInputs } = projectTasks(store.listTasks(goalId), store.listPoints(goalId), edges);
+  assert.deepEqual(archivedInputs.get(first.id), [a]);
+  assert.deepEqual(new Set(archivedInputs.get(next.id)), new Set([a, b]));
+  const layout = computeGraphLayout(activeTasks, activePoints, edges, [], archivedInputs);
+  const left = layout.nodesById.get(first.id)!, right = layout.nodesById.get(next.id)!;
+  assert.equal(layout.edges.length, 1);
+  assert.ok(left.x - layout.lanes[0].x >= 120, 'single input badge fits inside the lane');
+  assert.ok(right.x - (left.x + left.width) >= 220, 'input selector clears the preceding card');
+  assert.ok(right.x + right.width <= layout.lanes[0].x + layout.lanes[0].width);
+});
+
+test('Task archive never stops an active Run or changes its snapshot', async t => {
+  const { store, task, point, run, request } = apiFixture(t);
+  const p = point('Working');
+  const current = run(p);
+  store.updatePointRuntime(p.id, { activeRunId: current.id, status: 'running' });
+  const before = store.getPoint(p.id);
+  await request('PATCH', 'tasks/' + task.id, { archived: true });
+  assert.equal(store.getTask(task.id)?.archived, true);
+  assert.deepEqual(store.getPoint(p.id), before);
+  assert.deepEqual(store.getRun(current.id), current);
+  await request('POST', 'points/' + p.id + '/agent/commit', { runId: current.id, summary: 'Ready' });
+  assert.equal(store.getPoint(p.id)?.status, 'done');
+});
+
+test('Task archive keeps implicit destinations visible without overriding explicit choices', async t => {
+  const { store, goalId, task, request } = apiFixture(t);
+  store.updateTask(task.id, { archived: true });
+  const path = 'goals/' + goalId + '/points';
+  const draft = { title: 'Next', prompt: 'Continue' };
+  const { point: first } = await request('POST', path, draft, 201);
+  assert.equal(store.getTask(first.taskId)?.archived, false);
+  const { point: explicit } = await request('POST', path, { ...draft, taskId: task.id }, 201);
+  assert.equal(explicit.taskId, task.id);
+  const moved = await request('POST', 'points/' + explicit.id + '/move', { targetGoalId: goalId });
+  assert.equal(moved.point.taskId, first.taskId);
+  assert.equal(store.listTasks(goalId).length, 2);
+});
+
+test('operator gates reject early, replayed, moved and outdated decisions', async t => {
+  const { store, goalId, point, request, run } = apiFixture(t);
+  const input = point('Input'), gate = point('Choice', input);
+  const path = 'points/' + gate.id;
+  const status = () => request('GET', 'goals/' + goalId + '/status');
+  const answer = { answer: 'Yes' };
+  await request('POST', path + '/answer', answer, 409);
+  store.updatePoint(gate.id, { status: 'needs_human' });
+  await request('POST', path + '/answer', answer, 409);
+  await request('POST', path + '/run', { force: true }, 409);
+  assert.deepEqual((await status()).questions, []);
+  store.updatePoint(input.id, { status: 'done' });
+  const questionId = (await status()).questions[0].questionId;
+  assert.ok(questionId);
+  store.updatePoint(input.id, { bumpVersion: true });
+  await request('POST', path + '/answer', { ...answer, questionId }, 409);
+  const standalone = point('Standalone');
+  store.updatePoint(standalone.id, { status: 'needs_human' });
+  const beforeMove = (await status()).questions.find((q: Point) => q.id === standalone.id).questionId;
+  const other = store.createGoal({ title: 'Other' });
+  store.movePoint(standalone.id, { targetGoalId: other.id });
+  await request('POST', 'points/' + standalone.id + '/answer', { ...answer, questionId: beforeMove }, 409);
+  const second = point('Review', input);
+  const r = run(second);
+  store.updateRun(r.id, { status: 'done' });
+  store.updatePointRuntime(second.id, { lastRunId: r.id, status: 'needs_human',
+    pendingQuestion: { askedAt: r.startedAt, question: 'OK?', options: [] } });
+  store.updatePoint(input.id, { bumpVersion: true, prompt: 'Changed' });
+  await request('POST', 'points/' + second.id + '/answer', answer, 409);
+  assert.equal(store.getPoint(second.id)?.status, 'needs_human');
+});
+
+test('operator CLI covers editing, effort, settings, guarded deletion and worker restrictions', async t => {
+  const { store, goalId, task, point, handle, runner, request } = apiFixture(t);
+  t.mock.method(runner, 'detectHarnesses', async () => []);
+  const env = { TRIFOLD_API_URL: await serveApi(t, handle), TRIFOLD_GOAL_ID: goalId };
+  const cli = async (...args: string[]) => JSON.parse((await promisify(execFile)(process.execPath,
+    ['bin/trifold.mjs', ...args], { env })).stdout);
+  const { point: p } = await cli('spawn-point', '--task', task.id, '--title', 'Start', '--prompt', 'Start', '--effort', 'low');
+  assert.equal(p.reasoningEffort, 'low');
+  const other = (await cli('create-goal', '--title', 'Other', '--cwd', store.dataDir)).goal;
+  const { createdPointIds: [id] } = await cli('apply', '--ops', JSON.stringify([
+    { op: 'create_point', title: 'Next', prompt: 'Next', taskId: task.id, dependsOn: [p.id], reasoningEffort: 'low' },
+  ]));
+  assert.equal(store.getPoint(id)?.reasoningEffort, 'low');
+  await cli('edit', id, '--effort', 'medium');
+  const { point: fork } = await cli('fork', id);
+  assert.equal(fork.reasoningEffort, 'medium');
+  await cli('unlink', store.listEdges(goalId).find(e => e.toPointId === fork.id)!.id);
+  await cli('move', fork.id, '--target-goal', other.id);
+  assert.equal(store.getPoint(fork.id)?.goalId, other.id);
+  await request('PATCH', 'points/' + id, { reasoningEffort: 'unknown' }, 400);
+  await request('PATCH', 'points/' + id, { harness: 'cursor', reasoningEffort: 'low' }, 400);
+  assert.equal((await cli('edit', id, '--harness', 'cursor')).point.reasoningEffort, null);
+  assert.equal((await cli('settings', '--default-effort', 'medium')).settings.defaultEffort, 'medium');
+  assert.equal((await cli('delete', task.id)).preview, true);
+  store.updatePointRuntime(p.id, { activeRunId: 'r_busy', status: 'running' });
+  for (const target of [p.id, task.id, goalId]) {
+    await request('DELETE', (target === p.id ? 'points/' : target === task.id ? 'tasks/' : 'goals/') + target + '?ifIdle=true', {}, 409);
+  }
+  assert.equal(store.getPoint(p.id)?.activeRunId, 'r_busy');
+  await cli('delete', id, '--yes');
+  assert.equal(store.getPoint(id), null);
+  await assert.rejects(promisify(execFile)(process.execPath, ['bin/trifold.mjs', 'auto', 'on', '--yes'],
+    { env: { ...env, TRIFOLD_POINT_ID: p.id } }), /operator/i);
+  assert.equal(store.getGoal(goalId)?.autoAdvance, false);
+});
+
+test('operator CLI waits for an active question, binds its identity and previews SSH launches', async t => {
+  const { store, goalId, point, handle } = apiFixture(t);
+  const env = { TRIFOLD_API_URL: await serveApi(t, handle), TRIFOLD_GOAL_ID: goalId };
+  const cli = async (...args: string[]) => JSON.parse((await promisify(execFile)(process.execPath,
+    ['bin/trifold.mjs', ...args], { env })).stdout);
+  const p = point('Work'), gate = point('Choice');
+  const remote = { sshTarget: 'devbox', remoteCwd: '/repo' };
+  store.updateGoal(goalId, { remote });
+  store.updatePoint(gate.id, { status: 'needs_human' });
+  for (const args of [['run', p.id], ['run-ready'], ['auto', 'on']]) {
+    const preview = await cli(...args);
+    assert.equal(preview.preview, true);
+    assert.deepEqual(preview.remote, remote);
+    assert.deepEqual(preview.points.map((p: Point) => p.id), [p.id]);
+  }
+  assert.deepEqual(store.listRunsForGoal(goalId), []);
+  const { questions: [{ questionId }] } = await cli('wait', '--timeout', '2');
+  const args = ['answer', gate.id, '--answer', 'Yes', '--question', questionId];
+  assert.deepEqual((await cli(...args, '--rerun')).remote, remote);
+  store.updateGoal(goalId, { autoAdvance: true });
+  assert.equal((await cli(...args)).preview, true);
+  assert.equal(store.getPoint(gate.id)?.status, 'needs_human');
+  store.updateGoal(goalId, { autoAdvance: false });
+  await cli(...args);
+  await assert.rejects(cli(...args), /trifold:/);
+  assert.equal(store.getPoint(gate.id)?.status, 'done');
+});
+
+test('operator wait never returns a previous idle observation when the confirmation request times out', async t => {
+  let reads = 0;
+  const server = createServer((_req, res) => {
+    if (++reads === 1) res.end(JSON.stringify({ state: 'idle' }));
+  }).listen(0, '127.0.0.1');
+  t.after(() => server.close());
+  await once(server, 'listening');
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  await assert.rejects(promisify(execFile)(process.execPath, ['bin/trifold.mjs', 'wait', '--goal', 'g_test', '--timeout', '1'], {
+    env: { TRIFOLD_API_URL: 'http://127.0.0.1:' + address.port },
+  }), { code: 124, stdout: '{\n  "state": "timeout"\n}\n' });
+  assert.equal(reads, 2);
 });
