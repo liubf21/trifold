@@ -11,7 +11,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - A human gate now opens only when all its inputs are done. Before that a worker cannot be started on it (`409`), and it stays out of the Review list and badge, and shows as not due yet on the graph. Editing it no longer opens it early. A question from a worker still opens at once, and no longer disappears when its last input finishes or changes, or when the Goal background changes. If its inputs changed or are unfinished, answering without a rerun keeps the decision but marks the step stale, so later steps stay blocked.
 
 ### Added
+- Goals with auto-advance on recover by themselves: after a rate limit, an overloaded service, a dropped connection, the new 2-hour run time limit (`TRIFOLD_RUN_TIMEOUT_MS`) or a server exit, Codex, AGY and Claude Code Points resume their own session, at most twice in a row. **A server start now checks these Goals and can start billable work.** See [unattended recovery](./docs/agent-playbook.md#unattended-recovery).
 - Pushing a version tag builds a draft GitHub release. Publishing it submits the same file to npm for approval.
+- A Point can store its own reasoning effort, so automatic runs no longer always use the default. Set it in the drawer, with `trifold edit <pointId> --effort <level>` or through the API ([#29](https://github.com/liubf21/trifold/issues/29)).
+- Added `trifold delete`, which shows what would be lost first, and `trifold settings` for the default models and effort ([#29](https://github.com/liubf21/trifold/issues/29)).
+- Added `trifold create-goal`, `apply`, `edit`, `unlink`, `move` and `fork` to build and change a graph from a conversation ([#29](https://github.com/liubf21/trifold/issues/29)).
+- Added `trifold run`, `run-ready`, `auto` and `stop`. Commands that use quota show what would start, and start it only with `--yes` ([#29](https://github.com/liubf21/trifold/issues/29)).
 - Added `trifold answer`, which names the question it answers, so a late answer cannot land on a newer question ([#29](https://github.com/liubf21/trifold/issues/29)).
 - Added `trifold status` and `trifold wait`, so an agent or a script learns when a Goal needs a decision, failed, finished or stopped, without polling ([#29](https://github.com/liubf21/trifold/issues/29)).
 

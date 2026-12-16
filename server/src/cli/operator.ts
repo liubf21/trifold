@@ -1,10 +1,15 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
-import type { Goal, GoalGraphSnapshot, Point, Run } from '../../../shared/types.ts';
+import { isPausingHumanGate } from '../../../shared/human-gate.ts';
+import { AUTO_SPAWNS, HARNESSES, REASONING_EFFORTS } from '../../../shared/types.ts';
+import type {
+  Edge, Goal, GoalGraphSnapshot, HarnessKind, Point, PointContextPlan, Run, Task, TrifoldSettings,
+} from '../../../shared/types.ts';
 import { assessGoal, isCursor } from '../core/attention.ts';
 import type { GoalAttention } from '../core/attention.ts';
-import { questionId } from '../core/graph.ts';
+import { getDownstreamPointIds, getReadyPoints, questionId } from '../core/graph.ts';
 import { apiBase, CliError, connect, EXIT, id, request } from './client.ts';
 
 const string = { type: 'string' } as const;
@@ -139,7 +144,8 @@ async function wait(argv: string[]) {
 
 const printJson = (value: unknown) => console.log(JSON.stringify(value, null, 2));
 // Prompts and conclusions can be long. read-session has them.
-const summary = ({ id, title, status, version, harness, model }: Point) => ({ id, title, status, version, harness, model });
+const summary = ({ id, title, status, version, harness, model, effort }: Point) =>
+  ({ id, title, status, version, harness, model, effort });
 
 // Starting a run can include an SSH check, which takes longer than other requests.
 const LAUNCH = { method: 'POST', timeoutMs: 60000 };
@@ -148,14 +154,20 @@ const LAUNCH = { method: 'POST', timeoutMs: 60000 };
 const readText = (value: string) => value === '-' ? readFileSync(0, 'utf8') : value;
 
 // ponytail: reads Goals one by one. Add a lookup endpoint if this gets slow with many Goals.
-async function findPoint(pointId: string): Promise<{ point: Point; graph: GoalGraphSnapshot }> {
+async function findGraph(target: string): Promise<GoalGraphSnapshot> {
   const { goals } = await request<{ goals: Goal[] }>('goals');
   for (const goal of goals) {
     const graph = await request<GoalGraphSnapshot>(`goals/${id(goal.id)}/graph`);
-    const point = graph.points.find(p => p.id === pointId);
-    if (point) return { point, graph };
+    if ([...graph.points, ...graph.tasks].some(item => item.id === target)) return graph;
   }
-  throw new CliError(`Point not found: ${pointId}`, EXIT.error);
+  throw new CliError(`Not found: ${target}`, EXIT.error);
+}
+
+async function findPoint(pointId: string): Promise<{ point: Point; graph: GoalGraphSnapshot }> {
+  const graph = await findGraph(pointId);
+  const point = graph.points.find(p => p.id === pointId);
+  if (!point) throw new CliError(`Not a Point: ${pointId}`, EXIT.usage);
+  return { point, graph };
 }
 
 async function answer(argv: string[]) {
@@ -186,10 +198,405 @@ async function answer(argv: string[]) {
   console.log(`Recorded the answer for ${result.point.title} (${pointId}).` +
     (result.run ? ` It is running again (${result.run.id}).` : '') +
     (result.point.status === 'stale' ? `\nIts inputs changed, so later steps stay blocked until it runs again: ${result.point.staleReason}` : '') +
-    (result.staledPointIds.length ? `\nNow stale: ${result.staledPointIds.join(', ')}` : ''));
+    staleNote(result.staledPointIds));
 }
 
-const commands: Record<string, (argv: string[]) => Promise<void>> = { status, wait, answer };
+function oneOf<T extends string>(flag: string, value: string | undefined, allowed: readonly T[]): T | undefined {
+  if (value === undefined || allowed.includes(value as T)) return value as T | undefined;
+  throw new CliError(`--${flag} must be one of: ${allowed.join(', ')}.`, EXIT.usage);
+}
+
+/** DSH reads both from its own profile, and Cursor has no effort switch. The server fails a run that overrides them. */
+function refuseOverride(harness: HarnessKind, model?: string | null, effort?: string) {
+  if (harness === 'dsh' && ((model && model !== 'default') || effort)) {
+    throw new CliError('DSH takes its model and effort from the headless profile.', EXIT.usage);
+  }
+  if (harness === 'cursor' && effort) throw new CliError('Cursor has no separate effort setting.', EXIT.usage);
+}
+
+/** What the server will use for this launch. See launchPointRun. */
+async function launchPlan({ remote }: Goal, points: Point[], override: { harness?: HarnessKind; model?: string; effort?: string } = {}) {
+  const { settings } = await request<{ settings: TrifoldSettings }>('settings');
+  return {
+    permissionMode: settings.permissionMode,
+    ...(remote && { remote }),
+    points: points.map(point => {
+      const harness = override.harness ?? point.harness;
+      const model = override.model || (point.harness === harness && point.model) || settings.defaultModels[harness] || 'default';
+      refuseOverride(harness, model, override.effort);
+      // Neither takes an effort from Trifold.
+      const effort = harness === 'dsh' || harness === 'cursor' ? null : override.effort ?? point.effort ?? settings.defaultEffort;
+      return { id: point.id, title: point.title, harness, model, effort };
+    }),
+  };
+}
+
+type Plan = Awaited<ReturnType<typeof launchPlan>>;
+
+/** Commands that spend quota or delete data only show what they would do until `--yes` is added. */
+function showPreview(json: boolean | undefined, data: object, lines: string[]) {
+  if (json) printJson({ preview: true, ...data });
+  else console.log([...lines, 'Nothing has changed yet. Add --yes to go ahead.'].join('\n'));
+  process.exitCode = EXIT.preview;
+}
+
+/** A remote Goal also has a local folder, which is not where the work happens. */
+const workspace = ({ remote }: Plan, { goal }: GoalGraphSnapshot) => remote
+  ? `remote workspace ${remote.remoteCwd} on ${remote.sshTarget} over SSH (local folder ${goal.cwd})` : `workspace ${goal.cwd}`;
+
+const launchLines = (plan: Plan, graph: GoalGraphSnapshot, explicitEffort = false) => [
+  ...plan.points.map(p => `  ${p.id} ${p.title} [${p.harness}, model ${p.model}${p.effort ? `, effort ${p.effort}` : ''}]`),
+  ...(explicitEffort ? [] : ['A model that lacks this effort uses the nearest level it supports.']),
+  `Permission ${plan.permissionMode}, ${workspace(plan, graph)}`,
+  'This uses model quota.',
+];
+
+const printStarted = (json: boolean | undefined, runs: Run[]) => json
+  ? printJson({ started: runs.map(run => ({ pointId: run.pointId, runId: run.id, harness: run.harness, model: run.model })) })
+  : console.log((runs.map(run => `Started ${run.pointId} [${run.harness}, model ${run.model}] as ${run.id}.`).join('\n') || 'Nothing started.'));
+
+async function run(argv: string[]) {
+  const { values, positionals } = parseArgs({
+    args: argv, allowPositionals: true,
+    options: { mode: string, harness: string, model: string, effort: string, extra: string, yes: boolean, json: boolean },
+  });
+  const [pointId] = positionals;
+  if (positionals.length !== 1) {
+    throw new CliError('Usage: trifold run <pointId> [--mode auto|fresh|resume] [--harness <kind>] [--model <id>] ' +
+      "[--effort <level>] [--extra '...'] [--yes]", EXIT.usage);
+  }
+  const mode = oneOf('mode', values.mode, ['auto', 'fresh', 'resume']) ?? 'auto';
+  const harness = oneOf('harness', values.harness, HARNESSES);
+  const effort = oneOf('effort', values.effort, REASONING_EFFORTS);
+  const { model } = values;
+  const extraInstruction = values.extra && readText(values.extra);
+  const { point, graph } = await findPoint(pointId);
+  if (point.status === 'needs_human') {
+    throw new CliError('This Point is waiting for a decision. Running it would drop the question. Use `trifold answer`.', EXIT.conflict);
+  }
+  if (point.activeRunId || point.status === 'running') throw new CliError('This Point is already running.', EXIT.conflict);
+  const query = new URLSearchParams({ mode, ...(harness && { harness }) });
+  const { sessionStrategy } = await request<PointContextPlan>(`points/${id(pointId)}/context?${query}`);
+  if (mode === 'resume' && sessionStrategy !== 'resume_self') {
+    throw new CliError('There is no session to resume with this harness. Use --mode auto or fresh.', EXIT.usage);
+  }
+  const plan = await launchPlan(graph.goal, [point], { harness, model, effort });
+  if (values.yes) {
+    const { run } = await request<{ run: Run }>(
+      `points/${id(pointId)}/run`, { mode, harness, model, effort, extraInstruction, refuseNeedsHuman: true }, undefined, LAUNCH,
+    );
+    return printStarted(values.json, [run]);
+  }
+  const statusOf = new Map(graph.points.map(p => [p.id, p]));
+  const unfinished = graph.edges.filter(e => e.toPointId === pointId).map(e => statusOf.get(e.fromPointId)!)
+    .filter(p => p.status !== 'done').map(({ id, title, status }) => ({ id, title, status }));
+  showPreview(values.json, { ...plan, sessionStrategy, unfinishedInputs: unfinished }, [
+    'Would start:', ...launchLines(plan, graph, Boolean(effort)), `Session: ${sessionStrategy}`,
+    ...(unfinished.length ? ['Warning: these inputs are not done, so the result will end up stale:',
+      ...unfinished.map(p => `  ${p.id} ${p.title} [${p.status}]`)] : []),
+  ]);
+}
+
+/** The Points one wave would start, as in runReadyPoints. */
+function nextWave(graph: GoalGraphSnapshot, includeStale = false, max = 3): Point[] {
+  const live = new Set(graph.liveRunIds);
+  const busy = new Set(graph.points.filter(p => graph.runsByPoint[p.id]?.some(r => live.has(r.id))).map(p => p.id));
+  return getReadyPoints(graph.points, graph.edges, includeStale)
+    .filter(p => !graph.edges.some(e => e.toPointId === p.id && busy.has(e.fromPointId)))
+    .slice(0, Math.max(0, max - busy.size));
+}
+
+async function runReady(argv: string[]) {
+  const { values } = parseArgs({
+    args: argv, options: { goal: string, 'include-stale': boolean, max: string, yes: boolean, json: boolean },
+  });
+  if (!values.goal) throw new CliError('run-ready requires --goal <id>.', EXIT.usage);
+  const max = Number(values.max ?? 3);
+  if (!Number.isInteger(max) || max < 1) throw new CliError('--max must be a whole number above 0.', EXIT.usage);
+  const path = `goals/${id(values.goal)}`;
+  const includeStale = values['include-stale'];
+  if (values.yes) {
+    const { startedRuns } = await request<{ startedRuns: Run[] }>(
+      `${path}/run-ready`, { includeStale, maxConcurrency: max }, undefined, LAUNCH,
+    );
+    return printStarted(values.json, startedRuns);
+  }
+  const graph = await request<GoalGraphSnapshot>(`${path}/graph`);
+  const wave = nextWave(graph, includeStale, max);
+  if (!wave.length) {
+    process.exitCode = EXIT.preview;
+    return values.json ? printJson({ preview: true, points: [] }) : console.log('No Point is ready, or all slots are in use.');
+  }
+  const plan = await launchPlan(graph.goal, wave);
+  showPreview(values.json, plan, ['Would start:', ...launchLines(plan, graph)]);
+}
+
+async function auto(argv: string[]) {
+  const { values, positionals: [goalId, state, ...rest] } = parseArgs({
+    args: argv, allowPositionals: true, options: { yes: boolean, json: boolean },
+  });
+  if (!goalId || rest.length || (state !== 'on' && state !== 'off')) {
+    throw new CliError('Usage: trifold auto <goalId> on|off [--yes]', EXIT.usage);
+  }
+  const path = `goals/${id(goalId)}`;
+  if (state === 'on' && !values.yes) {
+    const graph = await request<GoalGraphSnapshot>(`${path}/graph`);
+    if (graph.goal.archived) throw new CliError('This Goal is archived. Restore it first.', EXIT.error);
+    const byId = new Map(graph.points.map(p => [p.id, p]));
+    const blocked = assessGoal(graph).failed.length > 0 || graph.points.some(p => isPausingHumanGate(p, byId, graph.edges));
+    const plan = await launchPlan(graph.goal, blocked ? [] : nextWave(graph));
+    return showPreview(values.json, { ...plan, blocked }, [
+      blocked ? 'An open decision or a failure pauses auto-advance, so nothing starts yet.'
+        : plan.points.length ? 'Would start now:' : 'Nothing is ready to start now.',
+      ...launchLines(plan, graph),
+      'While it is on, every Point starts by itself once its inputs are done, up to three at a time.',
+    ]);
+  }
+  const { goal } = await request<{ goal: Goal }>(path, { autoAdvance: state === 'on' }, undefined, { method: 'PATCH' });
+  if (values.json) return printJson({ goal: { id: goal.id, title: goal.title, autoAdvance: goal.autoAdvance } });
+  console.log(`Auto-advance is ${state} for ${goal.title}.` + (state === 'off' ? ' Live runs continue.' : ''));
+}
+
+async function stop(argv: string[]) {
+  const { values, positionals } = parseArgs({ args: argv, allowPositionals: true, options: { json: boolean } });
+  if (positionals.length !== 1) throw new CliError('Usage: trifold stop <pointId>', EXIT.usage);
+  const { point } = await request<{ point: Point }>(`points/${id(positionals[0])}/stop`, {});
+  if (values.json) return printJson({ point: summary(point) });
+  console.log(`${point.title} (${point.id}) is not running. Its status is ${point.status}.`);
+}
+
+const PATCH = { method: 'PATCH' };
+const staleNote = (ids: string[]) => ids.length ? `\nNow stale: ${ids.join(', ')}` : '';
+
+function spawnLimit(value: string | undefined): number | undefined {
+  if (value === undefined) return undefined;
+  if (!/^\d+$/.test(value) || Number(value) > AUTO_SPAWNS.max) {
+    throw new CliError(`--max-auto-spawns must be a whole number from ${AUTO_SPAWNS.min} to ${AUTO_SPAWNS.max}.`, EXIT.usage);
+  }
+  return Number(value);
+}
+
+async function createGoal(argv: string[]) {
+  const { values } = parseArgs({
+    args: argv, options: { title: string, cwd: string, description: string, 'max-auto-spawns': string, json: boolean },
+  });
+  // The server would fall back to its own folder, which is rarely the intended workspace.
+  if (!values.title?.trim() || !values.cwd?.trim()) {
+    throw new CliError("Usage: trifold create-goal --title '...' --cwd <dir> [--description '...'] [--max-auto-spawns N]", EXIT.usage);
+  }
+  const cwd = resolve(values.cwd);
+  if (!statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) {
+    throw new CliError(`--cwd is not a directory: ${cwd}`, EXIT.usage);
+  }
+  const { goal } = await request<{ goal: Goal }>('goals', {
+    title: values.title, cwd, description: values.description && readText(values.description),
+    maxAutoSpawns: spawnLimit(values['max-auto-spawns']),
+  });
+  if (values.json) return printJson({ goal: { id: goal.id, title: goal.title, cwd: goal.cwd } });
+  console.log(`Created ${goal.title} (${goal.id}) in ${goal.cwd}.`);
+}
+
+async function apply(argv: string[]) {
+  const { values } = parseArgs({ args: argv, options: { goal: string, file: string, json: boolean } });
+  if (!values.goal || !values.file) {
+    throw new CliError('Usage: trifold apply --goal <id> --file <ops.json | ->', EXIT.usage);
+  }
+  let ops: unknown;
+  try {
+    ops = JSON.parse(readFileSync(values.file === '-' ? 0 : values.file, 'utf8'));
+  } catch (error) {
+    throw new CliError(`Cannot read the operations: ${(error as Error).message}`, EXIT.usage);
+  }
+  if (!Array.isArray(ops)) throw new CliError('Expected a JSON array of operations.', EXIT.usage);
+  const { createdTaskIds, createdPointIds, staledPointIds, snapshot } = await request<{
+    createdTaskIds: string[]; createdPointIds: string[]; staledPointIds: string[]; snapshot: GoalGraphSnapshot;
+  }>(`goals/${id(values.goal)}/apply-patch`, { ops });
+  const tasks = snapshot.tasks.filter(t => createdTaskIds.includes(t.id)).map(({ id, title }) => ({ id, title }));
+  const points = snapshot.points.filter(p => createdPointIds.includes(p.id)).map(summary);
+  if (values.json) return printJson({ tasks, points, staledPointIds });
+  console.log([
+    `Applied ${ops.length} operations. Nothing was started.`,
+    ...tasks.map(t => `  Task ${t.id} ${t.title}`), ...points.map(p => `  Point ${p.id} ${p.title} [${p.harness}]`),
+  ].join('\n') + staleNote(staledPointIds));
+}
+
+const EDITS = {
+  goal: ['title', 'description', 'max-auto-spawns', 'archive'],
+  task: ['title', 'description'],
+  point: ['title', 'prompt', 'harness', 'model', 'effort', 'lock', 'gate', 'question', 'options'],
+};
+
+/** IDs carry their kind: g_, t_ or p_. */
+function kindOf(target: string | undefined): keyof typeof EDITS {
+  const kind = ({ g: 'goal', t: 'task', p: 'point' } as const)[/^([gtp])_/.exec(target ?? '')?.[1] as 'g' | 't' | 'p'];
+  if (!kind) throw new CliError('Expected a Goal, Task or Point ID (g_..., t_... or p_...).', EXIT.usage);
+  return kind;
+}
+
+async function edit(argv: string[]) {
+  const { values, positionals } = parseArgs({
+    args: argv, allowPositionals: true, allowNegative: true,
+    options: {
+      title: string, description: string, prompt: string, 'max-auto-spawns': string, archive: boolean,
+      harness: string, model: string, effort: string, lock: boolean, gate: boolean, question: string, options: string, json: boolean,
+    },
+  });
+  if (positionals.length !== 1) throw new CliError('Usage: trifold edit <goalId | taskId | pointId> [options]', EXIT.usage);
+  const [target] = positionals;
+  const kind = kindOf(target);
+  const { json, ...changes } = values;
+  const given = Object.keys(changes);
+  const wrong = given.filter(flag => !EDITS[kind].includes(flag));
+  if (!given.length || wrong.length) {
+    throw new CliError((wrong.length ? `A ${kind} has no --${wrong.join(', --')}. ` : 'Nothing to change. ') +
+      `Available: ${EDITS[kind].map(flag => '--' + flag).join(', ')}.`, EXIT.usage);
+  }
+  if (given.includes('title') && !values.title!.trim()) throw new CliError('--title cannot be empty.', EXIT.usage);
+  const body: Record<string, unknown> = {
+    title: values.title?.trim(),
+    description: values.description && readText(values.description),
+    prompt: values.prompt && readText(values.prompt),
+    maxAutoSpawns: spawnLimit(values['max-auto-spawns']),
+    archived: values.archive, lockedByHuman: values.lock,
+    harness: oneOf('harness', values.harness, HARNESSES),
+    // `default` follows the setting for the harness.
+    model: values.model === 'default' ? null : values.model,
+    effort: values.effort === 'default' ? null : oneOf('effort', values.effort, REASONING_EFFORTS),
+  };
+  const question = values.question && readText(values.question).trim();
+  if (values.gate === false || !values.gate !== !question || (values.options && !values.gate)) {
+    throw new CliError("A gate needs --gate --question '...' [--options 'A|B'].", EXIT.usage);
+  }
+  if (values.gate) {
+    const { point } = await findPoint(target);
+    if (point.activeRunId || point.status === 'running' || point.status === 'done') {
+      throw new CliError(`Cannot turn a Point into a gate while it is ${point.status}.`, EXIT.conflict);
+    }
+    body.status = 'needs_human';
+    body.pendingQuestion = {
+      question, askedAt: new Date().toISOString(),
+      options: (values.options ?? '').split('|').map(option => option.trim()).filter(Boolean),
+    };
+  }
+  const result = await request<{ goal?: Goal; task?: Task; point?: Point; staledPointIds: string[] }>(
+    `${kind}s/${id(target)}`, body, undefined, PATCH,
+  );
+  const { title } = (result.goal ?? result.task ?? result.point)!;
+  if (json) {
+    return printJson({
+      [kind]: result.point ? summary(result.point) : { id: target, title }, staledPointIds: result.staledPointIds,
+    });
+  }
+  console.log(`Updated ${title} (${target}).` + staleNote(result.staledPointIds));
+}
+
+async function unlink(argv: string[]) {
+  const { values, positionals } = parseArgs({ args: argv, allowPositionals: true, options: { json: boolean } });
+  if (positionals.length !== 2) throw new CliError('Usage: trifold unlink <fromPointId> <toPointId>', EXIT.usage);
+  const [from, to] = positionals;
+  const { point, graph } = await findPoint(to);
+  const edge: Edge | undefined = graph.edges.find(e => e.fromPointId === from && e.toPointId === to);
+  if (!edge) throw new CliError(`${point.title} does not depend on ${from}.`, EXIT.error);
+  await request(`edges/${id(edge.id)}`, undefined, undefined, { method: 'DELETE' });
+  if (values.json) return printJson({ removed: { fromPointId: from, toPointId: to } });
+  console.log(`${point.title} (${to}) no longer depends on ${from}.`);
+}
+
+async function move(argv: string[]) {
+  const { values, positionals } = parseArgs({
+    args: argv, allowPositionals: true, options: { task: string, goal: string, json: boolean },
+  });
+  if (positionals.length !== 1 || (!values.task && !values.goal)) {
+    throw new CliError('Usage: trifold move <pointId> [--task <id>] [--goal <id>]', EXIT.usage);
+  }
+  const { point, removedEdgeCount, staledPointIds } = await request<{
+    point: Point; removedEdgeCount: number; staledPointIds: string[];
+  }>(`points/${id(positionals[0])}/move`, { targetTaskId: values.task, targetGoalId: values.goal });
+  if (values.json) {
+    return printJson({ point: { ...summary(point), goalId: point.goalId, taskId: point.taskId }, removedEdgeCount, staledPointIds });
+  }
+  console.log(`Moved ${point.title} (${point.id}) to Task ${point.taskId} in Goal ${point.goalId}.` +
+    (removedEdgeCount ? ` Removed ${removedEdgeCount} dependencies of the old Goal.` : '') + staleNote(staledPointIds));
+}
+
+async function fork(argv: string[]) {
+  const { values, positionals } = parseArgs({
+    args: argv, allowPositionals: true,
+    options: { title: string, prompt: string, harness: string, model: string, json: boolean },
+  });
+  if (positionals.length !== 1) {
+    throw new CliError("Usage: trifold fork <pointId> [--title '...'] [--prompt '...'] [--harness <kind>] [--model <id>]", EXIT.usage);
+  }
+  const harness = oneOf('harness', values.harness, HARNESSES);
+  const { point } = await request<{ point: Point }>(`points/${id(positionals[0])}/fork`, {
+    title: values.title, prompt: values.prompt && readText(values.prompt), harness,
+    // A model belongs to one harness, so do not carry it over to another.
+    model: values.model === 'default' || (harness && !values.model) ? null : values.model,
+  });
+  if (values.json) return printJson({ point: summary(point) });
+  console.log(`Created ${point.title} (${point.id}) [${point.harness}] with the same dependencies. It was not started.`);
+}
+
+async function remove(argv: string[]) {
+  const { values, positionals } = parseArgs({
+    args: argv, allowPositionals: true, options: { yes: boolean, json: boolean },
+  });
+  if (positionals.length !== 1) throw new CliError('Usage: trifold delete <goalId | taskId | pointId> [--yes]', EXIT.usage);
+  const [target] = positionals;
+  const kind = kindOf(target);
+  const graph = kind === 'goal' ? await request<GoalGraphSnapshot>(`goals/${id(target)}/graph`) : await findGraph(target);
+  const { title } = [graph.goal, ...graph.tasks, ...graph.points].find(item => item.id === target)!;
+  const points = graph.points.filter(p => kind === 'goal' || p.id === target || p.taskId === target);
+  const ids = new Set(points.map(p => p.id));
+  const runs = points.flatMap(p => graph.runsByPoint[p.id] ?? []);
+  const live = runs.filter(run => graph.liveRunIds.includes(run.id));
+  if (live.length) {
+    throw new CliError(`A run is still live on ${live.map(run => run.pointId).join(', ')}. Use \`trifold stop\` first.`, EXIT.conflict);
+  }
+  if (values.yes) {
+    // The server checks again: a run can start after the read above.
+    await request(`${kind}s/${id(target)}?refuseLive=true`, undefined, undefined, { method: 'DELETE' });
+    if (values.json) return printJson({ deleted: { id: target, title } });
+    return console.log(`Deleted ${title} (${target}).`);
+  }
+  const edges = graph.edges.filter(e => ids.has(e.fromPointId) || ids.has(e.toPointId)).length;
+  const downstream = new Set(points.flatMap(p => getDownstreamPointIds(graph.edges, p.id)).filter(p => !ids.has(p)));
+  const affected = graph.points.filter(p => downstream.has(p.id)).map(summary);
+  showPreview(values.json, { target: { id: target, title }, points: points.map(summary), runs: runs.length, edges, downstream: affected }, [
+    `Would delete ${kind} ${title} (${target}) with ${points.length} Points, ${runs.length} runs and ${edges} dependencies:`,
+    ...points.map(p => `  ${p.id} ${p.title} [${p.status}]`),
+    ...(affected.length ? ['These Points build on it. They stay, but lose that input:',
+      ...affected.map(p => `  ${p.id} ${p.title} [${p.status}]`)] : []),
+    `This cannot be undone. Files in ${graph.goal.cwd} are not touched.`,
+    ...(kind === 'goal' ? ['To hide a Goal and keep its history, use `trifold edit <goalId> --archive`.'] : []),
+  ]);
+}
+
+async function settings(argv: string[]) {
+  const { values } = parseArgs({ args: argv, options: { model: { type: 'string', multiple: true }, effort: string, json: boolean } });
+  const defaultEffort = oneOf('effort', values.effort, REASONING_EFFORTS);
+  const defaultModels = values.model && Object.fromEntries(values.model.map(pair => {
+    const [, harness, model] = /^([^=]+)=(.+)$/.exec(pair) ?? [];
+    if (!model) throw new CliError('Use --model <harness>=<model>, or <harness>=default to clear it.', EXIT.usage);
+    const kind = oneOf('model', harness, HARNESSES)!;
+    refuseOverride(kind, model);
+    return [kind, model === 'default' ? null : model];
+  }));
+  const { settings } = await request<{ settings: TrifoldSettings }>('settings',
+    defaultEffort || defaultModels ? { defaultEffort, defaultModels } : undefined, undefined,
+    // The server checks every harness again after a change.
+    defaultEffort || defaultModels ? { ...PATCH, timeoutMs: 60000 } : {});
+  if (values.json) return printJson({ settings });
+  console.log([
+    `Default effort: ${settings.defaultEffort}`, `Permission: ${settings.permissionMode} (change it in the web UI)`,
+    ...HARNESSES.map(harness => `Default model for ${harness}: ${settings.defaultModels[harness] ?? 'default'}`),
+  ].join('\n'));
+}
+
+const commands: Record<string, (argv: string[]) => Promise<void>> = {
+  status, wait, answer, run, 'run-ready': runReady, auto, stop,
+  'create-goal': createGoal, apply, edit, unlink, move, fork, delete: remove, settings,
+};
 
 /** Runs a command meant for the person or agent operating Trifold. Returns false for any other command. */
 export async function runOperatorCommand(name: string, argv: string[]): Promise<boolean> {

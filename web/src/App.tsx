@@ -596,6 +596,7 @@ export function App() {
       lockedByHuman?: boolean;
       harness?: HarnessKind;
       model?: string | null;
+      effort?: ReasoningEffort | null;
       conclusion?: PointConclusion | null;
     },
   ) => {
@@ -1281,6 +1282,7 @@ export function App() {
                   runsByPoint={runsByPoint}
                   crossReads={crossReads}
                   liveRunIds={liveRunIds}
+                  resuming={snapshot?.resumingPointIds?.includes(selectedPoint.id) ?? false}
                   harnesses={health?.harnesses ?? []}
                   defaultEffort={health?.settings?.defaultEffort ?? 'high'}
                   initialTab={drawerInitialTab}

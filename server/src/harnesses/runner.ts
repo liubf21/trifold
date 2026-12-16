@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { closeSync, mkdirSync, mkdtempSync, openSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { tmpdir, uptime } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { isDeepStrictEqual } from 'node:util';
@@ -12,7 +12,7 @@ import type {
   CommitOrganizedGoalsResult, Goal, GoalRemoteConfig, HarnessKind, NativeSessionSummary, OrganizeSessionItem,
   Point, ReasoningEffort, Run, RunUsage, SessionEvent, TrifoldSettings,
 } from '../../../shared/types.ts';
-import { planPointContext } from '../core/context-compiler.ts';
+import { autoResumeCount, planPointContext } from '../core/context-compiler.ts';
 import { newEventsPath, removeRunEvents } from '../core/events.ts';
 import {
   gateNotDueReason, getReadyPoints, graphPatchFields, isGraphPatchOp, propagateStale, runConclusionPatch, type TransactionalStore,
@@ -26,7 +26,7 @@ import {
 } from './native-sessions.ts';
 import {
   addDshUsage, compactionEvent, parseCursorNativeTranscript, parseCursorStreamLine, parseDshStreamLine,
-  extractJsonFromText, extractUsageFromEvents, parseAgyNativeTranscript, parseAgyStreamLine, parseClaudeNativeTranscript,
+  extractJsonFromText, extractUsageFromEvents, isTransientFailure, RUN_TIMED_OUT, parseAgyNativeTranscript, parseAgyStreamLine, parseClaudeNativeTranscript,
   parseClaudeStreamLine, parseCodexNativeRollout, parseCodexStreamLine, readCodexCumulativeUsage,
 } from './parsers.ts';
 import { readRemoteSession, RemoteSessionChangedError } from './remote-sessions.ts';
@@ -41,6 +41,8 @@ type RunnerOptions = {
   eventBus: EventBusLike;
   apiUrl: string;
   cliPath: string;
+  /** Wait before each automatic resume of one Point. Its length is the number of resumes allowed. */
+  autoResumeDelaysMs?: number[];
 };
 type Args<K extends keyof HarnessRunnerLike> = Parameters<NonNullable<HarnessRunnerLike[K]>>[0];
 type Snapshot = Pick<OrganizeSessionItem, 'sessionId' | 'harness' | 'title'> & { path: null; events: SessionEvent[] };
@@ -48,12 +50,21 @@ type PreparedSession = Pick<OrganizeSessionItem, 'sessionId' | 'harness' | 'titl
   path: string | null; dshCwd?: string; dshResumable?: boolean;
   eventsPath: string; prompt: string; summary: string; usage?: RunUsage; saved: boolean;
 };
-type Active = { child: ChildProcess; pointId: string; runId: string; stopping: boolean; finished: Promise<void> };
+type Active = {
+  child: ChildProcess; pointId: string; runId: string; stopping: boolean; finished: Promise<void>;
+  /** Stopped by the server exiting, not by a person. */
+  shutdown?: boolean;
+  /** That, in a Goal that resumes the session after the restart. */
+  interrupted?: boolean;
+};
+// On a `stopped` run, tells a server exit from a person's stop, which leaves no error or the one the run had.
+const SHUT_DOWN = 'Trifold shut down before completion';
+type ResumeTimer = { timer: NodeJS.Timeout; runId: string };
 type Result = { message: string; usage?: RunUsage; error?: string; stderr?: string };
 type Invocation = {
   harness: HarnessKind; model: string; effort: ReasoningEffort; explicitEffort?: boolean;
   cwd: string; prompt: string; resumeId?: string; forkId?: string;
-  env?: NodeJS.ProcessEnv; planning?: { timeoutMs: number };
+  env?: NodeJS.ProcessEnv; planning?: { timeoutMs: number }; timeoutMs?: number;
   stopped?: () => boolean;
   onSpawn?: (child: ChildProcess) => void;
   onSession?: (id: string) => void;
@@ -444,6 +455,34 @@ function terminate(child: ChildProcess, signal: NodeJS.Signals) {
   } else child.kill(signal);
 }
 
+function runTimeoutMs(): number {
+  const value = Number(process.env.TRIFOLD_RUN_TIMEOUT_MS);
+  // Timers longer than 2^31 - 1 ms fire at once.
+  return value > 0 ? Math.min(value, 2 ** 31 - 1) : 2 * 60 * 60 * 1000;
+}
+
+// DSH keeps failing for good: its sessions are not resumed unattended.
+const canAutoResume = (harness: HarnessKind) => harness !== 'dsh' && harness !== 'cursor';
+
+/** True only when the whole process group of an earlier server's worker is known to be gone. Never signals it. */
+export function workerExited(run: Pick<Run, 'pid' | 'startedAt'>): boolean {
+  // Started before this machine booted. Some sandboxes refuse the uptime call: then only the probe below can confirm.
+  try {
+    if (Date.parse(run.startedAt) < Date.now() - uptime() * 1000) return true;
+  } catch { /* Unknown boot time. */ }
+  // ponytail: no group probe on Windows. After any restart there, a clean one included, interrupted runs stay failed
+  // until a person runs them or the machine reboots.
+  if (!processGroups || !run.pid || run.pid <= 1) return false;
+  // The worker led its own group, so the ID is free only once every member has exited. EPERM (an unrelated or
+  // unreadable group now has the ID) is not a confirmation.
+  try {
+    process.kill(-run.pid, 0);
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ESRCH';
+  }
+}
+
 async function execute(
   args: Invocation,
   retry: { start?: number; plain?: boolean; noEphemeral?: boolean } = {},
@@ -493,11 +532,16 @@ async function execute(
   const child = harness === 'dsh' ? spawnDsh(bin, args, env)
     : spawn(bin, command(args, plain, noEphemeral), { cwd, env, detached: processGroups });
   let stderr = '', output = '', failure = '';
-  const timeout = planning ? setTimeout(() => {
-    failure = 'Planner timed out';
-    terminate(child, 'SIGKILL');
-  }, planning.timeoutMs) : undefined;
-  child.once('close', () => clearTimeout(timeout));
+  const limit = planning?.timeoutMs ?? args.timeoutMs;
+  let killTimer: NodeJS.Timeout | undefined;
+  const timeout = limit ? setTimeout(() => {
+    failure = planning ? 'Planner timed out' : RUN_TIMED_OUT;
+    if (planning) return terminate(child, 'SIGKILL');
+    // A worker gets the same grace as a stop, so it can flush the session a resume continues.
+    terminate(child, 'SIGTERM');
+    killTimer = setTimeout(() => terminate(child, 'SIGKILL'), 3000);
+  }, limit) : undefined;
+  child.once('close', () => { clearTimeout(timeout); clearTimeout(killTimer); });
   let ttftMs: number | undefined;
   const markFirstEvent = () => { ttftMs ??= Math.round(performance.now() - start); };
   const parser = stream(args, markFirstEvent);
@@ -560,14 +604,25 @@ export class HarnessRunner implements HarnessRunnerLike {
   private deferredGoals?: Set<string>;
   private shutdownPromise: Promise<void> | undefined;
   private readonly checking = new Map<string, Point>();
+  /** Points waiting for an automatic resume. They stay `failed` meanwhile, so a lost timer only leaves a failed Point. */
+  private readonly resumeTimers = new Map<string, ResumeTimer>();
+  private readonly resumeDelays: number[];
 
   constructor(options: RunnerOptions) {
     this.options = options;
+    this.resumeDelays = options.autoResumeDelaysMs ?? [60_000, 300_000];
   }
 
   detectHarnesses: HarnessRunnerLike['detectHarnesses'] = (settings, opts) =>
     detectHarnesses(settings ?? this.options.store.getSettings(), opts);
   listNativeSessions = listNativeSessions;
+
+  /** Points whose scheduled resume would still go ahead: a closed switch or an archive leaves its timer to lapse. */
+  getResumingPointIds(goalId: string) {
+    const { store } = this.options;
+    const goal = store.getGoal(goalId);
+    return goal ? store.listPoints(goalId).filter(p => this.resumeTimers.has(p.id) && this.resumable(p, goal)).map(p => p.id) : [];
+  }
 
   getLiveRunIds() {
     return Array.from(this.activeProcesses.values(), active => active.runId);
@@ -602,7 +657,7 @@ export class HarnessRunner implements HarnessRunnerLike {
     }
   }
 
-  async startPointRun(args: Args<'startPointRun'>, applyAnswer?: () => Point) {
+  async startPointRun(args: Args<'startPointRun'>, applyAnswer?: () => Point, autoResumeOf?: Run) {
     const { store } = this.options;
     this.checkDispatch();
     const point = store.getPoint(args.pointId);
@@ -617,11 +672,13 @@ export class HarnessRunner implements HarnessRunnerLike {
       if (notDue) throw new WorkerConflictError(notDue);
       if (!(await this.preflight(goal.remote, [point])).length) throw new WorkerConflictError('SSH launch cancelled');
     }
-    return this.launchPointRun(args, point, goal, applyAnswer);
+    return this.launchPointRun(args, point, goal, applyAnswer, autoResumeOf);
   }
 
   // No await between validating the checked workspace and claiming the Point.
-  private launchPointRun(args: Args<'startPointRun'>, selected: Point, checked: Goal, applyAnswer?: () => Point) {
+  private launchPointRun(
+    args: Args<'startPointRun'>, selected: Point, checked: Goal, applyAnswer?: () => Point, autoResumeOf?: Run,
+  ) {
     const { store, eventBus, apiUrl, cliPath } = this.options;
     const { pointId, mode = 'auto', inheritFromPointId, inheritStrategy, extraInstruction } = args;
     if (this.shutdownPromise) throw new Error('Server is shutting down');
@@ -633,6 +690,11 @@ export class HarnessRunner implements HarnessRunnerLike {
     }
     if (this.activeProcesses.has(pointId) || current.activeRunId || current.status === 'running') {
       throw new WorkerConflictError('Point is already running');
+    }
+    // The switch can close while a remote workspace is being checked.
+    if (autoResumeOf && !goal.autoAdvance) throw new WorkerConflictError('Auto-advance was turned off');
+    if (args.refuseNeedsHuman && current.status === 'needs_human') {
+      throw new WorkerConflictError('This Point is waiting for a decision. Running it would drop the question');
     }
     const notDue = applyAnswer ? null : gateNotDueReason(store, current);
     if (notDue) throw new WorkerConflictError(notDue);
@@ -648,10 +710,11 @@ export class HarnessRunner implements HarnessRunnerLike {
     const settings = store.getSettings();
     const explicitEffort = Boolean(args.effort);
     const model = args.model || (point.harness === harness && point.model) || settings.defaultModels[harness] || 'default';
-    const effort = args.effort ?? resolveEffort(harness, model, settings.defaultEffort);
+    const effort = args.effort ?? resolveEffort(harness, model, point.effort ?? settings.defaultEffort);
     const plan = planPointContext({
       goal, task, point, allPoints: store.listPoints(goalId), edges: store.listEdges(goalId),
       previousRuns: store.listRunsForPoint(pointId), apiUrl, cliPath, harness, mode, inheritFromPointId, inheritStrategy, extraInstruction,
+      autoResumeOf,
     });
     const { compiledPrompt, sessionStrategy, inheritNativeSessionId: inheritedId } = plan;
     if (mode === 'resume' && sessionStrategy !== 'resume_self') {
@@ -668,6 +731,9 @@ export class HarnessRunner implements HarnessRunnerLike {
     const baseline = baselinePath ? readCodexCumulativeUsage(baselinePath) : null;
     const persistedMode: 'fresh' | 'resume' = inheritedId ? 'resume' : 'fresh';
     const initialNativeId = sessionStrategy === 'resume_self' ? resumeId : null;
+    // Any new run, by a person or by Trifold, replaces a resume that was still waiting.
+    clearTimeout(this.resumeTimers.get(pointId)?.timer);
+    this.resumeTimers.delete(pointId);
     let run = store.createRun({
       goalId, pointId, mode: persistedMode, sessionStrategy, harness, model, compiledPrompt, eventsPath: newEventsPath(store.runsDir),
       pointVersion: point.version,
@@ -684,6 +750,12 @@ export class HarnessRunner implements HarnessRunnerLike {
         status: 'ok',
       });
     }
+    if (autoResumeOf) {
+      this.append(run, {
+        timestamp: now(), kind: 'system', title: 'Automatic resume',
+        text: `Trifold resumed this session after run ${autoResumeOf.id} ended early.`, status: 'ok',
+      });
+    }
     if (point.harness !== harness || args.model) store.updatePoint(pointId, { harness, model });
     const running = this.runtime(pointId, {
       status: 'running', activeRunId: run.id, nativeSessionId: initialNativeId, nativeSessionPath: run.nativeSessionPath,
@@ -698,6 +770,8 @@ export class HarnessRunner implements HarnessRunnerLike {
       resumeId: resumeId ?? undefined,
       forkId: forkId ?? undefined,
       cwd: goal.cwd,
+      // Nobody watches an unattended Goal, so a hung worker must not hold it forever. Other Goals keep no limit.
+      timeoutMs: goal.autoAdvance ? runTimeoutMs() : undefined,
       env: {
         TRIFOLD_API_URL: apiUrl, TRIFOLD_POINT_ID: pointId, TRIFOLD_RUN_ID: run.id,
         TRIFOLD_GOAL_ID: goalId, TRIFOLD_CLI: cliPath,
@@ -756,7 +830,7 @@ export class HarnessRunner implements HarnessRunnerLike {
         }
         // The leader is gone, but a tool child in its group may not be: clean the group before `finish` releases it.
         if (active) terminate(active.child, 'SIGKILL');
-        this.finish(run, point, result, active?.stopping ?? false);
+        this.finish(run, point, result, active);
       })
       .catch(error => console.error('Failed to finalize run', run.id, error));
     if (active) active.finished = finished;
@@ -765,7 +839,8 @@ export class HarnessRunner implements HarnessRunnerLike {
     return { run, point: running };
   }
 
-  private finish(run: Run, initial: Point, result: Result, stopped: boolean) {
+  private finish(run: Run, initial: Point, result: Result, active: Active | undefined) {
+    const { stopping: stopped = false, shutdown = false, interrupted = false } = active ?? {};
     const { store, eventBus } = this.options;
     const { goalId, pointId, id: runId } = run;
     const ids = { goalId, pointId, runId };
@@ -790,16 +865,19 @@ export class HarnessRunner implements HarnessRunnerLike {
         if (!point || !current) return null;
         const { nativeSessionId } = current;
         const nativeSessionPath = nativeSessionId === run.nativeSessionId ? path ?? current.nativeSessionPath : current.nativeSessionPath;
-        const error = stopped ? null : result.error || (point.status === 'running' && !summary
-          ? ['No final assistant message', result.stderr].filter(Boolean).join('\n') : null);
+        const error = shutdown ? SHUT_DOWN : stopped ? null
+          : result.error || (point.status === 'running' && !summary
+            ? ['No final assistant message', result.stderr].filter(Boolean).join('\n') : null);
         const finished = store.updateRun(runId, {
-          status: stopped ? 'stopped' : error ? 'failed' : 'done', endedAt, error, usage: result.usage, nativeSessionPath,
+          status: interrupted ? 'interrupted' : stopped ? 'stopped' : error ? 'failed' : 'done',
+          endedAt, error, usage: result.usage, nativeSessionPath,
         });
         if (point.activeRunId !== runId) return finished;
         const runtime: UpdatePointRuntimeInput = { activeRunId: null, lastRunId: runId, nativeSessionId, nativeSessionPath };
         // An explicit commit or human decision before close already owns the conclusion.
         if (point.status === 'running') {
-          if (stopped) {
+          if (interrupted) runtime.status = 'failed';
+          else if (stopped) {
             runtime.status = initial.status === 'stale' ? 'stale' : 'pending';
             runtime.staleReason = initial.staleReason;
           } else if (error) runtime.status = 'failed';
@@ -812,13 +890,82 @@ export class HarnessRunner implements HarnessRunnerLike {
         pointDone = final.status === 'done';
         return finished;
       });
-      if (updated?.error) this.append(run, { timestamp: endedAt, kind: 'error', title: 'Run failed', text: updated.error, status: 'error' });
+      if (updated?.error && updated.status !== 'stopped') {
+        this.append(run, {
+          timestamp: endedAt, kind: 'error', title: updated.status === 'interrupted' ? 'Run interrupted' : 'Run failed',
+          text: updated.error, status: 'error',
+        });
+      }
     } finally {
       eventBus.publish({ type: 'run.completed', ...ids, payload: updated });
       eventBus.publish({ type: 'graph.changed', ...ids });
     }
-    // An early commit releases neither the native session nor its slot until exit.
-    if (pointDone) void this.maybeAutoAdvance(goalId);
+    // An early commit releases neither the native session nor its slot until exit. A failure may be one to resume.
+    if (pointDone || updated?.status === 'failed') void this.maybeAutoAdvance(goalId);
+  }
+
+  /** The ended run an unattended Goal may resume by itself, derived from the Point and its Run history alone. */
+  private resumable(point: Point, goal: Goal): { run: Run; attempt: number; delayMs: number } | null {
+    if (!goal.autoAdvance || point.status !== 'failed' || point.activeRunId ||
+        this.activeProcesses.has(point.id) || !canAutoResume(point.harness)) return null;
+    const runs = this.options.store.listRunsForPoint(point.id);
+    const [run] = runs;
+    const attempt = autoResumeCount(runs);
+    const wait = this.resumeDelays[attempt];
+    if (!run?.endedAt || wait === undefined) return null;
+    // A run stopped by a person is `stopped`, and never matches.
+    if (run.status !== 'interrupted' && !(run.status === 'failed' && isTransientFailure(run.error))) return null;
+    // Resume continues that run's own session or nothing.
+    if (!run.nativeSessionId || run.nativeSessionId !== point.nativeSessionId || run.harness !== point.harness) return null;
+    return { run, attempt, delayMs: Math.max(0, Date.parse(run.endedAt) + wait - Date.now()) };
+  }
+
+  private scheduleAutoResumes(goal: Goal) {
+    for (const point of this.options.store.listPoints(goal.id)) {
+      const pending = !this.resumeTimers.has(point.id) && this.resumable(point, goal);
+      if (!pending) continue;
+      const entry: ResumeTimer = {
+        runId: pending.run.id,
+        // The wait must not keep a closing server alive.
+        timer: setTimeout(() => void this.autoResume(point.id, entry), pending.delayMs).unref(),
+      };
+      this.resumeTimers.set(point.id, entry);
+      console.log(`[trifold] point ${point.id}: run ${entry.runId} ended early; automatic resume ` +
+        `${pending.attempt + 1}/${this.resumeDelays.length} in ${Math.ceil(pending.delayMs / 1000)}s`);
+    }
+  }
+
+  private async autoResume(pointId: string, entry: ResumeTimer) {
+    const { store } = this.options;
+    try {
+      // The Point stayed `failed` while it waited, so a newer run, a closed switch, an archive, a move, another harness
+      // or a deleted Point all cancel the resume here, without any other code having to remember it.
+      if (this.shutdownPromise || this.resumeTimers.get(pointId) !== entry) return;
+      const point = store.getPoint(pointId);
+      const goal = point && store.getGoal(point.goalId);
+      const run = point && goal && this.resumable(point, goal)?.run;
+      if (!run || run.id !== entry.runId) return;
+      if (this.deferredGoals) {
+        this.deferredGoals.add(run.goalId);
+        return;
+      }
+      if (run.status === 'interrupted' && !workerExited(run)) {
+        console.error(`[trifold] point ${pointId} stays failed: the worker of run ${run.id} (pid ${run.pid}) may still be running`);
+        return;
+      }
+      await this.startPointRun({ pointId, mode: 'resume' }, undefined, run);
+      // This failure no longer pauses the Goal, so the free slots need not wait for the resumed run to end.
+      void this.maybeAutoAdvance(run.goalId);
+    } catch (error) {
+      console.error('Auto-resume failed to start point', pointId, error);
+    } finally {
+      // Still this entry: nothing was launched, so nobody else tells the UI that the wait is over.
+      if (this.resumeTimers.get(pointId) === entry) {
+        this.resumeTimers.delete(pointId);
+        const goalId = store.getPoint(pointId)?.goalId;
+        if (goalId) this.options.eventBus.publish({ type: 'graph.changed', goalId, pointId });
+      }
+    }
   }
 
   private async stopActive(active: Active) {
@@ -832,21 +979,45 @@ export class HarnessRunner implements HarnessRunnerLike {
   }
 
   async stopPointRun(pointId: string) {
+    const { store } = this.options;
+    clearTimeout(this.resumeTimers.get(pointId)?.timer);
+    this.resumeTimers.delete(pointId);
+    // Record the stop on the run itself, whether or not a timer is waiting: a shutdown drops the timers, a resume held
+    // back for a live old worker leaves none, and the next check or restart would schedule the resume again. The same
+    // goes for a stop while auto-advance is off, so look as if it were on.
+    const point = store.getPoint(pointId);
+    const goal = point && store.getGoal(point.goalId);
+    const waiting = point && goal && this.resumable(point, { ...goal, autoAdvance: true });
+    if (waiting) store.updateRun(waiting.run.id, { status: 'stopped' });
     this.checking.delete(pointId);
     const active = this.activeProcesses.get(pointId);
-    if (active) await this.stopActive(active);
+    if (active) {
+      // A person's stop wins even when the server is already exiting.
+      active.shutdown = active.interrupted = false;
+      await this.stopActive(active);
+    }
     return this.options.store.getPoint(pointId);
   }
 
   /** Refuse new work, then stop every live worker and planner. Idempotent; resolves once all runs are finalized. */
   shutdown(): Promise<void> {
     this.shutdownPromise ??= (async () => {
+      for (const { timer } of this.resumeTimers.values()) clearTimeout(timer);
+      this.resumeTimers.clear();
       const actives = [...this.activeProcesses.values()];
+      const { store } = this.options;
       for (const active of actives) {
-        const run = this.options.store.getRun(active.runId);
+        const run = store.getRun(active.runId);
+        // An unattended Goal resumes the session after the restart. A run a person is already stopping, and every
+        // other Goal, stay stopped.
+        active.shutdown = !active.stopping;
+        active.interrupted = active.shutdown && Boolean(run && canAutoResume(run.harness) && store.getGoal(run.goalId)?.autoAdvance);
         if (run) this.append(run, {
           timestamp: now(), kind: 'system', title: 'Server shutting down',
-          text: 'Trifold is exiting; this run was stopped and the Point can be run again.', status: 'ok',
+          text: active.interrupted
+            ? 'Trifold is exiting; this run was interrupted. With auto-advance still on, its session is resumed after the restart.'
+            : 'Trifold is exiting; this run was stopped and the Point can be run again.',
+          status: 'ok',
         });
       }
       for (const child of this.plannerProcesses) terminate(child, 'SIGKILL');
@@ -875,7 +1046,9 @@ export class HarnessRunner implements HarnessRunnerLike {
   }
 
   getDeferredGoalIds() {
-    return Array.from(this.deferredGoals ?? []);
+    // Waiting resumes live only in this process, so their Goals need a check on the replacement too.
+    const waiting = [...this.resumeTimers.keys()].flatMap(id => this.options.store.getPoint(id)?.goalId ?? []);
+    return [...new Set([...this.deferredGoals ?? [], ...waiting])];
   }
 
   resumeAfterReload(goalIds: string[]) {
@@ -896,9 +1069,11 @@ export class HarnessRunner implements HarnessRunnerLike {
 
   async maybeAutoAdvance(goalId: string): Promise<{ startedRuns: Run[]; pausedReason?: string }> {
     try {
-      if (this.shutdownPromise || this.pausedAutoAdvance.has(goalId) || !this.options.store.getGoal(goalId)?.autoAdvance) {
-        return { startedRuns: [] };
-      }
+      const goal = this.options.store.getGoal(goalId);
+      if (this.shutdownPromise || !goal?.autoAdvance) return { startedRuns: [] };
+      // Only sets timers, so it also runs during a deletion or a reload: a failure then must not lose its resume.
+      this.scheduleAutoResumes(goal);
+      if (this.pausedAutoAdvance.has(goalId)) return { startedRuns: [] };
       if (this.deferredGoals) {
         this.deferredGoals.add(goalId);
         return { startedRuns: [], pausedReason: 'reloading' };
@@ -927,9 +1102,21 @@ export class HarnessRunner implements HarnessRunnerLike {
         const blocker = points.find(p => p.status === 'failed' || isPausingHumanGate(p, byId, edges));
         if (blocker || !store.getGoal(goalId)?.autoAdvance) return { ready, candidates: [], pausedReason: blocker?.status };
       }
-      const waitingForExit = new Set(edges.filter(e => this.activeProcesses.has(e.fromPointId)).map(e => e.toPointId));
+      // A worker that committed early runs on with its Point `done`, and can outlive a server that crashed: its run is
+      // then `interrupted`. Unattended dispatch must not build on its session until that process group is known gone.
+      const mayStillRun = (id: string) => {
+        if (this.activeProcesses.has(id)) return true;
+        const run = automatic ? store.listRunsForPoint(id)[0] : undefined;
+        return run?.status === 'interrupted' && !workerExited(run);
+      };
+      const waitingForExit = (p: Point) => edges.some(e => e.toPointId === p.id && mayStillRun(e.fromPointId));
       const slots = Math.max(0, Math.floor(maxConcurrency) - points.filter(p => this.activeProcesses.has(p.id)).length);
-      return { ready, candidates: ready.filter(p => !waitingForExit.has(p.id)).slice(0, slots) };
+      // A Point whose last run a person stopped waits for a person: auto-advance must not start it again, now or after a restart.
+      const stopped = (p: Point) => {
+        const run = automatic ? store.listRunsForPoint(p.id)[0] : undefined;
+        return run?.status === 'stopped' && run.error !== SHUT_DOWN;
+      };
+      return { ready, candidates: ready.filter(p => !waitingForExit(p) && !stopped(p)).slice(0, slots) };
     };
     const { ready, candidates, pausedReason } = select();
     let eligible = candidates;

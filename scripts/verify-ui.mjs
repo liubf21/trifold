@@ -1060,6 +1060,7 @@ async function inspectPage(fixture, width, height) {
   await scenario('interrupted', async () => {
     await drawer(fixture.interrupted);
     resume('.tf-drawer');
+    check(visible(find('.tf-drawer button', '取消自动续跑')), '.tf-drawer: missing 取消自动续跑 button');
     await closeDrawer();
   });
   await scenario('stale', async () => {
@@ -1356,6 +1357,13 @@ async function inspectPage(fixture, width, height) {
       await view('图谱');
       await wait(() => cards() === fixture.count, 'graph');
     }
+  });
+  // After the inbox, which still needs the interrupted Run.
+  await scenario('cancel automatic resume', async () => {
+    await drawer(fixture.interrupted);
+    await click('.tf-drawer button', '取消自动续跑');
+    await audit('automatic resume cancelled', () => !find('.tf-drawer button', '取消自动续跑') && !find('.tf-drawer button', '从断点续跑'));
+    await closeDrawer();
   });
 
   await scenario('auto-advance pause', async () => {
@@ -2060,6 +2068,8 @@ fi
     assert.equal(store.listRunsForGoal(starter.id).length, 0);
     store.deleteGoal(starter.id);
     const fixture = seed(app);
+    // Shown as waiting for an automatic resume until the page stops it.
+    runner.getResumingPointIds = () => store.listRunsForPoint(fixture.interrupted.id)[0].status === 'interrupted' ? [fixture.interrupted.id] : [];
     // The remaining scenarios require the Chinese override to survive reload.
     await send('Emulation.setUserAgentOverride', { userAgent, acceptLanguage: 'en-US' });
     await navigate(url);

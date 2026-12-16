@@ -130,13 +130,13 @@ The server parses each distinct transcript locally before the SQLite transaction
 | `GET /api/goals` | — | `200 { goals: Goal[] }` includes archived Goals. Order: `archived ASC, pinned DESC, updatedAt DESC, rowid DESC`. |
 | `POST /api/goals` | `{ title, description?, cwd?, remote?: { sshTarget, remoteCwd }\|null, maxAutoSpawns?: number }` | `201 { goal }`. Creates one default Task. `cwd` defaults to server `process.cwd()` for local Goals, or an isolated empty scratch directory under `<dataDir>/remote-workspaces/<goalId>` when `remote` is set and `cwd` is omitted. New Goals start with `autoAdvance`, `pinned` and `archived` all `false`. Migration defaults missing flags to `false` and `remote` to `null`. |
 | `PATCH /api/goals/:goalId` | `{ title?, description?, cwd?, remote?: { sshTarget, remoteCwd }\|null, autoAdvance?: boolean, maxAutoSpawns?: number, pinned?: boolean, archived?: boolean }` | `200 { goal, staledPointIds }`. Invalid flags, quotas, malformed `remote` or conflicting requests return 400 (see below). Sending `autoAdvance: true` triggers a readiness check (§1.3). Changing `description`, `cwd` or `remote` invalidates completed work goal-wide (subject to the gate rules below) and bumps active running Points so in-flight runs finish `stale` instead of advancing downstream. |
-| `DELETE /api/goals/:goalId` | — | `200 { ok: true }`. Stops workers, then cascades tasks, points, edges, runs and cross-reads. |
-| `GET /api/goals/:goalId/graph` | — | `200 GoalGraphSnapshot` (`goal`, `tasks`, `points`, `edges`, `runsByPoint`, `crossReads`, `liveRunIds`). |
+| `DELETE /api/goals/:goalId` | — | `200 { ok: true }`. Stops workers, then cascades tasks, points, edges, runs and cross-reads. `?refuseLive=true` on this and the two deletes below returns `409` before stopping anything if a run is live. |
+| `GET /api/goals/:goalId/graph` | — | `200 GoalGraphSnapshot` (`goal`, `tasks`, `points`, `edges`, `runsByPoint`, `crossReads`, `liveRunIds`, `resumingPointIds`). |
 | `POST /api/goals/:goalId/tasks` | `{ title, description? }` | `201 { task }`. |
 | `PATCH /api/tasks/:taskId` | `{ title?, description? }` | `200 { task, staledPointIds }`. Changing `description` invalidates completed Points in the Task and their descendants, and bumps running Points in the Task so in-flight runs finish `stale`. |
 | `DELETE /api/tasks/:taskId` | — | `200 { ok: true }`. Stops workers, then cascades points in task. |
-| `POST /api/goals/:goalId/points` | `{ title, prompt?, taskId?, harness?, model?, lockedByHuman?, dependsOn?, insertBefore?, callerPointId?, runId? }` | `201 { point, edges }`. `prompt` defaults to `title`; `harness` defaults to `'codex'`; `lockedByHuman` defaults to `false` (must be boolean if sent). Adds incoming and outgoing edges atomically. |
-| `PATCH /api/points/:pointId` | `UpdatePointInput` (`title?`, `prompt?`, `lockedByHuman?`, `harness?`, `model?`, `status?`, `conclusion?`, `pendingQuestion?`, `staleReason?`, `taskId?`) | `200 { point, staledPointIds }`. Changing `prompt` auto-sets `lockedByHuman: true` (unless explicitly passed), marks `done` self `stale` (if conclusion/status not also changed), bumps `version`, and propagates `stale` downstream. Changing `conclusion` also bumps `version` and propagates `stale`. |
+| `POST /api/goals/:goalId/points` | `{ title, prompt?, taskId?, harness?, model?, effort?, lockedByHuman?, dependsOn?, insertBefore?, callerPointId?, runId? }` | `201 { point, edges }`. `prompt` defaults to `title`; `harness` defaults to `'codex'`; `lockedByHuman` defaults to `false` (must be boolean if sent). Adds incoming and outgoing edges atomically. |
+| `PATCH /api/points/:pointId` | `UpdatePointInput` (`title?`, `prompt?`, `lockedByHuman?`, `harness?`, `model?`, `effort?`, `status?`, `conclusion?`, `pendingQuestion?`, `staleReason?`, `taskId?`) | `200 { point, staledPointIds }`. Changing `prompt` auto-sets `lockedByHuman: true` (unless explicitly passed), marks `done` self `stale` (if conclusion/status not also changed), bumps `version`, and propagates `stale` downstream. Changing `conclusion` also bumps `version` and propagates `stale`. |
 | `POST /api/points/:pointId/move` | `{ targetGoalId?: string, targetTaskId?: string }` | `200 { point, sourceGoalId, targetGoalId, removedEdgeCount, staledPointIds }`. Supply at least one destination ID. See move rules below. |
 | `DELETE /api/points/:pointId` | — | Stops any active run first, then deletes point (`200 { ok: true }`). |
 | `POST /api/goals/:goalId/edges` | `{ fromPointId, toPointId, callerPointId?, runId? }` | `201 { edge }` ("`toPoint` builds on `fromPoint`"). Returns `409` on cycle, self-edge, or duplicate pair. |
@@ -173,8 +173,8 @@ Each affected Goal receives a `graph.changed` event after commit. Moving a Point
 
 Allowed `GraphPatchOp` union (`server/src/core/graph.ts`):
 - `{ op: "create_task", title, tempId?, description? }`
-- `{ op: "create_point", taskId, title, prompt, tempId?, harness?: "claude"|"codex"|"agy"|"dsh"|"cursor", model?, dependsOn?: string[] }`
-- `{ op: "update_point", pointId, title?, prompt?, harness?, model? }` — **human lock rule**: if `point.lockedByHuman === true`, `title` and `prompt` are silently ignored; `harness`/`model` updates still apply and trigger version bump + stale propagation.
+- `{ op: "create_point", taskId, title, prompt, tempId?, harness?: "claude"|"codex"|"agy"|"dsh"|"cursor", model?, effort?, dependsOn?: string[] }`
+- `{ op: "update_point", pointId, title?, prompt?, harness?, model?, effort? }` — **human lock rule**: if `point.lockedByHuman === true`, `title` and `prompt` are silently ignored; `harness`/`model` updates still apply and trigger version bump + stale propagation; `effort` alone does neither, and `null` follows the default.
 - `{ op: "add_edge", fromPointId, toPointId }`
 
 #### Execution, Context Inspection, Gates & Session Reading
@@ -183,8 +183,8 @@ Allowed `GraphPatchOp` union (`server/src/core/graph.ts`):
 | `POST /api/goals/:goalId/run-ready` | `{ includeStale?: boolean, maxConcurrency?: number }` | `200 { startedRuns: Run[], skippedPointIds: string[] }`. Defaults: `includeStale: false`, `maxConcurrency: 3`. Starts ready points (`pending`, plus `stale` if `includeStale`) whose direct upstreams are ALL `done`, capped by `maxConcurrency - currentActiveInGoal`. |
 | `POST /api/points/:pointId/fork` | `{ title?, prompt?, harness?, model? }` | `201 { point, edges }`. Copies `taskId`, incoming dependency edges, and `lockedByHuman`. Default title: `<title> (alternative)`. |
 | `GET /api/points/:pointId/context` | `?mode=auto\|fresh\|resume&harness=claude\|codex\|agy\|dsh\|cursor&inheritFromPointId=<id>&inheritStrategy=auto\|append\|fork` | `200 PointContextPlan`. Dry-run preview of session inheritance strategy, cache attempt, sync deltas, upstream delivery modes, and exact `compiledPrompt`. Invalid `inheritStrategy` returns 400. |
-| `POST /api/points/:pointId/run` | `{ mode?: "auto"\|"fresh"\|"resume", harness?, model?, effort?, inheritFromPointId?, inheritStrategy?: "auto"\|"append"\|"fork", extraInstruction? }` | `200 { run, point }`. Invalid `inheritStrategy` returns 400 before dispatch. Returns 409 if a Run is active, the Point is a human gate that is not due yet, the inherited upstream still has an active process (wait for exit or pass `mode: "fresh"`), or the Point or workspace changed during SSH pre-flight; refresh and retry. Fails if `mode: "resume"` has no matching `nativeSessionId` for the selected harness. `effort` defaults to `settings.defaultEffort` (`'high'`), lowered to the nearest level the model supports. An AGY model whose name ends in an effort keeps that effort. An explicit `effort` is passed unchanged except for DSH and Cursor, which reject overrides. |
-| `POST /api/points/:pointId/stop` | — | `200 { ok: true, point }`. Sends `SIGTERM` to detached process group (`-pid`), escalates to `SIGKILL` after 3s. Marks run `stopped`; reverts `running` point to prior `stale` or `pending`. |
+| `POST /api/points/:pointId/run` | `{ mode?: "auto"\|"fresh"\|"resume", harness?, model?, effort?, inheritFromPointId?, inheritStrategy?: "auto"\|"append"\|"fork", extraInstruction?, refuseNeedsHuman?: boolean }` | `200 { run, point }`. `refuseNeedsHuman: true` returns 409 if the Point waits for a decision at launch; by default, running it drops the question. Invalid `inheritStrategy` returns 400 before dispatch. Returns 409 if a Run is active, the Point is a human gate that is not due yet, the inherited upstream still has an active process (wait for exit or pass `mode: "fresh"`), or the Point or workspace changed during SSH pre-flight; refresh and retry. Fails if `mode: "resume"` has no matching `nativeSessionId` for the selected harness. `effort` defaults to `Point.effort`, then `settings.defaultEffort` (`'high'`), lowered to the nearest level the model supports. An AGY model whose name ends in an effort keeps that effort. An explicit `effort` is passed unchanged except for DSH and Cursor, which reject overrides. |
+| `POST /api/points/:pointId/stop` | — | `200 { ok: true, point }`. Sends `SIGTERM` to detached process group (`-pid`), escalates to `SIGKILL` after 3s. Marks run `stopped`; reverts `running` point to prior `stale` or `pending`. Also cancels a waiting [automatic resume](#unattended-recovery). |
 | `POST /api/points/:pointId/answer` | `{ answer, rerunPoint?: boolean, questionId?: string }` | `200 { point, staledPointIds, run? }`. `409` if the Point is not `needs_human`, if `questionId` does not name its current question in its current Goal, or if a planned gate has unfinished inputs. All three are checked again when the answer is saved, after any SSH check. Appends decision to `prompt` and `conclusion` (`source: "human_edit"`), sets `lockedByHuman: true`, clears `pendingQuestion`/`staleReason`, bumps `version`, propagates `stale` downstream. If `rerunPoint: true`, immediately starts run (`resume` if `nativeSessionId` exists else `fresh`, delivered via updated `prompt` or `[SYNC DELTA]`); else sets status `done`, or `stale` with a reason if the Point or its inputs changed since the asking Run started, or an input is not `done`. The decision is kept, and later steps stay blocked until the Point runs again. |
 | `GET /api/points/:pointId/session` | `?level=card\|index\|slice&from=0&limit=60&query=...&runId=...&callerPointId=...&maxChars=N&previewChars=N&eventIndex=I&includeRaw=true` | `200 SessionView`. `limit` clamped `1..200`; invalid budgets or indices return 400. See §2.3. When `callerPointId` is provided and differs from `pointId`, persists a `CrossReadRecord`, appends a `cross_read` event to caller's active run, and emits `session.cross_read` SSE. |
 | `POST /api/points/:pointId/agent/commit` | `{ summary, artifacts?, highlights?, runId }` | `200 { point, staledPointIds }`. Requires `runId` (body or `X-Trifold-Run-Id`; `400` if omitted; `trifold commit` sends `TRIFOLD_RUN_ID` automatically) matching the currently `running` Point and active Run. Returns `409` for stopped, ended, already-committed, or superseded runs. Saves `conclusion` (`source: "agent_commit"`), clears the pending question, bumps the version, and propagates invalidation; returns `done` or `stale` as below. |
@@ -267,17 +267,32 @@ The minimum is `0.2.2-rc.1`: Trifold needs [explicit permission and approval opt
 
 **Automatic dispatch (V0.8).** After checking the graph and obtaining authorization for worker costs, use the web toggle or `PATCH /api/goals/:id` with `{"autoAdvance":true}`. The setting persists. Dispatch itself uses no model tokens; workers can be billable. The PATCH response confirms the setting, not that any run started.
 
-- Sending `true`, a successful agent commit, a non-rerun human answer, or a worker exit leaving the Point `done` triggers a check. An early commit can start independent work, but downstream Points wait for their direct upstream processes to exit before inheriting a session. No polling or planner is involved. After graph edits alone, send `true` again to request a check.
-- Each check fills free slots up to **three live runs per Goal** with `pending` Points whose direct inputs are all `done`. It never automatically retries `stale` or `failed` Points.
+- Sending `true`, a successful agent commit, a non-rerun human answer, a worker exit leaving the Point `done` or its Run `failed`, or a server start triggers a check. An early commit can start independent work, but downstream Points wait for their direct upstream processes to exit before inheriting a session. No polling or planner is involved. After graph edits alone, send `true` again to request a check.
+- Each check fills free slots up to **three live runs per Goal** with `pending` Points whose direct inputs are all `done`. It skips a Point whose latest Run a person stopped: run that one explicitly. A `stopped` Run that only a server exit ended (`Run.error` says so) does not hold its Point back. It never automatically retries `stale` Points, and `failed` Points only as [unattended recovery](#unattended-recovery) allows.
 - Any `failed` Point, active human gate, or `needs_human` Point with an active or past Run or a conclusion pauses **all** automatic starts in the Goal, even on independent branches. The flag stays on. Resolve active gates or rerun failed Points explicitly.
 - [`isActiveHumanGate`](../shared/human-gate.ts) checks only `needs_human` Points. A planned gate waits until **all direct inputs** are `done` (immediately if there are none). Editing its prompt changes its version but does not pause upstream work. A question from `ask-human` (`pendingQuestion.runId`) is due at once, even with unfinished inputs. Any other gate with an active Run, a last Run or a conclusion still pauses the Goal immediately (`isPausingHumanGate`), but can only be answered or run once its inputs are `done`. To decide early, remove the edge to the unfinished input.
 - Send `{"autoAdvance":false}` to disable further automatic starts. Neither disabling nor pausing stops active workers. Manual `run-ready` uses dependency readiness, not the automatic Goal-wide pause.
 
+#### Unattended recovery
+
+A Goal with `autoAdvance` on gets through temporary failures by itself. Other Goals behave as before. Recovery covers Codex, AGY and Claude Code; a failed DSH or Cursor run stays `failed`.
+
+- **What is resumed.** A Run that ended `failed` on a rate limit, an overloaded service or a dropped connection ([`isTransientFailure`](../server/src/harnesses/parsers.ts) reads `Run.error`), or on the run time limit, and a Run the server's exit left `interrupted`. Subscription limits that reset in hours, exhausted quota or credit, authentication, content filters, context overflow and every unrecognised error are not resumed. The classifier matches error text: it was checked against the real Codex and Claude Code CLIs talking to a local server that returned the errors, but not against AGY or a live provider limit, so expect to refine it.
+- **How.** The Point stays `failed` and the Goal stays paused while it waits. Then the server resumes the Point's own native session (`sessionStrategy: resume_self`); it never replays the original turn. A Point without a native session of the same harness is not resumed.
+- **Limits.** At most two automatic resumes in a row per Point, 1 minute and then 5 minutes after the Run they follow ended. After a restart only the remaining wait applies. The count comes from Run history: an automatic resume's `compiledPrompt` starts with `[trifold:auto-resume parent=<runId>]`, and a Run started by a person has no such line and starts the count again. A third failure leaves the Point `failed` for a person.
+- **Run time limit.** A worker of a Goal that had `autoAdvance` on at launch is ended after `TRIFOLD_RUN_TIMEOUT_MS` (default `7200000`, 2 hours): `SIGTERM` to its process group, `SIGKILL` after 3s, `Run.error` `Run timed out`. It is then resumed under the same two-resume limit. DSH and Cursor workers are ended too, but stay `failed`.
+- **Restart.** After binding its port and reconciling orphaned runs, the server checks every Goal with `autoAdvance` on: it resumes interrupted Points and dispatches ready ones, **which can start billable work without any request**. A graceful shutdown finalizes such a Goal's live Codex, AGY and Claude Code runs as `interrupted` with the Point `failed`, unless a person was already stopping them. After a crash, an interrupted Point is resumed only once the old worker's whole process group (`Run.pid`) is confirmed gone, or the Run predates the machine's boot. The server never signals that old group; while it cannot confirm, the Point stays `failed`, and the next check of the Goal looks again. A worker that had committed early leaves its Point `done` with an `interrupted` Run: the same check holds back the Points that build directly on it, as it would while that worker was live. Only a Point you run yourself skips the check.
+- **Backend reload.** With `--watch`, a resume that falls due during the drain is not started; it and the waiting ones pass to the replacement, or stay with the retained server.
+- **Cancelling.** While a Point waits, the graph response lists it in `resumingPointIds` and its drawer shows 取消自动续跑 (Cancel auto-resume). Stopping a running Point records `stopped`, which is never resumed. `POST /api/points/:id/stop` on a Point that waits for its resume cancels it and changes that failed or interrupted Run to `stopped`, so no later check or restart schedules it again. This holds while `autoAdvance` is off, while the server is shutting down, and for a Point whose resume was held back because the old worker may still be running. Setting `autoAdvance` to `false`, archiving the Goal, shutting the server down, deleting or moving the Point, switching its harness and running it yourself all cancel a waiting resume. Turning `autoAdvance` back on schedules it again.
+- **Remote Goals.** If the SSH pre-flight fails when the resume is due, the Point stays `failed`; nothing counts against the limit.
+- **Changes while waiting.** A `failed` Point that keeps its native session records a Goal description, `cwd`, remote or Task description change in `staleReason` without changing status, so the resumed session, automatic or started by you, receives the new text.
+- **Windows.** There are no process groups to probe or end. After any restart, a graceful one included, interrupted Points are not resumed and stay `failed` until you run them or the machine reboots; Points that build on an early commit the exit interrupted wait the same way. The run time limit ends only the worker process itself, so tools it started can still be running when the session is resumed. Resumes after a rate limit, an overloaded service or a dropped connection need no such probe.
+
 **Operating sequence:**
 
-1. **Create graph**: Create Goal (`POST /api/goals`) -> Tasks (`POST /api/goals/:id/tasks`) -> Points with `lockedByHuman: true` and explicit `dependsOn` (or one atomic `POST /api/goals/:id/apply-patch`).
+1. **Create graph** with the [graph commands](#building-and-changing-a-graph) or over HTTP: Create Goal (`POST /api/goals`) -> Tasks (`POST /api/goals/:id/tasks`) -> Points with `lockedByHuman: true` and explicit `dependsOn` (or one atomic `POST /api/goals/:id/apply-patch`).
 2. **Pre-flight context check**: Query `GET /api/points/:id/context` on join/downstream points to verify expected `sessionStrategy` and `upstreams`.
-3. **Dispatch**: Enable automatic dispatch as above or request a single wave via `POST /api/goals/:id/run-ready` with `{ "maxConcurrency": 3, "includeStale": false }`.
+3. **Dispatch** with the [run commands](#starting-and-stopping-runs) or over HTTP: Enable automatic dispatch as above or request a single wave via `POST /api/goals/:id/run-ready` with `{ "maxConcurrency": 3, "includeStale": false }`.
 4. **Monitor without busy-spinning**: Run [`trifold wait`](#status-and-wait) in the background. Without the CLI, subscribe to `GET /api/events?goalId=<id>` (wait for `run.completed` / `graph.changed`), or poll `GET /api/goals/:id/graph` checking `liveRunIds` and per-point `status`.
 5. **Resolve gates (`needs_human`)** with [`trifold answer`](#answering-a-gate) or over HTTP:
    - Decision-only gate (point exists solely to collect a human choice): `POST /api/points/:id/answer` with `{ "answer": "...", "rerunPoint": false }` -> sets `done` and checks automatic dispatch if enabled.
@@ -306,7 +321,7 @@ Both are read-only. `wait` blocks until something needs the operator, then print
 
 - **Cursor:** pass the last cursor to `--after` to hear only about what is new. An open question or failure is reported once; a new question or another failure on the same Point counts as new. After you change the Goal yourself, take a fresh cursor from `status`.
 - **Delivery:** `wait` subscribes to events before reading the graph, so it misses nothing in between. It reconnects after a restart and gives up after two minutes without a server. It cannot report a change that came and went while no `wait` was running.
-- **Exit codes:** `0` something needs attention, `1` other errors, `2` wrong arguments or called by a worker, `4` conflict, `5` server unreachable, `124` `--timeout` reached. After `124`, run the same command again. `wait` looks twice, 10 seconds apart, before it reports a remote auto-advancing Goal with ready Points as `idle`, so a shorter timeout ends in `124`.
+- **Exit codes:** `0` something needs attention, `1` other errors, `2` wrong arguments or called by a worker, `3` preview only, `4` conflict, `5` server unreachable, `124` `--timeout` reached. After `124`, run the same command again. `wait` looks twice, 10 seconds apart, before it reports a remote auto-advancing Goal with ready Points as `idle`, so a shorter timeout ends in `124`.
 
 #### Answering a gate
 
@@ -317,6 +332,58 @@ trifold answer <pointId> --question-id <id> --text '...' [--rerun | --no-rerun] 
 Pass on only an answer the user gave. `status` and `wait` print the question ID and what happens after the answer. The ID is required, so an answer meant for an older question is refused. `--text -` reads standard input.
 
 By default, a Point that has run before runs again with the answer, and a gate without runs only records it, as in the web UI. Exit code `4` means the Point was already answered, its question changed or the decision is not due yet: check `status` again instead of retrying.
+
+#### Starting and stopping runs
+
+```bash
+trifold run <pointId> [--mode auto|fresh|resume] [--harness <kind>] [--model <id>] [--effort <level>] [--extra '...'] [--yes]
+trifold run-ready --goal <goalId> [--include-stale] [--max 3] [--yes]
+trifold auto <goalId> on|off [--yes]
+trifold stop <pointId>
+```
+
+- `run`, `run-ready` and `auto on` use quota. Without `--yes` they only show the Points, harness, model, effort, permission mode and workspace, then exit with code `3`. For a remote Goal they name the SSH target and remote folder, and label the local folder separately. A preview does not connect. `--yes` states that the user agreed. Turning auto-advance on covers every later Point in that Goal, so make that clear when you ask.
+- `--harness` and `--model` are saved on the Point, as in the web UI. `--effort` applies to this run only. `trifold edit <pointId> --effort <level>` saves it, so automatic runs use it too.
+- `run` refuses a Point that waits for a decision, because starting it would drop the question. The server checks this again at launch, after any SSH check. Use `trifold answer`.
+- `run-ready --yes` checks again when it starts, so it can start a Point that became ready after the preview.
+- `auto off` and `stop` take effect at once. `stop` ends the worker and leaves its file changes in place. Ask the user before stopping a run.
+
+#### Building and changing a graph
+
+```bash
+trifold create-goal --title '...' --cwd <dir> [--description '...'] [--max-auto-spawns N]
+trifold apply --goal <goalId> --file <ops.json | ->
+trifold edit <goalId | taskId | pointId> [options]
+trifold unlink <fromPointId> <toPointId>
+trifold move <pointId> [--task <id>] [--goal <id>]
+trifold fork <pointId> [--title '...'] [--prompt '...'] [--harness <kind>] [--model <id>]
+```
+
+None of these start a run. `apply` takes the same operations as [`apply-patch`](#transactional-patching-planning--native-import), as a JSON array, and either applies all of them or none:
+
+```json
+[
+  { "op": "create_task", "tempId": "t", "title": "Import" },
+  { "op": "create_point", "tempId": "plan", "taskId": "t", "title": "Plan", "prompt": "...", "harness": "codex" },
+  { "op": "create_point", "tempId": "gate", "taskId": "t", "title": "Approve the plan", "prompt": "...", "dependsOn": ["plan"] },
+  { "op": "create_point", "taskId": "t", "title": "Build", "prompt": "...", "dependsOn": ["gate"] }
+]
+```
+
+- **Gates:** create the Point, then run `trifold edit <pointId> --gate --question '...' --options 'A|B'` before starting anything.
+- **`edit` options:** a Goal takes `--title`, `--description`, `--max-auto-spawns` and `--[no-]archive`; a Task takes `--title` and `--description`; a Point takes `--title`, `--prompt`, `--harness`, `--model`, `--effort` (`default` follows the settings for both) and `--[no-]lock`. Changing a description or prompt marks completed work that depends on it `stale`, and the command lists it.
+- **Locked Points:** `apply` ignores title and prompt changes to a locked Point. `edit` changes them, so use it only when the user asked.
+- `--description -`, `--prompt -` and `--question -` read standard input.
+
+#### Deleting and settings
+
+```bash
+trifold delete <goalId | taskId | pointId> [--yes]
+trifold settings [--model <harness>=<model>]... [--effort <level>]
+```
+
+- `delete` cannot be undone. Without `--yes` it lists the Points, run history and dependencies that would go, and the Points that build on them, then exits with code `3`. It refuses while a run is live. Workspace files are not touched. Prefer `trifold edit <goalId> --archive` to hide a finished Goal.
+- `settings` without options shows the defaults. `<harness>=default` clears a default model. The permission mode is read-only here: only the user changes it, in the web UI.
 
 #### Self-evolving review
 
@@ -486,9 +553,9 @@ Live RSI state lives in `~/.trifold/trifold.sqlite` and `~/.trifold/runs/`.
 
 - New manual starts, waves and AI plans return HTTP 409 during drain. Already accepted SSH preflights, workers and planners can finish. Reload never times them out. Stop a stuck worker explicitly if necessary.
 - A fresh process loads the backend and CLI before the old server releases its port. Import failure keeps the old listener; startup failure attempts to rebind it. A successful switch preserves the URL even with `--port 0`. HTTP can briefly disconnect; the UI reconnects and refreshes the graph. Check state before retrying a write.
-- Only automatic dispatches deferred during the drain are reconsidered, on the replacement or the retained server. Current settings, failures and human gates still apply. This can start billable work. No queue is persisted and a normal startup never sweeps enabled Goals.
+- Only Goals with an automatic dispatch deferred during the drain or a waiting [automatic resume](#unattended-recovery) are reconsidered, on the replacement or the retained server. A resume keeps its remaining wait. Current settings, failures and human gates still apply. This can start billable work. No queue is persisted. A normal startup, unlike a reload, checks every Goal with `autoAdvance` on.
 
-**Default startup and explicit shutdown.** Without `--watch`, `npm start` and `trifold serve` do not reload backend changes. Node's `npm run dev:server` restarts immediately and can interrupt workers. `SIGTERM`/`SIGINT` now shut the server down gracefully: it refuses new runs, planners and auto-advance starts, sends `SIGTERM` to every live worker's process group (`SIGKILL` after 3s), finalizes each Run as `stopped` (Point back to `pending`/`stale`, so it can simply be run again), then exits 0. The port stays bound until workers are gone. Repeated signals are ignored, because one Ctrl-C under `npm start` delivers two. If shutdown takes over 10s, the server kills the remaining worker groups and exits 1. Whenever a run is finalized (normal exit or stop), its whole process group is `SIGKILL`ed first, so tool children a worker left behind do not outlive it. `reconcileOrphanedRuns()` runs only after the server has bound its port, so a replacement that fails to bind (`EADDRINUSE`) leaves the live server's runs alone. Agent CLIs may run tools in process groups of their own and stop those themselves on `SIGTERM`; tools can outlive a worker that had to be `SIGKILL`ed. A hard server crash (`SIGKILL`, power loss) still leaves workers alive; the next startup's `reconcileOrphanedRuns()` marks those runs `interrupted` and their Points `failed` even though the stray processes (`Run.pid`) may still be running.
+**Default startup and explicit shutdown.** Without `--watch`, `npm start` and `trifold serve` do not reload backend changes. Node's `npm run dev:server` restarts immediately and can interrupt workers. `SIGTERM`/`SIGINT` now shut the server down gracefully: it refuses new runs, planners and auto-advance starts, sends `SIGTERM` to every live worker's process group (`SIGKILL` after 3s), finalizes each Run as `stopped` (Point back to `pending`/`stale`, so it can simply be run again), then exits 0. In a Goal with `autoAdvance` on, Codex, AGY and Claude Code runs that no person was stopping end `interrupted` with the Point `failed` instead, and the next start [resumes them](#unattended-recovery). The port stays bound until workers are gone. Repeated signals are ignored, because one Ctrl-C under `npm start` delivers two. If shutdown takes over 10s, the server kills the remaining worker groups and exits 1. Whenever a run is finalized (normal exit or stop), its whole process group is `SIGKILL`ed first, so tool children a worker left behind do not outlive it. `reconcileOrphanedRuns()` runs only after the server has bound its port, so a replacement that fails to bind (`EADDRINUSE`) leaves the live server's runs alone. Agent CLIs may run tools in process groups of their own and stop those themselves on `SIGTERM`; tools can outlive a worker that had to be `SIGKILL`ed. A hard server crash (`SIGKILL`, power loss) still leaves workers alive; the next startup's `reconcileOrphanedRuns()` marks those runs `interrupted` and their Points `failed` even though the stray processes (`Run.pid`) may still be running. An unattended Goal resumes such a Point only once that process group is gone.
 
 Execute this exact sequence when updating the live RSI server:
 1. **Drain live runs**: Wait for `GET /api/health` to report `activeRunCount: 0` and recheck immediately before the swap. An empty `activeRunGoalIds` list alone is not sufficient. On older servers without the count, check that `liveRunIds` is empty in `GET /api/goals/<goalId>/graph` for every Goal, including archived ones.
@@ -499,7 +566,7 @@ Execute this exact sequence when updating the live RSI server:
    For any `web/**` change, also run the [browser gate](#browser-gate) immediately after the build. Do not restart the live server if any required gate fails.
 3. **Isolated smoke test**: Boot the updated code on a temp `TRIFOLD_DATA_DIR` and non-4319 `TRIFOLD_PORT`; verify `GET /api/health` returns `200 { ok: true, ... }`, `GET /` serves the rebuilt `dist/web/index.html`, and `POST /api/goals` + `GET /api/goals/:id/graph` succeed; then stop the smoke server and delete the temp dir.
 4. **Graceful live swap**: Send `SIGTERM` to the live `:4319` Trifold server process (it stops live workers first; allow a few seconds), wait for port `4319` to release, and start the new instance (`npm start` or `node bin/trifold.mjs serve`).
-5. **Post-restart integrity check**: Confirm `GET http://127.0.0.1:4319/api/health` is `ok: true` and `GET http://127.0.0.1:4319/api/goals/<goalId>/graph` shows intact Points with zero unexpected `failed`/`interrupted` transitions.
+5. **Post-restart integrity check**: Confirm `GET http://127.0.0.1:4319/api/health` is `ok: true` and `GET http://127.0.0.1:4319/api/goals/<goalId>/graph` shows intact Points with zero unexpected `failed`/`interrupted` transitions. Goals with `autoAdvance` on are expected to show their live runs `interrupted` and to resume them about a minute later.
 
 Note: Frontend-only edits (`web/**`) require `npm run build:web` to update `dist/web/`; because `serveStatic` reads `dist/web/` from disk per request, a server restart is only strictly required for `server/`, `shared/`, or `bin/` changes.
 

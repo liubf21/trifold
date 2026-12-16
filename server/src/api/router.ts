@@ -317,8 +317,13 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
   const withoutAutoAdvance = <T>(goalId: string, work: () => Promise<T>) =>
     runner.withoutAutoAdvance ? runner.withoutAutoAdvance(goalId, work) : work();
 
-  async function stopForCascade(goalId: string, taskId?: string) {
-    const affected = () => store.listPoints(goalId).filter(p => !taskId || p.taskId === taskId);
+  async function stopForCascade(goalId: string, refuseLive: boolean, targetId?: string) {
+    const affected = () => store.listPoints(goalId).filter(p => !targetId || p.taskId === targetId || p.id === targetId);
+    if (refuseLive) {
+      const running = new Set(runner.getLiveRunIds());
+      const busy = affected().filter(p => store.listRunsForPoint(p.id).some(run => running.has(run.id)));
+      if (busy.length) throw new WorkerConflictError(`A run is still live on ${busy.map(p => p.id).join(', ')}. Stop it first`);
+    }
     await Promise.all(affected().map(p => runner.stopPointRun(p.id)));
     // A new writer can start while the original workers are exiting.
     const live = new Set(runner.getLiveRunIds());
@@ -336,6 +341,8 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
     const method = req.method || 'GET';
     const url = new URL(req.url || '/', 'http://127.0.0.1');
     const pathname = url.pathname;
+    // Deleting stops live workers unless the caller asks to be refused instead.
+    const refuseLive = url.searchParams.get('refuseLive') === 'true';
 
     if (!pathname.startsWith('/api')) {
       serveStatic(res, staticDir, pathname);
@@ -615,7 +622,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
 
         if (!sub && method === 'DELETE') {
           const ok = await withoutAutoAdvance(goalId, async () => {
-            await stopForCascade(goalId);
+            await stopForCascade(goalId, refuseLive);
             return store.deleteGoal(goalId);
           });
           if (!ok) return sendError(res, 404, 'Goal not found');
@@ -627,7 +634,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
         if (sub === 'graph' && method === 'GET') {
           const snapshot = store.getGoalGraphSnapshot(goalId, runner.getLiveRunIds());
           if (!snapshot) return sendError(res, 404, 'Goal not found');
-          sendJson(res, 200, snapshot);
+          sendJson(res, 200, { ...snapshot, resumingPointIds: runner.getResumingPointIds(goalId) });
           return;
         }
 
@@ -649,6 +656,9 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           const body = await readJsonBody<Partial<CreatePointInput> & GraphCaller>(req);
           if (body.lockedByHuman !== undefined && typeof body.lockedByHuman !== 'boolean') {
             return sendError(res, 400, 'lockedByHuman must be a boolean');
+          }
+          if (body.effort != null && !(REASONING_EFFORTS as readonly string[]).includes(body.effort)) {
+            return sendError(res, 400, `effort must be one of: ${REASONING_EFFORTS.join(', ')}`);
           }
           const rawPrompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
           const firstPromptLine = rawPrompt
@@ -681,7 +691,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             const created = store.createPoint({
               goalId, taskId, title, prompt,
               harness: isHarness(body.harness) ? body.harness : 'codex',
-              model: body.model ?? null, lockedByHuman: body.lockedByHuman,
+              model: body.model ?? null, effort: body.effort, lockedByHuman: body.lockedByHuman,
               dependsOn: body.dependsOn, insertBefore: body.insertBefore, spawnedByRunId: run?.id,
             });
             return { created, run };
@@ -847,7 +857,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
         }
         if (method === 'DELETE') {
           await withoutAutoAdvance(existing.goalId, async () => {
-            await stopForCascade(existing.goalId, taskId);
+            await stopForCascade(existing.goalId, refuseLive, taskId);
             store.deleteTask(taskId);
           });
           eventBus.publish({ type: 'graph.changed', goalId: existing.goalId });
@@ -879,6 +889,9 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           if (!existing) return sendError(res, 404, 'Point not found');
           if (body.lockedByHuman !== undefined && typeof body.lockedByHuman !== 'boolean') {
             return sendError(res, 400, 'lockedByHuman must be a boolean');
+          }
+          if (body.effort != null && !(REASONING_EFFORTS as readonly string[]).includes(body.effort)) {
+            return sendError(res, 400, `effort must be one of: ${REASONING_EFFORTS.join(', ')}`);
           }
           if (body.taskId !== undefined && body.taskId !== existing.taskId) {
             const conflict = activeMoveConflict(existing, runner);
@@ -1013,7 +1026,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
 
         if (!sub && method === 'DELETE') {
           await withoutAutoAdvance(existing.goalId, async () => {
-            await runner.stopPointRun(pointId);
+            await stopForCascade(existing.goalId, refuseLive, pointId);
             store.deletePoint(pointId);
           });
           eventBus.publish({ type: 'graph.changed', goalId: existing.goalId, pointId });
@@ -1076,6 +1089,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             inheritFromPointId?: string | null;
             inheritStrategy?: unknown;
             extraInstruction?: string;
+            refuseNeedsHuman?: boolean;
           }>(req);
           if (!validInheritStrategy(body.inheritStrategy)) {
             return sendError(res, 400, 'inheritStrategy must be one of: auto, append, fork');
@@ -1095,6 +1109,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             inheritFromPointId: body.inheritFromPointId,
             inheritStrategy: body.inheritStrategy,
             extraInstruction: body.extraInstruction,
+            refuseNeedsHuman: body.refuseNeedsHuman,
           });
           sendJson(res, 200, started);
           return;

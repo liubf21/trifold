@@ -62,6 +62,7 @@ export interface CreatePointInput {
   lockedByHuman?: boolean;
   harness?: HarnessKind;
   model?: string | null;
+  effort?: ReasoningEffort | null;
   dependsOn?: string[];
   insertBefore?: string[];
   spawnedByRunId?: string | null;
@@ -73,6 +74,7 @@ export interface UpdatePointInput {
   lockedByHuman?: boolean;
   harness?: HarnessKind;
   model?: string | null;
+  effort?: ReasoningEffort | null;
   status?: PointStatus;
   conclusion?: PointConclusion | null;
   pendingQuestion?: PointQuestion | null;
@@ -209,6 +211,7 @@ export type HarnessDetectionOptions = { forceRefresh?: boolean };
 export interface HarnessRunnerLike {
   detectHarnesses(settings?: TrifoldSettings, opts?: HarnessDetectionOptions): Promise<HarnessStatus[]>;
   getLiveRunIds(): string[];
+  getResumingPointIds(goalId: string): string[];
   startPointRun(args: {
     pointId: string;
     mode?: 'auto' | 'fresh' | 'resume';
@@ -218,6 +221,8 @@ export interface HarnessRunnerLike {
     inheritFromPointId?: string | null;
     inheritStrategy?: InheritStrategy;
     extraInstruction?: string;
+    /** Refuse to launch if the Point waits for a decision, instead of dropping its question. */
+    refuseNeedsHuman?: boolean;
   }): Promise<{ run: Run; point: Point }>;
   stopPointRun(pointId: string): Promise<Point | null>;
   runReadyPoints(args: {

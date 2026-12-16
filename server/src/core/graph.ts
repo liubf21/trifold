@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { isActiveHumanGate } from '../../../shared/human-gate.ts';
 import type { StoreLike, UpdatePointRuntimeInput } from '../../../shared/interfaces.ts';
-import { isHarness } from '../../../shared/types.ts';
+import { isHarness, REASONING_EFFORTS } from '../../../shared/types.ts';
 import type { Edge, GraphPatchOp, HarnessKind, Point, PointConclusion, Run } from '../../../shared/types.ts';
 
 export class EdgeConflictError extends Error {}
@@ -123,7 +123,7 @@ function markContextChanged(store: StoreLike, points: Point[], reason: string): 
     if (!current) continue;
     if (current.status === 'running' || current.activeRunId) {
       store.updatePoint(current.id, { staleReason: mergeReason(current.staleReason, reason), bumpVersion: true });
-    } else if ((current.status === 'stale' || current.status === 'needs_human') && current.nativeSessionId) {
+    } else if (['stale', 'needs_human', 'failed'].includes(current.status) && current.nativeSessionId) {
       const merged = mergeReason(current.staleReason, reason);
       if (merged !== current.staleReason) store.updatePoint(current.id, { staleReason: merged });
     }
@@ -219,15 +219,15 @@ export function forkPoint(
       goalId, taskId, dependsOn, lockedByHuman: source.lockedByHuman,
       title: overrides.title ?? `${source.title} (alternative)`,
       prompt: overrides.prompt ?? source.prompt, harness: overrides.harness ?? source.harness,
-      model: overrides.model === undefined ? source.model : overrides.model,
+      model: overrides.model === undefined ? source.model : overrides.model, effort: source.effort,
     });
   });
 }
 
 export const graphPatchFields: Record<GraphPatchOp['op'], { required: string[]; optional: string[] }> = {
   create_task: { required: ['title'], optional: ['tempId', 'description'] },
-  create_point: { required: ['taskId', 'title', 'prompt'], optional: ['tempId', 'harness', 'model', 'dependsOn'] },
-  update_point: { required: ['pointId'], optional: ['title', 'prompt', 'harness', 'model'] },
+  create_point: { required: ['taskId', 'title', 'prompt'], optional: ['tempId', 'harness', 'model', 'effort', 'dependsOn'] },
+  update_point: { required: ['pointId'], optional: ['title', 'prompt', 'harness', 'model', 'effort'] },
   add_edge: { required: ['fromPointId', 'toPointId'], optional: [] },
 };
 
@@ -242,6 +242,7 @@ export function isGraphPatchOp(value: unknown): value is GraphPatchOp {
     if (key === 'dependsOn') {
       return Array.isArray(field) && field.every(v => typeof v === 'string' && v.trim());
     }
+    if (key === 'effort') return field === null || (REASONING_EFFORTS as readonly unknown[]).includes(field);
     if (typeof field !== 'string') return false;
     if (key === 'harness') return isHarness(field);
     return Boolean(field.trim()) || key === 'description';
@@ -275,7 +276,7 @@ export function applyGraphPatch(store: TransactionalStore, goalId: string, ops: 
         case 'create_point': {
           const { point } = store.createPoint({
             goalId, taskId: resolve(op.taskId), title: op.title, prompt: op.prompt,
-            harness: op.harness, model: op.model, dependsOn: op.dependsOn?.map(resolve),
+            harness: op.harness, model: op.model, effort: op.effort, dependsOn: op.dependsOn?.map(resolve),
           });
           createdPointIds.push(point.id);
           register(op.tempId, point.id);
@@ -297,10 +298,12 @@ export function applyGraphPatch(store: TransactionalStore, goalId: string, ops: 
           const changed = (prompt !== undefined && prompt !== point.prompt) ||
             (op.harness !== undefined && op.harness !== point.harness) ||
             (op.model !== undefined && op.model !== point.model);
-          if (!changed && (title === undefined || title === point.title)) break;
+          // Effort only affects the next launch, so it does not make finished work outdated.
+          const effortChanged = op.effort !== undefined && op.effort !== point.effort;
+          if (!changed && !effortChanged && (title === undefined || title === point.title)) break;
           const invalidate = changed && point.status === 'done';
           store.updatePoint(point.id, {
-            title, prompt, harness: op.harness, model: op.model,
+            title, prompt, harness: op.harness, model: op.model, effort: op.effort,
             bumpVersion: changed, ...(invalidate && { status: 'stale', staleReason: reason }),
           });
           if (invalidate) staled.add(point.id);
