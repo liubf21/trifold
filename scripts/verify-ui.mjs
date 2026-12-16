@@ -322,6 +322,8 @@ async function inspectLanguage(browserDefault) {
   if (mobile) {
     $('.tf-topbar .tf-mobile-only').click();
     await wait(() => Math.abs($('.tf-sidebar').getBoundingClientRect().left) < 0.5);
+    // With reduced motion, inherited visibility can settle after the sidebar reaches x=0.
+    await wait(() => getComputedStyle(picker).visibility === 'visible');
   }
   const icon = picker.previousElementSibling.getBoundingClientRect();
   if (document.elementFromPoint(icon.x + icon.width / 2, icon.y + icon.height / 2) !== picker) {
@@ -544,6 +546,9 @@ function createPageChecks(fixture, width, height) {
     check(transform() === second, `expected ${second}, got ${transform()}`);
     await visit(main);
     await click(toggle);
+    // Even a sub-frame CSS transition can leave the previous card width on the first frame.
+    await wait(() => !$('.tf-canvas-viewport > div').getAnimations()
+      .some(animation => animation.transitionProperty === 'transform'), 'canvas fit transition');
     if (zoom() < 85) await click(toggle);
     check(transform() === initial, `manual fit did not restore ${initial}, got ${transform()}`);
   });
