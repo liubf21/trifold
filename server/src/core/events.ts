@@ -1,14 +1,39 @@
 import {
-  appendFileSync, closeSync, constants, fstatSync, mkdirSync, openSync, readSync,
+  appendFileSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, rmdirSync, unlinkSync,
 } from 'node:fs';
 import type { ServerResponse } from 'node:http';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { EventBusLike } from '../../../shared/interfaces.ts';
 import { SESSION_EVENT_KINDS } from '../../../shared/types.ts';
 import type { Point, Run, SessionEvent, SessionEventKind, SessionView, TrifoldSseEvent } from '../../../shared/types.ts';
 import { compressedRolloutLines } from '../harnesses/native-sessions.ts';
 import { compactionEvent, hasNativeCompaction } from '../harnesses/parsers.ts';
+
+const eventFile = 'events.jsonl';
+const eventLock = '.events-lock.sqlite';
+
+export function newEventsPath(runsDir: string): string {
+  return join(runsDir, crypto.randomUUID(), eventFile);
+}
+
+export function removeRunEvents(runsDir: string, eventsPath: string): void {
+  // Stored paths can predate this layout. Never recursively remove a directory or follow a redirect.
+  const dir = dirname(eventsPath);
+  const name = basename(dir);
+  if (!/^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/.test(name) ||
+      eventsPath !== join(runsDir, name, eventFile)) return;
+  try {
+    if (!lstatSync(runsDir).isDirectory() || !lstatSync(dir).isDirectory()) return;
+    for (const path of [eventsPath, join(dir, eventLock)]) {
+      if (lstatSync(path, { throwIfNoEntry: false })?.isFile()) unlinkSync(path);
+    }
+    rmdirSync(dir);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== 'ENOENT' && code !== 'ENOTEMPTY') console.warn('Failed to remove run events', error);
+  }
+}
 
 const signals = new Set<SessionEventKind>(['tool_call', 'cross_read', 'graph_op', 'message', 'error', 'usage']);
 const validKinds = new Set<string>(SESSION_EVENT_KINDS);
@@ -144,6 +169,13 @@ export class TrifoldEventBus implements EventBusLike {
     return unsubscribe;
   }
 
+  endStreams() {
+    for (const { res } of this.subscribers) {
+      res.shouldKeepAlive = false;
+      res.end();
+    }
+  }
+
   publish(event: Omit<TrifoldSseEvent, 'timestamp'> & { timestamp?: string }): void {
     if (event.type === 'run.completed' && event.payload) {
       this.checkCodexRollout(event.payload as Run);
@@ -181,7 +213,7 @@ export class TrifoldEventBus implements EventBusLike {
     mkdirSync(dir, { recursive: true });
     // O_APPEND alone doesn't serialize index allocation across workers. SQLite's
     // file lock is released even on process death; the JSONL remains authoritative.
-    const lock = new DatabaseSync(join(dir, '.events-lock.sqlite'), { timeout: 5000 });
+    const lock = new DatabaseSync(join(dir, eventLock), { timeout: 5000 });
     try {
       lock.exec('BEGIN IMMEDIATE');
       const { next, separator } = sessionTail(eventsPath);

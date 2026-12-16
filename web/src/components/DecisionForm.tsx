@@ -1,0 +1,107 @@
+import { useState, type ReactNode } from 'react';
+import { Loader2 } from 'lucide-react';
+import type { Point } from '../../../shared/types.ts';
+import { tr } from '../lib/i18n.ts';
+
+export type AnswerPoint = (
+  pointId: string,
+  body: { answer: string; rerunPoint: boolean },
+) => Promise<boolean>;
+
+export function DecisionForm({
+  point, downstreamCount, onAnswer, disabled = false, children,
+}: {
+  point: Point;
+  downstreamCount: number;
+  onAnswer: AnswerPoint;
+  disabled?: boolean;
+  children: ReactNode;
+}) {
+  const [draft, setDraft] = useState('');
+  const [submitting, setSubmitting] = useState<'save' | 'run' | null>(null);
+  const question = point.pendingQuestion;
+  const workerQuestion = Boolean(question && (point.activeRunId || point.lastRunId));
+  const waitingForExit = Boolean(point.activeRunId);
+  const answer = draft.trim();
+  const busy = disabled || submitting !== null;
+
+  async function submit(run: boolean) {
+    if (!answer || busy || (run && waitingForExit)) return;
+    setSubmitting(run ? 'run' : 'save');
+    try {
+      if (await onAnswer(point.id, { answer, rerunPoint: run })) setDraft('');
+    } finally {
+      setSubmitting(null);
+    }
+  }
+
+  function action(run: boolean) {
+    const primary = run === workerQuestion;
+    return (
+      <button
+        type={primary ? 'submit' : 'button'}
+        className={primary ? 'tf-btn tf-btn-primary' : 'tf-btn'}
+        disabled={!answer || busy || (run && waitingForExit)}
+        onClick={primary ? undefined : () => void submit(run)}
+      >
+        {submitting === (run ? 'run' : 'save') && <Loader2 size={14} className="animate-spin" />}
+        <span>{run ? tr('确认并继续执行') : workerQuestion ? tr('只保存并结束本步') : tr('确认决定')}</span>
+      </button>
+    );
+  }
+
+  return (
+    <form
+      className="tf-point-decision"
+      onSubmit={(event) => {
+        event.preventDefault();
+        void submit(workerQuestion);
+      }}
+    >
+      {children}
+      <div className="tf-decision-question">
+        {question?.question || tr('请确认本步骤的决定。')}
+      </div>
+      {!!question?.options.length && (
+        <div className="tf-decision-buttons">
+          {question.options.map((option, index) => (
+            <button
+              key={index}
+              type="button"
+              className="tf-btn tf-btn-sm"
+              aria-pressed={draft === option}
+              disabled={busy}
+              onClick={() => setDraft(option)}
+            >
+              {option}
+            </button>
+          ))}
+        </div>
+      )}
+      <textarea
+        className="tf-textarea"
+        rows={2}
+        placeholder={tr('输入决策答复…')}
+        value={draft}
+        onChange={(event) => setDraft(event.target.value)}
+        disabled={busy}
+        required
+      />
+      <div className="tf-decision-footer">
+        <span>
+          {downstreamCount
+            ? tr('决定将锁定，影响后续 {0} 步。', downstreamCount)
+            : tr('没有后续步骤。只保存将结束本分支。')}
+          {' '}
+          {waitingForExit
+            ? tr('请等当前运行结束后再继续执行。')
+            : tr('继续执行会在本步调用 AI，可能消耗额度。')}
+        </span>
+        <div className="tf-decision-buttons">
+          {action(false)}
+          {action(true)}
+        </div>
+      </div>
+    </form>
+  );
+}
