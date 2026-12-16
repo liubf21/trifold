@@ -690,6 +690,10 @@ export function App() {
     body: Parameters<typeof runPoint>[1] = { mode: 'auto' },
   ) => {
     if (!selectedGoalId) return;
+    if (
+      pointsById.get(pointId)?.status === 'needs_human' &&
+      !window.confirm(tr('直接运行会跳过本次拍板，且可能消耗额度。仍要运行吗？'))
+    ) return;
     if (!confirmRun(pointId)) return;
     try {
       await runPoint(pointId, body);

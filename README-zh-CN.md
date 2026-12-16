@@ -78,7 +78,7 @@ npx trifold
 
 ### 导入原生 Session
 
-如果排查或开发已经进行到一半，可点击侧栏的 **导入本地会话**，把 Claude Code、Codex、Antigravity 或 DSH 的可用历史会话整理为目标，回看记录或接着做。
+如果排查或开发已经进行到一半，可点击侧栏的 **导入本地会话**，把 Antigravity、Claude Code、Codex、Cursor 或 DSH 的可用历史会话整理为目标，回看记录或接着做。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/liubf21/trifold/main/docs/assets/trifold-hero-dark.png">

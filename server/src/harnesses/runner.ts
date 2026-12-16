@@ -21,11 +21,11 @@ import { buildDeterministicOrganizePlan, buildOrganizePrompt, validateOrganizePl
 import { TargetGoalNotFoundError } from '../core/store.ts';
 import { agyModelEffort, claudeSandboxError, cursorCliError, cursorSandboxError, detectHarnesses, dshVersionError, harnessPath, resolveEffort, resolveHarnessBin } from './detect.ts';
 import {
-  dshSessionCompacted, findDshSessionFile, readDshSession,
+  cursorSessionIdFromPath, dshSessionCompacted, dshSessionIdFromPath, findCursorSessionFile, findDshSessionFile, hasCursorChatStore, readDshSession,
   extractNativeSessionDigest, findAgySessionFile, findClaudeSessionFile, findCodexSessionFile, listNativeSessions,
 } from './native-sessions.ts';
 import {
-  addDshUsage, compactionEvent, parseCursorStreamLine, parseDshStreamLine,
+  addDshUsage, compactionEvent, parseCursorNativeTranscript, parseCursorStreamLine, parseDshStreamLine,
   extractJsonFromText, extractUsageFromEvents, parseAgyNativeTranscript, parseAgyStreamLine, parseClaudeNativeTranscript,
   parseClaudeStreamLine, parseCodexNativeRollout, parseCodexStreamLine, readCodexCumulativeUsage,
 } from './parsers.ts';
@@ -42,10 +42,10 @@ type RunnerOptions = {
   apiUrl: string;
   cliPath: string;
 };
-type Args<K extends keyof HarnessRunnerLike> = Parameters<HarnessRunnerLike[K]>[0];
+type Args<K extends keyof HarnessRunnerLike> = Parameters<NonNullable<HarnessRunnerLike[K]>>[0];
 type Snapshot = Pick<OrganizeSessionItem, 'sessionId' | 'harness' | 'title'> & { path: null; events: SessionEvent[] };
 type PreparedSession = Pick<OrganizeSessionItem, 'sessionId' | 'harness' | 'title'> & {
-  path: string | null; dshCwd?: string;
+  path: string | null; dshCwd?: string; dshResumable?: boolean;
   eventsPath: string; prompt: string; summary: string; usage?: RunUsage; saved: boolean;
 };
 type Active = { child: ChildProcess; pointId: string; runId: string; stopping: boolean; finished: Promise<void> };
@@ -150,15 +150,14 @@ const tokenKeys = ['inputTokens', 'cachedInputTokens', 'cacheWriteTokens', 'outp
 
 const now = () => new Date().toISOString();
 
-const sessionFinders = { codex: findCodexSessionFile, agy: findAgySessionFile, claude: findClaudeSessionFile, dsh: findDshSessionFile };
+const sessionFinders = { codex: findCodexSessionFile, agy: findAgySessionFile, claude: findClaudeSessionFile, dsh: findDshSessionFile, cursor: findCursorSessionFile };
 const streamParsers = { codex: parseCodexStreamLine, agy: parseAgyStreamLine, claude: parseClaudeStreamLine, dsh: parseDshStreamLine, cursor: parseCursorStreamLine };
 const transcriptParsers = {
-  codex: parseCodexNativeRollout, agy: parseAgyNativeTranscript, claude: parseClaudeNativeTranscript,
+  codex: parseCodexNativeRollout, agy: parseAgyNativeTranscript, claude: parseClaudeNativeTranscript, cursor: parseCursorNativeTranscript,
 };
 
 function nativeFile(harness: HarnessKind, id: string) {
-  // Cursor exposes a resumable chat ID, not an importable JSONL transcript.
-  return harness === 'cursor' ? null : sessionFinders[harness](id);
+  return sessionFinders[harness](id);
 }
 
 function truncateSummary(text: string, limit = 6000): string {
@@ -175,12 +174,18 @@ export class SessionPlannerError extends Error {}
 
 export function nativeSessionPoints(store: TransactionalStore, goalId: string): Map<string, string> {
   const points = new Map<string, string>();
+  const record = (pointId: string, nativeSessionId: string | null, nativeSessionPath: string | null, harness: HarnessKind) => {
+    const id = nativeSessionId
+      || (harness === 'cursor' && nativeSessionPath ? cursorSessionIdFromPath(nativeSessionPath) : null)
+      || (harness === 'dsh' && nativeSessionPath ? dshSessionIdFromPath(nativeSessionPath) : null);
+    if (id && !points.has(id)) points.set(id, pointId);
+  };
   for (const point of store.listPoints(goalId)) {
-    if (point.nativeSessionId) points.set(point.nativeSessionId, point.id);
+    record(point.id, point.nativeSessionId, point.nativeSessionPath, point.harness);
   }
   // A later fresh run can replace the Point's native binding. Runs are newest first.
   for (const run of store.listRunsForGoal(goalId)) {
-    if (run.nativeSessionId && !points.has(run.nativeSessionId)) points.set(run.nativeSessionId, run.pointId);
+    record(run.pointId, run.nativeSessionId, run.nativeSessionPath, run.harness);
   }
   return points;
 }
@@ -203,6 +208,19 @@ function verifyNativeSession(item: OrganizeSessionItem) {
     const id = /^rollout-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-(.+)\.jsonl(?:\.zst)?$/.exec(basename(item.path))?.[1];
     if (id && id !== item.sessionId) throw new InvalidNativeSessionError('Native session ID mismatch');
   }
+  if (item.harness === 'cursor' && cursorSessionIdFromPath(item.path) !== item.sessionId) {
+    throw new InvalidNativeSessionError('Native session ID mismatch');
+  }
+  if (item.harness === 'dsh' && dshSessionIdFromPath(item.path) !== item.sessionId) {
+    throw new InvalidNativeSessionError('Native session ID mismatch');
+  }
+}
+
+function sameWorkspace(a: string | undefined, b: string | undefined): boolean {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  try { return realpathSync(a) === realpathSync(b); }
+  catch { return false; }
 }
 
 function sessionDigests(sessions: OrganizeSessionItem[]): NativeSessionSummary[] {
@@ -538,6 +556,7 @@ export class HarnessRunner implements HarnessRunnerLike {
   private readonly options: RunnerOptions;
   private readonly activeProcesses = new Map<string, Active>();
   private readonly plannerProcesses = new Set<ChildProcess>();
+  private readonly pausedAutoAdvance = new Map<string, number>();
   private deferredGoals?: Set<string>;
   private shutdownPromise: Promise<void> | undefined;
   private readonly checking = new Map<string, Point>();
@@ -633,6 +652,10 @@ export class HarnessRunner implements HarnessRunnerLike {
     const { compiledPrompt, sessionStrategy, inheritNativeSessionId: inheritedId } = plan;
     if (mode === 'resume' && sessionStrategy !== 'resume_self') {
       throw new Error('Resume requires a native session for the selected harness');
+    }
+    if (plan.inheritFromPointId &&
+        (this.activeProcesses.has(plan.inheritFromPointId) || this.checking.has(plan.inheritFromPointId))) {
+      throw new WorkerConflictError('Upstream session is still active; wait for it to exit or run in fresh mode');
     }
     const forkId = sessionStrategy === 'fork_upstream' ? inheritedId : null;
     const resumeId = sessionStrategy === 'fork_upstream' ? null : inheritedId;
@@ -856,9 +879,22 @@ export class HarnessRunner implements HarnessRunnerLike {
     for (const id of goalIds) void this.maybeAutoAdvance(id);
   }
 
+  async withoutAutoAdvance<T>(goalId: string, work: () => Promise<T>): Promise<T> {
+    this.pausedAutoAdvance.set(goalId, (this.pausedAutoAdvance.get(goalId) ?? 0) + 1);
+    try {
+      return await work();
+    } finally {
+      const remaining = (this.pausedAutoAdvance.get(goalId) ?? 1) - 1;
+      if (remaining > 0) this.pausedAutoAdvance.set(goalId, remaining);
+      else this.pausedAutoAdvance.delete(goalId);
+    }
+  }
+
   async maybeAutoAdvance(goalId: string): Promise<{ startedRuns: Run[]; pausedReason?: string }> {
     try {
-      if (this.shutdownPromise || !this.options.store.getGoal(goalId)?.autoAdvance) return { startedRuns: [] };
+      if (this.shutdownPromise || this.pausedAutoAdvance.has(goalId) || !this.options.store.getGoal(goalId)?.autoAdvance) {
+        return { startedRuns: [] };
+      }
       if (this.deferredGoals) {
         this.deferredGoals.add(goalId);
         return { startedRuns: [], pausedReason: 'reloading' };
@@ -992,18 +1028,17 @@ export class HarnessRunner implements HarnessRunnerLike {
     try {
       for (const item of sessions) {
         const { harness, path, sessionId } = item;
-        let events: SessionEvent[], dshCwd: string | undefined;
+        let events: SessionEvent[], dshCwd: string | undefined, dshResumable: boolean | undefined;
         if (item.path === null) events = item.events;
         else if (harness === 'dsh') {
           try {
             const session = readDshSession(item.path, sessionId, true);
             dshCwd = session.digest.cwd;
+            dshResumable = session.headlessResumable;
             events = session.events;
           } catch {
-            throw new InvalidNativeSessionError('Not an importable DSH headless session');
+            throw new InvalidNativeSessionError('Not an importable DSH session');
           }
-        } else if (harness === 'cursor') {
-          throw new InvalidNativeSessionError('Cursor transcript import is not supported');
         } else events = transcriptParsers[harness](item.path);
         if (!events.length) throw new InvalidNativeSessionError('Empty native session');
         const prompt = events.find(e => e.kind === 'user')?.text || item.title || sessionId;
@@ -1011,7 +1046,7 @@ export class HarnessRunner implements HarnessRunnerLike {
         const usage = extractUsageFromEvents(events);
         const eventsPath = newEventsPath(this.options.store.runsDir);
         mkdirSync(dirname(eventsPath));
-        prepared.set(sessionId, { harness, sessionId, path, dshCwd, title: item.title, prompt, summary: truncateSummary(summary), usage, eventsPath, saved: false });
+        prepared.set(sessionId, { harness, sessionId, path, dshCwd, dshResumable, title: item.title, prompt, summary: truncateSummary(summary), usage, eventsPath, saved: false });
         // Parsers already assign contiguous indices. No other writer can see this new file before commit.
         const fd = openSync(eventsPath, 'wx');
         try {
@@ -1032,19 +1067,19 @@ export class HarnessRunner implements HarnessRunnerLike {
   private saveNativeSession(goalId: string, taskId: string, session: PreparedSession) {
     const { store } = this.options;
     const { harness, sessionId, path, title, prompt, summary, eventsPath } = session;
-    if (session.dshCwd) {
-      const cwd = store.getGoal(goalId)?.cwd;
-      if (!cwd || (cwd !== session.dshCwd && (!statSync(cwd, { throwIfNoEntry: false }) || realpathSync(cwd) !== session.dshCwd))) {
-        throw new InvalidNativeSessionError('DSH sessions require the original workspace');
-      }
-    }
+    const goalCwd = store.getGoal(goalId)?.cwd;
+    const resumable = path !== null && (
+      harness === 'cursor' ? Boolean(goalCwd && hasCursorChatStore(sessionId, goalCwd))
+        : harness === 'dsh' ? Boolean(session.dshResumable && sameWorkspace(goalCwd, session.dshCwd))
+          : true
+    );
     const { point } = store.createPoint({ goalId, taskId, harness, title: title?.trim() || prompt.slice(0, 100), prompt });
-    const native = { nativeSessionId: path === null ? null : sessionId, nativeSessionPath: path };
+    const native = { nativeSessionId: resumable ? sessionId : null, nativeSessionPath: path };
     const run = store.createRun({ goalId, pointId: point.id, harness, model: 'native', mode: 'fresh',
       eventsPath, compiledPrompt: prompt, ...native });
     const endedAt = now();
     const imported = this.runtime(point.id, {
-      ...native, lastRunId: run.id, status: 'done', sessionVersion: path === null ? null : 0,
+      ...native, lastRunId: run.id, status: 'done', sessionVersion: resumable ? 0 : null,
       conclusion: { summary, artifacts: [], highlights: [], updatedAt: endedAt, source: 'native_import' },
     });
     session.saved = true;

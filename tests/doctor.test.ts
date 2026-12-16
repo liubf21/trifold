@@ -60,8 +60,9 @@ test('doctor works before serve, checks local MCP and reports per-harness sandbo
   assert.deepEqual(report.node, { version: process.versions.node, ok: true });
   assert.deepEqual(report.mcp, { ok: true, toolCount: 6 });
   assert.equal(report.ssh, null);
+  assert.deepEqual(HARNESSES, ['agy', 'claude', 'codex', 'cursor', 'dsh']);
   assert.deepEqual(report.harnesses.map((h: { kind: string }) => h.kind), HARNESSES);
-  const [codex, agy, claude, dsh, cursor] = report.harnesses;
+  const [agy, claude, codex, cursor, dsh] = report.harnesses;
   assert.equal(cursor.sandbox, 'eligible');
   assert.equal(cursor.skillInstalled, false);
   assert.equal(codex.version, '1.2.3');
@@ -106,7 +107,7 @@ test('doctor only checks SSH on request, using the workspace preflight and reuse
   const report = JSON.parse(result.stdout);
   assert.equal(report.ssh.ok, true);
   assert.equal(report.ssh.reuse, 'available');
-  const [, agy, claude, dsh] = report.harnesses;
+  const [agy, claude, , , dsh] = report.harnesses;
   assert.equal(dsh.skillInstalled, true);
   assert.equal(dsh.sandbox, 'eligible');
   for (const h of [agy, claude]) {

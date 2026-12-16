@@ -311,6 +311,9 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
   const { store, eventBus, runner, staticDir } = deps;
   const configuredHostname = parseUrl(deps.apiUrl ?? '')?.hostname;
 
+  const withoutAutoAdvance = <T>(goalId: string, work: () => Promise<T>) =>
+    runner.withoutAutoAdvance ? runner.withoutAutoAdvance(goalId, work) : work();
+
   async function stopForCascade(goalId: string, taskId?: string) {
     const affected = () => store.listPoints(goalId).filter(p => !taskId || p.taskId === taskId);
     await Promise.all(affected().map(p => runner.stopPointRun(p.id)));
@@ -608,8 +611,10 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
         }
 
         if (!sub && method === 'DELETE') {
-          await stopForCascade(goalId);
-          const ok = store.deleteGoal(goalId);
+          const ok = await withoutAutoAdvance(goalId, async () => {
+            await stopForCascade(goalId);
+            return store.deleteGoal(goalId);
+          });
           if (!ok) return sendError(res, 404, 'Goal not found');
           eventBus.publish({ type: 'graph.changed', goalId });
           sendJson(res, 200, { ok: true });
@@ -838,8 +843,10 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           return;
         }
         if (method === 'DELETE') {
-          await stopForCascade(existing.goalId, taskId);
-          store.deleteTask(taskId);
+          await withoutAutoAdvance(existing.goalId, async () => {
+            await stopForCascade(existing.goalId, taskId);
+            store.deleteTask(taskId);
+          });
           eventBus.publish({ type: 'graph.changed', goalId: existing.goalId });
           sendJson(res, 200, { ok: true });
           return;
@@ -978,8 +985,10 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
         if (!existing) return sendError(res, 404, 'Point not found');
 
         if (!sub && method === 'DELETE') {
-          await runner.stopPointRun(pointId);
-          store.deletePoint(pointId);
+          await withoutAutoAdvance(existing.goalId, async () => {
+            await runner.stopPointRun(pointId);
+            store.deletePoint(pointId);
+          });
           eventBus.publish({ type: 'graph.changed', goalId: existing.goalId, pointId });
           sendJson(res, 200, { ok: true });
           return;

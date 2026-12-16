@@ -9,7 +9,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [0.9.1] - 2026-12-16
 
 ### Added
-- Run, resume and append to [Cursor Agent](./docs/agent-playbook.md#cursor-agent) sessions with `cursor-agent`. Cursor does not support native forks or transcript import in Trifold.
+- Run, resume, append and import local [Cursor Agent](./docs/agent-playbook.md#cursor-agent) sessions with `cursor-agent` (CLI and editor transcripts; native `--resume` binds only when a matching CLI chat store exists for the workspace). Cursor does not support native forks in Trifold.
+- Import interactive preset and legacy V0–V3 [DeepSeek Harness (`dsh`)](./docs/agent-playbook.md#deepseek-harness-dsh) transcripts alongside V4 headless sessions (only matching-workspace plain V4 headless sessions bind `nativeSessionId` for `--session-id` resume).
 - Use `npm start -- --watch` or `trifold serve --watch` to [reload the backend](./docs/agent-playbook.md#33-safe-rebuild--restart-after-code-edits) after workers and planners finish. Only deferred auto-advance requests are reconsidered, and they can start paid work.
 - Remove sessions from an import preview, append a batch to the current Goal, or import several sessions individually without reopening the dialog.
 - Start an empty Goal manually or with AI planning. Review affected Points before changing the Goal background.
@@ -28,6 +29,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - List runs and individual stale reruns in Review now use automatic session selection. Terminal resume commands use the selected historical Run rather than the current Point binding.
 - Editing a planned human gate no longer pauses auto-advance before its inputs are ready or makes the gate go stale when a prerequisite is added.
 - Fixed drawer overlap in split views, clipped controls and untranslated default task names in the English UI.
+- Verified `~/.cursor/sandbox.json` and `<workspace>/.cursor/sandbox.json` for sandboxed Cursor runs, suppressed auto-advance during Goal/Task/Point deletion cascades, added `bind` timeouts and Node 24.0/24.1 compatibility to `serve --watch`, preserved read-only planning when only workers are sandbox-restricted, blocked concurrent runs from inheriting a still-live upstream session, unified `needs_human` run confirmation across the list and drawer, dropped duplicate-target edges on batch append, and counted open worker questions in the Goal background impact check.
 
 ## [0.9.0] - 2026-12-16
 

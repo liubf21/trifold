@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
-import { accessSync, constants, readdirSync, readFileSync, statSync } from 'node:fs';
+import { accessSync, constants, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { delimiter, dirname, join, resolve } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { HarnessDetectionOptions } from '../../../shared/interfaces.ts';
 import { HARNESSES, REASONING_EFFORTS } from '../../../shared/types.ts';
 import type { HarnessKind, HarnessStatus, ReasoningEffort, TrifoldSettings } from '../../../shared/types.ts';
@@ -99,17 +99,95 @@ export function cursorCliError(help: string): string | undefined {
   }
 }
 
-// Cursor treats Run Everything as unsandboxed even with --sandbox enabled.
-export function cursorSandboxError(cwd: string): string | undefined {
+function cursorConfigDir(cwd: string): string {
   const dir = process.env.CURSOR_CONFIG_DIR?.trim() ||
     (process.env.XDG_CONFIG_HOME?.trim() ? join(process.env.XDG_CONFIG_HOME, 'cursor') : join(homedir(), '.cursor'));
+  return resolve(cwd, dir);
+}
+
+function cursorSandboxPaths(cwd: string, configDir: string): string[] {
+  return [...new Set([
+    join(homedir(), '.cursor', 'sandbox.json'),
+    join(configDir, 'sandbox.json'),
+    resolve(cwd, '.cursor', 'sandbox.json'),
+  ])];
+}
+
+function resolveRealPath(target: string, depth = 0): string {
+  if (depth > 16) return resolve(target);
+  const abs = resolve(target);
   try {
-    const config = JSON.parse(readFileSync(resolve(cwd, dir, 'cli-config.json'), 'utf8'));
-    if (config.approvalMode === 'unrestricted') {
+    return realpathSync(abs);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return abs;
+    try {
+      if (lstatSync(abs).isSymbolicLink()) {
+        return resolveRealPath(resolve(dirname(abs), readlinkSync(abs)), depth + 1);
+      }
+    } catch { /* Missing segment; resolve existing ancestor below. */ }
+    const parent = dirname(abs);
+    if (parent === abs) return abs;
+    return join(resolveRealPath(parent, depth), basename(abs));
+  }
+}
+
+function expandHome(entry: string): string {
+  if (entry === '~') return homedir();
+  return /^~[/\\]/.test(entry) ? join(homedir(), entry.slice(2)) : entry;
+}
+
+function isWithinWorkspace(realWorkspace: string, candidate: string): boolean {
+  const rel = relative(realWorkspace, resolveRealPath(candidate));
+  return rel === '' || (rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel));
+}
+
+// Cursor treats Run Everything as unsandboxed even with --sandbox enabled, and merges per-user and per-repo sandbox.json.
+export function cursorSandboxError(cwd: string): string | undefined {
+  const dir = cursorConfigDir(cwd);
+  try {
+    const config: unknown = JSON.parse(readFileSync(join(dir, 'cli-config.json'), 'utf8'));
+    if (!config || typeof config !== 'object' || Array.isArray(config)) {
+      return 'Cannot verify Cursor approvalMode in cli-config.json.';
+    }
+    if ((config as Record<string, unknown>).approvalMode === 'unrestricted') {
       return 'Cursor approvalMode is unrestricted. Turn off Run Everything in Cursor CLI before using the sandbox.';
     }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return 'Cannot verify Cursor approvalMode in cli-config.json.';
+  }
+  const realWorkspace = resolveRealPath(cwd);
+  for (const file of cursorSandboxPaths(cwd, dir)) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(readFileSync(file, 'utf8'));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+      return 'Cannot verify Cursor sandbox settings in sandbox.json.';
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return 'Cannot verify Cursor sandbox settings in sandbox.json.';
+    }
+    const sandbox = parsed as Record<string, unknown>;
+    if (sandbox.type !== undefined) {
+      if (typeof sandbox.type !== 'string') return 'Cannot verify Cursor sandbox settings in sandbox.json.';
+      if (sandbox.type === 'insecure_none') {
+        return 'Cursor sandbox.json disables the sandbox (type: insecure_none). Remove it before using the sandbox.';
+      }
+    }
+    if (sandbox.additionalReadwritePaths !== undefined) {
+      if (!Array.isArray(sandbox.additionalReadwritePaths)) {
+        return 'Cannot verify Cursor sandbox settings in sandbox.json.';
+      }
+      for (const entry of sandbox.additionalReadwritePaths) {
+        if (typeof entry !== 'string' || !entry.trim()) {
+          return 'Cannot verify Cursor sandbox settings in sandbox.json.';
+        }
+        const candidate = resolve(cwd, expandHome(entry.trim()));
+        if (!isWithinWorkspace(realWorkspace, candidate)) {
+          return 'Cursor sandbox.json allows writes outside the workspace (additionalReadwritePaths). Remove those paths before using the sandbox.';
+        }
+      }
+    }
   }
 }
 
@@ -278,6 +356,10 @@ function cacheKey(kind: HarnessKind, bin: string | null): string {
   if (kind === 'codex') {
     const home = codexHome();
     parts.push(home, fileStamp(join(home, 'config.toml')), fileStamp(join(home, 'models_cache.json')));
+  } else if (kind === 'cursor') {
+    const cwd = process.cwd();
+    const dir = cursorConfigDir(cwd);
+    parts.push(dir, fileStamp(join(dir, 'cli-config.json')), ...cursorSandboxPaths(cwd, dir).map(fileStamp));
   }
   return parts.join('\0');
 }
@@ -369,11 +451,15 @@ function runAndCacheProbe(kind: HarnessKind, bin: string | null, key: string): P
 
 function applySettings(raw: RawHarnessProbe, settings?: TrifoldSettings): HarnessStatus {
   const configured = settings?.defaultModels?.[raw.kind] || 'default';
-  let detail = raw.detail ?? (settings?.permissionMode === 'full-access' ? undefined : raw.sandboxError);
-  if (!detail && raw.kind === 'dsh' && configured !== 'default') {
-    detail = 'Clear the DSH model override in Settings. The headless profile controls the model.';
-  }
+  const dshModelError = raw.kind === 'dsh' && configured !== 'default'
+    ? 'Clear the DSH model override in Settings. The headless profile controls the model.'
+    : undefined;
+  const detail = raw.detail ?? (settings?.permissionMode === 'full-access' ? undefined : raw.sandboxError) ?? dshModelError;
+  // Claude Code's sandboxError applies to workspace-write workers only; planners run read-only without tools.
+  // Cursor planners always pass --sandbox enabled, so sandbox errors still block planning.
+  const plannerDetail = raw.detail ?? (raw.kind === 'cursor' ? raw.sandboxError : undefined) ?? dshModelError;
   const available = !detail;
+  const plannerAvailable = !plannerDetail;
   const effort = resolveEffort(raw.kind, configured, settings?.defaultEffort ?? 'high', raw.known);
   const efforts = supportedEfforts(raw.kind, configured, raw.known);
   const discoveredDefault = raw.known
@@ -384,6 +470,7 @@ function applySettings(raw: RawHarnessProbe, settings?: TrifoldSettings): Harnes
   return {
     kind: raw.kind,
     available,
+    plannerAvailable,
     binaryPath: raw.binaryPath,
     version: raw.version,
     models: raw.models,

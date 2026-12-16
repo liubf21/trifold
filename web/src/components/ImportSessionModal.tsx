@@ -140,7 +140,7 @@ export function ImportSessionModal({
   const [lastImport, setLastImport] = useState('');
   const [taskId, setTaskId] = useState(defaultTaskId);
   const [newTaskTitle, setNewTaskTitle] = useState(tr('导入的原生会话'));
-  const [planner, setPlanner] = useState<HarnessKind>('codex');
+  const [planner, setPlanner] = useState<HarnessKind>();
   const [preview, setPreview] = useState<Preview | null>(null);
   const [busy, setBusy] = useState<Action | null>(null);
   const remote = mode === 'remote' ? goal?.remote : null;
@@ -149,7 +149,7 @@ export function ImportSessionModal({
   const batch = mode === 'organize';
   const editing = batch && !!preview;
   const writing = busy === 'commit' || busy?.startsWith('import:');
-  const available = harnesses.filter(h => h.available);
+  const available = harnesses.filter(h => h.plannerAvailable ?? h.available);
   const harness = available.find(h => h.kind === planner)?.kind ?? available[0]?.kind;
   const target = tasks.find(task => task.id === taskId) ?? tasks[0];
 
@@ -285,7 +285,7 @@ export function ImportSessionModal({
           <>
             <fieldset className="tf-import-filters" disabled={!!busy}>
               <div className="tf-segmented" role="tablist" aria-label={tr('按执行器筛选')}>
-                {(['all', ...HARNESSES] as const).filter(kind => remote ? kind === 'all' || kind === 'codex' || kind === 'agy' : kind !== 'cursor').map(kind => (
+                {(['all', ...HARNESSES] as const).filter(kind => !remote || kind === 'all' || kind === 'codex' || kind === 'agy').map(kind => (
                   <button key={kind} type="button" role="tab" className="tf-segmented-item"
                     aria-selected={filter === kind} data-active={filter === kind}
                     onClick={() => { setFilter(kind); setError(''); }}>
@@ -566,7 +566,7 @@ function projectPreview(
     }));
     const tasks = rows.filter(row => row.sessionIds.length).map(({ task, sessionIds, steps }) => ({
       title: task.title.trim(), sessionIds,
-      edges: edges.filter(edge => ids.has(edge.from) && sessionIds.includes(edge.to)),
+      edges: edges.filter(edge => ids.has(edge.from) && sessionIds.includes(edge.to) && !duplicates.has(edge.to)),
       followUps: steps.filter(({ key }) => !unchecked.has(key)).map(({ step }) => step),
     }));
     const edgeCount = tasks.reduce((n, task) => n + task.edges.length +

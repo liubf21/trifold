@@ -10,6 +10,7 @@ import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { Worker } from 'node:worker_threads';
 import { isActiveHumanGate } from '../shared/human-gate.ts';
+import { HARNESSES } from '../shared/types.ts';
 import type {
   GoalRemoteConfig, NativeSessionSummary, Point, PointConclusion, Run, SessionEvent, SshTestResult,
 } from '../shared/types.ts';
@@ -988,7 +989,7 @@ test('starter is browsable without a CLI and never replaces existing work', t =>
   ensureStarterGoal(store, bus, store.dataDir, () => null);
   const [goal] = store.listGoals();
   const points = store.listPoints(goal.id);
-  assert.ok(points.length && points.every(p => p.harness === 'codex'));
+  assert.ok(points.length && points.every(p => p.harness === HARNESSES[0]));
   ensureStarterGoal(store, bus, store.dataDir, () => assert.fail('should not probe again'));
   assert.deepEqual(store.listGoals(), [goal]);
   assert.deepEqual(store.listPoints(goal.id), points);

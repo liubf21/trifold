@@ -78,7 +78,7 @@ The [portable Skill](./skills/trifold/SKILL.md) teaches workers how to read evid
 
 ### Native Session Import
 
-If an investigation is already underway, select **Import sessions** in the sidebar to import an eligible local Claude Code, Codex, Antigravity or DSH transcript as a Point, inspect past tool calls, and continue the work.
+If an investigation is already underway, select **Import sessions** in the sidebar to import an eligible local Antigravity, Claude Code, Codex, Cursor or DSH transcript as a Point, inspect past tool calls, and continue the work.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/liubf21/trifold/main/docs/assets/trifold-hero-dark-en.png">

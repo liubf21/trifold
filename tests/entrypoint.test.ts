@@ -174,3 +174,61 @@ const timer = setInterval(() => {
       db.close();
     }
   });
+
+test('serve --watch handles missing import.meta.main and recovers when a replacement hangs in bind',
+  { timeout: 30000 }, async t => {
+    const { cwd, env } = fixture(t);
+    const watchFile = join(cwd, 'server/src/watch.ts');
+    const indexFile = join(cwd, 'server/src/index.ts');
+    // Simulate Node 24.0 / 24.1 where import.meta.main is undefined.
+    writeFileSync(watchFile, readFileSync(watchFile, 'utf8').replace('import.meta.main', 'undefined'));
+    const originalIndex = readFileSync(indexFile, 'utf8');
+    const stub = join(cwd, 'agent.cjs');
+    writeFileSync(stub, '#!/usr/bin/env node\nprocess.exit(0);\n', { mode: 0o755 });
+    const runnerScript = join(cwd, 'run-watch.mjs');
+    writeFileSync(runnerScript, `
+      import { listen } from './server/src/watch.ts';
+      await listen({ host: '127.0.0.1', port: 0, dataDir: process.env.TRIFOLD_DATA_DIR, reloadTimeoutMs: 1200 });
+    `);
+    const child = spawn(process.execPath, ['--experimental-strip-types', runnerScript], {
+      cwd,
+      env: {
+        HOME: cwd, PATH: process.env.PATH, TRIFOLD_DATA_DIR: env.TRIFOLD_DATA_DIR,
+        ...Object.fromEntries(HARNESSES.map(kind => ['TRIFOLD_' + kind.toUpperCase() + '_BIN', stub])),
+      },
+    });
+    const exited = once(child, 'exit');
+    let log = '';
+    for (const stream of [child.stdout, child.stderr]) stream.on('data', chunk => { log += chunk; });
+    const until = async (check: () => boolean) => {
+      for (let i = 0; i < 400 && child.exitCode === null; i++) {
+        if (check()) return;
+        await delay(25);
+      }
+      assert.fail(log);
+    };
+    try {
+      await until(() => /listening on http:.*\n/.test(log));
+      const url = log.match(/listening on (http:\/\/\S+)/)![1];
+      assert.equal((await fetch(url + '/api/health')).status, 200);
+
+      // Make bind() hang forever in the candidate; the supervisor must time out, kill it, and rebind the previous server.
+      writeFileSync(indexFile, originalIndex.replace(
+        'export async function bind(app: ReturnType<typeof startServer>, port = app.port) {',
+        'export async function bind(app: ReturnType<typeof startServer>, port = app.port) {\n  await new Promise(() => {});',
+      ));
+      await until(() => log.includes('reload failed; retaining previous server') && log.split('listening on ' + url).length === 3);
+      assert.equal((await fetch(url + '/api/health')).status, 200);
+
+      // Reverting the hang must trigger a fresh reload (proving busy was cleared).
+      writeFileSync(indexFile, originalIndex);
+      await until(() => log.split('listening on ' + url).length === 4);
+      assert.equal((await fetch(url + '/api/health')).status, 200);
+
+      child.kill();
+      assert.equal((await exited)[0], 0, log);
+    } finally {
+      child.kill();
+      await exited;
+    }
+  });

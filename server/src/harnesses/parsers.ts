@@ -686,7 +686,7 @@ export function parseCodexNativeRollout(filePath: string): SessionEvent[] {
 }
 
 export function parseNativeTranscript(harness: HarnessKind, transcript: string): SessionEvent[] {
-  if (harness === 'cursor') throw new Error('Cursor transcript import is not supported');
+  if (harness === 'cursor') return parseCursorText(transcript);
   if (harness === 'dsh') return parseDshText(transcript);
   if (harness === 'codex') return parseCodexText(transcript);
   if (harness === 'claude') return parseClaudeText(transcript);
@@ -845,6 +845,48 @@ function parseClaudeText(transcript: string): SessionEvent[] {
         case 'text': return body && block === texts[0]
           ? [row.type === 'user' ? event(now, 'user', 'User', body) : event(now, 'message', 'Claude Code', body)] : [];
         case 'thinking': return string(block.thinking) ? [event(now, 'thinking', 'Thinking', block.thinking)] : [];
+        case 'tool_use': return [{ ...event(now, 'tool_call', nativeToolTitle(name, block.input), block.input), toolName: name }];
+        case 'tool_result': return [event(now, 'tool_result', 'Tool output', block.content, block.is_error ? 'error' : 'ok')];
+      }
+      return [];
+    });
+  });
+}
+
+export function cursorUserText(raw: string): string {
+  const query = /<user_query>([\s\S]*?)<\/user_query>/i.exec(raw)?.[1];
+  const body = query ?? raw
+    .replace(/<timestamp>[\s\S]*?<\/timestamp>/gi, '')
+    .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, '');
+  return body.trim();
+}
+
+export function parseCursorNativeTranscript(filePath: string): SessionEvent[] {
+  return parseCursorText(readTranscriptText(filePath));
+}
+
+function parseCursorText(transcript: string): SessionEvent[] {
+  return nativeEvents('cursor', transcript, (row, now) => {
+    if (row.type === 'turn_ended') {
+      const failure = row.status === 'error' ? string(row.error) : '';
+      return failure ? [event(now, 'error', 'Cursor', failure, 'error')] : [];
+    }
+    if (row.role !== 'user' && row.role !== 'assistant') return [];
+    const message = object(row.message);
+    const blocks = Array.isArray(message.content) ? message.content.map(object) : [{ type: 'text', text: message.content }];
+    const texts = blocks.filter(block => block.type === 'text');
+    let body = texts.map(block => string(block.text)).filter(Boolean).join('\n\n');
+    if (row.role === 'user') body = cursorUserText(body);
+    return blocks.flatMap((block): Event[] => {
+      const name = string(block.name);
+      switch (block.type) {
+        case 'text': return body && block === texts[0]
+          ? [row.role === 'user' ? event(now, 'user', 'User', body) : event(now, 'message', 'Cursor', body)] : [];
+        case 'thinking':
+        case 'reasoning': {
+          const thought = string(block.thinking ?? block.text);
+          return thought ? [event(now, 'thinking', 'Thinking', thought)] : [];
+        }
         case 'tool_use': return [{ ...event(now, 'tool_call', nativeToolTitle(name, block.input), block.input), toolName: name }];
         case 'tool_result': return [event(now, 'tool_result', 'Tool output', block.content, block.is_error ? 'error' : 'ok')];
       }

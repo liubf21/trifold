@@ -8,6 +8,7 @@ import {
 import { tmpdir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { zstdCompressSync } from 'node:zlib';
 import { HARNESSES } from '../shared/types.ts';
 import { ensureStarterGoal } from '../server/src/api/seed.ts';
 import { startServer } from '../server/src/index.ts';
@@ -35,9 +36,26 @@ function findChrome() {
 function seedNativeSessions(home) {
   const sessions = join(home, '.codex/sessions/2026/01/01');
   const conversations = join(home, '.gemini/antigravity-cli/conversations');
+  const cursorDir = join(home, '.cursor/projects/workspace-gamma/agent-transcripts/cursor-review');
+  const cursorTermDir = join(home, '.cursor/projects/workspace-gamma/terminals');
+  const dshDir = join(home, '.dsh/sessions/--workspace-delta--/session-dsh-review');
   mkdirSync(sessions, { recursive: true });
   mkdirSync(conversations, { recursive: true });
+  mkdirSync(cursorDir, { recursive: true });
+  mkdirSync(cursorTermDir, { recursive: true });
+  mkdirSync(dshDir, { recursive: true });
   writeFileSync(join(conversations, 'metadata.db'), '');
+  writeFileSync(join(cursorTermDir, '1.txt'), '---\ncwd: "/workspace/gamma"\n---\n');
+  writeFileSync(join(cursorDir, 'cursor-review.jsonl'), [
+    { role: 'user', message: { content: [{ type: 'text', text: '<user_query>\nInspect Cursor rollout\n</user_query>' }] } },
+    { role: 'assistant', message: { content: [{ type: 'text', text: 'Completed cursor-review' }] } },
+    { type: 'turn_ended', status: 'success' },
+  ].map(row => JSON.stringify(row)).join('\n'));
+  writeFileSync(join(dshDir, 'session.v4.jsonl.zstd'), zstdCompressSync([
+    { type: 'session', version: 4, id: 'session-dsh-review', cwd: '/workspace/delta', createdAt: Date.now(), delegationDepth: 0, isSeeded: false, agentPreset: 'standard' },
+    { type: 'user/message', surfaceOp: 'append', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'Inspect DSH transcript' }] } },
+    { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'Completed dsh-review' }] } } },
+  ].map(row => JSON.stringify(row)).join('\n') + '\n'));
   for (const [id, project, message] of [
     ['alpha-design', 'alpha', 'Design the alpha pipeline'],
     ['alpha-test', 'alpha', 'Verify the alpha pipeline'],
@@ -606,7 +624,8 @@ async function inspectPage(fixture, width, height) {
     await click('.tf-commandbar-wrap button', '新建点');
     const cp = modal + '[aria-label="新建探索点"]';
     await audit('create point', () => !!$(cp + ' .tf-modal') && !!$(cp + ' #cp-task option[value="__new__"]'));
-    check($('#cp-harness').options.length === 5, 'refresh did not expose all ready harnesses');
+    check([...$('#cp-harness').options].map(o => o.value).join(',') === 'agy,claude,codex,cursor,dsh',
+      'refresh did not expose all ready harnesses in alphabetical order');
     choose(cp + ' #cp-harness', 'cursor');
     await audit('Cursor CLI model', () => !!$(cp + ' [aria-label="模型"]:disabled') && !!find(cp, '自动（CLI 默认）'));
     choose(cp + ' #cp-harness', 'dsh');
@@ -766,13 +785,19 @@ async function inspectPage(fixture, width, height) {
     await closeSidebar();
     await click('.tf-import-header button[role="tab"]', '导入到当前目标');
     await audit('import session', () => !!$('#import-target-task') && !!find('.tf-import-row', 'Design the alpha pipeline'));
-    check(!find('.tf-import-filters button', 'Cursor'), 'Cursor chats cannot be imported from disk');
-    check(!!find('.tf-import-filters button', 'DSH'), 'missing local DSH filter');
-    check(all('.tf-import-row button:enabled').length === 3, 'expected three unimported single-session actions by default');
+    check(all('.tf-import-filters [role="tablist"] button').map(b => b.textContent).join(',') === '全部,AGY,Claude,Codex,Cursor,DSH',
+      'local import filters should list all harnesses in alphabetical order');
+    check(all('.tf-import-row button:enabled').length === 5, 'expected five unimported single-session actions by default');
     check(!find('.tf-import-row', 'Previously imported simulation'), 'single import should hide already-imported sessions by default');
     check(!find('.tf-import-row', '仅元数据'), 'metadata-only records should not clutter selectable session rows');
+    await click('.tf-import-filters button', 'Cursor');
+    await audit('cursor import filter', () => all('.tf-import-row').length === 1 && !!find('.tf-import-row', 'Inspect Cursor rollout'));
+    await click('.tf-import-filters button', 'DSH');
+    await audit('dsh import filter', () => all('.tf-import-row').length === 1 && !!find('.tf-import-row', 'Inspect DSH transcript'));
+    await click('.tf-import-filters button', '全部');
+    await audit('all import filter restored', () => all('.tf-import-row button:enabled').length === 5);
     await click('.tf-import-filters input[type="checkbox"]');
-    await audit('single show previous imports', () => all('.tf-import-row button:enabled').length === 3 &&
+    await audit('single show previous imports', () => all('.tf-import-row button:enabled').length === 5 &&
       find('.tf-import-row', 'Previously imported simulation')?.querySelector('button').disabled);
     await click('[aria-label="关闭窗口"]');
   });
@@ -804,12 +829,15 @@ async function inspectPage(fixture, width, height) {
       const health = await res.json();
       for (const h of health.harnesses) {
         h.available = available.includes(h.kind);
+        h.plannerAvailable = plannerOnly ? plannerOnly.includes(h.kind) : h.available;
         h.models = [];
       }
       return Response.json(health);
     };
-    async function recheck(kinds) {
+    let plannerOnly;
+    async function recheck(kinds, planners) {
       available = kinds;
+      plannerOnly = planners;
       await click(cp + ' button', '本地执行器');
       await click(dialog + ' [aria-label="重新检测执行器"]');
       await wait(() => $(dialog + ' [aria-label="重新检测执行器"]:enabled'), 'health refreshed');
@@ -851,6 +879,21 @@ async function inspectPage(fixture, width, height) {
       await audit('second empty lane', () => $('#cp-task')?.value === fixture.destination.id);
       check(!$('#cp-harness') && !find(modal + ' button', '创建并运行'), 'offline first step offers a run');
       await click(modal + ' button', '取消');
+      // Worker-restricted Claude Code (e.g. Linux / older CLI) still keeps read-only planning enabled.
+      await openSidebar();
+      await click('.tf-harness-summary');
+      available = [];
+      plannerOnly = ['claude'];
+      await click(dialog + ' [aria-label="重新检测执行器"]');
+      await wait(() => $(dialog + ' [aria-label="重新检测执行器"]:enabled'), 'planner-only health refreshed');
+      await click(dialog + ' [aria-label="关闭窗口"]');
+      await closeSidebar();
+      setVal($('.tf-command-form input'), 'Plan read-only');
+      await frame();
+      check($('.tf-command-form select').value === 'claude' && !$('.tf-command-form select').disabled &&
+        !$('.tf-command-form button[type="submit"]').disabled && find('.tf-graph-actions button', '运行就绪步骤').disabled,
+        'planner-ready harness should keep read-only planning enabled when only workers are restricted');
+      setVal($('.tf-command-form input'), '');
       await goal(main);
       await wait(() => cards() === fixture.count, 'back to main goal');
       await drawer(fixture.rich);
@@ -920,8 +963,8 @@ async function inspectPage(fixture, width, height) {
     check(!$(dialog + ' [aria-label="默认思考强度"]'), 'the harness tab should not show run settings');
     await click(dialog + ' [aria-label="关闭窗口"]');
     await openSidebar();
-    check(!!find(summaryBar, 'Codex · AGY +3') && !!find(summaryBar, '5/5'),
-      `expected refreshed harness summary showing Codex · AGY +3 and 5/5, got ${$(summaryBar)?.textContent}`);
+    check(!!find(summaryBar, 'AGY · Claude +3') && !!find(summaryBar, '5/5'),
+      `expected refreshed harness summary showing AGY · Claude +3 and 5/5, got ${$(summaryBar)?.textContent}`);
     await click('.tf-sidebar button[aria-label="打开设置"]');
     const inputSelector = dialog + ' input[aria-label="Agent 自动派生上限"]';
     const permGroup = dialog + ' [aria-label="执行权限"]';
@@ -930,10 +973,12 @@ async function inspectPage(fixture, width, height) {
       $(inputSelector)?.value === '20' && !!find(dialog, '已派生 1 / 20') &&
       !!find(dialog + ' [aria-label="默认思考强度"] button', 'max') && !!find(dialog, '实际强度'));
     const modelRows = all(dialog + ' .tf-settings-model-row');
-    check(modelRows.length === 5 && !!$(dialog + ' [aria-label="DSH 默认模型"]:disabled') &&
-      !!find(dialog + ' .tf-settings-model-row', '由 dsh 配置') && modelRows[0].textContent.endsWith('medium') && !$(section) &&
+    check(modelRows.map(row => row.firstElementChild.textContent).join(',') === 'AGY,Claude,Codex,Cursor,DSH' &&
+      !!$(dialog + ' [aria-label="DSH 默认模型"]:disabled') &&
+      !!find(dialog + ' .tf-settings-model-row', '由 dsh 配置') &&
+      modelRows[0].textContent.endsWith('max') && modelRows[2].textContent.endsWith('medium') && !$(section) &&
       modelRows.every((row, index) => !index || row.getBoundingClientRect().top >= modelRows[index - 1].getBoundingClientRect().bottom),
-      'each harness should have its own model row with the effort it really uses');
+      'each harness should have its own model row in alphabetical order with the effort it really uses');
     await click(permGroup + ' button', '完全权限');
     await audit('permission mode full-access', () =>
       find(permGroup + ' button', '完全权限')?.getAttribute('aria-pressed') === 'true' &&
@@ -1257,6 +1302,10 @@ async function inspectPage(fixture, width, height) {
       const rows = '.tf-workspace-body tbody tr';
       await audit('list', () => all(rows).length === fixture.count);
       checkPreviews(rows);
+      warning = '';
+      find(rows, fixture.gate.title).querySelector('button').click();
+      await frame();
+      check(warning.includes('跳过本次拍板') && !runs.length, 'list Run button must confirm before skipping a human decision');
       await expectRun(find(rows, fixture.spawned.title).querySelector('button'), fixture.spawned, 'auto');
       await view('待拍板');
       const failed = 'section[aria-label="执行失败"]';
@@ -1630,8 +1679,9 @@ async function inspectPage(fixture, width, height) {
       setVal(input, 'Changed notes');
       await click(form + ' button[type="submit"]');
       await wait(() => warnings.length === 1, 'impact confirmation');
-      check(done.length > 0 && warnings[0].includes(done.length + ' 个已完成') && warnings[0].includes('过期') &&
-        !writes.length && input.isConnected && input.value === 'Changed notes', 'decline lost draft or wrote: ' + warnings[0]);
+      check(done.length > 0 && warnings[0].includes(done.length + ' 个已完成') && warnings[0].includes('1 个进行中的人工提问') &&
+        warnings[0].includes('过期') && !writes.length && input.isConnected && input.value === 'Changed notes',
+        'decline lost draft, missed open worker questions, or wrote: ' + warnings[0]);
       await click(form + ' button', '取消');
       await openSidebar();
       await click(action('编辑目标'));
@@ -1644,9 +1694,9 @@ async function inspectPage(fixture, width, height) {
       await click(nav + ' form button[type="submit"]', 'Save');
       await audit('background saved', () => !$(editor) &&
         done.every(p => !!find('.tf-node-card[data-status="stale"]', p.title)));
-      check(warnings.length === 2 && warnings[1].includes(String(done.length)) && /stale/i.test(warnings[1]) &&
-        writes.length === 1 && writes[0].description === 'Reviewed notes' && Object.keys(writes[0]).length === 1,
-        'sidebar bypassed confirmation or wrote unrelated fields: ' + JSON.stringify({ warnings, writes }));
+      check(warnings.length === 2 && warnings[1].includes(String(done.length)) && warnings[1].includes('Open questions: 1') &&
+        /stale/i.test(warnings[1]) && writes.length === 1 && writes[0].description === 'Reviewed notes' && Object.keys(writes[0]).length === 1,
+        'sidebar bypassed confirmation, missed open questions, or wrote unrelated fields: ' + JSON.stringify({ warnings, writes }));
       await click(action('Edit goal'));
       await click(nav + ' form button[type="submit"]', 'Save');
       await wait(() => !$(editor), 'unchanged save');
@@ -1670,9 +1720,9 @@ async function inspectPage(fixture, width, height) {
     check($(hidden)?.checked && !imported(), 'previously imported session should be hidden by default');
     check(all(rows).length === 0, 'directory groups should start collapsed by default');
     await click('.tf-import-filters button', '全部展开');
-    await audit('expanded groups', () => all(rows).length === 3);
+    await audit('expanded groups', () => all(rows).length === 5);
     check(!find(rows, '仅元数据'), 'metadata-only session should not render as a selectable row');
-    for (const [name, count] of [['alpha', 2], ['beta', 1]]) {
+    for (const [name, count] of [['alpha', 2], ['beta', 1], ['gamma', 1], ['delta', 1]]) {
       const group = find('.tf-import-group', '/workspace/' + name);
       check(group?.querySelectorAll(rows).length === count, `expected ${count} rows in ${name}`);
     }
@@ -1784,7 +1834,11 @@ async function inspectPage(fixture, width, height) {
           preview.plan = { mode: 'ai', warnings: ['已移除重复依赖：a → b'], goals: [
             { title: '未分组历史会话', cwd: '/workspace/alpha', tasks: [{
               title: '历史会话', sessionIds: ['alpha-design', 'alpha-test', 'fixture-simulation'],
-              edges: [{ from: 'alpha-test', to: 'alpha-design' }],
+              edges: [
+                { from: 'alpha-test', to: 'alpha-design' },
+                { from: 'alpha-design', to: 'fixture-simulation' },
+                { from: 'fixture-simulation', to: 'alpha-design' },
+              ],
               followUps: [
                 { title: 'Orphan', prompt: 'Review test', dependsOn: ['alpha-test'] },
                 { title: 'Keep', prompt: 'Review design', dependsOn: ['alpha-design'] },
@@ -1845,11 +1899,14 @@ async function inspectPage(fixture, width, height) {
       const added = after.points.filter(p => !before.points.some(old => old.id === p.id));
       const follow = added.find(p => p.title === 'Keep');
       const design = added.find(p => p.nativeSessionId === 'alpha-design');
+      const existingSim = before.points.find(p => p.nativeSessionId === 'fixture-simulation');
       check(plans === 2 && added.length === 3 && added.some(p => p.nativeSessionId === 'beta-review') &&
         follow?.status === 'pending' && after.edges.some(e => e.fromPointId === design?.id && e.toPointId === follow.id) &&
+        after.edges.some(e => e.fromPointId === existingSim?.id && e.toPointId === design?.id) &&
+        !after.edges.some(e => e.fromPointId === design?.id && e.toPointId === existingSim?.id) &&
         after.tasks.some(t => t.id === design?.taskId && t.title === 'Edited history') &&
         after.goal.description === before.goal.description && after.goal.cwd === before.goal.cwd,
-        'unexpected recovered session, duplicate, follow-up, task or goal metadata');
+        'unexpected recovered session, duplicate edge, follow-up, task or goal metadata');
     } finally {
       window.fetch = original;
       choose('.tf-language', 'zh-CN');
@@ -2002,6 +2059,7 @@ async function main() {
   process.env.HOME = home;
   process.env.CODEX_HOME = join(home, '.codex');
   process.env.DSH_HOME = join(home, '.dsh');
+  delete process.env.CURSOR_DATA_DIR;
   delete process.env.CLAUDE_CONFIG_DIR;
   let browser, page;
   let stderr = '';

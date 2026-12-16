@@ -78,7 +78,8 @@ export function CommandBar({
   const [chosenHarness, setHarness] = useState<HarnessKind>();
   const [savingAutoAdvance, setSavingAutoAdvance] = useState(false);
   const available = harnesses?.filter(h => h.available);
-  const harness = chosenHarness ?? available?.[0]?.kind ?? HARNESSES[0];
+  const planners = harnesses?.filter(h => h.plannerAvailable ?? h.available);
+  const harness = planners?.find(h => h.kind === chosenHarness)?.kind ?? planners?.[0]?.kind ?? chosenHarness ?? HARNESSES[0];
   const readyCount = readyPointIds.length;
   const offline = available && readyPointIds.find(id =>
     !available.some(h => h.kind === pointsById.get(id)?.harness),
@@ -97,7 +98,8 @@ export function CommandBar({
 
   const gettingStarted = !goal.autoAdvance && !points.some(p => p.lastRunId || p.activeRunId);
   const noHarness = !available?.length;
-  const canSubmit = !disabled && !planning && !noHarness && instruction.trim().length > 0;
+  const noPlanner = !planners?.length;
+  const canSubmit = !disabled && !planning && !noPlanner && instruction.trim().length > 0;
 
   const handleToggleAutoAdvance = async () => {
     setSavingAutoAdvance(true);
@@ -171,11 +173,13 @@ export function CommandBar({
             style={{ width: 92, flexShrink: 0, fontSize: 'var(--text-caption)' }}
             value={harness}
             onChange={(e) => setHarness(e.target.value as HarnessKind)}
-            disabled={disabled || planning || noHarness}
+            disabled={disabled || planning || noPlanner}
             aria-label={tr('规划执行器')}
           >
             {HARNESSES.map((kind) => (
-              <option key={kind} value={kind}>{getHarnessShortName(kind)}</option>
+              <option key={kind} value={kind} disabled={Boolean(planners && !planners.some(h => h.kind === kind))}>
+                {getHarnessShortName(kind)}
+              </option>
             ))}
           </select>
 
@@ -273,7 +277,11 @@ export function CommandBar({
             <span>{tr('检测中')}</span>
           ) : noHarness ? (
             <>
-              <span>{tr('暂无就绪的 AI 工具。可以先用「新建点」手写步骤。')}</span>
+              <span>
+                {noPlanner
+                  ? tr('暂无就绪的 AI 工具。可以先用「新建点」手写步骤。')
+                  : tr('暂无就绪的执行器运行步骤，但仍可使用上方 AI 规划或手动「新建点」。')}
+              </span>
               <button type="button" className="tf-btn tf-btn-sm" onClick={onOpenHarnesses}>{tr('查看安装提示')}</button>
             </>
           ) : !points.length && !collapsed ? (

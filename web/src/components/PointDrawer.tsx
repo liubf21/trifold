@@ -663,7 +663,6 @@ export function PointDrawer({
               className={needsDecision ? 'tf-btn tf-btn-sm' : 'tf-btn tf-btn-sm tf-btn-primary'}
               disabled={actionBusy !== null}
               onClick={async () => {
-                if (needsDecision && !window.confirm(tr('直接运行会跳过本次拍板，且可能消耗额度。仍要运行吗？'))) return;
                 setActionBusy('run');
                 try {
                   await onRunPoint(point.id, { mode: runContextMode });
