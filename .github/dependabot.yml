@@ -1,19 +1,14 @@
 version: 2
+# Zero disables routine version PRs. Security updates are managed in repository settings.
 updates:
   - package-ecosystem: "npm"
     directory: "/"
     schedule:
       interval: "weekly"
-    open-pull-requests-limit: 5
-    groups:
-      npm-minor-and-patch:
-        update-types: [minor, patch]
+    open-pull-requests-limit: 0
 
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "weekly"
-    open-pull-requests-limit: 5
-    groups:
-      actions:
-        patterns: ["*"]
+    open-pull-requests-limit: 0

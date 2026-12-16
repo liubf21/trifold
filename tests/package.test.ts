@@ -85,7 +85,7 @@ test('npm tarball installs offline and serves the UI, CLI, MCP and Skill without
   const [pack] = JSON.parse(npm(root, ['pack', '--json', '--pack-destination', cwd]));
   const required = new Set([
     'package.json', 'README.md', 'LICENSE', 'bin/trifold.mjs', 'skills/trifold/SKILL.md',
-    'shared/types.js', 'shared/starter.js', 'dist/web/index.html',
+    'shared/types.js', 'shared/human-gate.js', 'shared/starter.js', 'dist/web/index.html',
   ]);
   for (const { path } of pack.files) {
     if (required.delete(path)) continue;
@@ -94,11 +94,15 @@ test('npm tarball installs offline and serves the UI, CLI, MCP and Skill without
   }
   assert.deepEqual([...required], []);
   assert.equal(pack.version, JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version);
-  npm(cwd, ['install', '--ignore-scripts', '--no-audit', '--no-fund', join(cwd, pack.filename)]);
+  npm(cwd, ['install', '--engine-strict', '--ignore-scripts', '--no-audit', '--no-fund', join(cwd, pack.filename)]);
   const bin = join(cwd, 'node_modules/.bin/trifold');
   const run = (args: string[], input?: string) => execFileSync(bin, args, { cwd, env, input, encoding: 'utf8', timeout: 10000 });
   const pkg = JSON.parse(readFileSync(join(cwd, 'node_modules/trifold/package.json'), 'utf8'));
   assert.deepEqual(pkg.dependencies ?? {}, {});
+  const readme = readFileSync(join(cwd, 'node_modules/trifold/README.md'), 'utf8');
+  for (const [, url] of readme.matchAll(/(?:!\[[^\]]*\]\(|\bsrc(?:set)?=")([^")\s]+)/g)) {
+    assert.match(url, /^https:\/\//, 'npm README images must load outside the repository');
+  }
   assert.equal(run(['--version']).trim(), pack.version);
   const init = JSON.parse(run(['mcp'], '{"jsonrpc":"2.0","id":1,"method":"initialize"}\n'));
   assert.equal(init.result.serverInfo.version, pack.version);
@@ -123,6 +127,7 @@ test('npm tarball installs offline and serves the UI, CLI, MCP and Skill without
     assert.equal(graph.goal.cwd, join(cwd, 'local data', 'starter'));
     assert.ok(existsSync(graph.goal.cwd));
   });
+  await launch(options, bin, ['serve', '--watch', '--host', '127.0.0.1', '--port', '0', '--data-dir', 'local data'], false);
   assert.equal(health.dataDir, join(cwd, 'local data'));
   assert.ok(!existsSync(env.TRIFOLD_DATA_DIR!));
 });

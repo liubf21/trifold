@@ -1,4 +1,5 @@
-import { diagnostic } from '../lib/diagnostics.ts';
+import { DecisionForm, type AnswerPoint } from './DecisionForm.tsx';
+import { diagnostic, failureMessage } from '../lib/diagnostics.ts';
 import { tr } from '../lib/i18n.ts';
 import { useMemo, useState } from 'react';
 import {
@@ -23,14 +24,9 @@ interface InboxViewProps {
   points: Point[];
   edges: Edge[];
   runsByPoint: Record<string, Run[]>;
-  onAnswerPoint: (
-    pointId: string,
-    body: {
-      answer: string;
-      rerunPoint?: boolean;
-    },
-  ) => Promise<boolean>;
-  onRunPoint: (pointId: string, mode?: 'fresh' | 'resume') => Promise<void>;
+  onAnswerPoint: AnswerPoint;
+  unfinishedInputTitles: (pointId: string) => string[];
+  onRunPoint: (pointId: string, options?: { mode: 'fresh' | 'resume' }) => Promise<void>;
   onRunAllStale: () => Promise<void>;
   onSelectPoint: (pointId: string, tab?: 'overview' | 'session') => void;
   onReturnToGraph: () => void;
@@ -42,6 +38,7 @@ export function InboxView({
   edges,
   runsByPoint,
   onAnswerPoint,
+  unfinishedInputTitles,
   onRunPoint,
   onRunAllStale,
   onSelectPoint,
@@ -111,13 +108,7 @@ export function InboxView({
   }
 
   return (
-    <div
-      style={{
-        flex: 1,
-        overflowY: 'auto',
-        padding: '24px 24px 48px',
-      }}
-    >
+    <div className="tf-inbox-view">
       <div
         style={{
           maxWidth: 840,
@@ -168,6 +159,7 @@ export function InboxView({
             <div
               style={{
                 display: 'flex',
+                flexWrap: 'wrap',
                 alignItems: 'center',
                 justifyContent: 'space-between',
                 gap: 12,
@@ -210,14 +202,16 @@ export function InboxView({
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
               {stalePoints.map((point) => {
+                const unfinished = unfinishedInputTitles(point.id);
                 const downstreamCount = computeStaleBlastRadius(
                   point.id,
                   edges,
                 ).size;
                 const busy = runningId === point.id;
                 return (
-                  <div
+                  <article
                     key={point.id}
+                    aria-label={point.title}
                     style={{
                       padding: '14px 16px',
                       borderRadius: 'var(--radius-card)',
@@ -271,6 +265,11 @@ export function InboxView({
                       >
                         {tr('过期原因：')}{point.staleReason ? diagnostic(point.staleReason) : tr('上游探索点已变更')}
                       </div>
+                      {unfinished.length > 0 && (
+                        <div style={{ fontSize: 'var(--text-caption)', overflowWrap: 'anywhere' }}>
+                          {tr('等待前置：{0}', unfinished.join(tr('，')))}
+                        </div>
+                      )}
                       {downstreamCount > 0 && (
                         <div
                           style={{
@@ -283,7 +282,7 @@ export function InboxView({
                       )}
                     </div>
 
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
                       <button
                         type="button"
                         className="tf-btn tf-btn-sm"
@@ -293,12 +292,12 @@ export function InboxView({
                       </button>
                       <button
                         type="button"
-                        className="tf-btn tf-btn-sm tf-btn-primary"
+                        className={unfinished.length ? 'tf-btn tf-btn-sm' : 'tf-btn tf-btn-sm tf-btn-primary'}
                         disabled={busy}
                         onClick={async () => {
                           setRunningId(point.id);
                           try {
-                            await onRunPoint(point.id, 'fresh');
+                            await onRunPoint(point.id);
                           } finally {
                             setRunningId(null);
                           }
@@ -309,10 +308,10 @@ export function InboxView({
                         ) : (
                           <RefreshCw size={13} />
                         )}
-                        <span>{tr('立即重跑')}</span>
+                        <span>{unfinished.length ? tr('仍要重跑') : tr('立即重跑')}</span>
                       </button>
                     </div>
-                  </div>
+                  </article>
                 );
               })}
             </div>
@@ -414,15 +413,11 @@ export function InboxView({
                           wordBreak: 'break-word',
                         }}
                       >
-                        {latestRun?.status === 'interrupted'
-                          ? point.nativeSessionId
-                            ? tr('上次执行被意外中断（如服务重启）。中断前上下文与文件进度已保留，可直接从断点续跑。')
-                            : tr('上次执行被意外中断（如服务重启），尚未生成会话记录，可直接重新运行。')
-                          : latestRun?.error || tr('运行异常终止，请打开 Session 轨迹检查原始日志。')}
+                        {failureMessage(latestRun)}
                       </div>
                     </div>
 
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
                       <button
                         type="button"
                         className="tf-btn tf-btn-sm"
@@ -441,7 +436,7 @@ export function InboxView({
                               latestRun?.status === 'interrupted' && point.nativeSessionId
                                 ? 'resume'
                                 : 'fresh';
-                            await onRunPoint(point.id, mode);
+                            await onRunPoint(point.id, { mode });
                           } finally {
                             setRunningId(null);
                           }
@@ -480,48 +475,15 @@ function NeedsHumanCard({
   point: Point;
   taskTitle?: string;
   downstreamCount: number;
-  onAnswer: (
-    pointId: string,
-    body: { answer: string; rerunPoint?: boolean },
-  ) => Promise<boolean>;
+  onAnswer: AnswerPoint;
   onOpenDetail: () => void;
 }) {
-  const q = point.pendingQuestion;
-  const [answer, setAnswer] = useState('');
-  const [submittingMode, setSubmittingMode] = useState<'save' | 'rerun' | null>(
-    null,
-  );
-
-  const submitAnswer = async (rerunPoint: boolean) => {
-    const text = answer.trim();
-    if (!text || submittingMode !== null) return;
-    setSubmittingMode(rerunPoint ? 'rerun' : 'save');
-    try {
-      const submitted = await onAnswer(point.id, {
-        answer: text,
-        rerunPoint,
-      });
-      if (submitted) setAnswer('');
-    } finally {
-      setSubmittingMode(null);
-    }
-  };
-
   return (
-    <form
-      onSubmit={(e) => {
-        e.preventDefault();
-        void submitAnswer(true);
-      }}
-      style={{
-        padding: '16px 18px',
-        borderRadius: 'var(--radius-card)',
-        border: '1.5px solid var(--color-warning)',
-        background: 'var(--color-surface)',
-        display: 'flex',
-        flexDirection: 'column',
-        gap: 12,
-      }}
+    <DecisionForm
+      key={point.pendingQuestion?.askedAt}
+      point={point}
+      downstreamCount={downstreamCount}
+      onAnswer={onAnswer}
     >
       <div
         style={{
@@ -560,96 +522,6 @@ function NeedsHumanCard({
           {tr('打开详情')}
         </button>
       </div>
-
-      {/* Agent Question */}
-      <div
-        style={{
-          padding: '10px 12px',
-          borderRadius: 'var(--radius-tight)',
-          background: 'var(--color-warning-soft)',
-          color: 'var(--color-ink)',
-          lineHeight: 'var(--leading-prose)',
-          whiteSpace: 'pre-wrap',
-        }}
-      >
-        {q?.question || tr('Agent 请求人工确认后继续推进。')}
-      </div>
-
-      {/* Quick Options */}
-      {q && q.options.length > 0 && (
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-          {q.options.map((opt, idx) => {
-            const active = answer === opt;
-            return (
-              <button
-                key={idx}
-                type="button"
-                className={`tf-btn tf-btn-sm ${active ? 'tf-btn-primary' : ''}`}
-                onClick={() => setAnswer(opt)}
-              >
-                {opt}
-              </button>
-            );
-          })}
-        </div>
-      )}
-
-      {/* Custom Answer */}
-      <textarea
-        className="tf-textarea"
-        rows={2}
-        placeholder={tr('选择上方选项，或直接输入你的明确拍板结论…')}
-        value={answer}
-        onChange={(e) => setAnswer(e.target.value)}
-        required
-      />
-
-      {/* Honest Note + Crisp Action Buttons */}
-      <div
-        style={{
-          display: 'flex',
-          flexWrap: 'wrap',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          gap: 12,
-        }}
-      >
-        <span
-          style={{
-            fontSize: 'var(--text-caption)',
-            color: downstreamCount > 0 ? 'var(--color-stale)' : 'var(--color-muted)',
-          }}
-        >
-          {downstreamCount > 0
-            ? tr('确认后锁定，影响后续 {0} 步。「继续执行」会让 AI 运行这一步。', downstreamCount)
-            : tr('决定将锁定。「继续执行」会让 AI 运行这一步。')}
-        </span>
-
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          <button
-            type="button"
-            className={point.lastRunId ? 'tf-btn' : 'tf-btn tf-btn-primary'}
-            disabled={!answer.trim() || submittingMode !== null}
-            onClick={() => void submitAnswer(false)}
-          >
-            {submittingMode === 'save' ? (
-              <Loader2 size={14} className="animate-spin" />
-            ) : null}
-            <span>{tr('确认决定')}</span>
-          </button>
-
-          <button
-            type="submit"
-            className={point.lastRunId ? 'tf-btn tf-btn-primary' : 'tf-btn'}
-            disabled={!answer.trim() || submittingMode !== null}
-          >
-            {submittingMode === 'rerun' ? (
-              <Loader2 size={14} className="animate-spin" />
-            ) : null}
-            <span>{tr('确认并继续执行')}</span>
-          </button>
-        </div>
-      </div>
-    </form>
+    </DecisionForm>
   );
 }

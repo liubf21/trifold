@@ -52,16 +52,16 @@ Never post credentials, private model IDs, local paths, raw sessions or database
 
 | Job | What it covers |
 | --- | --- |
-| Test | Types and tests on Linux, with the oldest supported and the latest Node 24, and on macOS with the latest |
+| Test | Types and tests on Linux, with the oldest supported Node version and the latest Node 24, and on macOS with the latest Node 24 |
 | Windows startup | Types and server startup. The other tests use POSIX shell stubs and do not run on Windows yet |
 | Build and browser check | Production build and the headless Chrome gate |
 | Repository rules | CLI syntax, private references and commit sign-off |
 
-`CI passed` succeeds only when every job does.
+`verify` succeeds only when every job does. It is the check `main` requires.
 
 ## Review and merging
 
-- A maintainer reviews and merges. Every change reaches `main` through a pull request with a green `CI passed`, including changes by maintainers.
+- A maintainer reviews and merges. Every change reaches `main` through a pull request with a green `verify`, including changes by maintainers. Pull requests are squashed into one commit.
 - A change to a public contract, storage format or agent permissions needs agreement on its issue before review.
 - Push follow-up commits during review instead of rewriting history, so reviewers can see what changed. Adding a missing sign-off is the exception. Resolve a thread once its point is addressed.
 - If `main` breaks, revert first and fix in a new pull request.

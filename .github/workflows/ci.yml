@@ -25,7 +25,7 @@ jobs:
       matrix:
         include:
           # Keep this version equal to the minimum in package.json "engines".
-          - { os: ubuntu-latest, node: "24.0.0" }
+          - { os: ubuntu-latest, node: "22.18.0" }
           - { os: ubuntu-latest, node: "24" }
           # macos-latest (arm64) can queue for over 15 minutes; Intel runners have been quicker to start.
           - { os: macos-26-intel, node: "24" }
@@ -110,9 +110,9 @@ jobs:
           done
           exit "$missing"
 
-  # The one check to require on main, so matrix changes never need a settings change.
-  passed:
-    name: CI passed
+  # main requires a check with this exact name. Matrix changes never need a settings change.
+  verify:
+    name: verify
     if: ${{ always() }}
     needs: [test, windows, browser, hygiene]
     runs-on: ubuntu-latest

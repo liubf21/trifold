@@ -1,8 +1,29 @@
-import { language } from './i18n.ts';
+import type { Run } from '../../../shared/types.ts';
+import { language, tr } from './i18n.ts';
+
+export function terminalResumeCommand(run?: Run): string | null {
+  const id = run?.nativeSessionId;
+  // Imported IDs are untrusted. Only copy a single plain, non-option argument.
+  if (!id || !/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(id)) return null;
+  switch (run.harness) {
+    case 'codex': return `codex resume ${id}`;
+    case 'claude': return `claude --resume ${id}`;
+    case 'agy': return `agy --conversation ${id}`;
+    case 'cursor': return `cursor-agent --resume ${id}`;
+    case 'dsh': return null; // --session-id is headless; an interactive profile is optional.
+  }
+}
+
+export function failureMessage(latestRun?: Run): string {
+  if (latestRun?.status === 'interrupted') return tr('上次执行被意外中断，请先查看轨迹确认进度。');
+  const error = latestRun?.status === 'failed' && latestRun.error?.trim();
+  return error || tr('运行异常终止，请打开 Session 轨迹检查原始日志。');
+}
 
 // The API returns prose, including in old runs. Match known system messages
 // only; leave unknown diagnostics and embedded titles intact.
 const explanations = new Map([
+  ['AI 整理失败，请重试或改用按目录整理（0 Token）。', 'AI grouping failed. Try again or group by folder without AI.'],
   ['Agent 派生新节点 (spawn-point)', 'Agent spawned a point (spawn-point)'],
   ['Agent 添加依赖边 (link)', 'Agent added a dependency (link)'],
   ['Agent 提交节点结论 (commit)', 'Agent submitted a result (commit)'],
@@ -28,6 +49,14 @@ const explanations = new Map([
 ]);
 
 const patterns: [RegExp, string][] = [
+  [/^跳过仅含元数据的会话：(.*)$/, 'Skipped metadata-only session: $1'],
+  [/^已忽略重复选择：(.*)$/, 'Ignored duplicate selection: $1'],
+  [/^已忽略未知会话：(.*)$/, 'Ignored unknown session: $1'],
+  [/^已忽略重复会话：(.*)$/, 'Ignored duplicate session: $1'],
+  [/^已补回遗漏会话：(.*)$/, 'Restored omitted sessions: $1'],
+  [/^已移除未知或跨目标依赖：(.*)$/, 'Removed unknown or cross-goal dependency: $1'],
+  [/^已移除重复依赖：(.*)$/, 'Removed duplicate dependency: $1'],
+  [/^已移除循环依赖：(.*)$/, 'Removed cyclic dependency: $1'],
   [/^读取节点 Session: (.*)$/, 'Read session: $1'],
   [/^上游节点「(.+)」指令变更 (\(v\d+\))$/, 'Brief changed: $1 $2'],
   [/^上游节点「(.+)」结论已手动修订 (\(v\d+\))$/, 'Result edited: $1 $2'],

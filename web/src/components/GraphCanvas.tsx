@@ -1,4 +1,3 @@
-import { diagnostic } from '../lib/diagnostics.ts';
 import { language, tr } from '../lib/i18n.ts';
 import {
   useCallback,
@@ -18,6 +17,7 @@ import {
 import type {
   CrossReadRecord,
   Edge,
+  GoalGraphSnapshot,
   Point,
   Task,
 } from '../../../shared/types.ts';
@@ -29,7 +29,7 @@ import {
   getStatusPresentation,
   isPointLive,
 } from '../lib/layout.ts';
-import { markdownPreview } from './MarkdownView.tsx';
+import { pointPreview } from './MarkdownView.tsx';
 
 interface GraphCanvasProps {
   goalId: string;
@@ -39,6 +39,7 @@ interface GraphCanvasProps {
   edges: Edge[];
   crossReads: CrossReadRecord[];
   liveRunIds: string[];
+  runsByPoint: GoalGraphSnapshot['runsByPoint'];
   selectedPointId: string | null;
   focusedTaskId: string | null;
   onSelectPoint: (pointId: string, tab?: 'overview' | 'session') => void;
@@ -65,6 +66,7 @@ export function GraphCanvas({
   edges,
   crossReads,
   liveRunIds,
+  runsByPoint,
   selectedPointId,
   focusedTaskId,
   onSelectPoint,
@@ -338,9 +340,6 @@ export function GraphCanvas({
           >
             {tr('你想先完成什么？')}
           </p>
-          <p style={{ margin: 0, color: 'var(--color-body)', lineHeight: 'var(--leading-prose)' }}>
-            {tr('在上方输入「帮我把这个目标拆成三步」，点「生成改动预览」。满意再点「应用改动」，不会立即运行。')}
-          </p>
           <button
             type="button"
             className="tf-btn tf-btn-primary"
@@ -523,7 +522,7 @@ export function GraphCanvas({
                   )}
                 </div>
 
-                {!lane.isVirtual && (
+                {!lane.isVirtual && lane.pointCount > 0 && (
                   <button
                     type="button"
                     className="tf-icon-btn"
@@ -547,11 +546,18 @@ export function GraphCanvas({
                     display: 'flex',
                     alignItems: 'center',
                     padding: '0 24px',
-                    fontSize: 'var(--text-caption)',
-                    color: 'var(--color-muted)',
+                    justifyContent: points.length ? 'flex-start' : 'center',
                   }}
                 >
-                  {tr('点右上角的「+」写下第一步')}
+                  <button
+                    type="button"
+                    className="tf-btn"
+                    onClick={() => onOpenCreatePoint(lane.taskId)}
+                    aria-label={tr('在 {0} 中新增探索点', lane.title)}
+                  >
+                    <Plus size={14} />
+                    {tr('自己写第一步（新建点）')}
+                  </button>
                 </div>
               )}
             </div>
@@ -671,22 +677,6 @@ export function GraphCanvas({
             !isUpstream &&
             !isBlast &&
             !isUnlinkedReadSource;
-
-          let previewText = '';
-          let previewTone: 'default' | 'warning' | 'stale' | 'muted' = 'muted';
-          if (point.status === 'needs_human' && point.pendingQuestion?.question) {
-            previewText = point.pendingQuestion.question;
-            previewTone = 'warning';
-          } else if (point.status === 'stale' && point.staleReason) {
-            previewText = diagnostic(point.staleReason);
-            previewTone = 'stale';
-          } else if (point.conclusion?.summary) {
-            previewText = markdownPreview(point.conclusion.summary);
-            previewTone = 'default';
-          } else {
-            previewText = point.prompt;
-            previewTone = 'muted';
-          }
 
           const showStatusText =
             point.status === 'needs_human' ||
@@ -836,14 +826,14 @@ export function GraphCanvas({
                     marginBottom: 'auto',
                     width: '100%',
                     color:
-                      previewTone === 'warning' || previewTone === 'stale'
+                      point.status === 'needs_human' || point.status === 'stale'
                         ? 'var(--color-stale)'
-                        : previewTone === 'default'
+                        : point.status === 'failed' || point.conclusion?.summary
                           ? 'var(--color-body)'
                           : 'var(--color-muted)',
                   }}
                 >
-                  {previewText || '—'}
+                  {pointPreview(point, runsByPoint[point.id]?.[0])}
                 </div>
               </button>
 
