@@ -197,11 +197,12 @@ function oneOf<T extends string>(flag: string, value: string | undefined, allowe
   throw new CliError(`--${flag} must be one of: ${allowed.join(', ')}.`, EXIT.usage);
 }
 
-/** DSH reads both from its own profile and fails a run that overrides them. */
-function refuseDshOverride(harness: HarnessKind, model?: string | null, effort?: string) {
+/** DSH reads both from its own profile, and Cursor has no effort switch. The server fails a run that overrides them. */
+function refuseOverride(harness: HarnessKind, model?: string | null, effort?: string) {
   if (harness === 'dsh' && ((model && model !== 'default') || effort)) {
     throw new CliError('DSH takes its model and effort from the headless profile.', EXIT.usage);
   }
+  if (harness === 'cursor' && effort) throw new CliError('Cursor has no separate effort setting.', EXIT.usage);
 }
 
 /** What the server will use for this launch. See launchPointRun. */
@@ -213,7 +214,7 @@ async function launchPlan(points: Point[], override: { harness?: HarnessKind; mo
     points: points.map(point => {
       const harness = override.harness ?? point.harness;
       const model = override.model || (point.harness === harness && point.model) || settings.defaultModels[harness] || 'default';
-      refuseDshOverride(harness, model, override.effort);
+      refuseOverride(harness, model, override.effort);
       return { id: point.id, title: point.title, harness, model };
     }),
   };
