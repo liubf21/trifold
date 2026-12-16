@@ -318,6 +318,7 @@ async function inspectLanguage(browserDefault) {
   }
   save.click();
   await wait(() => $('.tf-commandbar-wrap').innerText.includes('Run ready (2)'));
+  await wait(() => [...document.querySelectorAll('.tf-toast')].some(el => el.innerText.includes('Auto-advance is off')));
   if (/\p{Script=Han}/u.test($('.tf-main').innerText)) throw new Error('Untranslated starter decision');
   await choose('zh-CN', 'zh-CN');
 }
@@ -1049,8 +1050,8 @@ async function inspectPage(fixture, width, height) {
     await audit('decision selected', () => $(decision + ' textarea')?.value === 'Approve');
     const run = $('.tf-point-actions button[aria-label="重跑"]');
     check(!run.classList.contains('tf-btn-primary') &&
-      $(decision + ' button[type="submit"].tf-btn-primary')?.textContent === '确认决定',
-      'save-only must be the primary, default action even after a previous run');
+      $(decision + ' button[type="submit"].tf-btn-primary')?.textContent === '确认并继续执行',
+      'answering a worker question should prioritize continuing the worker');
     const { fetch, confirm } = window;
     const requests = [];
     let warning = '';
@@ -1077,18 +1078,24 @@ async function inspectPage(fixture, width, height) {
       $(decision).requestSubmit();
       await wait(() => !$(decision + ' textarea').value, 'decision submitted');
       await click(decision + ' button', 'Revise');
-      await click(decision + ' button', '确认并继续执行');
-      await wait(() => !$(decision + ' textarea').value, 'explicit continuation');
+      await click(decision + ' button[type="button"]', '只保存并结束本步');
+      await wait(() => !$(decision + ' textarea').value, 'explicit save only');
+      check(!!find('.tf-toast', '请手动运行就绪步骤'), 'explain manual dispatch when auto-advance is off');
       check(requests.length === 2 && requests.every(r => r.url === `/api/points/${fixture.gate.id}/answer`) &&
-        requests[0].answer === 'Approve' && requests[0].rerunPoint === false &&
-        requests[1].answer === 'Revise' && requests[1].rerunPoint === true,
+        requests[0].answer === 'Approve' && requests[0].rerunPoint === true &&
+        requests[1].answer === 'Revise' && requests[1].rerunPoint === false,
         'unexpected decision requests: ' + JSON.stringify(requests));
       window.confirm = () => true;
       choose('.tf-drawer [aria-label="下次运行模式"]', 'resume');
       await click('.tf-point-actions button', '重跑');
       await audit('live gate', () => !!find('.tf-point-actions button:enabled', '停止'));
+      await click(decision + ' button', 'Approve');
+      check($(decision + ' button[type="submit"]').disabled &&
+        !!find(decision, '请等当前运行结束'), 'do not start a second run while the worker exits');
       await click('.tf-point-actions button', '停止');
       await wait(() => !!find('.tf-point-actions button:enabled', '重跑'), 'stopped gate');
+      check(!$(decision + ' button[type="submit"]').disabled &&
+        $(decision + ' textarea').value === 'Approve', 'enable continuation without losing the draft after exit');
       check(requests[2]?.url === `/api/points/${fixture.gate.id}/run` && requests[2].mode === 'resume' &&
         requests[3]?.url === `/api/points/${fixture.gate.id}/stop`, 'explicit resume or stop failed');
     } finally { Object.assign(window, { fetch, confirm }); }
@@ -1330,20 +1337,38 @@ async function inspectPage(fixture, width, height) {
     try {
       await drawer({ title: 'Monitor' });
       const form = '.tf-drawer form:has(button[type="submit"])';
+      check($(form + ' button[type="submit"].tf-btn-primary')?.textContent === '确认决定' &&
+        $(form).textContent.includes('没有后续步骤'), 'planned leaf should explain the end of this branch');
       const input = await submit(form, '确认并继续执行');
       check(asked === 1 && answers.length === 0 && runs === 0,
         `declined drawer answer: asked=${asked}, answers=${answers.length}, runs=${runs}`);
       check(input.value === 'Yes', 'declining should keep the typed answer');
       await submit(form, '确认决定');
       await wait(() => input.value === '', 'saved answer cleared');
+      check(!!find('.tf-toast', '本分支已结束'), 'saved leaf should not promise future work');
       check(asked === 1 && answers.length === 1 && answers[0].rerunPoint === false,
         `saving only should not warn: asked=${asked}, answers=${JSON.stringify(answers)}`);
       await closeDrawer();
       await view('待拍板');
-      all('form').find(el => el.textContent.includes('Keep monitoring?')).dataset.test = 'monitor';
+      const monitor = find('form', 'Keep monitoring?');
+      monitor.dataset.test = 'monitor';
       const inboxInput = await submit('form[data-test="monitor"]', '确认并继续执行');
       check(asked === 2 && answers.length === 1 && runs === 0 && inboxInput.value === 'Yes',
         `declined inbox answer: asked=${asked}, answers=${answers.length}, runs=${runs}`);
+      check(monitor.querySelector('button[type="submit"].tf-btn-primary')?.textContent === '确认决定',
+        'planned inbox gate must default to saving');
+      monitor.requestSubmit();
+      await wait(() => !inboxInput.value, 'planned inbox decision');
+      const worker = find('form', 'Approve the revised risk budget?');
+      check(worker.querySelector('button[type="submit"].tf-btn-primary')?.textContent === '确认并继续执行',
+        'inbox worker question should prioritize continuation');
+      setVal(worker.querySelector('textarea'), 'Proceed');
+      await frame();
+      worker.requestSubmit();
+      await wait(() => !worker.querySelector('textarea').value, 'worker inbox decision');
+      check(asked === 2 && runs === 0 && answers.length === 3 &&
+        answers[1].rerunPoint === false && answers[2].rerunPoint === true,
+        'unexpected inbox decision requests: ' + JSON.stringify(answers));
       await view('图谱');
       await wait(() => cards() === fixture.count, 'graph');
     } finally { Object.assign(window, { confirm, fetch }); }

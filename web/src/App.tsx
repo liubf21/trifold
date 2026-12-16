@@ -64,6 +64,7 @@ import {
 import { computeReadyPointIds, getHarnessShortName, harnessStatusLabel, isPointLive } from './lib/layout.ts';
 import { Sidebar, TrifoldLogo, type GoalEditor } from './components/Sidebar.tsx';
 import { CommandBar } from './components/CommandBar.tsx';
+import type { AnswerPoint } from './components/DecisionForm.tsx';
 import { GraphCanvas, type ViewportTransform } from './components/GraphCanvas.tsx';
 import { InboxView } from './components/InboxView.tsx';
 import { ListView, summarizeTokens } from './components/ListView.tsx';
@@ -658,11 +659,7 @@ export function App() {
     );
   };
 
-  /** Resolves to false when the user declines the run, so the form keeps its draft. */
-  const handleAnswerPoint = async (
-    pointId: string,
-    body: { answer: string; rerunPoint?: boolean },
-  ): Promise<boolean> => {
+  const handleAnswerPoint: AnswerPoint = async (pointId, body) => {
     if (!selectedGoalId || (body.rerunPoint && !confirmRun(pointId))) return false;
     try {
       const res = await answerPoint(pointId, body);
@@ -672,13 +669,19 @@ export function App() {
           tr('已确认决定，{0} 个下游探索点标为需重算', res.staledPointIds.length),
           'warning',
         );
+      } else if (body.rerunPoint) {
+        pushToast(tr('已确认决定并继续执行'));
+      } else if (!edges.some(e => e.fromPointId === pointId)) {
+        pushToast(tr('已保存决定，本分支已结束'));
       } else {
-        pushToast(body.rerunPoint ? tr('已确认决定并继续执行') : tr('已保存决定，后续步骤会参考你的选择'));
+        pushToast(snapshot?.goal.autoAdvance
+          ? tr('本步已完成。自动推进已开启，将检查就绪步骤。')
+          : tr('本步已完成。自动推进已关闭，请手动运行就绪步骤。'));
       }
       return true;
     } catch (err) {
       pushToast(tr('提交决定失败：{0}', getErrorMessage(err)), 'error');
-      throw err;
+      return false;
     }
   };
 

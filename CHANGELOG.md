@@ -18,7 +18,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Changed
 - The npm package now runs on Node.js 22.18+ in the 22.x line as well as Node.js 24+.
 - Deleting a Point, Task or Goal now removes unshared Trifold event logs and locks after the database commit. Cleanup is best-effort and leaves native sessions and workspace files untouched.
-- **Save decision** now completes the Point without rerunning it. Choose **Save & run** to continue it. Auto-advance can still start other ready Points.
+- The inbox and Point details now highlight **Save decision** for planned approvals and **Save & run** for agent questions. To answer an agent without rerunning it, choose **Save & finish step**. Auto-advance can still start other ready Points.
 - The starter Goal now walks through **Add a to-do feature**. The sidebar has a compact language picker, and the [English](./docs/getting-started.md) and [Chinese](./docs/getting-started.zh-CN.md) guides cover first runs and CLI readiness.
 - Collapse the desktop sidebar or mobile planner for more space. Cards and lists show clearer summaries, errors and unfinished prerequisites.
 

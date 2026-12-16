@@ -42,7 +42,8 @@ Use **Background** beside the goal title to review or edit the instructions shar
 - **New point** and **Add next point** list only tools ready under the current permissions. If your tool or model disappears, choose again. With no ready tools you can still save a step. It defaults to Codex and won't run immediately.
 - **Check the primary button before pressing ⌘/Ctrl+Enter.** When adding a next point with a valid tool and finished inputs, the shortcut selects **Create & run**. Choose **Create without running** to save it instead.
 - **Run** in List and **Rerun** on a stale card in Review use automatic session selection. If Review lists unfinished inputs, finish them first. Running anyway can spend credits on another stale result.
-- **Save decision** completes the step without running AI on it. **Save & run** asks AI to continue that step. If **Auto-advance** is on, saving a decision can also start other ready steps.
+- The inbox and step details highlight the same action. For a planned approval, **Save decision** completes the step without running AI on it. When an agent asks a question mid-run, **Save & run** is primary. It continues the step with your answer and may use credits. Choose **Save & finish step** to record the answer without continuing.
+- **Auto-advance** starts existing ready steps, never creates new ones. Saving without running ends a branch that has no downstream steps. Other branches may still start.
 
 ## Bring in past sessions
 

@@ -1,3 +1,4 @@
+import { DecisionForm, type AnswerPoint } from './DecisionForm.tsx';
 import { diagnostic, terminalResumeCommand } from '../lib/diagnostics.ts';
 import { displayTasks, goalLabel } from '../lib/starter.ts';
 import { tr, type Message } from '../lib/i18n.ts';
@@ -101,10 +102,7 @@ interface PointDrawerProps {
     },
   ) => Promise<void>;
   onDeletePoint: (pointId: string) => Promise<void>;
-  onAnswerPoint: (
-    pointId: string,
-    body: { answer: string; rerunPoint?: boolean },
-  ) => Promise<boolean>;
+  onAnswerPoint: AnswerPoint;
   onRunPoint: (
     pointId: string,
     body?: {
@@ -300,16 +298,6 @@ export function PointDrawer({
     setEditingConclusion(false);
   }, [point.id, original.conclusion?.summary]);
 
-  // Needs-human inline form
-  const [answerDraft, setAnswerDraft] = useState('');
-  const [answeringMode, setAnsweringMode] = useState<'save' | 'rerun' | null>(
-    null,
-  );
-  useEffect(() => {
-    setAnswerDraft('');
-    setAnsweringMode(null);
-  }, [point.id, point.pendingQuestion?.askedAt]);
-
   // Upstream / downstream link picker
   const [linkDirection, setLinkDirection] = useState<'upstream' | 'downstream'>('upstream');
   const [selectedPeerId, setSelectedPeerId] = useState('');
@@ -436,19 +424,6 @@ export function PointDrawer({
       setSelectedPeerId('');
     } finally {
       setAddingEdge(false);
-    }
-  };
-
-  const answer = answerDraft.trim();
-  const canAnswer = !!answer && answeringMode === null && actionBusy === null;
-  const handleSubmitAnswer = async (rerunPoint: boolean) => {
-    if (!canAnswer) return;
-    setAnsweringMode(rerunPoint ? 'rerun' : 'save');
-    try {
-      const submitted = await onAnswerPoint(point.id, { answer, rerunPoint });
-      if (submitted) setAnswerDraft('');
-    } finally {
-      setAnsweringMode(null);
     }
   };
 
@@ -686,7 +661,7 @@ export function PointDrawer({
             <button
               type="button"
               className={needsDecision ? 'tf-btn tf-btn-sm' : 'tf-btn tf-btn-sm tf-btn-primary'}
-              disabled={actionBusy !== null || answeringMode !== null}
+              disabled={actionBusy !== null}
               onClick={async () => {
                 if (needsDecision && !window.confirm(tr('直接运行会跳过本次拍板，且可能消耗额度。仍要运行吗？'))) return;
                 setActionBusy('run');
@@ -809,95 +784,24 @@ export function PointDrawer({
 
       {/* Contextual State Banners (Shown ONLY when applicable) */}
       {needsDecision && (
-        <form
-          className="tf-point-decision"
-          onSubmit={(e) => {
-            e.preventDefault();
-            void handleSubmitAnswer(false);
-          }}
-          style={{
-            padding: '12px 16px',
-            borderBottom: '1px solid var(--color-border)',
-            background: 'var(--color-warning-soft)',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 8,
-            flexShrink: 0,
+        <DecisionForm
+          key={point.id + point.pendingQuestion?.askedAt}
+          point={point}
+          downstreamCount={blastPoints.length}
+          disabled={actionBusy !== null}
+          onAnswer={async (id, body) => {
+            setActionBusy('answer');
+            try {
+              return await onAnswerPoint(id, body);
+            } finally {
+              setActionBusy(null);
+            }
           }}
         >
           <div style={{ fontWeight: 600, fontSize: 'var(--text-caption)', color: 'var(--color-stale)' }}>
             {tr('待人工拍板')}
           </div>
-          <div style={{ lineHeight: 'var(--leading-prose)', whiteSpace: 'pre-wrap' }}>
-            {point.pendingQuestion?.question || tr('Agent 请求你的决策后继续。')}
-          </div>
-          {point.pendingQuestion && point.pendingQuestion.options.length > 0 && (
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-              {point.pendingQuestion.options.map((opt, i) => (
-                <button
-                  key={i}
-                  type="button"
-                  className="tf-btn tf-btn-sm"
-                  aria-pressed={answerDraft === opt}
-                  onClick={() => setAnswerDraft(opt)}
-                >
-                  {opt}
-                </button>
-              ))}
-            </div>
-          )}
-          <textarea
-            className="tf-textarea"
-            rows={2}
-            placeholder={tr('输入决策答复…')}
-            value={answerDraft}
-            onChange={(e) => setAnswerDraft(e.target.value)}
-            required
-          />
-          <div
-            style={{
-              display: 'flex',
-              flexWrap: 'wrap',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: 8,
-            }}
-          >
-            <span
-              style={{
-                fontSize: 'var(--text-caption)',
-                color: blastPoints.length > 0 ? 'var(--color-stale)' : 'var(--color-muted)',
-              }}
-            >
-              {blastPoints.length > 0
-                ? tr('确认后锁定，影响后续 {0} 步。「继续执行」会让 AI 运行这一步。', blastPoints.length)
-                : tr('决定将锁定。「继续执行」会让 AI 运行这一步。')}
-            </span>
-            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
-              <button
-                type="submit"
-                className="tf-btn tf-btn-sm tf-btn-primary"
-                disabled={!canAnswer}
-              >
-                {answeringMode === 'save' ? (
-                  <Loader2 size={12} className="animate-spin" />
-                ) : null}
-                <span>{tr('确认决定')}</span>
-              </button>
-              <button
-                type="button"
-                className="tf-btn tf-btn-sm"
-                disabled={!canAnswer}
-                onClick={() => void handleSubmitAnswer(true)}
-              >
-                {answeringMode === 'rerun' ? (
-                  <Loader2 size={12} className="animate-spin" />
-                ) : null}
-                <span>{tr('确认并继续执行')}</span>
-              </button>
-            </div>
-          </div>
-        </form>
+        </DecisionForm>
       )}
 
       {point.status === 'stale' && (

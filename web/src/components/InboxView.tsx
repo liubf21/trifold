@@ -1,3 +1,4 @@
+import { DecisionForm, type AnswerPoint } from './DecisionForm.tsx';
 import { diagnostic, failureMessage } from '../lib/diagnostics.ts';
 import { tr } from '../lib/i18n.ts';
 import { useMemo, useState } from 'react';
@@ -23,13 +24,7 @@ interface InboxViewProps {
   points: Point[];
   edges: Edge[];
   runsByPoint: Record<string, Run[]>;
-  onAnswerPoint: (
-    pointId: string,
-    body: {
-      answer: string;
-      rerunPoint?: boolean;
-    },
-  ) => Promise<boolean>;
+  onAnswerPoint: AnswerPoint;
   unfinishedInputTitles: (pointId: string) => string[];
   onRunPoint: (pointId: string, options?: { mode: 'fresh' | 'resume' }) => Promise<void>;
   onRunAllStale: () => Promise<void>;
@@ -480,48 +475,15 @@ function NeedsHumanCard({
   point: Point;
   taskTitle?: string;
   downstreamCount: number;
-  onAnswer: (
-    pointId: string,
-    body: { answer: string; rerunPoint?: boolean },
-  ) => Promise<boolean>;
+  onAnswer: AnswerPoint;
   onOpenDetail: () => void;
 }) {
-  const q = point.pendingQuestion;
-  const [answer, setAnswer] = useState('');
-  const [submittingMode, setSubmittingMode] = useState<'save' | 'rerun' | null>(
-    null,
-  );
-
-  const submitAnswer = async (rerunPoint: boolean) => {
-    const text = answer.trim();
-    if (!text || submittingMode !== null) return;
-    setSubmittingMode(rerunPoint ? 'rerun' : 'save');
-    try {
-      const submitted = await onAnswer(point.id, {
-        answer: text,
-        rerunPoint,
-      });
-      if (submitted) setAnswer('');
-    } finally {
-      setSubmittingMode(null);
-    }
-  };
-
   return (
-    <form
-      onSubmit={(e) => {
-        e.preventDefault();
-        void submitAnswer(true);
-      }}
-      style={{
-        padding: '16px 18px',
-        borderRadius: 'var(--radius-card)',
-        border: '1.5px solid var(--color-warning)',
-        background: 'var(--color-surface)',
-        display: 'flex',
-        flexDirection: 'column',
-        gap: 12,
-      }}
+    <DecisionForm
+      key={point.pendingQuestion?.askedAt}
+      point={point}
+      downstreamCount={downstreamCount}
+      onAnswer={onAnswer}
     >
       <div
         style={{
@@ -560,96 +522,6 @@ function NeedsHumanCard({
           {tr('打开详情')}
         </button>
       </div>
-
-      {/* Agent Question */}
-      <div
-        style={{
-          padding: '10px 12px',
-          borderRadius: 'var(--radius-tight)',
-          background: 'var(--color-warning-soft)',
-          color: 'var(--color-ink)',
-          lineHeight: 'var(--leading-prose)',
-          whiteSpace: 'pre-wrap',
-        }}
-      >
-        {q?.question || tr('Agent 请求人工确认后继续推进。')}
-      </div>
-
-      {/* Quick Options */}
-      {q && q.options.length > 0 && (
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-          {q.options.map((opt, idx) => {
-            const active = answer === opt;
-            return (
-              <button
-                key={idx}
-                type="button"
-                className={`tf-btn tf-btn-sm ${active ? 'tf-btn-primary' : ''}`}
-                onClick={() => setAnswer(opt)}
-              >
-                {opt}
-              </button>
-            );
-          })}
-        </div>
-      )}
-
-      {/* Custom Answer */}
-      <textarea
-        className="tf-textarea"
-        rows={2}
-        placeholder={tr('选择上方选项，或直接输入你的明确拍板结论…')}
-        value={answer}
-        onChange={(e) => setAnswer(e.target.value)}
-        required
-      />
-
-      {/* Honest Note + Crisp Action Buttons */}
-      <div
-        style={{
-          display: 'flex',
-          flexWrap: 'wrap',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          gap: 12,
-        }}
-      >
-        <span
-          style={{
-            fontSize: 'var(--text-caption)',
-            color: downstreamCount > 0 ? 'var(--color-stale)' : 'var(--color-muted)',
-          }}
-        >
-          {downstreamCount > 0
-            ? tr('确认后锁定，影响后续 {0} 步。「继续执行」会让 AI 运行这一步。', downstreamCount)
-            : tr('决定将锁定。「继续执行」会让 AI 运行这一步。')}
-        </span>
-
-        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
-          <button
-            type="button"
-            className={point.lastRunId ? 'tf-btn' : 'tf-btn tf-btn-primary'}
-            disabled={!answer.trim() || submittingMode !== null}
-            onClick={() => void submitAnswer(false)}
-          >
-            {submittingMode === 'save' ? (
-              <Loader2 size={14} className="animate-spin" />
-            ) : null}
-            <span>{tr('确认决定')}</span>
-          </button>
-
-          <button
-            type="submit"
-            className={point.lastRunId ? 'tf-btn tf-btn-primary' : 'tf-btn'}
-            disabled={!answer.trim() || submittingMode !== null}
-          >
-            {submittingMode === 'rerun' ? (
-              <Loader2 size={14} className="animate-spin" />
-            ) : null}
-            <span>{tr('确认并继续执行')}</span>
-          </button>
-        </div>
-      </div>
-    </form>
+    </DecisionForm>
   );
 }
