@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { isDeepStrictEqual } from 'node:util';
+import { isActiveHumanGate } from '../../../shared/human-gate.ts';
 import type { EventBusLike, HarnessRunnerLike, UpdatePointRuntimeInput } from '../../../shared/interfaces.ts';
 import { HARNESSES, isHarness } from '../../../shared/types.ts';
 import type {
@@ -14,7 +15,7 @@ import type {
 import { planPointContext } from '../core/context-compiler.ts';
 import { newEventsPath, removeRunEvents } from '../core/events.ts';
 import {
-  getReadyPoints, graphPatchFields, isActiveHumanGate, isGraphPatchOp, propagateStale, runConclusionPatch, type TransactionalStore,
+  getReadyPoints, graphPatchFields, isGraphPatchOp, propagateStale, runConclusionPatch, type TransactionalStore,
 } from '../core/graph.ts';
 import { buildDeterministicOrganizePlan, buildOrganizePrompt, validateOrganizePlan } from '../core/session-organizer.ts';
 import { TargetGoalNotFoundError } from '../core/store.ts';

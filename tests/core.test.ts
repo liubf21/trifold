@@ -9,6 +9,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { Worker } from 'node:worker_threads';
+import { isActiveHumanGate } from '../shared/human-gate.ts';
 import type {
   GoalRemoteConfig, NativeSessionSummary, Point, PointConclusion, Run, SessionEvent, SshTestResult,
 } from '../shared/types.ts';
@@ -18,7 +19,7 @@ import { HarnessRunner } from '../server/src/harnesses/runner.ts';
 import { listSshHosts } from '../server/src/harnesses/ssh.ts';
 import { InvalidEdgeEndpointError, TrifoldStore } from '../server/src/core/store.ts';
 import {
-  applyGraphPatch, EdgeConflictError, forkPoint, getDownstreamPointIds, getReadyPoints, isActiveHumanGate,
+  applyGraphPatch, EdgeConflictError, forkPoint, getDownstreamPointIds, getReadyPoints,
   propagateGoalStale, propagateStale, wouldCreateCycle,
 } from '../server/src/core/graph.ts';
 import { compilePointPrompt, isTrifoldSkillInstalled, planPointContext } from '../server/src/core/context-compiler.ts';
@@ -217,7 +218,7 @@ test('insertBefore adds both directions without replacing existing edges and rol
   }
 });
 
-test('only untouched future human gates wait for all direct prerequisites before pausing', t => {
+test('editing a future human gate does not pause work before all direct inputs are done', t => {
   const { store, goalId, point } = fixture(t);
   const a = point('A'), b = point('B');
   const gate = store.updatePoint(point('Approve', a, b).id, { status: 'needs_human' })!;
@@ -229,11 +230,14 @@ test('only untouched future human gates wait for all direct prerequisites before
   assert.equal(active(gate), false);
   points.set(a.id, { ...a, status: 'done' });
   assert.equal(active(gate), false);
-  for (const change of [{ version: 2 }, { lastRunId: 'previous' }, { activeRunId: 'asking' }, { conclusion }]) {
+  const edited = store.updatePoint(gate.id, { prompt: 'Check the release version', bumpVersion: true })!;
+  assert.equal(active(edited), false);
+  for (const change of [{ lastRunId: 'previous' }, { activeRunId: 'asking' }, { conclusion }]) {
     assert.equal(active({ ...gate, ...change }), true);
   }
   points.set(b.id, { ...b, status: 'done' });
   assert.equal(active(gate), true);
+  assert.equal(active(edited), true);
 });
 
 test('staleness crosses pending nodes; goal changes cover all branches', t => {
@@ -1840,8 +1844,9 @@ test('adding a prerequisite to a completed Point invalidates it and blocks downs
   assert.ok(!ready(true).includes(c3.id));
   assert.ok(ready(false).includes(inserted.point.id));
 
-  // 4. Untouched future needs_human gate stays needs_human when a new prerequisite is added before it.
+  // 4. Even after a prompt edit, adding a prerequisite must preserve the future gate.
   const gate = store.updatePoint(point('FutureGate').id, { status: 'needs_human' })!;
+  await request('PATCH', 'points/' + gate.id, { prompt: 'Verify the release notes' });
   const beforeGate = point('BeforeGate');
   await request('POST', goalPath + '/edges', { fromPointId: beforeGate.id, toPointId: gate.id }, 201);
   assert.equal(store.getPoint(gate.id)?.status, 'needs_human');

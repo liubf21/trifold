@@ -835,6 +835,11 @@ test('bounded review: autoAdvance executes CLI-spawned Fix and DeltaReview, then
     const p1 = create('P1'), review = create('Review', p1), gate = create('HumanGate', review);
     const release = create('Release', review);
     store.updatePoint(gate, { status: 'needs_human' });
+    const edit = await fetch(apiUrl + '/api/points/' + gate, {
+      method: 'PATCH', body: JSON.stringify({ prompt: 'Approve the revised release' }),
+    });
+    assert.equal(edit.status, 200);
+    assert.equal(store.getPoint(gate)?.version, 2);
     writeFileSync(bin, `#!/usr/bin/env node
 const { execFileSync } = require('node:child_process');
 const { TRIFOLD_CLI, TRIFOLD_POINT_ID: id } = process.env;

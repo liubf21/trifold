@@ -287,21 +287,6 @@ export function computeFocusLineage(
   };
 }
 
-/** Same rule as isActiveHumanGate in server/src/core/graph.ts: an untouched gate waits for its inputs. */
-export function isActiveHumanGate(
-  point: Point,
-  pointsById: Map<string, Point>,
-  edges: Edge[],
-): boolean {
-  if (point.status !== 'needs_human') return false;
-  const untouched =
-    point.version === 1 && !point.conclusion && !point.lastRunId && !point.activeRunId;
-  return (
-    !untouched ||
-    edges.every((e) => e.toPointId !== point.id || pointsById.get(e.fromPointId)?.status === 'done')
-  );
-}
-
 /**
  * Counts how many points are currently ready to execute
  * (pending, all upstream points are `done`).

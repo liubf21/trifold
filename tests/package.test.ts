@@ -85,7 +85,7 @@ test('npm tarball installs offline and serves the UI, CLI, MCP and Skill without
   const [pack] = JSON.parse(npm(root, ['pack', '--json', '--pack-destination', cwd]));
   const required = new Set([
     'package.json', 'README.md', 'LICENSE', 'bin/trifold.mjs', 'skills/trifold/SKILL.md',
-    'shared/types.js', 'shared/starter.js', 'dist/web/index.html',
+    'shared/types.js', 'shared/human-gate.js', 'shared/starter.js', 'dist/web/index.html',
   ]);
   for (const { path } of pack.files) {
     if (required.delete(path)) continue;

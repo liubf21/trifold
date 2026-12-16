@@ -22,7 +22,8 @@ import {
   type PlanResult,
   type Point,
 } from '../../../shared/types.ts';
-import { getHarnessShortName, isActiveHumanGate } from '../lib/layout.ts';
+import { isActiveHumanGate } from '../../../shared/human-gate.ts';
+import { getHarnessShortName } from '../lib/layout.ts';
 
 interface CommandBarProps {
   disabled: boolean;
