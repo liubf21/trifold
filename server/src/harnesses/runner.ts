@@ -7,7 +7,7 @@ import { createInterface } from 'node:readline';
 import { isDeepStrictEqual } from 'node:util';
 import { isActiveHumanGate } from '../../../shared/human-gate.ts';
 import type { EventBusLike, HarnessRunnerLike, UpdatePointRuntimeInput } from '../../../shared/interfaces.ts';
-import { HARNESSES, isHarness } from '../../../shared/types.ts';
+import { HARNESSES, HARNESS_NAMES, isHarness } from '../../../shared/types.ts';
 import type {
   CommitOrganizedGoalsResult, Goal, GoalRemoteConfig, HarnessKind, NativeSessionSummary, OrganizeSessionItem,
   Point, ReasoningEffort, Run, RunUsage, SessionEvent, TrifoldSettings,
@@ -19,13 +19,13 @@ import {
 } from '../core/graph.ts';
 import { buildDeterministicOrganizePlan, buildOrganizePrompt, validateOrganizePlan } from '../core/session-organizer.ts';
 import { TargetGoalNotFoundError } from '../core/store.ts';
-import { agyModelEffort, detectHarnesses, dshVersionError, harnessPath, resolveEffort, resolveHarnessBin } from './detect.ts';
+import { agyModelEffort, claudeSandboxError, cursorCliError, cursorSandboxError, detectHarnesses, dshVersionError, harnessPath, resolveEffort, resolveHarnessBin } from './detect.ts';
 import {
   dshSessionCompacted, findDshSessionFile, readDshSession,
   extractNativeSessionDigest, findAgySessionFile, findClaudeSessionFile, findCodexSessionFile, listNativeSessions,
 } from './native-sessions.ts';
 import {
-  addDshUsage, compactionEvent, parseDshStreamLine,
+  addDshUsage, compactionEvent, parseCursorStreamLine, parseDshStreamLine,
   extractJsonFromText, extractUsageFromEvents, parseAgyNativeTranscript, parseAgyStreamLine, parseClaudeNativeTranscript,
   parseClaudeStreamLine, parseCodexNativeRollout, parseCodexStreamLine, readCodexCumulativeUsage,
 } from './parsers.ts';
@@ -116,13 +116,8 @@ async function cliProbe(
 }
 
 async function claudeWriteGrants(bin: string, args: Invocation, env: NodeJS.ProcessEnv): Promise<string[]> {
-  // Older CLIs echo blockWritesOutsideWorkingDirectories without enforcing it.
-  const minimum = '2.1.314';
-  const version = /^(\d+\.\d+\.\d+)(?: \(Claude Code\))?$/.exec(await cliProbe(bin, args, env, ['--version']))?.[1];
-  if (!version || version.localeCompare(minimum, 'en', { numeric: true }) < 0) {
-    throw new Error(`Claude Code ${minimum} or later is required for workspace-write (detected: ${version ?? 'unknown'}). ` +
-      'Update Claude Code before running this Point.');
-  }
+  const error = claudeSandboxError(await cliProbe(bin, args, env, ['--version']));
+  if (error) throw new Error(error + ' Update Claude Code before running this Point.');
   // --settings cannot remove grants merged from other settings files.
   const output = await cliProbe(bin, args, env, [
     '-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose',
@@ -156,13 +151,14 @@ const tokenKeys = ['inputTokens', 'cachedInputTokens', 'cacheWriteTokens', 'outp
 const now = () => new Date().toISOString();
 
 const sessionFinders = { codex: findCodexSessionFile, agy: findAgySessionFile, claude: findClaudeSessionFile, dsh: findDshSessionFile };
-const streamParsers = { codex: parseCodexStreamLine, agy: parseAgyStreamLine, claude: parseClaudeStreamLine, dsh: parseDshStreamLine };
+const streamParsers = { codex: parseCodexStreamLine, agy: parseAgyStreamLine, claude: parseClaudeStreamLine, dsh: parseDshStreamLine, cursor: parseCursorStreamLine };
 const transcriptParsers = {
   codex: parseCodexNativeRollout, agy: parseAgyNativeTranscript, claude: parseClaudeNativeTranscript,
 };
 
 function nativeFile(harness: HarnessKind, id: string) {
-  return sessionFinders[harness](id);
+  // Cursor exposes a resumable chat ID, not an importable JSONL transcript.
+  return harness === 'cursor' ? null : sessionFinders[harness](id);
 }
 
 function truncateSummary(text: string, limit = 6000): string {
@@ -282,6 +278,11 @@ function command(args: Invocation, plain: boolean, noEphemeral = false) {
   const { harness, model, effort, explicitEffort, prompt, resumeId, forkId, cwd, planning, settings } = args;
   const fullAccess = !planning && settings.permissionMode === 'full-access';
   const useModel = Boolean(model && model !== 'default');
+  if (harness === 'cursor') {
+    return ['--print', '--output-format', 'stream-json', '--sandbox', fullAccess ? 'disabled' : 'enabled',
+      ...(planning ? ['--mode', 'ask'] : fullAccess ? ['--force'] : []),
+      ...(useModel ? ['--model', model] : []), ...(resumeId ? ['--resume', resumeId] : [])];
+  }
   if (harness === 'agy') {
     const effortArgs = (!agyModelEffort(model) || explicitEffort) ? ['--effort', effort] : [];
     const modeArgs = planning
@@ -328,7 +329,8 @@ function stream(args: Invocation, markFirstEvent: () => void) {
   let lastError = '';
   let seen = false;
   let unpriced = false;
-  let dshFinal: string | undefined;
+  const requiresFinal = args.harness === 'dsh' || args.harness === 'cursor';
+  let finalMessage: string | undefined;
 
   function emit(e: Event) {
     if (e.kind === 'message' && e.text.trim()) result.message = e.text;
@@ -350,15 +352,15 @@ function stream(args: Invocation, markFirstEvent: () => void) {
     if (frame.delta !== undefined || frame.events.some(event => event.kind !== 'system')) markFirstEvent();
     const delta = frame.delta ?? (frame.step && frame.events[0]?.kind === 'message' ? frame.events[0].text : '');
     if (delta) args.onDelta?.(delta);
-    if (args.harness === 'dsh') {
-      if (dshFinal !== undefined) throw new Error('Unexpected DSH output after final');
+    if (requiresFinal) {
+      if (finalMessage !== undefined) throw new Error(`Unexpected ${HARNESS_NAMES[args.harness]} output after final`);
       if (frame.sessionId !== undefined && (!/^\w[\w-]*$/.test(frame.sessionId) ||
           (args.resumeId && frame.sessionId !== args.resumeId) || (sessionId && frame.sessionId !== sessionId))) {
-        throw new Error('Invalid or mismatched DSH session ID');
+        throw new Error(`Invalid or mismatched ${HARNESS_NAMES[args.harness]} session ID`);
       }
       if (frame.finalMessage !== undefined) {
-        if (!sessionId) throw new Error('Missing DSH opening session');
-        dshFinal = frame.finalMessage;
+        if (!sessionId) throw new Error(`Missing ${HARNESS_NAMES[args.harness]} opening session`);
+        finalMessage = frame.finalMessage;
       }
     }
     if (frame.sessionId && sessionId !== frame.sessionId) {
@@ -400,10 +402,10 @@ function stream(args: Invocation, markFirstEvent: () => void) {
 
   return { line, finish() {
     pending.forEach((_, index) => flush(index));
-    if (args.harness === 'dsh') {
-      result.message = dshFinal ?? '';
-      if (dshFinal === undefined && seen) result.error ||= 'Missing completed DSH final';
-      if (result.usage && Object.keys(result.usage).length) {
+    if (requiresFinal) {
+      result.message = finalMessage ?? '';
+      if (finalMessage === undefined && seen) result.error ||= `Missing completed ${HARNESS_NAMES[args.harness]} final`;
+      if (args.harness === 'dsh' && result.usage && Object.keys(result.usage).length) {
         emit({ kind: 'usage', title: 'DSH', timestamp: now(), text: JSON.stringify(result.usage) });
       }
     }
@@ -434,12 +436,11 @@ async function execute(
   if (!statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) {
     throw new Error(`Working directory does not exist: ${cwd}`);
   }
-  // Elsewhere the sandbox has its own loopback, so a worker could not reach the Trifold API. Never drop the limit silently.
   const limited = !planning && args.settings.permissionMode !== 'full-access';
-  const limitClaude = limited && harness === 'claude', limitAgy = limited && harness === 'agy';
-  if (limitClaude && process.platform !== 'darwin') {
-    throw new Error('Trifold can limit Claude Code writes to the workspace only on macOS, so this run was not started. ' +
-      'To run it without write limits, choose full access in Settings (permissionMode: full-access).');
+  const limitClaude = limited && harness === 'claude';
+  const platformError = limitClaude && claudeSandboxError();
+  if (platformError) {
+    throw new Error(platformError + ' To run it without write limits, choose full access in Settings (permissionMode: full-access).');
   }
   const bin = resolveHarnessBin(harness);
   if (!bin) throw new Error(`${harness} executable not found`);
@@ -447,9 +448,16 @@ async function execute(
   if (planning) {
     for (const key of Object.keys(env)) if (key.startsWith('TRIFOLD_')) delete env[key];
   }
-  if ((limitClaude || limitAgy) && args.env?.TRIFOLD_SSH_TARGET) {
-    throw new Error(`${limitAgy ? 'AGY' : 'Claude Code'}'s sandbox blocks SSH, so a limited worker cannot reach the remote workspace and this run was not started. ` +
+  if (limited && (harness === 'claude' || harness === 'agy' || harness === 'cursor') && args.env?.TRIFOLD_SSH_TARGET) {
+    const label = harness === 'agy' ? 'AGY' : HARNESS_NAMES[harness];
+    throw new Error(`${label}'s sandbox blocks SSH, so a limited worker cannot reach the remote workspace and this run was not started. ` +
       'Use another harness, or choose full access in Settings (permissionMode: full-access).');
+  }
+  if (harness === 'cursor') {
+    if (args.explicitEffort) throw new Error('Cursor does not support a separate effort override');
+    const error = cursorCliError(await cliProbe(bin, args, env, ['--help'])) ??
+      (limited || planning ? cursorSandboxError(cwd) : undefined);
+    if (error) throw new Error(error);
   }
   if (harness === 'dsh') {
     if (args.model !== 'default' || args.explicitEffort) throw new Error('DSH model and effort are configured by the headless profile');
@@ -514,6 +522,9 @@ async function execute(
   if (plain && output.trim()) {
     result.message = output.trim();
     args.onEvent?.({ kind: 'message', title: 'Codex', text: result.message, timestamp: now() });
+  }
+  if (harness === 'cursor' && code !== 0 && stderr.includes('Authentication required')) {
+    stderr = 'Cursor: Authentication required. Run cursor-agent login (or use the executable set in TRIFOLD_CURSOR_BIN).';
   }
   if (failure || code !== 0) result.error = failure || result.error || stderr.trim() || lastError || `${harness} exited (${code ?? child.signalCode})`;
   if (!result.message && lastError) result.error ||= lastError;
@@ -991,6 +1002,8 @@ export class HarnessRunner implements HarnessRunnerLike {
           } catch {
             throw new InvalidNativeSessionError('Not an importable DSH headless session');
           }
+        } else if (harness === 'cursor') {
+          throw new InvalidNativeSessionError('Cursor transcript import is not supported');
         } else events = transcriptParsers[harness](item.path);
         if (!events.length) throw new InvalidNativeSessionError('Empty native session');
         const prompt = events.find(e => e.kind === 'user')?.text || item.title || sessionId;

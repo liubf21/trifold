@@ -104,7 +104,7 @@ if (test === 'exit') process.exitCode = 1;
 }
 
 test('DSH detects only supported headless versions, on PATH or by explicit override', async t => {
-  const { runner, home, bin, log, create, run } = fixture(t);
+  const { runner, home, bin, log, create, run, store } = fixture(t);
   const probe = async () => (await runner.detectHarnesses(undefined, { forceRefresh: true })).find(h => h.kind === 'dsh')!;
   const status = await probe();
   assert.equal(status.binaryPath, bin);
@@ -112,6 +112,11 @@ test('DSH detects only supported headless versions, on PATH or by explicit overr
   assert.deepEqual([status.version, status.models, status.efforts, status.defaultEffort], ['0.2.2-rc.1', [], [], 'none']);
   assert.equal(getHarnessShortName(status.kind), 'DSH');
   assert.equal(defaultModelLabel(status.kind, status, 'high'), '由 dsh 配置');
+  store.updateSettings({ defaultModels: { dsh: 'unsupported' } });
+  const blocked = (await runner.detectHarnesses()).find(h => h.kind === 'dsh')!;
+  assert.equal(blocked.available, false);
+  assert.match(blocked.detail!, /headless profile/);
+  store.updateSettings({ defaultModels: { dsh: null } });
   delete process.env.TRIFOLD_DSH_BIN;
   process.env.PATH = home + ':' + process.env.PATH;
   assert.equal((await probe()).binaryPath, bin);

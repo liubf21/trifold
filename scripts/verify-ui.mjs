@@ -716,13 +716,13 @@ async function inspectPage(fixture, width, height) {
     };
     await openSidebar();
     const summaryBar = nav + ' button.tf-harness-summary[aria-haspopup="dialog"]';
-    check(visible($(summaryBar)) && !!find(summaryBar, 'Codex') && !!find(summaryBar, '1/4'),
-      `expected single-row harness summary showing Codex and 1/4, got ${$(summaryBar)?.textContent}`);
+    check(visible($(summaryBar)) && !!find(summaryBar, 'Codex') && !!find(summaryBar, '1/5'),
+      `expected single-row harness summary showing Codex and 1/5, got ${$(summaryBar)?.textContent}`);
     await click(summaryBar);
     await audit('local harness diagnostics', () => visible($(refresh)) && !!find(section, '本地执行器'));
     checkDiagnostics();
     check(!!find(section, 'Codex') && !!find(section, '1.0') && !!find(section, '就绪') &&
-      !!find(section, '离线') && !!find(section, 'TRIFOLD_AGY_BIN'), 'missing ready version or offline install hint');
+      !!find(section, '离线') && !!find(section, 'TRIFOLD_AGY_BIN') && !!find(section, 'TRIFOLD_CURSOR_BIN'), 'missing ready version or offline install hint');
     const path = $(section + ' [title$="/codex"]');
     check(visible(path) && path.scrollWidth > path.clientWidth && getComputedStyle(path).textOverflow === 'ellipsis',
       'long Codex binary path should be truncated with a full title');
@@ -733,8 +733,8 @@ async function inspectPage(fixture, width, height) {
     check(!$(dialog + ' [aria-label="默认思考强度"]'), 'the harness tab should not show run settings');
     await click(dialog + ' [aria-label="关闭窗口"]');
     await openSidebar();
-    check(!!find(summaryBar, 'Codex · AGY +2') && !!find(summaryBar, '4/4'),
-      `expected refreshed harness summary showing Codex · AGY +2 and 4/4, got ${$(summaryBar)?.textContent}`);
+    check(!!find(summaryBar, 'Codex · AGY +3') && !!find(summaryBar, '5/5'),
+      `expected refreshed harness summary showing Codex · AGY +3 and 5/5, got ${$(summaryBar)?.textContent}`);
     await click('.tf-sidebar button[aria-label="打开设置"]');
     const inputSelector = dialog + ' input[aria-label="Agent 自动派生上限"]';
     const permGroup = dialog + ' [aria-label="执行权限"]';
@@ -743,14 +743,14 @@ async function inspectPage(fixture, width, height) {
       $(inputSelector)?.value === '20' && !!find(dialog, '已派生 1 / 20') &&
       !!find(dialog + ' [aria-label="默认思考强度"] button', 'max') && !!find(dialog, '实际强度'));
     const modelRows = all(dialog + ' .tf-settings-model-row');
-    check(modelRows.length === 4 && !!$(dialog + ' [aria-label="DSH 默认模型"]:disabled') &&
+    check(modelRows.length === 5 && !!$(dialog + ' [aria-label="DSH 默认模型"]:disabled') &&
       !!find(dialog + ' .tf-settings-model-row', '由 dsh 配置') && modelRows[0].textContent.endsWith('medium') && !$(section) &&
       modelRows.every((row, index) => !index || row.getBoundingClientRect().top >= modelRows[index - 1].getBoundingClientRect().bottom),
       'each harness should have its own model row with the effort it really uses');
     await click(permGroup + ' button', '完全权限');
     await audit('permission mode full-access', () =>
       find(permGroup + ' button', '完全权限')?.getAttribute('aria-pressed') === 'true' &&
-      !!find(dialog, 'full-access'));
+      !!find(dialog, 'full-access') && $(dialog).innerText.includes('跳过沙盒'));
     checkDiagnostics([dialog + ' section[aria-label="全局默认配置"]', permGroup]);
     await click(permGroup + ' button', '工作区沙盒');
     await audit('permission mode workspace-write', () =>
@@ -1273,7 +1273,7 @@ async function main() {
     // Fail closed if the zero-token path ever attempts to launch a planner.
     const stub = join(home, 'unexpected-planner');
     writeFileSync(stub, '#!/usr/bin/env node\nprocess.exit(1);\n', { mode: 0o755 });
-    process.env.TRIFOLD_CODEX_BIN = process.env.TRIFOLD_AGY_BIN = process.env.TRIFOLD_CLAUDE_BIN = process.env.TRIFOLD_DSH_BIN = stub;
+    for (const kind of HARNESSES) process.env['TRIFOLD_' + kind.toUpperCase() + '_BIN'] = stub;
     browser = spawn(chrome, [
       '--headless=new',
       '--disable-gpu',

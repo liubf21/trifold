@@ -35,7 +35,7 @@ The interface follows your browser language. Click the language icon beside **Tr
 
 [**Illustrated guide: finish the example, start your own project and troubleshoot setup**](./docs/getting-started.md) · [Run a checkout](./CONTRIBUTING.md#run-a-local-checkout)
 
-To plan or run work with AI, configure one local CLI: Codex, Antigravity (AGY), Claude Code or DeepSeek Harness (DSH). Previews and runs may use paid credits. Choose a trusted folder: agents can run commands and edit files.
+To plan or run work with AI, configure one local CLI: Claude Code, Codex, Antigravity (AGY), DeepSeek Harness (DSH) or [Cursor Agent](docs/agent-playbook.md#cursor-agent). Previews and runs may use paid credits. Choose a trusted folder: agents can run commands and edit files.
 
 ### Setup and options
 
@@ -62,7 +62,7 @@ A **Goal** defines the outcome and workspace. A **Task** groups related work. A 
 
 ### Context Assembly: KV Cache Reuse vs. Cross-Session Reading
 
-- **Fork or append (KV Cache reuse).** A Point can inherit one same-harness upstream session prefix to reuse **KV Cache** (actual cache hits depend on the model provider). By default, all four can append to an unclaimed session on a single path within a Task. At a split or across Tasks, Codex and Claude Code fork; Antigravity and DSH start fresh with upstream summaries. Automatic inheritance also starts fresh after detected context compaction.
+- **Fork or append (KV Cache reuse).** A Point can inherit one same-harness upstream session prefix to reuse **KV Cache** (actual cache hits depend on the model provider). By default, all five can append to an unclaimed session on a single path within a Task. At a split or across Tasks, Claude Code and Codex fork; Antigravity, DSH and Cursor start fresh with upstream summaries. Automatic inheritance also starts fresh after detected context compaction.
 - **Cross-harness reading.** Start with a summary card, search the event index, then fetch one event by index. The agents don’t need to share a native session.
 - **Inline human decisions.** Decisions without a session (such as “roll back if p99 exceeds 400 ms”) go directly into the compiled prompt.
 
@@ -78,7 +78,7 @@ The [portable Skill](./skills/trifold/SKILL.md) teaches workers how to read evid
 
 ### Native Session Import
 
-If an investigation is already underway, select **Import sessions** in the sidebar to import an eligible local Codex, Antigravity, Claude Code or DSH transcript as a Point, inspect past tool calls, and continue the work.
+If an investigation is already underway, select **Import sessions** in the sidebar to import an eligible local Claude Code, Codex, Antigravity or DSH transcript as a Point, inspect past tool calls, and continue the work.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/liubf21/trifold/main/docs/assets/trifold-hero-dark-en.png">
@@ -93,7 +93,7 @@ Trifold is both a usable local tool and an open testbed for graph-native agent o
 | --- | --- | --- |
 | [KV Cache vs. Compaction](https://github.com/liubf21/trifold/issues/1) | When is a fresh session more accurate than continuing a compacted thread? | Measuring |
 | [Causal DAGs & Human Sovereignty](https://github.com/liubf21/trifold/issues/2) | Snapshot-checked parallel commits, human locks, and conflict handling across concurrent branches | Partially implemented |
-| [Universal Multi-Harness](https://github.com/liubf21/trifold/issues/3) | Extending beyond Codex, Antigravity, Claude Code & DSH to Cursor and other local CLIs via portable `SKILL.md` | Active |
+| [Universal Multi-Harness](https://github.com/liubf21/trifold/issues/3) | Extending beyond Claude Code, Codex, Antigravity, DSH and Cursor to other local CLIs via portable `SKILL.md` | Active |
 | [Trajectory Diagnostics & Safe RSI](https://github.com/liubf21/trifold/issues/4) | Zero-token telemetry diagnostics and safe self-bootstrapping workflows | Active |
 
 ## Contributing

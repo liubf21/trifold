@@ -35,7 +35,7 @@ npx trifold
 
 [**图文上手：跑完示例、新建自己的目标、排查工具离线**](./docs/getting-started.zh-CN.md) · [从源码启动](./CONTRIBUTING.md#run-a-local-checkout)
 
-要让 AI 规划或执行，先在本机配置 Codex、Antigravity (AGY)、Claude Code 或 DeepSeek Harness (DSH) 中的一种。预览和运行可能消耗额度；只选择可信的目录，AI 可以执行命令并修改文件。
+要让 AI 规划或执行，先在本机配置 Claude Code、Codex、Antigravity (AGY)、DeepSeek Harness (DSH) 或 [Cursor Agent](docs/agent-playbook.md#cursor-agent) 中的一种。预览和运行可能消耗额度；只选择可信的目录，AI 可以执行命令并修改文件。
 
 ### 自检与常用选项
 
@@ -62,7 +62,7 @@ npx trifold
 
 ### 上下文组织：按需复用缓存或跨点取证
 
-- **分叉或续接（复用 KV Cache）**：探索点默认可继承一个同执行器上游的 Session 前缀，用于复用 **KV Cache**（实际命中率取决于模型服务端）。同一任务内的单线路径，四种工具都可以续写原会话。分支或跨任务时，Codex 与 Claude Code 可通过 `fork` 另开分支；Antigravity（`agy`）和 DSH 遇到分支或跨任务时默认新开会话。检测到有损压缩时，自动继承也会改用新会话。
+- **分叉或续接（复用 KV Cache）**：探索点默认可继承一个同执行器上游的 Session 前缀，用于复用 **KV Cache**（实际命中率取决于模型服务端）。同一任务内的单线路径，五种工具都可以续写原会话。分支或跨任务时，Claude Code 与 Codex 可通过 `fork` 另开分支；Antigravity（`agy`）、DSH 和 Cursor 遇到分支或跨任务时默认新开会话。检测到有损压缩时，自动继承也会改用新会话。
 - **跨执行器读 Session**：先看结论卡片，再检索事件索引，最后按编号读取单条事件。两个执行器不必共享原生会话。
 - **内联人工决策**：没有独立 Session 的人工结论（如「p99 超过 400 ms 就回滚」）直接写入输入上下文。
 
@@ -78,7 +78,7 @@ npx trifold
 
 ### 导入原生 Session
 
-如果排查或开发已经进行到一半，可点击侧栏的 **导入本地会话**，把 Codex、Antigravity、Claude Code 或 DSH 的可用历史会话整理为目标，回看记录或接着做。
+如果排查或开发已经进行到一半，可点击侧栏的 **导入本地会话**，把 Claude Code、Codex、Antigravity 或 DSH 的可用历史会话整理为目标，回看记录或接着做。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/liubf21/trifold/main/docs/assets/trifold-hero-dark.png">
@@ -93,7 +93,7 @@ Trifold 既是可直接使用的本地工具，也是验证“图式 Agent 范�
 | --- | --- | --- |
 | [KV Cache 复用与防压缩](https://github.com/liubf21/trifold/issues/1) | 什么时候新开会话比继续使用已压缩的上下文更准确？ | 实测中 |
 | [并行因果一致性与人类主权](https://github.com/liubf21/trifold/issues/2) | 依赖快照防漂移、人工思想钢印锁定，以及并行分支冲突检测与最小重算边界 | 部分已实现 |
-| [多执行器通用编排](https://github.com/liubf21/trifold/issues/3) | 基于可移植 `SKILL.md` 与极简适配器，在 Codex、Antigravity、Claude Code、DSH 之外拓展 Cursor 等主流 CLI | 进行中 |
+| [多执行器通用编排](https://github.com/liubf21/trifold/issues/3) | 基于可移植 `SKILL.md` 与极简适配器，在 Claude Code、Codex、Antigravity、DSH、Cursor 之外拓展其他主流 CLI | 进行中 |
 | [零成本轨迹诊断与安全自举（RSI）](https://github.com/liubf21/trifold/issues/4) | 基于确定性遥测诊断冗余循环，以及 Agent 团队安全自举迭代协议 | 进行中 |
 
 ## 参与贡献

@@ -23,6 +23,7 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import type { UpdateGoalInput } from '../../../shared/interfaces.ts';
+import { HARNESSES } from '../../../shared/types.ts';
 import type {
   Goal,
   GoalRemoteConfig,
@@ -39,7 +40,7 @@ import {
   type HealthResponse,
   type SseConnectionState,
 } from '../lib/api.ts';
-import { getHarnessShortName } from '../lib/layout.ts';
+import { getHarnessShortName, harnessStatusLabel } from '../lib/layout.ts';
 import type { SettingsTab } from './SettingsModal.tsx';
 import { SshDirectoryField } from './SshDirectoryField.tsx';
 
@@ -1453,7 +1454,7 @@ function HarnessSummaryBar({
   onOpenSettings: () => void;
 }) {
   const ready = harnesses.filter((h) => h.available);
-  const total = harnesses.length;
+  const total = HARNESSES.length;
   const readyNames = ready.map((h) => getHarnessShortName(h.kind));
 
   let summaryText: string;
@@ -1479,7 +1480,7 @@ function HarnessSummaryBar({
     const label = getHarnessShortName(h.kind);
     return h.available
       ? tr('{0}：就绪{1}{2}', label, h.version ? ` (${h.version})` : '', h.defaultModel ? tr(' · 默认 {0}', h.modelLabels?.[h.defaultModel] ?? h.defaultModel) : '')
-      : tr('{0}：离线{1}', label, h.detail ? `（${h.detail}）` : '');
+      : tr('{0}：{1}{2}', label, harnessStatusLabel(h), h.detail ? `（${h.detail}）` : '');
   });
   const titleText = [
     ...(tooltipLines.length ? tooltipLines : [tr('正在检测本地执行器')]),

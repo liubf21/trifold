@@ -26,7 +26,7 @@ import { extractNativeSessionDigest, findCodexSessionFile } from '../server/src/
 import { TrifoldStore } from '../server/src/core/store.ts';
 import { TrifoldEventBus } from '../server/src/core/events.ts';
 import {
-  detectHarnesses, discoverCodexModels, parseAgyModelsOutput, pickDefaultModelForEffort, resolveAgyBin, resolveCodexBin, resolveEffort,
+  detectHarnesses, discoverCodexModels, parseAgyModelsOutput, pickDefaultModelForEffort, resolveAgyBin, resolveCodexBin, resolveEffort, resolveHarnessBin,
 } from '../server/src/harnesses/detect.ts';
 import {
   extractJsonFromText, extractUsageFromEvents, parseAgyNativeTranscript, parseAgyStreamLine, parseClaudeStreamLine,
@@ -405,7 +405,7 @@ model = "" # use "default"`);
   assert.deepEqual(discoverCodexModels(dir), { defaultModel: 'primary', models: ['primary', 'secondary'], efforts: {}, labels: {} });
 });
 
-test('common bin directories resolve both harnesses outside PATH', t => {
+test('common bin directories resolve harnesses outside PATH', t => {
   const home = mkdtempSync(join(tmpdir(), 'trifold-bin-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   isolateHome(t, home);
@@ -413,12 +413,15 @@ test('common bin directories resolve both harnesses outside PATH', t => {
   setEnv(t, 'TRIFOLD_CODEX_BIN', '');
   setEnv(t, 'TRIFOLD_AGY_BIN', '');
   const codex = join(home, '.volta/bin/codex'), agy = join(home, '.local/share/pnpm/agy');
-  for (const bin of [codex, agy]) {
+  setEnv(t, 'TRIFOLD_CURSOR_BIN', '');
+  const cursor = join(home, '.local/bin/cursor-agent');
+  for (const bin of [codex, agy, cursor]) {
     mkdirSync(dirname(bin), { recursive: true });
     writeFileSync(bin, '', { mode: 0o755 });
   }
   assert.equal(resolveCodexBin(), codex);
   assert.equal(resolveAgyBin(), agy);
+  assert.equal(resolveHarnessBin('cursor'), cursor);
 });
 
 test('discoverCodexModels merges config.toml default with listed models_cache.json entries in priority order', t => {
@@ -480,6 +483,7 @@ function fixture(t: TestContext, key = 'TRIFOLD_CODEX_BIN', apiUrl = 'http://loc
 function isolateHome(t: TestContext, home: string) {
   setEnv(t, 'HOME', home);
   setEnv(t, 'DSH_HOME', join(home, '.dsh'));
+  setEnv(t, 'CURSOR_CONFIG_DIR', join(home, '.cursor'));
   setEnv(t, 'CODEX_HOME', '');
   // An empty override can send Claude's config backups to the repository cwd.
   setEnv(t, 'CLAUDE_CONFIG_DIR', join(home, '.claude'));
@@ -655,7 +659,7 @@ test('health caches version and model probes across refreshes and bypasses cache
   const calls = bin + '.calls';
   writeFileSync(bin, `#!/bin/sh
 echo "$1" >> "$0.calls"
-if [ "$1" = "--version" ]; then echo "test version"; else cat "$0.models"; fi
+if [ "$1" = "--version" ]; then echo "test version 1.0.0"; else cat "$0.models"; fi
 `, { mode: 0o755 });
   const read = async (query = '') => {
     const response = await fetch(apiUrl + '/api/health' + query);
@@ -2403,9 +2407,59 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
   assert.match(store.getPoint(p.id)!.conclusion!.summary, /model_reasoning_effort="medium"/);
 });
 
+test('health applies worker restrictions to cached CLI evidence on every permission change', async t => {
+  const { store, bin, runner } = fixture(t);
+  isolateHome(t, store.dataDir);
+  setPlatform(t, 'darwin');
+  for (const kind of HARNESSES) {
+    if (kind !== 'codex') setEnv(t, `TRIFOLD_${kind.toUpperCase()}_BIN`, bin);
+  }
+  const log = join(store.dataDir, 'probes');
+  const install = (version: string) => writeFileSync(bin, `#!/bin/sh
+echo "$*" >> "${log}"
+case "$1" in
+  --version) ${version};;
+  --help) echo 'Cursor Agent --print --output-format stream-json --sandbox --mode --resume';;
+esac
+`, { mode: 0o755 });
+  const status = async (permissionMode: 'workspace-write' | 'full-access', forceRefresh = false) =>
+    Object.fromEntries((await runner.detectHarnesses(store.updateSettings({ permissionMode }), { forceRefresh }))
+      .map(h => [h.kind, h]));
+  install('echo "2.1.313 (Claude Code)"');
+  mkdirSync(process.env.CURSOR_CONFIG_DIR!);
+  writeFileSync(join(process.env.CURSOR_CONFIG_DIR!, 'cli-config.json'), '{"approvalMode":"unrestricted"}');
+  const limited = await status('workspace-write');
+  assert.equal(limited.claude.available, false);
+  assert.match(limited.claude.detail!, /2\.1\.314/);
+  assert.equal(limited.cursor.available, false);
+  assert.match(limited.cursor.detail!, /Run Everything/);
+  const before = readFileSync(log, 'utf8');
+  const full = await status('full-access');
+  assert.equal(full.claude.available, true);
+  assert.equal(full.claude.detail, undefined);
+  assert.equal(full.cursor.available, true);
+  assert.deepEqual(await status('workspace-write'), limited);
+  assert.equal(readFileSync(log, 'utf8'), before);
+  install('echo "2.1.314 (Claude Code)"');
+  assert.equal((await status('workspace-write', true)).claude.available, true);
+  await t.test('a supported version still requires macOS', async child => {
+    setPlatform(child, 'linux');
+    assert.match((await status('workspace-write', true)).claude.detail!, /macOS/);
+  });
+  install('echo "2.1.314" >&2');
+  assert.equal((await status('full-access', true)).claude.available, false);
+  install('echo 0.3.0 >&2');
+  assert.equal((await status('full-access', true)).dsh.available, false);
+  install('echo unknown');
+  assert.equal((await status('full-access', true)).codex.available, false);
+  writeFileSync(bin, '#!/bin/sh\n[ "$1" = --version ] && echo 1.0.0\n', { mode: 0o755 });
+  assert.equal((await status('full-access', true)).cursor.available, false, 'failed --help cannot establish CLI support');
+});
+
 test('Claude Code models, names and efforts come from its CLI', async t => {
   const { store, bin, runner } = fixture(t, 'TRIFOLD_CLAUDE_BIN');
   isolateHome(t, store.dataDir);
+  store.updateSettings({ permissionMode: 'full-access' });
   const models = [
     { value: 'default', displayName: 'Default', supportedEffortLevels: ['low'] },
     { value: 'alias', displayName: 'Model 2', supportedEffortLevels: ['low', 'high', 'max', 'other'] },
@@ -2489,7 +2543,7 @@ console.log(JSON.stringify(args[0] === 'exec' ? { type: 'item.completed', item: 
 
   // Full access applies to workers only, so planners must still be limited.
   store.updateSettings({ defaultEffort: 'max', permissionMode: 'full-access' });
-  const planner: Record<Exclude<HarnessKind, 'dsh'>, (args: string[]) => boolean> = {
+  const planner: Record<Exclude<HarnessKind, 'dsh' | 'cursor'>, (args: string[]) => boolean> = {
     codex: args => args.includes('sandbox_mode="read-only"') && args.includes('--ephemeral'),
     agy: args => args.includes('plan') && args.includes('--sandbox'),
     claude: args => args[args.indexOf('--tools') + 1] === '' && args.join(' ').includes('"disableAllHooks":true'),
@@ -2501,7 +2555,7 @@ console.log(JSON.stringify(args[0] === 'exec' ? { type: 'item.completed', item: 
       store.updateSettings({ defaultModels: { claude: model } });
       const expected = { codex, agy: 'xhigh', claude: 'max' };
       for (const harness of HARNESSES) {
-        if (harness === 'dsh') continue; // Headless uses profile settings; covered in dsh.test.ts.
+        if (harness === 'dsh' || harness === 'cursor') continue; // No separate effort switch.
         assert.equal(await run(harness), expected[harness], `${harness} default`);
         assert.equal(await run(harness, 'high'), 'high', `${harness} explicit`);
         await runner.planGraph({ goalId, instruction: 'x', harness });
@@ -2935,7 +2989,8 @@ send({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringi
   setPlatform(t, 'darwin');
   setEnv(t, 'TRIFOLD_CLAUDE_BIN', bin);
   setEnv(t, 'TRIFOLD_AGY_BIN', bin);
-  for (const harness of ['claude', 'agy'] as const) {
+  setEnv(t, 'TRIFOLD_CURSOR_BIN', bin);
+  for (const harness of ['claude', 'agy', 'cursor'] as const) {
     const point = store.createPoint({ goalId: okGoal.id, taskId: okTask.id, title: harness, prompt: 'Check', harness }).point;
     const refused = new Promise<void>(resolve => {
       const orig = bus.publish.bind(bus);
@@ -3035,3 +3090,92 @@ exec /bin/sh -c "$7"
   const error = await request('', undefined, 502);
   assert.doesNotMatch(error.error, /node -e|require\(|PRIVATE_TOOL_OUTPUT/);
 });
+
+test('Cursor runs and resumes the exact chat, preserves tool events and keeps planning read-only', async t => {
+  const { bin, store, runner, bus, goalId, create, completed } = fixture(t, 'TRIFOLD_CURSOR_BIN');
+  isolateHome(t, store.dataDir);
+  writeFileSync(bin, `#!/usr/bin/env node
+const fs = require('node:fs'), args = process.argv.slice(2);
+if (args[0] === '--help') { console.log('Cursor Agent --print --output-format stream-json --sandbox --mode --resume'); process.exit(); }
+const prompt = fs.readFileSync(0, 'utf8');
+fs.writeFileSync('launch', JSON.stringify({ args, prompt, point: process.env.TRIFOLD_POINT_ID }));
+const emit = row => console.log(JSON.stringify({ session_id: 'chat-1', ...row }));
+emit({type:'system', subtype:'init'});
+emit({type:'assistant', message:{content:[{type:'text',text:'checking'}]}});
+emit({type:'tool_call', subtype:'started', tool_call:{shellToolCall:{args:{command:'pwd'}}}});
+emit({type:'tool_call', subtype:'completed', tool_call:{shellToolCall:{result:{success:{stdout:'here'}}}}});
+emit({type:'result', subtype:'success', is_error:false, usage:{inputTokens:5,cacheReadTokens:7,cacheWriteTokens:1,outputTokens:4},
+  result:prompt.startsWith('Propose') ? JSON.stringify({summary:'plan',ops:[]}) : '完成'});
+`, { mode: 0o755 });
+  const launch = () => JSON.parse(readFileSync(join(store.dataDir, 'launch'), 'utf8'));
+  const pointId = create('测试 Cursor');
+  const { run } = await runner.startPointRun({ pointId, harness: 'cursor' });
+  await completed;
+  const point = store.getPoint(pointId)!;
+  const saved = store.getRun(run.id)!;
+  assert.equal(saved.error, null);
+  assert.equal(point.status, 'done');
+  assert.equal(point.conclusion?.summary, '完成');
+  assert.equal(point.nativeSessionId, 'chat-1');
+  assert.equal(point.nativeSessionPath, null);
+  assert.equal(saved.usage?.inputTokens, 13);
+  assert.equal(saved.usage?.cachedInputTokens, 7);
+  assert.deepEqual(bus.readSessionEvents(saved.eventsPath).filter(e => e.kind.startsWith('tool')).map(e => e.kind),
+    ['tool_call', 'tool_result']);
+  const { prompt, args, point: injected } = launch();
+  assert.equal(injected, pointId);
+  assert.match(prompt, /测试 Cursor/);
+  assert.match(args.join(' '), /--print --output-format stream-json/);
+  assert.match(args.join(' '), /--sandbox enabled/);
+  assert.doesNotMatch(args.join(' '), /--force|--resume|--effort|--model|--approve-mcps/);
+
+  store.updateSettings({ permissionMode: 'full-access' });
+  const done = new Promise<void>(resolve => {
+    const publish = bus.publish.bind(bus);
+    bus.publish = e => { publish(e); if (e.type === 'run.completed') resolve(); };
+  });
+  const next = await runner.startPointRun({ pointId, mode: 'resume', model: 'test-model' });
+  await done;
+  assert.equal(store.getRun(next.run.id)?.status, 'done');
+  const resumed = launch().args.join(' ');
+  for (const flag of ['--resume chat-1', '--force', '--sandbox disabled', '--model test-model']) assert.ok(resumed.includes(flag));
+  assert.equal((await runner.planGraph({ goalId, instruction: 'check', harness: 'cursor' })).summary, 'plan');
+  assert.equal(launch().point, undefined);
+  assert.match(launch().args.join(' '), /--mode ask/);
+  assert.match(launch().args.join(' '), /--sandbox enabled/);
+  assert.doesNotMatch(launch().args.join(' '), /--force|--approve-mcps/);
+});
+
+test('Cursor refuses unrestricted local approvals for limited workers and planners', async t => {
+  const { bin, store, runner, goalId, create, completed } = fixture(t, 'TRIFOLD_CURSOR_BIN');
+  isolateHome(t, store.dataDir);
+  mkdirSync(process.env.CURSOR_CONFIG_DIR!);
+  writeFileSync(join(process.env.CURSOR_CONFIG_DIR!, 'cli-config.json'), '{"approvalMode":"unrestricted"}');
+  writeFileSync(bin, '#!/bin/sh\necho "Cursor Agent --print --output-format stream-json --sandbox --mode --resume"\n', { mode: 0o755 });
+  const { run } = await runner.startPointRun({ pointId: create('Test'), harness: 'cursor' });
+  await completed;
+  assert.match(store.getRun(run.id)!.error!, /unrestricted/);
+  store.updateSettings({ permissionMode: 'full-access' });
+  await assert.rejects(runner.planGraph({ goalId, instruction: 'test', harness: 'cursor' }), /unrestricted/);
+});
+
+for (const scenario of ['wrong CLI', 'truncated', 'mismatched ID', 'error result']) {
+  test('Cursor refuses ' + scenario + ' instead of completing on intermediate text', async t => {
+    const { bin, store, runner, create, completed } = fixture(t, 'TRIFOLD_CURSOR_BIN');
+    isolateHome(t, store.dataDir);
+    writeFileSync(bin, `#!/bin/sh
+if [ "$1" = --help ]; then echo '${scenario === 'wrong CLI' ? 'Grok Build TUI --sandbox' : 'Cursor Agent --print --output-format stream-json --sandbox --mode --resume'}'; exit; fi
+touch launched
+echo '{"type":"system","subtype":"init","session_id":"chat-1"}'
+echo '{"type":"assistant","message":{"content":[{"type":"text","text":"not finished"}]}}'
+${scenario === 'truncated' ? '' : `echo '{"type":"result","subtype":"success","session_id":"${scenario === 'mismatched ID' ? 'other' : 'chat-1'}","result":"stop","is_error":${scenario === 'error result'}}'`}
+`, { mode: 0o755 });
+    const pointId = create('Test');
+    const { run } = await runner.startPointRun({ pointId, harness: 'cursor' });
+    await completed;
+    assert.equal(existsSync(join(store.dataDir, 'launched')), scenario !== 'wrong CLI');
+    assert.equal(store.getRun(run.id)?.status, 'failed');
+    assert.equal(store.getPoint(pointId)?.status, 'failed');
+    assert.equal(store.getPoint(pointId)?.conclusion, null);
+  });
+}

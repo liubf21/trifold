@@ -1,4 +1,5 @@
 import { basename, isAbsolute, resolve } from 'node:path';
+import { HARNESS_NAMES } from '../../../shared/types.ts';
 import type {
   Edge, NativeSessionSummary, OrganizedGoalDraft, OrganizedTaskDraft, OrganizeSessionsPlan,
 } from '../../../shared/types.ts';
@@ -42,7 +43,7 @@ function groupByDirectory(sessions: Iterable<NativeSessionSummary>) {
 
 function historyGoal(cwd: string, group: NativeSessionSummary[], fallbackCwd: string): OrganizedGoalDraft {
   group.sort((a, b) => Date.parse(a.startedAt || a.updatedAt) - Date.parse(b.startedAt || b.updatedAt));
-  const harnesses = [...new Set(group.map(s => ({ codex: 'Codex', agy: 'AGY', claude: 'Claude Code', dsh: 'DSH' })[s.harness]))];
+  const harnesses = [...new Set(group.map(s => s.harness === 'agy' ? 'AGY' : HARNESS_NAMES[s.harness]))];
   return {
     cwd: cwd || resolve(fallbackCwd),
     title: cwd ? basename(cwd) || cwd : '未分组历史会话',

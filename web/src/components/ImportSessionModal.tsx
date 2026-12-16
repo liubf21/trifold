@@ -268,7 +268,7 @@ export function ImportSessionModal({
           <>
             <fieldset className="tf-import-filters" disabled={!!busy}>
               <div className="tf-segmented" role="tablist" aria-label={tr('按执行器筛选')}>
-                {(['all', ...HARNESSES] as const).filter(kind => !remote || kind === 'all' || kind === 'codex' || kind === 'agy').map(kind => (
+                {(['all', ...HARNESSES] as const).filter(kind => remote ? kind === 'all' || kind === 'codex' || kind === 'agy' : kind !== 'cursor').map(kind => (
                   <button key={kind} type="button" role="tab" className="tf-segmented-item"
                     aria-selected={filter === kind} data-active={filter === kind}
                     onClick={() => { setFilter(kind); setError(''); }}>

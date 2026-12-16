@@ -4,6 +4,7 @@ import { basename, isAbsolute, join, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { zstdDecompressSync } from 'node:zlib';
+import { HARNESS_NAMES } from '../../../shared/types.ts';
 import type { HarnessKind, NativeSessionSummary } from '../../../shared/types.ts';
 import { codexHome } from './detect.ts';
 import { claudeMessage, hasNativeCompaction, isCodexContext, parseClaudeNativeTranscript, parseNativeTranscript } from './parsers.ts';
@@ -533,7 +534,7 @@ export async function listNativeSessions({ harness = 'all', limit = 50 }: {
       importable: !path.endsWith('.db'),
       updatedAt: meta?.updatedAt ?? stat.mtime.toISOString(),
       sizeBytes: stat.size,
-      title: meta?.title || `${{ codex: 'Codex', agy: 'Antigravity', claude: 'Claude Code', dsh: 'DSH' }[harness]} · ${sessionId}${path.endsWith('.db') ? ' (metadata only)' : ''}`,
+      title: meta?.title || `${HARNESS_NAMES[harness]} · ${sessionId}${path.endsWith('.db') ? ' (metadata only)' : ''}`,
     });
   }
 

@@ -52,6 +52,7 @@ test('doctor works before serve, checks local MCP and reports per-harness sandbo
   stub('agy', 'echo 1.0.0');
   stub('claude', 'echo "2.1.313 (Claude Code)"');
   stub('dsh', 'echo "dsh 0.2.1-rc.5"');
+  stub('cursor', 'if [ "$1" = --version ]; then echo 2026.12.14-abcdef0; else echo "Cursor Agent --print --output-format stream-json --sandbox --mode --resume"; fi');
   const result = run('doctor', '--json');
   assert.equal(result.status, 0, result.stderr);
   const report = JSON.parse(result.stdout);
@@ -60,7 +61,9 @@ test('doctor works before serve, checks local MCP and reports per-harness sandbo
   assert.deepEqual(report.mcp, { ok: true, toolCount: 6 });
   assert.equal(report.ssh, null);
   assert.deepEqual(report.harnesses.map((h: { kind: string }) => h.kind), HARNESSES);
-  const [codex, agy, claude, dsh] = report.harnesses;
+  const [codex, agy, claude, dsh, cursor] = report.harnesses;
+  assert.equal(cursor.sandbox, 'eligible');
+  assert.equal(cursor.skillInstalled, false);
   assert.equal(codex.version, '1.2.3');
   assert.equal(codex.sandbox, 'eligible');
   assert.equal(codex.skillInstalled, true);
@@ -71,7 +74,7 @@ test('doctor works before serve, checks local MCP and reports per-harness sandbo
   assert.equal(dsh.sandbox, 'blocked');
   assert.match(dsh.detail, /0\.2\.2-rc\.1/);
   assert.deepEqual(probes().trim().split('\n').sort(), [
-    'agy --help', 'agy --version', 'claude --version', 'codex --version', 'codex exec --help', 'dsh --version',
+    'agy --help', 'agy --version', 'claude --version', 'codex --version', 'codex exec --help', 'cursor --help', 'cursor --version', 'dsh --version',
   ]);
 });
 

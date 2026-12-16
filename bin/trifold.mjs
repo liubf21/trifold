@@ -151,7 +151,9 @@ export async function callTool(name, args = {}) {
 // Avoid model discovery (including 'agy models') and never print raw CLI diagnostics.
 const exec = promisify(execFile);
 async function checkHarness(kind, remote) {
-  const { resolveHarnessBin, harnessPath, dshVersionError } = await import(`../server/src/harnesses/detect.${ext}`);
+  const {
+    resolveHarnessBin, harnessPath, cliVersion, claudeSandboxError, cursorCliError, cursorSandboxError, dshVersionError,
+  } = await import(`../server/src/harnesses/detect.${ext}`);
   const { isTrifoldSkillInstalled } = await import(`../server/src/core/context-compiler.${ext}`);
   const bin = resolveHarnessBin(kind);
   const skillInstalled = isTrifoldSkillInstalled(process.cwd(), undefined, kind);
@@ -161,28 +163,27 @@ async function checkHarness(kind, remote) {
         env: { ...process.env, PATH: harnessPath(bin) }, timeout: 3000, killSignal: 'SIGKILL', maxBuffer: 256 * 1024,
       });
       // The runner accepts version evidence only on stdout for Claude Code and DSH.
-      return kind === 'claude' || kind === 'dsh' ? stdout.trim() : stdout.trim() || stderr.trim();
+      return kind === 'claude' || kind === 'dsh' || (kind === 'cursor' && args[0] === '--help')
+        ? stdout.trim() : stdout.trim() || stderr.trim();
     } catch {
       return '';
     }
   };
   const output = bin ? await probe('--version') : '';
-  const version = /\bv?(\d+\.\d+(?:\.\d+)?(?:-rc\.\d+)?)\b/.exec(output)?.[1] ?? null;
+  const version = cliVersion(output);
   const result = { kind, version, skillInstalled };
   let detail;
   if (!version) {
     detail = (bin ? 'Cannot verify --version.' : 'Not found.') + ` Check PATH or TRIFOLD_${kind.toUpperCase()}_BIN.`;
   } else if (kind === 'dsh') {
     detail = dshVersionError(output);
-  } else if (remote && (kind === 'agy' || kind === 'claude')) {
+  } else if (remote && (kind === 'agy' || kind === 'claude' || kind === 'cursor')) {
     detail = 'The workspace sandbox blocks SSH. Choose another harness.';
+  } else if (kind === 'cursor') {
+    detail = cursorCliError(await probe('--help')) ?? cursorSandboxError(process.cwd());
   } else if (kind === 'claude') {
     // The runner also verifies merged write grants at launch, not during this local check.
-    const minimum = '2.1.314';
-    if (process.platform !== 'darwin' || !/^(\d+\.\d+\.\d+)(?: \(Claude Code\))?$/.test(output)
-        || version.localeCompare(minimum, 'en', { numeric: true }) < 0) {
-      detail = `Requires macOS and Claude Code ${minimum} or later.`;
-    }
+    detail = claudeSandboxError(output);
   } else {
     const help = kind === 'codex' ? await probe('exec', '--help') : await probe('--help');
     if (!/(?:^|\s)--sandbox(?:\s|=|$)/.test(help) || (kind === 'codex' && !help.includes('workspace-write'))) {

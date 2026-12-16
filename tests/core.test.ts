@@ -864,7 +864,7 @@ test('harness constraint migration keeps every row, index and foreign key while 
   const dir = store.dataDir;
   store.close();
 
-  // Recreate the database as released before DSH support.
+  // Recreate the database as released before Cursor support.
   const path = join(dir, 'trifold.sqlite');
   const db = new DatabaseSync(path, { enableForeignKeyConstraints: false });
   const indexes = () => db.prepare("SELECT name FROM sqlite_schema WHERE type = 'index' ORDER BY name").all();
@@ -872,12 +872,12 @@ test('harness constraint migration keeps every row, index and foreign key while 
   for (const table of ['points', 'runs']) {
     const entries = db.prepare('SELECT type, sql FROM sqlite_schema WHERE tbl_name = ? AND sql IS NOT NULL').all(table);
     const sql = String(entries.find(e => e.type === 'table')!.sql);
-    assert.ok(sql.includes(",'dsh'"));
-    db.exec(sql.replace(",'dsh'", '').replace(/^CREATE TABLE "?\w+"?/, 'CREATE TABLE old'));
+    assert.ok(sql.includes(",'cursor'"));
+    db.exec(sql.replace(",'cursor'", '').replace(/^CREATE TABLE "?\w+"?/, 'CREATE TABLE old'));
     db.exec(`INSERT INTO old SELECT * FROM ${table}; DROP TABLE ${table}; ALTER TABLE old RENAME TO ${table}`);
     for (const e of entries) if (e.type === 'index') db.exec(String(e.sql));
   }
-  assert.throws(() => db.exec("UPDATE points SET harness = 'dsh'"), /CHECK/);
+  assert.throws(() => db.exec("UPDATE points SET harness = 'cursor'"), /CHECK/);
 
   const migrated = new TrifoldStore(dir);
   t.after(() => migrated.close());
@@ -885,10 +885,10 @@ test('harness constraint migration keeps every row, index and foreign key while 
   assert.deepEqual(indexes(), originalIndexes);
   assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
   db.close();
-  assert.equal(migrated.updatePoint(a.id, { harness: 'dsh' })?.harness, 'dsh');
-  const dshRun = migrated.createRun({ goalId: goal.id, pointId: a.id, harness: 'dsh', model: 'default', mode: 'fresh',
-    eventsPath: join(dir, 'dsh.jsonl'), compiledPrompt: 'Test' });
-  assert.equal(migrated.getRun(dshRun.id)?.harness, 'dsh');
+  assert.equal(migrated.updatePoint(a.id, { harness: 'cursor' })?.harness, 'cursor');
+  const cursorRun = migrated.createRun({ goalId: goal.id, pointId: a.id, harness: 'cursor', model: 'default', mode: 'fresh',
+    eventsPath: join(dir, 'cursor.jsonl'), compiledPrompt: 'Test' });
+  assert.equal(migrated.getRun(cursorRun.id)?.harness, 'cursor');
   migrated.deleteGoal(goal.id);
   assert.equal(migrated.getPoint(a.id), null);
   assert.deepEqual(migrated.listRunsForGoal(goal.id), []);
@@ -1584,7 +1584,7 @@ test('same-task inheritance and resume send the human decision without replaying
   assert.doesNotMatch(fresh.compiledPrompt, /\[SYNC DELTA/);
 });
 
-for (const harness of ['codex', 'agy', 'dsh'] as const) {
+for (const harness of ['codex', 'agy', 'dsh', 'cursor'] as const) {
   test(`${harness} context isolates fan-out, cross-task dependencies and claimed sessions`, async t => {
     const { store, goalId, task, point, request } = apiFixture(t);
     const other = store.createTask({ goalId, title: 'Other' });

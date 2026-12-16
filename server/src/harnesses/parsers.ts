@@ -1,5 +1,6 @@
 import { closeSync, constants, fstatSync, openSync, readFileSync, readSync } from 'node:fs';
 import { zstdDecompressSync } from 'node:zlib';
+import { HARNESS_NAMES } from '../../../shared/types.ts';
 import type { HarnessKind, RunUsage, SessionEvent } from '../../../shared/types.ts';
 
 type Event = Omit<SessionEvent, 'index'>;
@@ -42,7 +43,7 @@ function event(timestamp: string, kind: Event['kind'], title: string, body: unkn
 }
 
 export function compactionEvent(now: string, harness: HarnessKind): Event {
-  const source = { codex: 'Codex', agy: 'Antigravity', claude: 'Claude Code', dsh: 'DSH' }[harness];
+  const source = HARNESS_NAMES[harness];
   return {
     ...event(now, 'system', '上下文已压缩 · ' + source,
       '原生会话可能丢失早期细节。下游自动继承时将改用洁净新会话，注入 L0 卡片并按需跨读。'),
@@ -63,13 +64,13 @@ function isAgyCompaction(type: unknown): boolean {
   return name === 'context_compacted' || name === 'context_compaction' || name === 'compact_boundary';
 }
 
-function isClaudeCompaction(row: Row): boolean {
+function isCompactBoundary(row: Row): boolean {
   return row.type === 'system' && row.subtype === 'compact_boundary' && !row.parent_tool_use_id && !row.isSidechain;
 }
 
 function nativeCompactionDetector(harness: HarnessKind) {
   if (harness === 'codex') return isCodexCompaction;
-  if (harness === 'claude') return isClaudeCompaction;
+  if (harness === 'claude' || harness === 'cursor') return isCompactBoundary;
   if (harness === 'dsh') {
     let summaryId = '';
     return (row: Row) => {
@@ -411,7 +412,7 @@ export function parseClaudeStreamLine(line: string, now = new Date().toISOString
   const blocks = object(row.message).content;
   switch (row.type) {
     case 'system':
-      if (isClaudeCompaction(row)) return { events: [compactionEvent(now, 'claude')] };
+      if (isCompactBoundary(row)) return { events: [compactionEvent(now, 'claude')] };
       // User hooks also emit system rows. Only init describes the session.
       if (row.subtype !== 'init') break;
       return { sessionId: string(row.session_id) || undefined, events: [event(now, 'system', 'Claude Code', row.model)] };
@@ -454,8 +455,52 @@ export function parseClaudeStreamLine(line: string, now = new Date().toISOString
   return { events: [] };
 }
 
-// The official adapter separates uncached input from cache reads and writes.
-function dshUsage(value: unknown): RunUsage {
+export function parseCursorStreamLine(line: string, now = new Date().toISOString()): Frame {
+  const row = decode(line);
+  const sessionId = string(row.session_id);
+  switch (row.type) {
+    case 'system':
+      if (row.subtype === 'init') return { sessionId, events: [event(now, 'system', 'Cursor', row.model)] };
+      if (isCompactBoundary(row)) return { events: [compactionEvent(now, 'cursor')] };
+      break;
+    case 'assistant': {
+      const blocks = object(row.message).content;
+      const body = Array.isArray(blocks) ? blocks.map(object).filter(b => b.type === 'text').map(b => string(b.text)).join('') : '';
+      if (body) return { events: [event(now, 'message', 'Cursor', body)] };
+      break;
+    }
+    case 'thinking':
+      if (row.text) return { events: [event(now, 'thinking', 'Cursor', row.text)] };
+      break;
+    case 'tool_call': {
+      const done = row.subtype === 'completed';
+      const tool = object(row.tool_call);
+      const [key, value] = Object.entries(tool).find(([k]) => k.endsWith('ToolCall')) ?? ['tool', tool];
+      const name = key.replace(/ToolCall$/, '');
+      const body = done ? object(value).result : object(value).args;
+      const failed = object(body).failure || object(body).error || object(body).rejected;
+      return { events: [{ ...event(now, done ? 'tool_result' : 'tool_call', done ? name : nativeToolTitle(name, body),
+        body ?? value, done ? failed ? 'error' : 'ok' : 'running'), toolName: name }] };
+    }
+    case 'error':
+    case 'result': {
+      if (row.type === 'error' || row.is_error || row.subtype !== 'success') {
+        const failure = string(row.result) || string(row.message) || text(row.error) || 'Cursor Agent error';
+        return { failure, events: [event(now, 'error', 'Cursor', failure, 'error')] };
+      }
+      const finalMessage = string(row.result);
+      const counts = row.usage ? uncachedInputUsage(row.usage) : undefined;
+      return { sessionId, finalMessage, usage: counts, events: [
+        ...(finalMessage ? [event(now, 'message', 'Cursor', finalMessage, 'ok')] : []),
+        ...(counts ? [event(now, 'usage', 'Cursor', counts, 'ok')] : []),
+      ] };
+    }
+  }
+  return { events: [] };
+}
+
+// Cursor and DSH report uncached input separately from cache reads and writes.
+function uncachedInputUsage(value: unknown): RunUsage {
   const u = object(value);
   const input = finiteNumber(u.inputTokens), output = finiteNumber(u.outputTokens);
   const total = finiteNumber(u.totalTokens);
@@ -490,7 +535,7 @@ export function parseDshStreamLine(line: string, now = new Date().toISOString())
     case 'session':
       return { events: [], sessionId };
     case 'status':
-      return row.phase === 'step_end' ? { events: [], usage: dshUsage(row.usage) } : { events: [] };
+      return row.phase === 'step_end' ? { events: [], usage: uncachedInputUsage(row.usage) } : { events: [] };
     case 'thinking':
     case 'text':
       return { events: body ? [{ ...event(now, row.type === 'thinking' ? 'thinking' : 'message', 'DSH', body), ...truncated }] : [] };
@@ -624,6 +669,7 @@ export function parseCodexNativeRollout(filePath: string): SessionEvent[] {
 }
 
 export function parseNativeTranscript(harness: HarnessKind, transcript: string): SessionEvent[] {
+  if (harness === 'cursor') throw new Error('Cursor transcript import is not supported');
   if (harness === 'dsh') return parseDshText(transcript);
   if (harness === 'codex') return parseCodexText(transcript);
   if (harness === 'claude') return parseClaudeText(transcript);
@@ -645,7 +691,7 @@ function parseDshText(transcript: string): SessionEvent[] {
       case 'assistant/message': {
         const sample = data.usage ?? (Array.isArray(data.stream)
           ? data.stream.map(object).findLast(chunk => chunk.type === 'usage')?.usage : undefined);
-        counts = addDshUsage(counts, dshUsage(sample));
+        counts = addDshUsage(counts, uncachedInputUsage(sample));
         if (row.type === 'assistant/attempt') return [];
         const result = blocks.filter(b => b.type === 'reasoning').map(b => event(now, 'thinking', 'DSH', b.text));
         if (body) result.push(event(now, 'message', 'DSH', body));

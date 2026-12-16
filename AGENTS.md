@@ -1,6 +1,6 @@
 # AGENTS.md — Trifold Engineering & Operational Contract
 
-Machine-readable root contract for AI agents (Codex, Antigravity/AGY, Claude Code, DeepSeek Harness/DSH, Cursor) working in or operating Trifold.
+Machine-readable root contract for AI agents (Claude Code, Codex, Antigravity/AGY, DeepSeek Harness/DSH, Cursor) working in or operating Trifold.
 Full HTTP API, CLI/MCP, context-compilation, and RSI self-iteration manual: `docs/agent-playbook.md`.
 
 **Cold start:** Outside a Point, run `node bin/trifold.mjs doctor --json` (installed CLI: `trifold doctor --json`) in the intended workspace. Check the chosen harness, not just the exit code. No server or model call is required. Only add `--ssh <target>` for an authorized connection. Follow the [operator handoff](docs/agent-playbook.md#cold-start-and-handoff) before dispatch. Inside a Point, use the injected CLI and IDs instead of bootstrapping a second server.
@@ -34,7 +34,7 @@ Full HTTP API, CLI/MCP, context-compilation, and RSI self-iteration manual: `doc
 ### Native session selection
 `GET /api/points/:id/context` (query) and `POST /api/points/:id/run` (JSON) accept `inheritStrategy`: `auto` (default), `append`, or `fork`; invalid values return 400. In `mode=auto`, apply the first matching row:
 
-| Selected direct upstream | Codex / Claude Code | AGY / DSH |
+| Selected direct upstream | Claude Code / Codex | AGY / DSH / Cursor |
 | --- | --- | --- |
 | No matching native session, or another Point besides the source and target shares its ID | `fresh` | `fresh` |
 | Explicit `append` | `append_upstream` | `append_upstream` |
@@ -52,10 +52,11 @@ Full HTTP API, CLI/MCP, context-compilation, and RSI self-iteration manual: `doc
 - Reply directly for ordinary conclusions (`stream_extract`). Use Trifold `commit` for structured artifacts/highlights, not as a mandatory final turn; `ask-human` pauses for a genuine decision. Neither command is a Git operation.
 
 ### Canonical Enums & TypeScript Rules
-- `HarnessKind`: `'codex' | 'agy' | 'claude' | 'dsh'` (default `'codex'`). `HARNESSES` in `shared/types.ts` is the single list; changing it makes the store rebuild the `points` and `runs` CHECK constraints on next start.
+- `HarnessKind`: `'claude' | 'codex' | 'agy' | 'dsh' | 'cursor'` (default `'codex'`). `HARNESSES` in `shared/types.ts` is the single list; changing it makes the store rebuild the `points` and `runs` CHECK constraints on next start.
 - `ReasoningEffort`: `'low' | 'medium' | 'high' | 'xhigh' | 'max'` (default `'high'`, configurable via `PATCH /api/settings` or `TRIFOLD_DEFAULT_EFFORT`). A default the model does not support falls back to the nearest level it does (`resolveEffort` in `detect.ts`).
 - `PermissionMode`: `'workspace-write' | 'full-access'` (default `'workspace-write'`, configurable via `PATCH /api/settings` or `TRIFOLD_PERMISSION_MODE`; planner calls always remain read-only and sandboxed).
 - Claude Code workers follow `permissionMode` too. `workspace-write` covers shell commands and built-in file tools, not hooks or MCP servers. It requires macOS and a verified Claude Code version ≥ 2.1.314, and is refused when the user's own Claude Code settings allow writes outside `goal.cwd`. Like the other harnesses, they load the user's own configuration. See [worker commands](docs/agent-playbook.md#12-context-compilation--kv-cache-reuse-get-apipointsidcontext).
+- [Cursor Agent](docs/agent-playbook.md#cursor-agent) uses `cursor-agent` or `TRIFOLD_CURSOR_BIN`, not the desktop launcher. Use a trusted workspace. No separate effort, native fork or transcript import.
 - [DSH](docs/agent-playbook.md#deepseek-harness-dsh) uses the headless profile for model and effort. Do not pass per-run overrides. Workers reapply the selected permissions on resume; planners use read-only mode. DSH does not fork.
 - `GoalRemoteConfig`: optional `{ sshTarget, remoteCwd }` on `Goal.remote` (default `null`) for SSH-only remote workspaces (local CLI + non-interactive `ssh -o BatchMode=yes`). Changing `Goal.remote` invalidates completed work and refreshes inherited context via `GOAL_REMOTE_CHANGED`; `startPointRun` runs an SSH pre-flight check before launching a worker.
 - `PointStatus`: `'pending' | 'running' | 'needs_human' | 'done' | 'stale' | 'failed'`.
@@ -77,10 +78,10 @@ Full HTTP API, CLI/MCP, context-compilation, and RSI self-iteration manual: `doc
 | `server/src/core/context-compiler.ts` | `planPointContext` / `compilePointPrompt`: session strategy (`fresh`, `fork_upstream`, `append_upstream`, `resume_self`) and upstream delivery (`inherited_prefix`, `inline_text`, `card_and_read`). |
 | `server/src/core/events.ts` | `TrifoldEventBus`: SSE fan-out + 15s heartbeat, locked JSONL event append, progressive L0/L1/L2 `buildSessionView`. |
 | `server/src/core/session-organizer.ts` | Deterministic directory grouping, L0 planner prompt, session coverage and dependency validation. |
-| `server/src/harnesses/runner.ts` | `HarnessRunner`: spawns `codex` / `agy` / `claude` / `dsh`, streams events, `startPointRun`, `stopPointRun`, `runReadyPoints`, `maybeAutoAdvance`, `planGraph`, `importNativeSession`, `organizeNativeSessions`, `commitOrganizedGoals`. |
-| `server/src/harnesses/detect.ts` | Resolves `codex`/`agy`/`claude`/`dsh` binaries (`TRIFOLD_CODEX_BIN`, `TRIFOLD_AGY_BIN`, `TRIFOLD_CLAUDE_BIN`, `TRIFOLD_DSH_BIN`, `PATH`) and dynamically discovers local models (`CODEX_HOME/config.toml`, `agy models`). |
-| `server/src/harnesses/native-sessions.ts` | Safe local session scanner (`~/.codex/sessions`, `~/.gemini/antigravity/brain`, `~/.gemini/antigravity-cli/conversations`, `~/.claude/projects`, `~/.dsh/sessions`) with `realpathSync` containment and bounded head/tail digest extraction. |
-| `server/src/harnesses/parsers.ts` | Codex/AGY/Claude Code/DSH stream-JSON line parsers, native rollout/transcript parsers, `extractJsonFromText`. |
+| `server/src/harnesses/runner.ts` | `HarnessRunner`: spawns `claude` / `codex` / `agy` / `dsh` / `cursor-agent`, streams events, `startPointRun`, `stopPointRun`, `runReadyPoints`, `maybeAutoAdvance`, `planGraph`, `importNativeSession`, `organizeNativeSessions`, `commitOrganizedGoals`. |
+| `server/src/harnesses/detect.ts` | Resolves `claude`/`codex`/`agy`/`dsh`/`cursor-agent` binaries (`TRIFOLD_CLAUDE_BIN`, `TRIFOLD_CODEX_BIN`, `TRIFOLD_AGY_BIN`, `TRIFOLD_DSH_BIN`, `TRIFOLD_CURSOR_BIN`, `PATH`) and dynamically discovers local models (`CODEX_HOME/config.toml`, `agy models`). |
+| `server/src/harnesses/native-sessions.ts` | Safe local session scanner (`~/.claude/projects`, `~/.codex/sessions`, `~/.gemini/antigravity/brain`, `~/.gemini/antigravity-cli/conversations`, `~/.dsh/sessions`) with `realpathSync` containment and bounded head/tail digest extraction. |
+| `server/src/harnesses/parsers.ts` | Claude Code/Codex/AGY/DSH/Cursor stream-JSON line parsers, native rollout/transcript parsers, `extractJsonFromText`. |
 | `server/src/mcp/stdio-server.ts` | Zero-dep JSON-RPC 2.0 MCP stdio server wrapping `bin/trifold.mjs` `tools`/`callTool`. |
 | `bin/trifold.mjs` | Unified CLI (`doctor`, `graph`, `read-session`, `spawn-point`, `link`, `ask-human`, `commit`, `install-skill`, `mcp`, `serve`) and canonical MCP tool schemas (`trifold_*`). |
 | `web/src/**`, `web/vite.config.ts` | React 19 + Tailwind v4 SPA (`App.tsx`, `lib/api.ts`, `lib/layout.ts`, `components/*`, `styles/trifold.css`). Dev server `:5179` proxies `/api` to `:4319`. |
@@ -98,13 +99,13 @@ npm run build:web   # vite build --config web/vite.config.ts -> dist/web/
 
 For **any `web/**` change**, also run `npm run verify:ui` immediately after the build. This mandatory headless Chrome gate checks browser rendering, interaction, geometry and runtime errors against the built app. Install Chrome or Chromium on the host or set `CHROME_PATH` to the executable. A blocked browser is not a pass. See the [browser gate](docs/agent-playbook.md#browser-gate).
 
-The test suite verifies the benchmark with isolated stub executables. For an **authorized, billable** run, see [KV-cache comparison](docs/agent-playbook.md#14-kv-cache-comparison). Keep Codex and Claude Code in fresh → fork → append order and AGY in fresh → append order so a fork never copies an appended seed. Never use stub metrics as evidence.
+The test suite verifies the benchmark with isolated stub executables. For an **authorized, billable** run, see [KV-cache comparison](docs/agent-playbook.md#14-kv-cache-comparison). Keep Claude Code and Codex in fresh → fork → append order and AGY in fresh → append order so a fork never copies an appended seed. Never use stub metrics as evidence.
 
 Runtime & dev:
 - `npm start` or `node bin/trifold.mjs serve` — serve API + `dist/web/` on `http://127.0.0.1:4319`.
 - `npm run dev:server` — watch-mode backend (`--experimental-strip-types --watch`).
 - `npm run dev:web` — Vite dev server on `:5179` proxying `/api` to `:4319`.
-- Key env vars: `TRIFOLD_DATA_DIR` (default `~/.trifold`), `TRIFOLD_HOST` (default `127.0.0.1`), `TRIFOLD_PORT` / `PORT` (default `4319`), `TRIFOLD_API_URL` (default `http://127.0.0.1:4319`), `TRIFOLD_DEFAULT_EFFORT` (default `high`), `TRIFOLD_CODEX_BIN`, `TRIFOLD_AGY_BIN`, `TRIFOLD_CLAUDE_BIN`, `TRIFOLD_DSH_BIN`.
+- Key env vars: `TRIFOLD_DATA_DIR` (default `~/.trifold`), `TRIFOLD_HOST` (default `127.0.0.1`), `TRIFOLD_PORT` / `PORT` (default `4319`), `TRIFOLD_API_URL` (default `http://127.0.0.1:4319`), `TRIFOLD_DEFAULT_EFFORT` (default `high`), `TRIFOLD_CLAUDE_BIN`, `TRIFOLD_CODEX_BIN`, `TRIFOLD_AGY_BIN`, `TRIFOLD_DSH_BIN`, `TRIFOLD_CURSOR_BIN`.
 
 ### 1+1 Convergent Review & Occam's Razor Adjudication
 
