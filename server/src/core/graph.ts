@@ -63,12 +63,11 @@ export function gateNotDueReason(store: StoreLike, point: Point): string | null 
   return `This decision is not due yet. Unfinished inputs: ${unfinished.join(', ')}`;
 }
 
-/** Names one question of a gate, so an answer to an older question can be refused. */
-export function questionId({ pendingQuestion, version }: Point): string {
-  if (!pendingQuestion) return 'v' + version; // A gate made by hand may carry its question in the prompt only.
-  // Covers the text too: editing a question keeps its askedAt.
-  const { question, options, askedAt } = pendingQuestion;
-  return createHash('sha256').update(JSON.stringify([question, options, askedAt])).digest('hex').slice(0, 12);
+/** Names one question of a gate, so an answer to an older question, or for another Goal, can be refused. */
+export function questionId({ goalId, pendingQuestion: asked, version }: Point): string {
+  // Covers the text too: editing a question keeps its askedAt. A gate made by hand may carry its question in the prompt only.
+  const parts = asked ? [goalId, asked.question, asked.options, asked.askedAt] : [goalId, version];
+  return createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, 12);
 }
 
 function markStale(store: StoreLike, points: Point[], reason: string): string[] {

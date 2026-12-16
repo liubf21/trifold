@@ -7,12 +7,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Changed
-- `POST /api/points/:id/answer` now returns `409` when the Point is not waiting for a decision. Before, an answer could be recorded twice or on a Point that never asked.
-- A human gate now opens only when all its inputs are done. Before that it cannot be answered or run (`409`), stays out of the Review list and badge, and shows as not due yet on the graph. Editing it no longer opens it early. A question from a worker still opens at once, and no longer disappears when its last input finishes or changes, or when the Goal background changes. If its inputs changed or are unfinished, answering without a rerun keeps the decision but marks the step stale, so later steps stay blocked.
+- `POST /api/points/:id/answer` now returns `409` when the Point is not waiting for a decision, or when a planned gate still has unfinished inputs. Before, an answer could be recorded twice or on a Point that never asked.
+- A human gate now opens only when all its inputs are done. Before that a worker cannot be started on it (`409`), and it stays out of the Review list and badge, and shows as not due yet on the graph. Editing it no longer opens it early. A question from a worker still opens at once, and no longer disappears when its last input finishes or changes, or when the Goal background changes. If its inputs changed or are unfinished, answering without a rerun keeps the decision but marks the step stale, so later steps stay blocked.
 
 ### Added
-- Added `trifold answer`, which names the question it answers, so a late answer cannot land on a newer question ([#29](https://github.com/liubf21/trifold/issues/29)).
 - Pushing a version tag builds a draft GitHub release. Publishing it submits the same file to npm for approval.
+- Added `trifold answer`, which names the question it answers, so a late answer cannot land on a newer question ([#29](https://github.com/liubf21/trifold/issues/29)).
 - Added `trifold status` and `trifold wait`, so an agent or a script learns when a Goal needs a decision, failed, finished or stopped, without polling ([#29](https://github.com/liubf21/trifold/issues/29)).
 
 ## [0.9.1] - 2026-12-16
