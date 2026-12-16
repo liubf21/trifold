@@ -14,7 +14,7 @@ import {
   type PermissionMode, type Point, type ReasoningEffort, type Run, type Task, type TrifoldSettings,
 } from '../../../shared/types.ts';
 import { InvalidRemoteConfigError, normalizeGoalRemote } from '../harnesses/ssh.ts';
-import { hasCompactionEvent } from './events.ts';
+import { hasCompactionEvent, removeRunEvents } from './events.ts';
 import { EdgeConflictError, invalidateAddedPrerequisite, propagateStale, wouldCreateCycle } from './graph.ts';
 
 export { InvalidRemoteConfigError };
@@ -73,6 +73,7 @@ export class TrifoldStore implements StoreLike {
   readonly dataDir: string;
   readonly runsDir: string;
   private readonly db: DatabaseSync;
+  private readonly pendingLogDeletes = new Set<string>();
 
   constructor(dataDir = process.env.TRIFOLD_DATA_DIR || join(homedir(), '.trifold')) {
     this.dataDir = dataDir;
@@ -148,6 +149,7 @@ export class TrifoldStore implements StoreLike {
       ) STRICT;
       CREATE INDEX IF NOT EXISTS runs_by_point ON runs(pointId, startedAt);
       CREATE INDEX IF NOT EXISTS runs_by_goal ON runs(goalId, startedAt);
+      CREATE INDEX IF NOT EXISTS runs_by_events_path ON runs(eventsPath);
       CREATE TABLE IF NOT EXISTS cross_reads (
         id TEXT PRIMARY KEY, callerPointId TEXT NOT NULL REFERENCES points ON DELETE CASCADE,
         targetPointId TEXT NOT NULL REFERENCES points ON DELETE CASCADE,
@@ -304,11 +306,21 @@ export class TrifoldStore implements StoreLike {
     this.db.exec(mode === 'read' ? 'BEGIN' : 'BEGIN IMMEDIATE');
     try {
       const result = work();
+      // Nested deletes share this transaction. Retain logs still referenced at commit.
+      if (this.pendingLogDeletes.size) {
+        const referenced = this.db.prepare('SELECT 1 FROM runs WHERE eventsPath = ?');
+        for (const path of this.pendingLogDeletes) {
+          if (referenced.get(path)) this.pendingLogDeletes.delete(path);
+        }
+      }
       this.db.exec('COMMIT');
+      for (const path of this.pendingLogDeletes) removeRunEvents(this.runsDir, path);
       return result;
     } catch (error) {
       if (this.db.isTransaction) this.db.exec('ROLLBACK');
       throw error;
+    } finally {
+      this.pendingLogDeletes.clear();
     }
   }
 
@@ -465,8 +477,21 @@ export class TrifoldStore implements StoreLike {
     return this.update<Goal>('goals', key, patch, ['title', 'description', 'cwd', 'remote', 'maxAutoSpawns', ...goalFlags]);
   }
 
+  private deleteWithRuns(table: 'goals' | 'tasks' | 'points', key: string): boolean {
+    const column = { goals: 'goalId', tasks: 'taskId', points: 'id' }[table];
+    return this.transaction(() => {
+      const logs = this.db.prepare(`
+        SELECT eventsPath FROM runs
+        WHERE pointId IN (SELECT id FROM points WHERE ${column} = ?) AND eventsPath IS NOT nativeSessionPath
+      `).all(key);
+      if (!this.db.prepare(`DELETE FROM ${table} WHERE id = ?`).run(key).changes) return false;
+      for (const row of logs) this.pendingLogDeletes.add(String(row.eventsPath));
+      return true;
+    });
+  }
+
   deleteGoal(key: string): boolean {
-    return this.db.prepare('DELETE FROM goals WHERE id = ?').run(key).changes > 0;
+    return this.deleteWithRuns('goals', key);
   }
 
   listTasks(goalId: string): Task[] {
@@ -490,7 +515,7 @@ export class TrifoldStore implements StoreLike {
   }
 
   deleteTask(key: string): boolean {
-    return this.db.prepare('DELETE FROM tasks WHERE id = ?').run(key).changes > 0;
+    return this.deleteWithRuns('tasks', key);
   }
 
   listPoints(goalId: string): Point[] {
@@ -609,7 +634,7 @@ export class TrifoldStore implements StoreLike {
   }
 
   deletePoint(key: string): boolean {
-    return this.db.prepare('DELETE FROM points WHERE id = ?').run(key).changes > 0;
+    return this.deleteWithRuns('points', key);
   }
 
   listEdges(goalId: string): Edge[] {

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import fs, {
   existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync,
@@ -22,14 +23,14 @@ import { createRequestHandler } from '../server/src/api/router.ts';
 import { planPointContext } from '../server/src/core/context-compiler.ts';
 import { getReadyPoints } from '../server/src/core/graph.ts';
 import { HarnessRunner } from '../server/src/harnesses/runner.ts';
-import { extractNativeSessionDigest, findCodexSessionFile } from '../server/src/harnesses/native-sessions.ts';
+import { cursorWorkspaceSlug, extractNativeSessionDigest, findCodexSessionFile, findCursorSessionFile } from '../server/src/harnesses/native-sessions.ts';
 import { TrifoldStore } from '../server/src/core/store.ts';
 import { TrifoldEventBus } from '../server/src/core/events.ts';
 import {
-  detectHarnesses, discoverCodexModels, parseAgyModelsOutput, pickDefaultModelForEffort, resolveAgyBin, resolveCodexBin, resolveEffort,
+  cursorSandboxError, detectHarnesses, discoverCodexModels, parseAgyModelsOutput, pickDefaultModelForEffort, resolveAgyBin, resolveCodexBin, resolveEffort, resolveHarnessBin,
 } from '../server/src/harnesses/detect.ts';
 import {
-  extractJsonFromText, extractUsageFromEvents, parseAgyNativeTranscript, parseAgyStreamLine, parseClaudeStreamLine,
+  decodeZstdTranscript, extractJsonFromText, extractUsageFromEvents, parseAgyNativeTranscript, parseAgyStreamLine, parseClaudeStreamLine,
   parseCodexNativeRollout, parseCodexStreamLine, parseNativeTranscript, readCodexCumulativeUsage,
 } from '../server/src/harnesses/parsers.ts';
 
@@ -405,7 +406,7 @@ model = "" # use "default"`);
   assert.deepEqual(discoverCodexModels(dir), { defaultModel: 'primary', models: ['primary', 'secondary'], efforts: {}, labels: {} });
 });
 
-test('common bin directories resolve both harnesses outside PATH', t => {
+test('common bin directories resolve harnesses outside PATH', t => {
   const home = mkdtempSync(join(tmpdir(), 'trifold-bin-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   isolateHome(t, home);
@@ -413,12 +414,15 @@ test('common bin directories resolve both harnesses outside PATH', t => {
   setEnv(t, 'TRIFOLD_CODEX_BIN', '');
   setEnv(t, 'TRIFOLD_AGY_BIN', '');
   const codex = join(home, '.volta/bin/codex'), agy = join(home, '.local/share/pnpm/agy');
-  for (const bin of [codex, agy]) {
+  setEnv(t, 'TRIFOLD_CURSOR_BIN', '');
+  const cursor = join(home, '.local/bin/cursor-agent');
+  for (const bin of [codex, agy, cursor]) {
     mkdirSync(dirname(bin), { recursive: true });
     writeFileSync(bin, '', { mode: 0o755 });
   }
   assert.equal(resolveCodexBin(), codex);
   assert.equal(resolveAgyBin(), agy);
+  assert.equal(resolveHarnessBin('cursor'), cursor);
 });
 
 test('discoverCodexModels merges config.toml default with listed models_cache.json entries in priority order', t => {
@@ -480,6 +484,8 @@ function fixture(t: TestContext, key = 'TRIFOLD_CODEX_BIN', apiUrl = 'http://loc
 function isolateHome(t: TestContext, home: string) {
   setEnv(t, 'HOME', home);
   setEnv(t, 'DSH_HOME', join(home, '.dsh'));
+  setEnv(t, 'CURSOR_CONFIG_DIR', join(home, '.cursor'));
+  setEnv(t, 'CURSOR_DATA_DIR', '');
   setEnv(t, 'CODEX_HOME', '');
   // An empty override can send Claude's config backups to the repository cwd.
   setEnv(t, 'CLAUDE_CONFIG_DIR', join(home, '.claude'));
@@ -655,7 +661,7 @@ test('health caches version and model probes across refreshes and bypasses cache
   const calls = bin + '.calls';
   writeFileSync(bin, `#!/bin/sh
 echo "$1" >> "$0.calls"
-if [ "$1" = "--version" ]; then echo "test version"; else cat "$0.models"; fi
+if [ "$1" = "--version" ]; then echo "test version 1.0.0"; else cat "$0.models"; fi
 `, { mode: 0o755 });
   const read = async (query = '') => {
     const response = await fetch(apiUrl + '/api/health' + query);
@@ -700,6 +706,13 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
 `, { mode: 0o755 });
 }
 
+test('Zstd transcript frames share one UTF-8 stream and one decoded byte limit', () => {
+  const bytes = Buffer.from('a中b');
+  const frames = Buffer.concat([zstdCompressSync(bytes.subarray(0, 2)), zstdCompressSync(bytes.subarray(2))]);
+  assert.equal(decodeZstdTranscript(frames, bytes.length), 'a中b');
+  assert.throws(() => decodeZstdTranscript(frames, bytes.length - 1));
+});
+
 test('legacy Codex .jsonl.zst imports check native compaction before auto preview and launch', async t => {
   const { store, apiUrl, goalId, taskId, bin, runner, completed, create } = await httpFixture(t);
   isolateHome(t, store.dataDir);
@@ -729,10 +742,12 @@ test('legacy Codex .jsonl.zst imports check native compaction before auto previe
   rmSync(path);
 
   // Model an old import: the boundary exists only in the rollout, not the Run events.
-  writeFileSync(path, zstdCompressSync(Buffer.from(rows + '\n{"type":"compacted","payload":{}}')));
+  const boundary = zstdCompressSync('\n{"type":"compacted","payload":{}}');
+  writeFileSync(path, Buffer.concat([clean, boundary]));
   const plan = await preview();
   assert.equal(plan.sessionStrategy, 'fresh');
   assert.match(plan.fallbackReason, /有损压缩/);
+  assert.ok(parseCodexNativeRollout(path).some(event => event.contextCompacted));
   assert.equal(plan.inheritNativeSessionId, null);
   assert.equal(plan.kvCacheAttempted, false);
   assert.equal(plan.upstreams[0].delivery, 'card_and_read');
@@ -835,6 +850,11 @@ test('bounded review: autoAdvance executes CLI-spawned Fix and DeltaReview, then
     const p1 = create('P1'), review = create('Review', p1), gate = create('HumanGate', review);
     const release = create('Release', review);
     store.updatePoint(gate, { status: 'needs_human' });
+    const edit = await fetch(apiUrl + '/api/points/' + gate, {
+      method: 'PATCH', body: JSON.stringify({ prompt: 'Approve the revised release' }),
+    });
+    assert.equal(edit.status, 200);
+    assert.equal(store.getPoint(gate)?.version, 2);
     writeFileSync(bin, `#!/usr/bin/env node
 const { execFileSync } = require('node:child_process');
 const { TRIFOLD_CLI, TRIFOLD_POINT_ID: id } = process.env;
@@ -1907,6 +1927,77 @@ async function nativeApi(t: TestContext) {
 
 type SessionPreview = { plan: OrganizeSessionsPlan; digests: NativeSessionSummary[] };
 
+test('DELETE point removes all its run logs but keeps native history, workspace files and other imports', async t => {
+  const { apiUrl, goalId, taskId, runner, store, bus, request, sessions: [session] } = await nativeApi(t);
+  const source = readFileSync(session.path);
+  const first = await runner.importNativeSession({ ...session, goalId, taskId });
+  const other = await runner.importNativeSession({ ...session, goalId, taskId });
+  const extra = join(dirname(first.run.eventsPath), 'keep.txt');
+  writeFileSync(extra, 'unrelated');
+  const retry = store.createRun({ ...first.run, eventsPath: join(store.runsDir, crypto.randomUUID(), 'events.jsonl') });
+  bus.appendSessionEvent(retry.eventsPath, { kind: 'message', timestamp: now, title: 'Reply', text: 'Test' });
+
+  const remove = async (id: string) => {
+    const response = await fetch(apiUrl + '/api/points/' + id, { method: 'DELETE' });
+    assert.equal(response.status, 200);
+    const { sessions } = await request<{ sessions: NativeSessionSummary[] }>('');
+    return sessions.find(s => s.sessionId === session.sessionId)?.alreadyImported;
+  };
+  assert.equal(await remove(first.point.id), true);
+  assert.equal(existsSync(first.run.eventsPath), false);
+  assert.equal(existsSync(dirname(retry.eventsPath)), false);
+  assert.equal(readFileSync(extra, 'utf8'), 'unrelated');
+  assert.ok(bus.readSessionEvents(other.run.eventsPath).length);
+  assert.equal(await remove(other.point.id), false);
+  assert.deepEqual(readFileSync(session.path), source);
+});
+
+for (const scope of ['tasks', 'goals'] as const) {
+  test('DELETE ' + scope + ' stops workers and cleans cascaded run logs', async t => {
+    const { apiUrl, goalId, taskId, runner, store, bus, bin, create } = await httpFixture(t);
+    writeFileSync(bin, '#!/usr/bin/env node\nsetInterval(() => {}, 5000);', { mode: 0o755 });
+    const { run } = await runner.startPointRun({ pointId: create('Working') });
+    try {
+      bus.appendSessionEvent(run.eventsPath, { kind: 'message', timestamp: now, title: 'In progress', text: 'Test' });
+      const id = scope === 'tasks' ? taskId : goalId;
+      const response = await fetch(apiUrl + '/api/' + scope + '/' + id, { method: 'DELETE' });
+      assert.equal(response.status, 200);
+      assert.deepEqual(runner.getLiveRunIds(), []);
+      assert.equal(store.getRun(run.id), null);
+      assert.equal(existsSync(dirname(run.eventsPath)), false);
+      assert.ok(existsSync(bin));
+    } finally { await runner.shutdown(); }
+  });
+}
+
+test('log cleanup waits for commit and the last reference, and never follows redirected paths', t => {
+  const { store, goalId, create, bus } = fixture(t);
+  const pointId = create('First'), second = create('Second');
+  const eventsPath = join(store.runsDir, crypto.randomUUID(), 'events.jsonl');
+  const run = store.createRun({ goalId, pointId, harness: 'codex', model: 'default', mode: 'fresh', compiledPrompt: '', eventsPath });
+  bus.appendSessionEvent(eventsPath, { kind: 'message', timestamp: now, title: 'Reply', text: 'Test' });
+  assert.throws(() => store.transaction(() => {
+    store.deletePoint(pointId);
+    throw new Error('abort');
+  }), /abort/);
+  assert.ok(store.getRun(run.id));
+  assert.ok(existsSync(eventsPath));
+  store.createRun({ ...run, pointId: second });
+  const workspace = join(store.dataDir, crypto.randomUUID());
+  mkdirSync(workspace);
+  const file = join(workspace, 'events.jsonl');
+  writeFileSync(file, 'workspace');
+  const link = join(store.runsDir, crypto.randomUUID());
+  symlinkSync(workspace, link, 'dir');
+  store.createRun({ ...run, eventsPath: file });
+  store.createRun({ ...run, eventsPath: join(link, 'events.jsonl') });
+  store.deletePoint(pointId);
+  assert.equal(readFileSync(file, 'utf8'), 'workspace');
+  assert.ok(existsSync(eventsPath));
+  store.deletePoint(second);
+  assert.equal(existsSync(eventsPath), false);
+});
+
 test('native API annotates Point and historical Run bindings without double counting, and flags metadata', async t => {
   const { goalId, taskId, runner, store, create, request, sessions: [a, b, c] } = await nativeApi(t);
   const { point } = await runner.importNativeSession({ ...a, goalId, taskId });
@@ -2330,9 +2421,68 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
   assert.match(store.getPoint(p.id)!.conclusion!.summary, /model_reasoning_effort="medium"/);
 });
 
+test('health applies worker restrictions to cached CLI evidence on every permission change', async t => {
+  const { store, bin, runner } = fixture(t);
+  isolateHome(t, store.dataDir);
+  setPlatform(t, 'darwin');
+  for (const kind of HARNESSES) {
+    if (kind !== 'codex') setEnv(t, `TRIFOLD_${kind.toUpperCase()}_BIN`, bin);
+  }
+  const log = join(store.dataDir, 'probes');
+  const install = (version: string) => writeFileSync(bin, `#!/bin/sh
+echo "$*" >> "${log}"
+case "$1" in
+  --version) ${version};;
+  --help) echo 'Cursor Agent --print --output-format stream-json --sandbox --mode --resume';;
+esac
+`, { mode: 0o755 });
+  const status = async (permissionMode: 'workspace-write' | 'full-access', forceRefresh = false) =>
+    Object.fromEntries((await runner.detectHarnesses(store.updateSettings({ permissionMode }), { forceRefresh }))
+      .map(h => [h.kind, h]));
+  install('echo "2.1.313 (Claude Code)"');
+  mkdirSync(process.env.CURSOR_CONFIG_DIR!);
+  writeFileSync(join(process.env.CURSOR_CONFIG_DIR!, 'cli-config.json'), '{"approvalMode":"unrestricted"}');
+  const limited = await status('workspace-write');
+  assert.equal(limited.claude.available, false);
+  assert.equal(limited.claude.plannerAvailable, true);
+  assert.match(limited.claude.detail!, /2\.1\.314/);
+  assert.equal(limited.cursor.available, false);
+  assert.equal(limited.cursor.plannerAvailable, false);
+  assert.match(limited.cursor.detail!, /Run Everything/);
+  const before = readFileSync(log, 'utf8');
+  const full = await status('full-access');
+  assert.equal(full.claude.available, true);
+  assert.equal(full.claude.plannerAvailable, true);
+  assert.equal(full.claude.detail, undefined);
+  assert.equal(full.cursor.available, true);
+  assert.equal(full.cursor.plannerAvailable, false);
+  assert.deepEqual(await status('workspace-write'), limited);
+  assert.equal(readFileSync(log, 'utf8'), before);
+  install('echo "2.1.314 (Claude Code)"');
+  assert.equal((await status('workspace-write', true)).claude.available, true);
+  await t.test('a supported version still requires macOS for workers but keeps planning available', async child => {
+    setPlatform(child, 'linux');
+    const linux = (await status('workspace-write', true)).claude;
+    assert.equal(linux.available, false);
+    assert.equal(linux.plannerAvailable, true);
+    assert.match(linux.detail!, /macOS/);
+  });
+  install('echo "2.1.314" >&2');
+  const brokenClaude = (await status('full-access', true)).claude;
+  assert.equal(brokenClaude.available, false);
+  assert.equal(brokenClaude.plannerAvailable, false);
+  install('echo 0.3.0 >&2');
+  assert.equal((await status('full-access', true)).dsh.available, false);
+  install('echo unknown');
+  assert.equal((await status('full-access', true)).codex.available, false);
+  writeFileSync(bin, '#!/bin/sh\n[ "$1" = --version ] && echo 1.0.0\n', { mode: 0o755 });
+  assert.equal((await status('full-access', true)).cursor.available, false, 'failed --help cannot establish CLI support');
+});
+
 test('Claude Code models, names and efforts come from its CLI', async t => {
   const { store, bin, runner } = fixture(t, 'TRIFOLD_CLAUDE_BIN');
   isolateHome(t, store.dataDir);
+  store.updateSettings({ permissionMode: 'full-access' });
   const models = [
     { value: 'default', displayName: 'Default', supportedEffortLevels: ['low'] },
     { value: 'alias', displayName: 'Model 2', supportedEffortLevels: ['low', 'high', 'max', 'other'] },
@@ -2416,7 +2566,7 @@ console.log(JSON.stringify(args[0] === 'exec' ? { type: 'item.completed', item: 
 
   // Full access applies to workers only, so planners must still be limited.
   store.updateSettings({ defaultEffort: 'max', permissionMode: 'full-access' });
-  const planner: Record<Exclude<HarnessKind, 'dsh'>, (args: string[]) => boolean> = {
+  const planner: Record<Exclude<HarnessKind, 'dsh' | 'cursor'>, (args: string[]) => boolean> = {
     codex: args => args.includes('sandbox_mode="read-only"') && args.includes('--ephemeral'),
     agy: args => args.includes('plan') && args.includes('--sandbox'),
     claude: args => args[args.indexOf('--tools') + 1] === '' && args.join(' ').includes('"disableAllHooks":true'),
@@ -2428,7 +2578,7 @@ console.log(JSON.stringify(args[0] === 'exec' ? { type: 'item.completed', item: 
       store.updateSettings({ defaultModels: { claude: model } });
       const expected = { codex, agy: 'xhigh', claude: 'max' };
       for (const harness of HARNESSES) {
-        if (harness === 'dsh') continue; // Headless uses profile settings; covered in dsh.test.ts.
+        if (harness === 'dsh' || harness === 'cursor') continue; // No separate effort switch.
         assert.equal(await run(harness), expected[harness], `${harness} default`);
         assert.equal(await run(harness, 'high'), 'high', `${harness} explicit`);
         await runner.planGraph({ goalId, instruction: 'x', harness });
@@ -2862,7 +3012,8 @@ send({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringi
   setPlatform(t, 'darwin');
   setEnv(t, 'TRIFOLD_CLAUDE_BIN', bin);
   setEnv(t, 'TRIFOLD_AGY_BIN', bin);
-  for (const harness of ['claude', 'agy'] as const) {
+  setEnv(t, 'TRIFOLD_CURSOR_BIN', bin);
+  for (const harness of ['claude', 'agy', 'cursor'] as const) {
     const point = store.createPoint({ goalId: okGoal.id, taskId: okTask.id, title: harness, prompt: 'Check', harness }).point;
     const refused = new Promise<void>(resolve => {
       const orig = bus.publish.bind(bus);
@@ -2961,4 +3112,445 @@ exec /bin/sh -c "$7"
   store.updateGoal(goalId, { remote: { ...remote, sshTarget: 'offline' } });
   const error = await request('', undefined, 502);
   assert.doesNotMatch(error.error, /node -e|require\(|PRIVATE_TOOL_OUTPUT/);
+});
+
+test('Cursor runs and resumes the exact chat, preserves tool events and keeps planning read-only', async t => {
+  const { bin, store, runner, bus, goalId, create, completed } = fixture(t, 'TRIFOLD_CURSOR_BIN');
+  isolateHome(t, store.dataDir);
+  writeFileSync(bin, `#!/usr/bin/env node
+const fs = require('node:fs'), args = process.argv.slice(2);
+if (args[0] === '--help') { console.log('Cursor Agent --print --output-format stream-json --sandbox --mode --resume'); process.exit(); }
+const prompt = fs.readFileSync(0, 'utf8');
+fs.writeFileSync('launch', JSON.stringify({ args, prompt, point: process.env.TRIFOLD_POINT_ID }));
+const emit = row => console.log(JSON.stringify({ session_id: 'chat-1', ...row }));
+emit({type:'system', subtype:'init'});
+emit({type:'assistant', message:{content:[{type:'text',text:'checking'}]}});
+emit({type:'tool_call', subtype:'started', tool_call:{shellToolCall:{args:{command:'pwd'}}}});
+emit({type:'tool_call', subtype:'completed', tool_call:{shellToolCall:{result:{success:{stdout:'here'}}}}});
+emit({type:'result', subtype:'success', is_error:false, usage:{inputTokens:5,cacheReadTokens:7,cacheWriteTokens:1,outputTokens:4},
+  result:prompt.startsWith('Propose') ? JSON.stringify({summary:'plan',ops:[]}) : '完成'});
+`, { mode: 0o755 });
+  const launch = () => JSON.parse(readFileSync(join(store.dataDir, 'launch'), 'utf8'));
+  const pointId = create('测试 Cursor');
+  const { run } = await runner.startPointRun({ pointId, harness: 'cursor' });
+  await completed;
+  const point = store.getPoint(pointId)!;
+  const saved = store.getRun(run.id)!;
+  assert.equal(saved.error, null);
+  assert.equal(point.status, 'done');
+  assert.equal(point.conclusion?.summary, '完成');
+  assert.equal(point.nativeSessionId, 'chat-1');
+  assert.equal(point.nativeSessionPath, null);
+  assert.equal(saved.usage?.inputTokens, 13);
+  assert.equal(saved.usage?.cachedInputTokens, 7);
+  assert.deepEqual(bus.readSessionEvents(saved.eventsPath).filter(e => e.kind.startsWith('tool')).map(e => e.kind),
+    ['tool_call', 'tool_result']);
+  const { prompt, args, point: injected } = launch();
+  assert.equal(injected, pointId);
+  assert.match(prompt, /测试 Cursor/);
+  assert.match(args.join(' '), /--print --output-format stream-json/);
+  assert.match(args.join(' '), /--sandbox enabled/);
+  assert.doesNotMatch(args.join(' '), /--force|--resume|--effort|--model|--approve-mcps/);
+
+  store.updateSettings({ permissionMode: 'full-access' });
+  const done = new Promise<void>(resolve => {
+    const publish = bus.publish.bind(bus);
+    bus.publish = e => { publish(e); if (e.type === 'run.completed') resolve(); };
+  });
+  const next = await runner.startPointRun({ pointId, mode: 'resume', model: 'test-model' });
+  await done;
+  assert.equal(store.getRun(next.run.id)?.status, 'done');
+  const resumed = launch().args.join(' ');
+  for (const flag of ['--resume chat-1', '--force', '--sandbox disabled', '--model test-model']) assert.ok(resumed.includes(flag));
+  assert.equal((await runner.planGraph({ goalId, instruction: 'check', harness: 'cursor' })).summary, 'plan');
+  assert.equal(launch().point, undefined);
+  assert.match(launch().args.join(' '), /--mode ask/);
+  assert.match(launch().args.join(' '), /--sandbox enabled/);
+  assert.doesNotMatch(launch().args.join(' '), /--force|--approve-mcps/);
+});
+
+test('Cursor refuses unrestricted local approvals for limited workers and planners', async t => {
+  const { bin, store, runner, goalId, create, completed } = fixture(t, 'TRIFOLD_CURSOR_BIN');
+  isolateHome(t, store.dataDir);
+  mkdirSync(process.env.CURSOR_CONFIG_DIR!);
+  writeFileSync(join(process.env.CURSOR_CONFIG_DIR!, 'cli-config.json'), '{"approvalMode":"unrestricted"}');
+  writeFileSync(bin, '#!/bin/sh\necho "Cursor Agent --print --output-format stream-json --sandbox --mode --resume"\n', { mode: 0o755 });
+  const { run } = await runner.startPointRun({ pointId: create('Test'), harness: 'cursor' });
+  await completed;
+  assert.match(store.getRun(run.id)!.error!, /unrestricted/);
+  store.updateSettings({ permissionMode: 'full-access' });
+  await assert.rejects(runner.planGraph({ goalId, instruction: 'test', harness: 'cursor' }), /unrestricted/);
+});
+
+for (const scenario of ['wrong CLI', 'truncated', 'mismatched ID', 'error result']) {
+  test('Cursor refuses ' + scenario + ' instead of completing on intermediate text', async t => {
+    const { bin, store, runner, create, completed } = fixture(t, 'TRIFOLD_CURSOR_BIN');
+    isolateHome(t, store.dataDir);
+    writeFileSync(bin, `#!/bin/sh
+if [ "$1" = --help ]; then echo '${scenario === 'wrong CLI' ? 'Grok Build TUI --sandbox' : 'Cursor Agent --print --output-format stream-json --sandbox --mode --resume'}'; exit; fi
+touch launched
+echo '{"type":"system","subtype":"init","session_id":"chat-1"}'
+echo '{"type":"assistant","message":{"content":[{"type":"text","text":"not finished"}]}}'
+${scenario === 'truncated' ? '' : `echo '{"type":"result","subtype":"success","session_id":"${scenario === 'mismatched ID' ? 'other' : 'chat-1'}","result":"stop","is_error":${scenario === 'error result'}}'`}
+`, { mode: 0o755 });
+    const pointId = create('Test');
+    const { run } = await runner.startPointRun({ pointId, harness: 'cursor' });
+    await completed;
+    assert.equal(existsSync(join(store.dataDir, 'launched')), scenario !== 'wrong CLI');
+    assert.equal(store.getRun(run.id)?.status, 'failed');
+    assert.equal(store.getPoint(pointId)?.status, 'failed');
+    assert.equal(store.getPoint(pointId)?.conclusion, null);
+  });
+}
+
+test('Cursor local transcripts list, resolve workspaces safely, and bind nativeSessionId only with a matching CLI store', async t => {
+  const { store, runner, apiUrl, goalId, taskId, create } = await httpFixture(t);
+  const home = mkdtempSync(join(tmpdir(), 'trifold-cursor-import-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  isolateHome(t, home);
+
+  const cliWork = join(home, 'repo_cli-app');
+  const ideWork = join(home, 'repo_ide-app');
+  mkdirSync(cliWork, { recursive: true });
+  mkdirSync(ideWork, { recursive: true });
+  store.updateGoal(goalId, { cwd: cliWork });
+
+  const writeCursorTranscript = (slug: string, id: string, rows: unknown[], subagent = false) => {
+    const dir = subagent
+      ? join(home, '.cursor/projects', slug, 'agent-transcripts', id, 'subagents')
+      : join(home, '.cursor/projects', slug, 'agent-transcripts', id);
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, (subagent ? 'sub-' + id : id) + '.jsonl');
+    writeFileSync(file, rows.map(row => JSON.stringify(row)).join('\n') + '\n');
+    return file;
+  };
+
+  // 1. CLI session with matching chats/<md5(cwd)>/<id>/{meta.json, store.db}
+  const cliId = '11111111-2222-4333-8444-555555555555';
+  const cliSlug = cursorWorkspaceSlug(cliWork);
+  const cliPath = writeCursorTranscript(cliSlug, cliId, [
+    { role: 'user', message: { content: [{ type: 'text', text: '<timestamp>Wed, Dec 16, 2026</timestamp>\n<user_query>\nAudit the CLI session\n</user_query>' }] } },
+    { role: 'assistant', message: { content: [{ type: 'text', text: 'Checking files.' }, { type: 'tool_use', name: 'Read', input: { path: 'README.md' } }] } },
+    { role: 'assistant', message: { content: [{ type: 'text', text: 'CLI audit complete.' }] } },
+    { type: 'turn_ended', status: 'success' },
+  ]);
+  // Nested subagent inside the same session must be ignored.
+  writeCursorTranscript(cliSlug, cliId, [
+    { role: 'user', message: { content: [{ type: 'text', text: '<user_query>\nSubagent helper\n</user_query>' }] } },
+    { role: 'assistant', message: { content: [{ type: 'text', text: 'Subagent done.' }] } },
+  ], true);
+  const cliHash = createHash('md5').update(cliWork).digest('hex');
+  const cliChatDir = join(home, '.cursor/chats', cliHash, cliId);
+  mkdirSync(cliChatDir, { recursive: true });
+  writeFileSync(join(cliChatDir, 'meta.json'), JSON.stringify({
+    schemaVersion: 1, createdAtMs: 1797406286355, updatedAtMs: 1797406322109, cwd: cliWork,
+  }));
+  writeFileSync(join(cliChatDir, 'store.db'), 'sqlite-placeholder');
+
+  // 2. Editor-only session (no chats/<md5>/<id>/store.db): cwd resolved via filesystem slug decoding.
+  const ideId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+  const ideSlug = cursorWorkspaceSlug(ideWork);
+  const idePath = writeCursorTranscript(ideSlug, ideId, [
+    { role: 'user', message: { content: [{ type: 'text', text: '<external_links>Noise</external_links>\n<user_query>\nDesign the IDE flow\n</user_query>' }] } },
+    { role: 'assistant', message: { content: [{ type: 'text', text: 'IDE design summary.' }] } },
+    { type: 'turn_ended', status: 'error', error: 'Stopped by user' },
+  ]);
+
+  // 3. Regular marker files under .cursor/projects, internal planner runs, empty transcripts & symlink escapes are ignored.
+  writeFileSync(join(home, '.cursor/projects/.agent-data-cleanup-2026-08-19'), '');
+  writeCursorTranscript(cliSlug, '22222222-2222-4222-8222-222222222222', [
+    { role: 'user', message: { content: [{ type: 'text', text: '<timestamp>now</timestamp>\n<user_query>\nPropose a minimal graph patch only. Do not run tools, modify files or execute tasks.\n</user_query>' }] } },
+    { role: 'assistant', message: { content: [{ type: 'text', text: '{"summary":"ok","ops":[]}' }] } },
+  ]);
+  writeCursorTranscript(cliSlug, '33333333-3333-4333-8333-333333333333', [{ type: 'turn_ended', status: 'success' }]);
+  const escaped = join(home, 'outside.jsonl');
+  writeFileSync(escaped, JSON.stringify({ role: 'user', message: { content: [{ type: 'text', text: 'secret' }] } }) + '\n');
+  const escapedDir = join(home, '.cursor/projects', cliSlug, 'agent-transcripts', '44444444-4444-4444-8444-444444444444');
+  mkdirSync(escapedDir, { recursive: true });
+  symlinkSync(escaped, join(escapedDir, '44444444-4444-4444-8444-444444444444.jsonl'));
+
+  assert.equal(findCursorSessionFile(cliId), cliPath);
+  assert.equal(findCursorSessionFile('44444444-4444-4444-8444-444444444444'), null);
+
+  const listRes = await fetch(`${apiUrl}/api/native-sessions?harness=cursor&limit=20`);
+  assert.equal(listRes.status, 200);
+  const { sessions } = await listRes.json() as { sessions: NativeSessionSummary[] };
+  assert.deepEqual(sessions.map(s => s.sessionId).sort(), [cliId, ideId]);
+  const cliListed = sessions.find(s => s.sessionId === cliId)!;
+  const ideListed = sessions.find(s => s.sessionId === ideId)!;
+  assert.equal(cliListed.cwd, cliWork);
+  assert.equal(cliListed.title, 'Audit the CLI session');
+  assert.equal(cliListed.lastSummary, 'CLI audit complete.');
+  assert.equal(ideListed.cwd, ideWork);
+  assert.equal(ideListed.title, 'Design the IDE flow');
+  assert.equal(ideListed.lastSummary, 'IDE design summary.');
+
+  // Parse directly: verifies tool_use and turn_ended error events.
+  const parsedIde = parseNativeTranscript('cursor', readFileSync(idePath, 'utf8'));
+  assert.deepEqual(parsedIde.map(e => e.kind), ['user', 'message', 'error']);
+  assert.equal(parsedIde[0].text, 'Design the IDE flow');
+  assert.equal(parsedIde[2].text, 'Stopped by user');
+
+  // Import CLI session into its matching workspace: binds nativeSessionId and allows append_upstream.
+  const cliImported = await runner.importNativeSession({ goalId, taskId, harness: 'cursor', sessionId: cliId, path: cliPath });
+  assert.equal(cliImported.point.nativeSessionId, cliId);
+  assert.equal(cliImported.point.nativeSessionPath, cliPath);
+  assert.equal(cliImported.point.sessionVersion, 0);
+  const cliFollowUp = create('Continue CLI audit', cliImported.point.id);
+  store.updatePoint(cliFollowUp, { harness: 'cursor' });
+  const cliPlan = planPointContext({
+    goal: store.getGoal(goalId)!, task: store.getTask(taskId)!, point: store.getPoint(cliFollowUp)!,
+    allPoints: store.listPoints(goalId), edges: store.listEdges(goalId), previousRuns: [],
+    apiUrl, cliPath: 'trifold', harness: 'cursor', mode: 'auto',
+  });
+  assert.equal(cliPlan.sessionStrategy, 'append_upstream');
+  assert.equal(cliPlan.inheritNativeSessionId, cliId);
+
+  // Import IDE session (no CLI store.db): preserves full history with nativeSessionId: null (fresh + card_and_read).
+  const ideImported = await runner.importNativeSession({ goalId, taskId, harness: 'cursor', sessionId: ideId, path: idePath });
+  assert.equal(ideImported.point.nativeSessionId, null);
+  assert.equal(ideImported.point.nativeSessionPath, idePath);
+  assert.equal(ideImported.point.sessionVersion, null);
+  assert.equal(ideImported.point.conclusion?.summary, 'IDE design summary.');
+  const ideFollowUp = create('Continue IDE design', ideImported.point.id);
+  store.updatePoint(ideFollowUp, { harness: 'cursor' });
+  const idePlan = planPointContext({
+    goal: store.getGoal(goalId)!, task: store.getTask(taskId)!, point: store.getPoint(ideFollowUp)!,
+    allPoints: store.listPoints(goalId), edges: store.listEdges(goalId), previousRuns: [],
+    apiUrl, cliPath: 'trifold', harness: 'cursor', mode: 'auto',
+  });
+  assert.equal(idePlan.sessionStrategy, 'fresh');
+  assert.equal(idePlan.upstreams[0].delivery, 'card_and_read');
+
+  // Both CLI and IDE sessions show alreadyImported and deduplicate in commitOrganizedGoals.
+  const afterRes = await fetch(`${apiUrl}/api/native-sessions?harness=cursor&limit=20`);
+  const after = await afterRes.json() as { sessions: NativeSessionSummary[] };
+  assert.ok(after.sessions.every(s => s.alreadyImported && s.importedGoalIds?.includes(goalId)));
+
+  const items: OrganizeSessionItem[] = [
+    { harness: 'cursor', sessionId: cliId, path: cliPath },
+    { harness: 'cursor', sessionId: ideId, path: idePath },
+  ];
+  const organized = await runner.organizeNativeSessions({ sessions: items, mode: 'deterministic' });
+  assert.deepEqual(organized.digests.map(d => d.cwd).sort(), [cliWork, ideWork].sort());
+  const committed = await runner.commitOrganizedGoals({
+    sessions: items,
+    plan: {
+      mode: 'deterministic',
+      warnings: [],
+      goals: [{
+        targetGoalId: goalId,
+        title: 'Existing',
+        cwd: cliWork,
+        tasks: [{ title: 'Dedup', sessionIds: [cliId, ideId], edges: [] }],
+      }],
+    },
+  });
+  assert.equal(committed.totalImportedPoints, 0);
+  assert.deepEqual(committed.goals[0].skippedSessionIds.sort(), [cliId, ideId]);
+
+  // Importing the CLI session into a different workspace must also detach nativeSessionId.
+  const otherGoal = store.createGoal({ title: 'Other workspace', cwd: ideWork });
+  const otherTask = store.createTask({ goalId: otherGoal.id, title: 'Main' });
+  const crossWs = await runner.importNativeSession({ goalId: otherGoal.id, taskId: otherTask.id, harness: 'cursor', sessionId: cliId, path: cliPath });
+  assert.equal(crossWs.point.nativeSessionId, null);
+  assert.equal(crossWs.point.sessionVersion, null);
+  assert.equal(crossWs.point.nativeSessionPath, cliPath);
+});
+
+test('Cursor sandbox.json blocks insecure_none, outside additionalReadwritePaths and malformed files while allowing workspace paths', async t => {
+  const { bin, store, runner, goalId, create, completed } = fixture(t, 'TRIFOLD_CURSOR_BIN');
+  const home = mkdtempSync(join(tmpdir(), 'trifold-cursor-sbx-home-'));
+  const work = store.getGoal(goalId)!.cwd;
+  const outside = mkdtempSync(join(tmpdir(), 'trifold-cursor-sbx-out-'));
+  t.after(() => {
+    rmSync(home, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+  });
+  isolateHome(t, home);
+  mkdirSync(join(home, '.cursor'), { recursive: true });
+  mkdirSync(join(work, '.cursor'), { recursive: true });
+  mkdirSync(join(work, 'sub'), { recursive: true });
+  symlinkSync(outside, join(work, 'escape-link'));
+  const userSandbox = join(home, '.cursor', 'sandbox.json');
+  const repoSandbox = join(work, '.cursor', 'sandbox.json');
+
+  assert.equal(cursorSandboxError(work), undefined);
+
+  // Per-user insecure_none + root path are refused.
+  writeFileSync(userSandbox, JSON.stringify({ type: 'insecure_none', additionalReadwritePaths: ['/'] }));
+  assert.match(cursorSandboxError(work) ?? '', /insecure_none/);
+
+  // Per-user outside additionalReadwritePaths is refused even under workspace_readwrite.
+  writeFileSync(userSandbox, JSON.stringify({ type: 'workspace_readwrite', additionalReadwritePaths: ['/'] }));
+  assert.match(cursorSandboxError(work) ?? '', /additionalReadwritePaths/);
+
+  // Per-user malformed JSON is refused.
+  writeFileSync(userSandbox, '{not-json');
+  assert.match(cursorSandboxError(work) ?? '', /Cannot verify Cursor sandbox settings/);
+
+  // Clean user file, test per-repo sandbox.json: paths inside cwd are allowed.
+  rmSync(userSandbox);
+  writeFileSync(repoSandbox, JSON.stringify({ type: 'workspace_readwrite', additionalReadwritePaths: ['sub', join(work, 'sub/new')] }));
+  assert.equal(cursorSandboxError(work), undefined);
+
+  // Per-repo relative escape, home escape, symlink escape and malformed shape are refused.
+  for (const content of [
+    JSON.stringify({ additionalReadwritePaths: ['../outside'] }),
+    JSON.stringify({ additionalReadwritePaths: ['~/other'] }),
+    JSON.stringify({ additionalReadwritePaths: ['escape-link'] }),
+    JSON.stringify({ type: 'insecure_none' }),
+    JSON.stringify({ additionalReadwritePaths: '/tmp' }),
+    '[]',
+  ]) {
+    writeFileSync(repoSandbox, content);
+    assert.ok(cursorSandboxError(work), `expected refusal for ${content}`);
+  }
+
+  // Runner refuses limited workers and planners, while full-access workers still run.
+  writeFileSync(bin, `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args[0] === '--version') { console.log('2026.12.15-abcdef0'); process.exit(); }
+if (args[0] === '--help') { console.log('Cursor Agent --print --output-format stream-json --sandbox --mode --resume'); process.exit(); }
+console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: 'chat-sbx' }));
+console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, session_id: 'chat-sbx', result: 'ok' }));
+`, { mode: 0o755 });
+  writeFileSync(repoSandbox, JSON.stringify({ type: 'insecure_none' }));
+  const { run } = await runner.startPointRun({ pointId: create('Limited blocked'), harness: 'cursor' });
+  await completed;
+  assert.match(store.getRun(run.id)!.error!, /insecure_none/);
+  store.updateSettings({ permissionMode: 'full-access' });
+  await assert.rejects(runner.planGraph({ goalId, instruction: 'test', harness: 'cursor' }), /insecure_none/);
+  const fullDone = new Promise<void>(resolve => {
+    const publish = store ? runner : null;
+    void publish;
+    const poll = setInterval(() => {
+      if (store.getPoint(fullPoint)?.status === 'done') { clearInterval(poll); resolve(); }
+    }, 15);
+  });
+  const fullPoint = create('Full allowed');
+  await runner.startPointRun({ pointId: fullPoint, harness: 'cursor' });
+  await fullDone;
+  assert.equal(store.getPoint(fullPoint)?.status, 'done');
+});
+
+test('deleting a Goal or Task after an early commit suppresses auto-advance instead of starting downstream work', async t => {
+  const { store, runner, apiUrl, bin, goalId, taskId, create } = await httpFixture(t);
+  isolateHome(t, store.dataDir);
+  const launched: string[] = [];
+  const logFile = join(store.dataDir, 'launched.log');
+  writeFileSync(bin, `#!/usr/bin/env node
+const fs = require('node:fs');
+const { execFileSync } = require('node:child_process');
+if (process.argv[2] !== 'exec') process.exit(0);
+const pointId = process.env.TRIFOLD_POINT_ID;
+fs.appendFileSync(${JSON.stringify(logFile)}, pointId + '\\n');
+console.log(JSON.stringify({ type: 'thread.started', thread_id: 'thread-' + pointId }));
+execFileSync(process.execPath, [process.env.TRIFOLD_CLI, 'commit', '--summary', 'early done'], { env: process.env });
+fs.writeFileSync(${JSON.stringify(store.dataDir)} + '/' + pointId + '.committed', 'ok');
+setInterval(() => {}, 1000);
+`, { mode: 0o755 });
+
+  const waitFor = async (check: () => boolean, label: string) => {
+    for (let i = 0; i < 200; i++) {
+      if (check()) return;
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    assert.fail('Timed out waiting for ' + label);
+  };
+
+  // Case 1: DELETE /api/goals/:id with A -> B and autoAdvance=true after A commits early.
+  store.updateGoal(goalId, { autoAdvance: true });
+  const a = create('Early A');
+  const b = store.createPoint({ goalId, taskId, title: 'Downstream B', prompt: 'B', dependsOn: [a] }).point.id;
+  await runner.startPointRun({ pointId: a });
+  await waitFor(() => existsSync(join(store.dataDir, a + '.committed')), 'A early commit');
+  assert.equal(store.getPoint(a)?.status, 'done');
+  const delGoal = await fetch(`${apiUrl}/api/goals/${goalId}`, { method: 'DELETE' });
+  assert.equal(delGoal.status, 200, await delGoal.text());
+  assert.equal(store.getGoal(goalId), null);
+  assert.deepEqual(runner.getLiveRunIds(), []);
+  launched.push(...readFileSync(logFile, 'utf8').trim().split('\n').filter(Boolean));
+  assert.deepEqual(launched, [a], `downstream B (${b}) must not launch during Goal deletion`);
+
+  // Case 2: DELETE /api/tasks/:id where A (Task 1) -> B (Task 2) and A commits early.
+  const g2 = store.createGoal({ title: 'Task cascade', cwd: store.dataDir });
+  store.updateGoal(g2.id, { autoAdvance: true });
+  const t1 = store.createTask({ goalId: g2.id, title: 'T1' }).id;
+  const t2 = store.createTask({ goalId: g2.id, title: 'T2' }).id;
+  const a2 = store.createPoint({ goalId: g2.id, taskId: t1, title: 'A2', prompt: 'A2' }).point.id;
+  const b2 = store.createPoint({ goalId: g2.id, taskId: t2, title: 'B2', prompt: 'B2', dependsOn: [a2] }).point.id;
+  await runner.startPointRun({ pointId: a2 });
+  await waitFor(() => existsSync(join(store.dataDir, a2 + '.committed')), 'A2 early commit');
+  const delTask = await fetch(`${apiUrl}/api/tasks/${t1}`, { method: 'DELETE' });
+  assert.equal(delTask.status, 200, await delTask.text());
+  assert.equal(store.getTask(t1), null);
+  assert.equal(store.getPoint(b2)?.status, 'pending');
+  assert.equal(store.listRunsForPoint(b2).length, 0);
+  assert.deepEqual(runner.getLiveRunIds(), []);
+});
+
+test('startPointRun refuses inheriting a live upstream session until exit, while fresh mode still runs', async t => {
+  const { store, runner, apiUrl, bin, goalId, taskId, create } = await httpFixture(t);
+  isolateHome(t, store.dataDir);
+  const releaseFile = join(store.dataDir, 'release');
+  writeFileSync(bin, `#!/usr/bin/env node
+const fs = require('node:fs');
+const { execFileSync } = require('node:child_process');
+if (process.argv[2] !== 'exec') process.exit(0);
+const pointId = process.env.TRIFOLD_POINT_ID;
+const isResume = process.argv.includes('resume');
+console.log(JSON.stringify({ type: 'thread.started', thread_id: isResume ? 'thread-shared' : 'thread-' + pointId }));
+if (!isResume && process.env.HOLD_AFTER_COMMIT === pointId) {
+  execFileSync(process.execPath, [process.env.TRIFOLD_CLI, 'commit', '--summary', 'early done'], { env: process.env });
+  fs.writeFileSync(${JSON.stringify(store.dataDir)} + '/' + pointId + '.committed', 'ok');
+  const timer = setInterval(() => {
+    if (fs.existsSync(${JSON.stringify(releaseFile)})) { clearInterval(timer); process.exit(0); }
+  }, 20);
+} else {
+  console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'done ' + pointId } }));
+}
+`, { mode: 0o755 });
+
+  const waitFor = async (check: () => boolean, label: string) => {
+    for (let i = 0; i < 200; i++) {
+      if (check()) return;
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    assert.fail('Timed out waiting for ' + label);
+  };
+
+  const a = create('Upstream A');
+  const b = store.createPoint({ goalId, taskId, title: 'Downstream B', prompt: 'B', dependsOn: [a] }).point.id;
+  setEnv(t, 'HOLD_AFTER_COMMIT', a);
+  await runner.startPointRun({ pointId: a });
+  await waitFor(() => existsSync(join(store.dataDir, a + '.committed')), 'A early commit');
+  assert.equal(store.getPoint(a)?.status, 'done');
+  assert.equal(runner.getLiveRunIds().length, 1);
+
+  // Auto mode wants append_upstream on live A and must be refused with 409.
+  const autoRes = await fetch(`${apiUrl}/api/points/${b}/run`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ mode: 'auto' }),
+  });
+  assert.equal(autoRes.status, 409);
+  assert.match(await autoRes.text(), /Upstream session is still active/);
+  assert.equal(store.listRunsForPoint(b).length, 0);
+
+  // Fresh mode does not share A's session and is allowed immediately.
+  const freshRes = await fetch(`${apiUrl}/api/points/${b}/run`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ mode: 'fresh' }),
+  });
+  assert.equal(freshRes.status, 200, await freshRes.text());
+  await waitFor(() => store.getPoint(b)?.status === 'done', 'B fresh done');
+  assert.equal(store.listRunsForPoint(b)[0].sessionStrategy, 'fresh');
+
+  // Once A exits, inheriting A's session in auto mode succeeds cleanly.
+  writeFileSync(releaseFile, 'go');
+  await waitFor(() => runner.getLiveRunIds().length === 0, 'A exit');
+  const autoAfter = await fetch(`${apiUrl}/api/points/${b}/run`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ mode: 'auto' }),
+  });
+  assert.equal(autoAfter.status, 200, await autoAfter.text());
+  await waitFor(() => store.listRunsForPoint(b)[0]?.status === 'done' && store.listRunsForPoint(b).length === 2, 'B auto done');
+  assert.equal(store.listRunsForPoint(b)[0].sessionStrategy, 'append_upstream');
 });

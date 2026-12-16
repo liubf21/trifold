@@ -1,12 +1,13 @@
-import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, isAbsolute, join, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
-import { zstdDecompressSync } from 'node:zlib';
+import { HARNESS_NAMES } from '../../../shared/types.ts';
 import type { HarnessKind, NativeSessionSummary } from '../../../shared/types.ts';
 import { codexHome } from './detect.ts';
-import { claudeMessage, hasNativeCompaction, isCodexContext, parseClaudeNativeTranscript, parseNativeTranscript } from './parsers.ts';
+import { claudeMessage, cursorUserText, decodeZstdTranscript, hasNativeCompaction, isCodexContext, parseClaudeNativeTranscript, parseCursorNativeTranscript, parseNativeTranscript } from './parsers.ts';
 
 const codexRoot = () => join(codexHome(), 'sessions');
 const agyRoot = () => join(homedir(), '.gemini/antigravity');
@@ -15,6 +16,9 @@ const agySummariesDb = () => join(agyRoot(), 'conversation_summaries.db');
 const cliRoot = () => join(homedir(), '.gemini/antigravity-cli/conversations');
 
 const claudeRoot = () => join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'), 'projects');
+const cursorDataDir = () => process.env.CURSOR_DATA_DIR?.trim() || join(homedir(), '.cursor');
+const cursorProjectsRoot = () => join(cursorDataDir(), 'projects');
+const cursorChatsRoot = () => join(cursorDataDir(), 'chats');
 
 function isCodexRolloutName(name: string): boolean {
   return name.startsWith('rollout-') && (name.endsWith('.jsonl') || name.endsWith('.jsonl.zst'));
@@ -128,8 +132,11 @@ function userPrompt(text: string): string {
     const instruction = /\nInstruction:\s*([\s\S]+)$/.exec(text)?.[1];
     if (instruction) return compact(instruction, 300);
   }
-  const request = /<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/i.exec(text)?.[1] ?? text;
+  const request = /<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/i.exec(text)?.[1]
+    ?? /<user_query>([\s\S]*?)<\/user_query>/i.exec(text)?.[1]
+    ?? text;
   return compact(request.replace(/<ADDITIONAL_METADATA>[\s\S]*/i, '')
+    .replace(/<timestamp>[\s\S]*?<\/timestamp>/gi, '')
     .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '')
     .replace(/<\/?[a-z_][\w:.-]*(?:\s[^<>]*)?\/?>/gi, ' '), 300);
 }
@@ -314,7 +321,7 @@ function readCompressedRollout(fd: number): string {
   if (fstatSync(fd).size > 32 * 1024 * 1024) throw new Error('Compressed session exceeds 32 MiB limit');
   const compressed = readFileSync(fd);
   if (compressed.length > 32 * 1024 * 1024) throw new Error('Compressed session exceeds 32 MiB limit');
-  return zstdDecompressSync(compressed, { maxOutputLength: 64 * 1024 * 1024 }).toString('utf8');
+  return decodeZstdTranscript(compressed, 64 * 1024 * 1024);
 }
 
 export function* compressedRolloutLines(path: string): Generator<string> {
@@ -325,10 +332,23 @@ export function* compressedRolloutLines(path: string): Generator<string> {
   } finally { closeSync(fd); }
 }
 
-const dshRoot = () => join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'sessions');
+const DSH_MAX_VERSION = 4;
+const dshRoot = () => join(process.env.DSH_HOME?.trim() || join(homedir(), '.dsh'), 'sessions');
 
-// Only plain headless IDs and the highest canonical generation are eligible.
-// Never fall back to an older generation when a newer one cannot be read.
+function dshGeneration(name: string): number | null {
+  const match = /^session(?:\.v([1-9]\d*))?\.jsonl(?:\.zstd)?$/.exec(name);
+  if (!match) return null;
+  const version = match[1] ? Number(match[1]) : 0;
+  return Number.isSafeInteger(version) ? version : null;
+}
+
+export function dshSessionIdFromPath(path: string): string | null {
+  const match = /[/\\]sessions[/\\][^/\\]+[/\\](\w[\w-]*)[/\\]([^/\\]+)$/.exec(path);
+  return match && dshGeneration(match[2]) !== null ? match[1] : null;
+}
+
+// Select the highest canonical generation (v0..v4) per session directory.
+// Never fall back to an older generation when a newer one is present or unsupported.
 function dshFiles(onlyId?: string, deadline = Infinity) {
   const root = dshRoot();
   const paths = new Map<string, string | null>();
@@ -341,11 +361,20 @@ function dshFiles(onlyId?: string, deadline = Infinity) {
       if (!/^\w[\w-]*$/.test(id)) continue;
       const session = join(dir, id);
       if (!lstatSync(session, { throwIfNoEntry: false })?.isDirectory()) continue;
-      const files = names(session).filter(name => {
-        const version = /^session\.v([1-9]\d*)\.jsonl(?:\.zstd)?$/.exec(name)?.[1];
-        return version && Number(version) >= 4;
-      });
-      const path = files.length === 1 && files[0].startsWith('session.v4.') ? join(session, files[0]) : null;
+      let maxVersion = -1;
+      let topFiles: string[] = [];
+      for (const name of names(session)) {
+        const version = dshGeneration(name);
+        if (version === null) continue;
+        if (version > maxVersion) {
+          maxVersion = version;
+          topFiles = [name];
+        } else if (version === maxVersion) {
+          topFiles.push(name);
+        }
+      }
+      if (maxVersion < 0) continue;
+      const path = maxVersion <= DSH_MAX_VERSION && topFiles.length === 1 ? join(session, topFiles[0]) : null;
       paths.set(id, path && !paths.has(id) && safeFile(root, path) ? path : null);
     }
   }
@@ -357,39 +386,322 @@ export function findDshSessionFile(id: string): string | null {
   catch { return null; }
 }
 
+export function cursorWorkspaceSlug(cwd: string): string {
+  return cwd.replace(/[^a-zA-Z0-9]/g, '-').replace(/-+/g, '-').replace(/^-+|-+$/g, '');
+}
+
+export function cursorSessionIdFromPath(path: string): string | null {
+  const nested = /[/\\]agent-transcripts[/\\]([\w-]+)[/\\]([\w-]+)\.jsonl$/.exec(path);
+  if (nested && nested[1] === nested[2]) return nested[1];
+  const flat = /[/\\]agent-transcripts[/\\]([\w-]+)\.jsonl$/.exec(path);
+  return flat?.[1] ?? null;
+}
+
+function cursorProjectSlugFromPath(path: string): string | undefined {
+  return /[/\\]projects[/\\]([^/\\]+)[/\\]agent-transcripts[/\\]/.exec(path)?.[1];
+}
+
+function isDir(path: string): boolean {
+  try { return lstatSync(path).isDirectory(); }
+  catch { return false; }
+}
+
+function cursorTranscriptFiles(onlyId?: string, deadline = Infinity): Map<string, { path: string; slug: string } | null> {
+  const root = cursorProjectsRoot();
+  const matches = new Map<string, { path: string; slug: string } | null>();
+  const record = (id: string, path: string, slug: string) => {
+    if (!safeFile(root, path)) return;
+    if (matches.has(id)) {
+      if (matches.get(id)?.path !== path) matches.set(id, null);
+    } else {
+      matches.set(id, { path, slug });
+    }
+  };
+  for (const project of names(root)) {
+    if (performance.now() >= deadline) break;
+    const projectDir = join(root, project);
+    if (!isDir(projectDir)) continue;
+    const atDir = join(projectDir, 'agent-transcripts');
+    if (!isDir(atDir)) continue;
+    if (onlyId) {
+      const nested = join(atDir, onlyId, onlyId + '.jsonl');
+      if (safeFile(root, nested)) record(onlyId, nested, project);
+      else record(onlyId, join(atDir, onlyId + '.jsonl'), project);
+      continue;
+    }
+    for (const entry of names(atDir)) {
+      if (performance.now() >= deadline) break;
+      const full = join(atDir, entry);
+      const stat = lstatSync(full, { throwIfNoEntry: false });
+      if (stat?.isDirectory() && /^[\w-]+$/.test(entry)) {
+        record(entry, join(full, entry + '.jsonl'), project);
+      } else if (stat?.isFile() && entry.endsWith('.jsonl')) {
+        const id = entry.slice(0, -6);
+        if (/^[\w-]+$/.test(id)) record(id, full, project);
+      }
+    }
+  }
+  return matches;
+}
+
+export function findCursorSessionFile(id: string): string | null {
+  if (!/^[\w-]+$/.test(id)) return null;
+  try { return cursorTranscriptFiles(id).get(id)?.path ?? null; }
+  catch { return null; }
+}
+
+export function hasCursorChatStore(id: string, cwd: string): boolean {
+  if (!/^[\w-]+$/.test(id) || !cwd) return false;
+  const root = cursorChatsRoot();
+  const candidates = [cwd];
+  try {
+    const resolved = realpathSync(cwd);
+    if (resolved !== cwd) candidates.push(resolved);
+  } catch { /* Non-existent cwd only checks the raw path hash. */ }
+  return candidates.some(dir => {
+    const hash = createHash('md5').update(dir).digest('hex');
+    return safeFile(root, join(root, hash, id, 'store.db'));
+  });
+}
+
+type CursorChatMeta = { cwd?: string; startedAt?: string; updatedAt?: string };
+
+function readCursorChatMetadata(sessionId?: string, deadline = Infinity): Map<string, CursorChatMeta> {
+  const result = new Map<string, CursorChatMeta>();
+  const root = cursorChatsRoot();
+  for (const hash of names(root)) {
+    if (performance.now() >= deadline) break;
+    const hashDir = join(root, hash);
+    if (!isDir(hashDir)) continue;
+    for (const id of sessionId ? [sessionId] : names(hashDir)) {
+      if (performance.now() >= deadline) break;
+      if (!/^[\w-]+$/.test(id)) continue;
+      const metaPath = join(hashDir, id, 'meta.json');
+      if (!safeFile(root, metaPath)) continue;
+      try {
+        const fd = openSync(metaPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+        let parsed: Record<string, unknown>;
+        try { parsed = JSON.parse(readFileSync(fd, 'utf8')) as Record<string, unknown>; }
+        finally { closeSync(fd); }
+        result.set(id, {
+          cwd: localPath(parsed?.cwd),
+          startedAt: unixSecondsIso(parsed?.createdAtMs),
+          updatedAt: unixSecondsIso(parsed?.updatedAtMs),
+        });
+      } catch { /* Unreadable or malformed Cursor chat metadata degrades cleanly. */ }
+    }
+  }
+  return result;
+}
+
+function cursorWorkspaceStorageRoot(): string {
+  if (process.platform === 'darwin') return join(homedir(), 'Library/Application Support/Cursor/User/workspaceStorage');
+  if (process.platform === 'win32') return join(process.env.APPDATA || join(homedir(), 'AppData/Roaming'), 'Cursor/User/workspaceStorage');
+  return join(process.env.XDG_CONFIG_HOME?.trim() || join(homedir(), '.config'), 'Cursor/User/workspaceStorage');
+}
+
+function cursorTerminalCwd(projectDir: string, slug: string): string | undefined {
+  const termDir = join(projectDir, 'terminals');
+  let checked = 0;
+  for (const name of names(termDir)) {
+    if (!name.endsWith('.txt') || ++checked > 5) continue;
+    const filePath = join(termDir, name);
+    if (!safeFile(projectDir, filePath)) continue;
+    try {
+      const fd = openSync(filePath, constants.O_RDONLY | constants.O_NOFOLLOW);
+      let head = '';
+      try { head = readRawWindow(fd, 0, 512); }
+      finally { closeSync(fd); }
+      const raw = /^cwd:\s*["']?([^\r\n"']+)["']?/m.exec(head)?.[1]?.trim();
+      let current = localPath(raw);
+      for (let depth = 0; current && depth < 12; depth++) {
+        if (cursorWorkspaceSlug(current) === slug) return current;
+        const parent = dirname(current);
+        if (parent === current) break;
+        current = parent;
+      }
+    } catch { /* Ignore unreadable terminal metadata. */ }
+  }
+}
+
+function decodeCursorSlug(slug: string, deadline: number): string | undefined {
+  if (!slug || performance.now() >= deadline) return;
+  let root: string = sep;
+  let initial = slug;
+  if (process.platform === 'win32') {
+    const drive = /^([A-Za-z])-(.+)$/.exec(slug);
+    if (!drive) return;
+    root = `${drive[1]}:\\`;
+    initial = drive[2];
+  }
+  const results: string[] = [];
+  const walk = (dir: string, rem: string, depth: number) => {
+    if (results.length > 1 || depth > 24 || performance.now() >= deadline) return;
+    if (!rem) { results.push(dir); return; }
+    let entries;
+    try { entries = readdirSync(dir, { withFileTypes: true }); }
+    catch { return; }
+    for (const entry of entries) {
+      if (results.length > 1) return;
+      if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+      const seg = cursorWorkspaceSlug(entry.name);
+      if (!seg) continue;
+      if (rem === seg) {
+        const next = join(dir, entry.name);
+        try { if (statSync(next).isDirectory()) results.push(next); } catch { /* Ignore dangling link. */ }
+      } else if (rem.startsWith(seg + '-')) {
+        const next = join(dir, entry.name);
+        try { if (statSync(next).isDirectory()) walk(next, rem.slice(seg.length + 1), depth + 1); } catch { /* Ignore dangling link. */ }
+      }
+    }
+  };
+  walk(root, initial, 0);
+  return results.length === 1 ? results[0] : undefined;
+}
+
+function resolveCursorProjectCwds(slugs: Iterable<string>, deadline = Infinity): Map<string, string> {
+  const needed = new Set([...slugs].filter(Boolean));
+  const resolved = new Map<string, string>();
+  if (!needed.size) return resolved;
+
+  const wsRoot = cursorWorkspaceStorageRoot();
+  const wsCandidates = new Map<string, Set<string>>();
+  for (const dir of names(wsRoot)) {
+    if (performance.now() >= deadline) break;
+    const wsPath = join(wsRoot, dir, 'workspace.json');
+    if (!safeFile(wsRoot, wsPath)) continue;
+    try {
+      const parsed = JSON.parse(readFileSync(wsPath, 'utf8')) as { folder?: unknown };
+      const folder = parseWorkspaceUris(parsed?.folder);
+      if (!folder) continue;
+      const slug = cursorWorkspaceSlug(folder);
+      if (!needed.has(slug)) continue;
+      const set = wsCandidates.get(slug);
+      if (set) set.add(folder);
+      else wsCandidates.set(slug, new Set([folder]));
+    } catch { /* Ignore unreadable Cursor workspaceStorage entry. */ }
+  }
+  for (const [slug, set] of wsCandidates) {
+    if (set.size === 1) resolved.set(slug, [...set][0]);
+  }
+
+  const projectsRoot = cursorProjectsRoot();
+  for (const slug of needed) {
+    if (resolved.has(slug) || performance.now() >= deadline) continue;
+    const fromTerminal = cursorTerminalCwd(join(projectsRoot, slug), slug);
+    if (fromTerminal) {
+      resolved.set(slug, fromTerminal);
+      continue;
+    }
+    const decoded = decodeCursorSlug(slug, deadline);
+    if (decoded) resolved.set(slug, decoded);
+  }
+  return resolved;
+}
+
+function hasDshAgentPresetEvent(text: string): boolean {
+  let start = 0;
+  while (start < text.length) {
+    const hit = text.indexOf('agent-preset/selected', start);
+    if (hit < 0) return false;
+    const lineStart = text.lastIndexOf('\n', hit) + 1;
+    const lineEnd = text.indexOf('\n', hit);
+    const line = lineEnd < 0 ? text.slice(lineStart) : text.slice(lineStart, lineEnd);
+    if (parseLine(line)?.type === 'agent-preset/selected') return true;
+    if (lineEnd < 0) return false;
+    start = lineEnd + 1;
+  }
+  return false;
+}
+
+function scanFirstDshPrompt(text: string): string | undefined {
+  let start = 0;
+  while (start < text.length) {
+    const hit = text.indexOf('user/message', start);
+    if (hit < 0) return undefined;
+    const lineStart = text.lastIndexOf('\n', hit) + 1;
+    const lineEnd = text.indexOf('\n', hit);
+    const line = lineEnd < 0 ? text.slice(lineStart) : text.slice(lineStart, lineEnd);
+    const prompt = parseNativeTranscript('dsh', line).find(e => e.kind === 'user')?.text;
+    if (prompt?.trim()) return prompt;
+    if (lineEnd < 0) return undefined;
+    start = lineEnd + 1;
+  }
+}
+
+function scanLastDshAnswer(text: string): string | undefined {
+  let end = text.length;
+  while (end > 0) {
+    const hit = text.lastIndexOf('assistant/message', end - 1);
+    if (hit < 0) return undefined;
+    const lineStart = text.lastIndexOf('\n', hit) + 1;
+    const lineEnd = text.indexOf('\n', hit);
+    const line = lineEnd < 0 ? text.slice(lineStart) : text.slice(lineStart, lineEnd);
+    const answer = parseNativeTranscript('dsh', line).findLast(e => e.kind === 'message' && e.text.trim())?.text;
+    if (answer) return answer;
+    end = lineStart - 1;
+  }
+}
+
 function readDsh(path: string, id: string) {
   if (!safeFile(dshRoot(), path)) throw new Error('Unsafe DSH session path');
+  const expectedVersion = dshGeneration(basename(path));
+  if (expectedVersion === null || expectedVersion > DSH_MAX_VERSION) {
+    throw new Error('Unsupported DSH session generation');
+  }
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
     const size = fstatSync(fd).size;
     if (size > 64 * 1024 * 1024) throw new Error('DSH session exceeds 64 MiB');
     const text = path.endsWith('.zstd') ? readCompressedRollout(fd) : readFileSync(fd, 'utf8');
-    const header = parseLine(text.slice(0, HEADER_INITIAL_BYTES).split('\n', 1)[0]);
+    const firstNewline = text.indexOf('\n');
+    const header = parseLine(firstNewline >= 0
+      ? text.slice(0, Math.min(firstNewline, HEADER_INITIAL_BYTES))
+      : text.slice(0, HEADER_INITIAL_BYTES));
     const cwd = localPath(header?.cwd);
-    if (header?.type !== 'session' || header.version !== 4 || header.id !== id || !cwd ||
-        header.origin === 'subagent' || header.delegationDepth !== 0 || header.agentPreset ||
-        typeof header.isSeeded !== 'boolean' ||
-        !Number.isSafeInteger(header.createdAt) || /"type"\s*:\s*"agent-preset\/selected"/.test(text)) {
-      throw new Error('Unsupported DSH session header or agent preset');
+    const validSeed = expectedVersion >= 2
+      ? typeof header?.isSeeded === 'boolean'
+      : (header?.isSeeded === undefined || typeof header.isSeeded === 'boolean');
+    if (header?.type !== 'session' || header.version !== expectedVersion || header.id !== id || !cwd ||
+        header.origin === 'subagent' || header.delegationDepth !== 0 || !validSeed ||
+        !Number.isSafeInteger(header.createdAt) || header.createdAt < 0) {
+      throw new Error('Unsupported DSH session header');
     }
-    return { text, cwd, sizeBytes: size, startedAt: new Date(header.createdAt).toISOString() };
+    // `dsh --profile headless --session-id` only adopts plain V4 sessions without an agent preset.
+    const headlessResumable = expectedVersion === 4
+      && header.agentPreset == null
+      && !hasDshAgentPresetEvent(text);
+    return { text, cwd, sizeBytes: size, startedAt: new Date(header.createdAt).toISOString(), headlessResumable };
   } finally { closeSync(fd); }
 }
 
 export function dshSessionCompacted(path: string, id: string) {
-  const { text } = readDsh(path, id);
+  const { text, headlessResumable } = readDsh(path, id);
+  if (!headlessResumable) throw new Error('Unsupported DSH headless session');
   return hasNativeCompaction('dsh', text.split('\n'));
 }
 
 export function readDshSession(path: string, id: string, full = false) {
-  const { text, ...meta } = readDsh(path, id);
-  const excerpt = full || text.length <= HEADER_MAX_BYTES + TAIL_DIGEST_BYTES ? text :
-    text.slice(0, HEADER_MAX_BYTES) + '\n' + text.slice(-TAIL_DIGEST_BYTES).split('\n').slice(1).join('\n');
-  const events = parseNativeTranscript('dsh', excerpt);
-  const prompt = events.find(e => e.kind === 'user')?.text;
+  const { text, headlessResumable, ...meta } = readDsh(path, id);
+  if (full) {
+    const events = parseNativeTranscript('dsh', text);
+    const prompt = events.find(e => e.kind === 'user')?.text;
+    if (!prompt?.trim() || isInternalPlannerPrompt(prompt)) throw new Error('No importable DSH user prompt');
+    const answer = events.findLast(e => e.kind === 'message' && e.text.trim())?.text;
+    return {
+      events,
+      headlessResumable,
+      digest: { ...meta, firstPrompt: compact(prompt, 300), lastSummary: answer && compact(answer, 400) },
+    };
+  }
+  const prompt = scanFirstDshPrompt(text);
   if (!prompt?.trim() || isInternalPlannerPrompt(prompt)) throw new Error('No importable DSH user prompt');
-  const answer = events.findLast(e => e.kind === 'message')?.text;
-  return { events, digest: { ...meta, firstPrompt: compact(prompt, 300), lastSummary: answer && compact(answer, 400) } };
+  const answer = scanLastDshAnswer(text);
+  return {
+    events: [],
+    headlessResumable,
+    digest: { ...meta, firstPrompt: compact(prompt, 300), lastSummary: answer && compact(answer, 400) },
+  };
 }
 
 function readHeader(
@@ -424,12 +736,14 @@ function readHeader(
     }
     if (!prompt) {
       const content = claude?.role === 'user' ? claude.content
+        : summary.harness === 'cursor' && row.role === 'user' ? row.message?.content
         : row.type === 'USER_INPUT' ? row.content
         : p?.type === 'user_message' ? p.message : p?.role === 'user' ? p.content : null;
       if (content) {
         const raw = messageText(content);
-        if (isInternalPlannerPrompt(raw)) internalPlanner = true;
-        prompt = userPrompt(raw) || undefined;
+        const unwrapped = summary.harness === 'cursor' ? cursorUserText(raw) : raw;
+        if (isInternalPlannerPrompt(unwrapped)) internalPlanner = true;
+        prompt = userPrompt(unwrapped) || undefined;
       }
     }
     if (prompt && summary.cwd && summary.startedAt) break;
@@ -466,6 +780,7 @@ function lastAssistantMessage(lines: string[], limit = 400): string | undefined 
     if (!row) continue;
     const p = row?.payload;
     const content = row.type === 'assistant' ? claudeMessage(row)?.content
+      : row.role === 'assistant' ? row.message?.content
       : row?.type === 'PLANNER_RESPONSE' || row?.type === 'AGENT_RESPONSE' ? row.content
       : p?.type === 'agent_message' ? p.message : p?.role === 'assistant' ? p.content : null;
     const message = compact(messageText(content), limit);
@@ -479,13 +794,16 @@ export function extractNativeSessionDigest(summary: NativeSessionSummary): Nativ
   if (summary.harness === 'dsh') return { ...summary, ...readDshSession(summary.path, summary.sessionId).digest };
   const agyMeta = summary.harness === 'agy' ? readAgySummaryMetadata(summary.sessionId).get(summary.sessionId) : undefined;
   const codexMeta = summary.harness === 'codex' ? readCodexThreadMetadata(summary.sessionId).get(summary.sessionId) : undefined;
+  const cursorChat = summary.harness === 'cursor' ? readCursorChatMetadata(summary.sessionId).get(summary.sessionId) : undefined;
+  const cursorSlug = summary.harness === 'cursor' && !cursorChat?.cwd ? cursorProjectSlugFromPath(summary.path) : undefined;
+  const cursorCwd = cursorChat?.cwd ?? (cursorSlug ? resolveCursorProjectCwds([cursorSlug]).get(cursorSlug) : undefined);
   const fd = openSync(summary.path, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
     const { size } = fstatSync(fd);
     const digest: NativeSessionSummary = {
       ...summary,
-      cwd: agyMeta?.cwd ?? codexMeta?.cwd ?? summary.cwd,
-      startedAt: codexMeta?.startedAt ?? summary.startedAt,
+      cwd: agyMeta?.cwd ?? codexMeta?.cwd ?? cursorCwd ?? summary.cwd,
+      startedAt: codexMeta?.startedAt ?? cursorChat?.startedAt ?? summary.startedAt,
       sizeBytes: size,
       importable: true,
     };
@@ -514,8 +832,8 @@ export async function listNativeSessions({ harness = 'all', limit = 50 }: {
 } = {}): Promise<NativeSessionSummary[]> {
   const count = Math.min(1000, Math.max(0, Math.floor(limit)));
   if (!count) return [];
-  // Leave time for reading headers even on machines with thousands of conversations.
-  const deadline = performance.now() + 500;
+  // Give each harness its own scan budget so one large directory cannot starve later harnesses.
+  const scanDeadline = () => performance.now() + 500;
   const agyMetaById = harness !== 'all' && harness !== 'agy' ? new Map<string, AgySummaryMeta>() : readAgySummaryMetadata();
   const codexMetaById = harness !== 'all' && harness !== 'codex' ? new Map<string, CodexThreadMeta>() : readCodexThreadMetadata();
   const sessions: NativeSessionSummary[] = [];
@@ -533,11 +851,12 @@ export async function listNativeSessions({ harness = 'all', limit = 50 }: {
       importable: !path.endsWith('.db'),
       updatedAt: meta?.updatedAt ?? stat.mtime.toISOString(),
       sizeBytes: stat.size,
-      title: meta?.title || `${{ codex: 'Codex', agy: 'Antigravity', claude: 'Claude Code', dsh: 'DSH' }[harness]} · ${sessionId}${path.endsWith('.db') ? ' (metadata only)' : ''}`,
+      title: meta?.title || `${HARNESS_NAMES[harness]} · ${sessionId}${path.endsWith('.db') ? ' (metadata only)' : ''}`,
     });
   }
 
   if (harness === 'all' || harness === 'claude') {
+    const deadline = scanDeadline();
     const root = claudeRoot();
     // Subagent transcripts are in nested folders, so this lists top-level conversations only.
     for (const project of names(root)) {
@@ -549,6 +868,7 @@ export async function listNativeSessions({ harness = 'all', limit = 50 }: {
     }
   }
   if (harness === 'all' || harness === 'codex') {
+    const deadline = scanDeadline();
     let scanned = 0;
     for (const path of rollouts()) {
       if (++scanned > Math.max(count * 6, 4000) || performance.now() >= deadline) break;
@@ -561,6 +881,7 @@ export async function listNativeSessions({ harness = 'all', limit = 50 }: {
     }
   }
   if (harness === 'all' || harness === 'agy') {
+    const deadline = scanDeadline();
     const ids = new Set([...names(brainRoot()), ...names(cliRoot()).filter(n => n.endsWith('.db')).map(n => n.slice(0, -3))]);
     for (const id of ids) {
       if (performance.now() >= deadline) break;
@@ -572,18 +893,42 @@ export async function listNativeSessions({ harness = 'all', limit = 50 }: {
     }
   }
   if (harness === 'all' || harness === 'dsh') {
-    for (const [id, path] of dshFiles(undefined, deadline)) if (path) add('dsh', id, path);
+    for (const [id, path] of dshFiles(undefined, scanDeadline())) if (path) add('dsh', id, path);
+  }
+  if (harness === 'all' || harness === 'cursor') {
+    const deadline = scanDeadline();
+    const files = cursorTranscriptFiles(undefined, deadline);
+    const chatMetaById = readCursorChatMetadata(undefined, deadline);
+    const unresolvedSlugs = new Set<string>();
+    for (const [id, entry] of files) {
+      if (entry && !chatMetaById.get(id)?.cwd) unresolvedSlugs.add(entry.slug);
+    }
+    const cwdBySlug = resolveCursorProjectCwds(unresolvedSlugs, deadline);
+    for (const [id, entry] of files) {
+      if (!entry) continue;
+      const chatMeta = chatMetaById.get(id);
+      add('cursor', id, entry.path, {
+        cwd: chatMeta?.cwd ?? cwdBySlug.get(entry.slug),
+        startedAt: chatMeta?.startedAt,
+        updatedAt: chatMeta?.updatedAt,
+      });
+    }
   }
   const ordered = sessions.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   const result: NativeSessionSummary[] = [];
+  // Bound DSH zstd decoding independently so earlier harnesses do not starve older DSH sessions.
+  let dshDecodeMs = 0;
+  const DSH_DECODE_BUDGET_MS = 2000;
   for (const summary of ordered) {
     if (result.length >= count) break;
     if (summary.harness === 'dsh') {
-      if (performance.now() >= deadline) continue;
+      if (dshDecodeMs >= DSH_DECODE_BUDGET_MS) continue;
+      const started = performance.now();
       try {
         const digest = extractNativeSessionDigest(summary);
-        result.push({ ...digest, title: digest.firstPrompt!.slice(0, 120) });
+        result.push({ ...digest, title: compact(digest.firstPrompt!, 120) });
       } catch { /* Unreadable, incompatible or internal session. */ }
+      finally { dshDecodeMs += performance.now() - started; }
       continue;
     }
     if (!summary.importable) {
@@ -639,6 +984,7 @@ export async function listNativeSessions({ harness = 'all', limit = 50 }: {
           if (label) summary.title = compact(label, 120);
           // The windows can miss a long first message, so read the file before calling it empty.
           else if (summary.harness === 'claude') skipInternal = !parseClaudeNativeTranscript(summary.path).length;
+          else if (summary.harness === 'cursor') skipInternal = !parseCursorNativeTranscript(summary.path).length;
         }
       } finally { closeSync(fd); }
       if (skipInternal) continue;

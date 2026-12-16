@@ -6,6 +6,8 @@ import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
 import 'katex/dist/katex.min.css';
+import type { Point, Run } from '../../../shared/types.ts';
+import { diagnostic, failureMessage } from '../lib/diagnostics.ts';
 
 function normalizeProse(
   text: string,
@@ -68,11 +70,13 @@ export function normalizeMathDelimiters(text: string, displayBlocks = false): st
 }
 
 export function markdownPreview(text: string): string {
+  let heading = '';
   for (const [line] of text.matchAll(/[^\r\n]+/g)) {
     const content = line.trim();
-    if (!content || /^(?:\$\$|\\[\[\]]|[`~]{3,}.*|[ |:-]+)$/.test(content)) continue;
-    return content
+    if (!content || /^(?:\$\$|\\[\[\]]|[`~]{3,}.*|[ |:-]+|\*{3,}|_{3,})$/.test(content)) continue;
+    const plain = content
       .replace(/^(?:(?:#{1,6}|>|[-*+]|\d+[.)])\s+)+/, '')
+      .replace(/^\[[ xX]\]\s+/, '')
       .replace(/\s+#+$/, '')
       .replace(/!?\[([^\]]+)\]\([^)]+\)/g, '$1')
       .replace(/\\[()[\]]/g, '')
@@ -82,8 +86,21 @@ export function markdownPreview(text: string): string {
       .replace(/`+/g, '')
       .replace(/\s+/g, ' ')
       .trim();
+    if (!plain) continue;
+    if (/^#{1,6}\s/.test(content) && (heading || plain.length <= 16)) {
+      heading ||= plain;
+      continue;
+    }
+    return heading ? `${heading} · ${plain}` : plain;
   }
-  return '';
+  return heading;
+}
+
+export function pointPreview(point: Point, latestRun?: Run): string {
+  if (point.status === 'needs_human' && point.pendingQuestion?.question) return point.pendingQuestion.question;
+  if (point.status === 'stale' && point.staleReason) return diagnostic(point.staleReason);
+  if (point.status === 'failed') return failureMessage(latestRun).split(/[\r\n]/, 1)[0];
+  return markdownPreview(point.conclusion?.summary || point.prompt) || '—';
 }
 
 const components: Components = {

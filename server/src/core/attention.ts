@@ -1,5 +1,6 @@
+import { isActiveHumanGate } from '../../../shared/human-gate.ts';
 import type { GoalGraphSnapshot, Point } from '../../../shared/types.ts';
-import { getReadyPoints, isActiveHumanGate } from './graph.ts';
+import { getReadyPoints } from './graph.ts';
 
 export type AttentionReason = 'needs_human' | 'failed' | 'done' | 'idle' | 'changed';
 type Phase = 'active' | 'done' | 'idle';
