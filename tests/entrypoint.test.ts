@@ -77,7 +77,7 @@ test('importing the server entry point does not start a listener', t => {
 });
 
 test('serve --watch drains workers and planners, resumes only deferred Goals and survives bad edits',
-  { timeout: 30000 }, async t => {
+  { timeout: 30000, skip: process.platform === 'win32' && 'the stub agent needs a POSIX shebang' }, async t => {
     const { cwd, env } = fixture(t);
     const db = new TrifoldStore(env.TRIFOLD_DATA_DIR);
     const seed = (title: string) => {
@@ -226,7 +226,9 @@ test('serve --watch handles missing import.meta.main and recovers when a replace
       assert.equal((await fetch(url + '/api/health')).status, 200);
 
       child.kill();
-      assert.equal((await exited)[0], 0, log);
+      const [code] = await exited;
+      // Windows ends the process without running its signal handlers.
+      if (process.platform !== 'win32') assert.equal(code, 0, log);
     } finally {
       child.kill();
       await exited;
