@@ -144,7 +144,8 @@ async function wait(argv: string[]) {
 
 const printJson = (value: unknown) => console.log(JSON.stringify(value, null, 2));
 // Prompts and conclusions can be long. read-session has them.
-const summary = ({ id, title, status, version, harness, model }: Point) => ({ id, title, status, version, harness, model });
+const summary = ({ id, title, status, version, harness, model, effort }: Point) =>
+  ({ id, title, status, version, harness, model, effort });
 
 // Starting a run can include an SSH check, which takes longer than other requests.
 const LAUNCH = { method: 'POST', timeoutMs: 60000 };
@@ -218,12 +219,13 @@ async function launchPlan({ remote }: Goal, points: Point[], override: { harness
   return {
     permissionMode: settings.permissionMode,
     ...(remote && { remote }),
-    effort: override.effort ?? settings.defaultEffort,
     points: points.map(point => {
       const harness = override.harness ?? point.harness;
       const model = override.model || (point.harness === harness && point.model) || settings.defaultModels[harness] || 'default';
       refuseOverride(harness, model, override.effort);
-      return { id: point.id, title: point.title, harness, model };
+      // Neither takes an effort from Trifold.
+      const effort = harness === 'dsh' || harness === 'cursor' ? null : override.effort ?? point.effort ?? settings.defaultEffort;
+      return { id: point.id, title: point.title, harness, model, effort };
     }),
   };
 }
@@ -241,9 +243,10 @@ function showPreview(json: boolean | undefined, data: object, lines: string[]) {
 const workspace = ({ remote }: Plan, { goal }: GoalGraphSnapshot) => remote
   ? `remote workspace ${remote.remoteCwd} on ${remote.sshTarget} over SSH (local folder ${goal.cwd})` : `workspace ${goal.cwd}`;
 
-const launchLines = (plan: Plan, graph: GoalGraphSnapshot) => [
-  ...plan.points.map(p => `  ${p.id} ${p.title} [${p.harness}, model ${p.model}]`),
-  `Effort ${plan.effort} or the nearest level the model supports, permission ${plan.permissionMode}, ${workspace(plan, graph)}`,
+const launchLines = (plan: Plan, graph: GoalGraphSnapshot, explicitEffort = false) => [
+  ...plan.points.map(p => `  ${p.id} ${p.title} [${p.harness}, model ${p.model}${p.effort ? `, effort ${p.effort}` : ''}]`),
+  ...(explicitEffort ? [] : ['A model that lacks this effort uses the nearest level it supports.']),
+  `Permission ${plan.permissionMode}, ${workspace(plan, graph)}`,
   'This uses model quota.',
 ];
 
@@ -287,7 +290,7 @@ async function run(argv: string[]) {
   const unfinished = graph.edges.filter(e => e.toPointId === pointId).map(e => statusOf.get(e.fromPointId)!)
     .filter(p => p.status !== 'done').map(({ id, title, status }) => ({ id, title, status }));
   showPreview(values.json, { ...plan, sessionStrategy, unfinishedInputs: unfinished }, [
-    'Would start:', ...launchLines(plan, graph), `Session: ${sessionStrategy}`,
+    'Would start:', ...launchLines(plan, graph, Boolean(effort)), `Session: ${sessionStrategy}`,
     ...(unfinished.length ? ['Warning: these inputs are not done, so the result will end up stale:',
       ...unfinished.map(p => `  ${p.id} ${p.title} [${p.status}]`)] : []),
   ]);
@@ -419,7 +422,7 @@ async function apply(argv: string[]) {
 const EDITS = {
   goal: ['title', 'description', 'max-auto-spawns', 'archive'],
   task: ['title', 'description'],
-  point: ['title', 'prompt', 'harness', 'model', 'lock', 'gate', 'question', 'options'],
+  point: ['title', 'prompt', 'harness', 'model', 'effort', 'lock', 'gate', 'question', 'options'],
 };
 
 /** IDs carry their kind: g_, t_ or p_. */
@@ -434,7 +437,7 @@ async function edit(argv: string[]) {
     args: argv, allowPositionals: true, allowNegative: true,
     options: {
       title: string, description: string, prompt: string, 'max-auto-spawns': string, archive: boolean,
-      harness: string, model: string, lock: boolean, gate: boolean, question: string, options: string, json: boolean,
+      harness: string, model: string, effort: string, lock: boolean, gate: boolean, question: string, options: string, json: boolean,
     },
   });
   if (positionals.length !== 1) throw new CliError('Usage: trifold edit <goalId | taskId | pointId> [options]', EXIT.usage);
@@ -457,6 +460,7 @@ async function edit(argv: string[]) {
     harness: oneOf('harness', values.harness, HARNESSES),
     // `default` follows the setting for the harness.
     model: values.model === 'default' ? null : values.model,
+    effort: values.effort === 'default' ? null : oneOf('effort', values.effort, REASONING_EFFORTS),
   };
   const question = values.question && readText(values.question).trim();
   if (values.gate === false || !values.gate !== !question || (values.options && !values.gate)) {

@@ -62,6 +62,7 @@ export interface CreatePointInput {
   lockedByHuman?: boolean;
   harness?: HarnessKind;
   model?: string | null;
+  effort?: ReasoningEffort | null;
   dependsOn?: string[];
   insertBefore?: string[];
   spawnedByRunId?: string | null;
@@ -73,6 +74,7 @@ export interface UpdatePointInput {
   lockedByHuman?: boolean;
   harness?: HarnessKind;
   model?: string | null;
+  effort?: ReasoningEffort | null;
   status?: PointStatus;
   conclusion?: PointConclusion | null;
   pendingQuestion?: PointQuestion | null;

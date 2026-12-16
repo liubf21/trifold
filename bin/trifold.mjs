@@ -48,7 +48,7 @@ const usage = `Usage: trifold [--host <host>] [--port <port>] [--data-dir <dir>]
   apply --goal <id> --file <ops.json | ->  Create Tasks, Points and links in one step
   edit <goalId> [--title] [--description] [--max-auto-spawns N] [--archive | --no-archive]
   edit <taskId> [--title] [--description]
-  edit <pointId> [--title] [--prompt] [--harness] [--model] [--lock | --no-lock]
+  edit <pointId> [--title] [--prompt] [--harness] [--model] [--effort] [--lock | --no-lock]
                  [--gate --question '...' [--options 'A|B']]
   unlink <fromPointId> <toPointId>
   move <pointId> [--task <id>] [--goal <id>]

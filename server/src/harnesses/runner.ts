@@ -706,7 +706,7 @@ export class HarnessRunner implements HarnessRunnerLike {
     const settings = store.getSettings();
     const explicitEffort = Boolean(args.effort);
     const model = args.model || (point.harness === harness && point.model) || settings.defaultModels[harness] || 'default';
-    const effort = args.effort ?? resolveEffort(harness, model, settings.defaultEffort);
+    const effort = args.effort ?? resolveEffort(harness, model, point.effort ?? settings.defaultEffort);
     const plan = planPointContext({
       goal, task, point, allPoints: store.listPoints(goalId), edges: store.listEdges(goalId),
       previousRuns: store.listRunsForPoint(pointId), apiUrl, cliPath, harness, mode, inheritFromPointId, inheritStrategy, extraInstruction,

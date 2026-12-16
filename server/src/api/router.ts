@@ -656,6 +656,9 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           if (body.lockedByHuman !== undefined && typeof body.lockedByHuman !== 'boolean') {
             return sendError(res, 400, 'lockedByHuman must be a boolean');
           }
+          if (body.effort != null && !(REASONING_EFFORTS as readonly string[]).includes(body.effort)) {
+            return sendError(res, 400, `effort must be one of: ${REASONING_EFFORTS.join(', ')}`);
+          }
           const rawPrompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
           const firstPromptLine = rawPrompt
             .split('\n')
@@ -687,7 +690,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             const created = store.createPoint({
               goalId, taskId, title, prompt,
               harness: isHarness(body.harness) ? body.harness : 'codex',
-              model: body.model ?? null, lockedByHuman: body.lockedByHuman,
+              model: body.model ?? null, effort: body.effort, lockedByHuman: body.lockedByHuman,
               dependsOn: body.dependsOn, insertBefore: body.insertBefore, spawnedByRunId: run?.id,
             });
             return { created, run };
@@ -885,6 +888,9 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           if (!existing) return sendError(res, 404, 'Point not found');
           if (body.lockedByHuman !== undefined && typeof body.lockedByHuman !== 'boolean') {
             return sendError(res, 400, 'lockedByHuman must be a boolean');
+          }
+          if (body.effort != null && !(REASONING_EFFORTS as readonly string[]).includes(body.effort)) {
+            return sendError(res, 400, `effort must be one of: ${REASONING_EFFORTS.join(', ')}`);
           }
           if (body.taskId !== undefined && body.taskId !== existing.taskId) {
             const conflict = activeMoveConflict(existing, runner);

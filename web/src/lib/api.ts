@@ -238,6 +238,7 @@ export function updatePoint(
     lockedByHuman?: boolean;
     harness?: HarnessKind;
     model?: string | null;
+    effort?: ReasoningEffort | null;
     status?: PointStatus;
     conclusion?: PointConclusion | null;
     taskId?: string;

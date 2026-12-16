@@ -20,7 +20,7 @@ import { HarnessRunner } from '../server/src/harnesses/runner.ts';
 import { listSshHosts } from '../server/src/harnesses/ssh.ts';
 import { InvalidEdgeEndpointError, TrifoldStore } from '../server/src/core/store.ts';
 import {
-  applyGraphPatch, EdgeConflictError, forkPoint, getDownstreamPointIds, getReadyPoints,
+  applyGraphPatch, EdgeConflictError, forkPoint, getDownstreamPointIds, getReadyPoints, isGraphPatchOp,
   propagateGoalStale, propagateStale, questionId, wouldCreateCycle,
 } from '../server/src/core/graph.ts';
 import { compilePointPrompt, isTrifoldSkillInstalled, planPointContext } from '../server/src/core/context-compiler.ts';
@@ -2236,4 +2236,33 @@ test('remote SSH Goal validates inputs, allocates isolated scratch cwd, propagat
     { alias: 'gpu-01', hostName: '10.0.1.8', user: 'ml' },
     { alias: 'devbox', hostName: '10.0.0.5', user: 'ubuntu' },
   ]);
+});
+
+test('a Point keeps its own effort through the API, patches, forks and migration', async t => {
+  const { store, goalId, task, request } = apiFixture(t);
+  const { point } = await request('POST', `goals/${goalId}/points`, { taskId: task.id, title: 'A', effort: 'low' }, 201);
+  assert.equal(point.effort, 'low');
+  await request('POST', `goals/${goalId}/points`, { taskId: task.id, title: 'B', effort: 'huge' }, 400);
+  await request('PATCH', `points/${point.id}`, { effort: 'huge' }, 400);
+  assert.equal((await request('PATCH', `points/${point.id}`, { title: 'A2' })).point.effort, 'low');
+  assert.equal(forkPoint(store, point.id).point.effort, 'low');
+  applyGraphPatch(store, goalId, [{ op: 'update_point', pointId: point.id, effort: 'max' }]);
+  assert.deepEqual([store.getPoint(point.id)?.effort, store.getPoint(point.id)?.version], ['max', point.version]);
+  assert.equal(isGraphPatchOp({ op: 'update_point', pointId: point.id, effort: null }), true);
+  assert.equal(isGraphPatchOp({ op: 'update_point', pointId: point.id, effort: 'huge' }), false);
+  assert.equal((await request('PATCH', `points/${point.id}`, { effort: null })).point.effort, null);
+
+  const dir = mkdtempSync(join(tmpdir(), 'trifold-effort-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const old = new TrifoldStore(dir);
+  const goal = old.createGoal({ title: 'Old', cwd: dir });
+  const id = old.createPoint({ goalId: goal.id, taskId: old.createTask({ goalId: goal.id, title: 'T' }).id, title: 'P', prompt: 'P' }).point.id;
+  old.close();
+  const db = new DatabaseSync(join(dir, 'trifold.sqlite'));
+  db.exec('ALTER TABLE points DROP COLUMN effort');
+  db.close();
+  const migrated = new TrifoldStore(dir);
+  assert.equal(migrated.getPoint(id)?.effort, null);
+  assert.equal(migrated.updatePoint(id, { effort: 'high' })?.effort, 'high');
+  migrated.close();
 });

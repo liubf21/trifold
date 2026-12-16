@@ -2419,6 +2419,18 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
   await runner.startPointRun({ pointId: p.id });
   await completed;
   assert.match(store.getPoint(p.id)!.conclusion!.summary, /model_reasoning_effort="medium"/);
+
+  // A Point's own effort comes before the default, and an explicit one for this run before both.
+  const used = async (effort?: 'medium') => {
+    await runner.startPointRun({ pointId: p.id, mode: 'fresh', effort });
+    while (runner.getLiveRunIds().length) await new Promise(resolve => setTimeout(resolve, 20));
+    return /model_reasoning_effort="(\w+)"/.exec(store.getPoint(p.id)!.conclusion!.summary)![1];
+  };
+  store.updatePoint(p.id, { effort: 'low' });
+  assert.equal(await used(), 'low');
+  assert.equal(await used('medium'), 'medium');
+  store.updatePoint(p.id, { effort: 'max' });
+  assert.equal(await used(), 'medium', 'lowered to what the model supports');
 });
 
 test('health applies worker restrictions to cached CLI evidence on every permission change', async t => {

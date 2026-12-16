@@ -595,6 +595,7 @@ export function App() {
       lockedByHuman?: boolean;
       harness?: HarnessKind;
       model?: string | null;
+      effort?: ReasoningEffort | null;
       conclusion?: PointConclusion | null;
     },
   ) => {

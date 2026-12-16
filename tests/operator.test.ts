@@ -327,7 +327,7 @@ console.log(JSON.stringify({ type: 'item.completed', item: { id: '1', type: 'age
   };
 
   const early = await json('run', b, '--effort', 'low', '--model', 'm1');
-  assert.deepEqual([early.code, early.effort, early.points[0].model, early.unfinishedInputs.map((p: { id: string }) => p.id)],
+  assert.deepEqual([early.code, early.points[0].effort, early.points[0].model, early.unfinishedInputs.map((p: { id: string }) => p.id)],
     [3, 'low', 'm1', [a]]);
   const wave = await json('run-ready', '--goal', goalId);
   assert.deepEqual([wave.code, wave.points.map((p: { id: string }) => p.id)], [3, [a]]);
@@ -389,6 +389,8 @@ test('graph commands build and change a Goal without starting anything', async t
   assert.deepEqual(store.listEdges(goal.id).map(e => [e.fromPointId, e.toPointId]), [[plan, gate], [gate, build]]);
   await json(['edit', plan, '--prompt', '-', '--model', 'default'], 'New plan');
   assert.deepEqual([store.getPoint(plan)?.prompt, store.getPoint(plan)?.model, store.getPoint(plan)?.lockedByHuman], ['New plan', null, true]);
+  assert.equal((await json(['edit', plan, '--effort', 'low'])).point.effort, 'low');
+  assert.equal((await json(['edit', plan, '--effort', 'default'])).point.effort, null);
   store.updatePoint(plan, { model: 'm1' });
   const copy = (await json(['fork', plan, '--harness', 'codex'])).point;
   assert.deepEqual([copy.harness, copy.model], ['codex', null], 'a model does not follow to another harness');
@@ -510,14 +512,14 @@ test('previews of a remote Goal show where the work runs, without connecting', a
   const commands = [['run', a], ['run-ready', '--goal', goalId], ['auto', goalId, 'on']];
   for (const command of commands) {
     assert.equal('remote' in JSON.parse((await cli([...command, '--json'])).stdout), false);
-    assert.ok((await cli(command)).stdout.includes(`permission workspace-write, workspace ${dir}\n`));
+    assert.ok((await cli(command)).stdout.includes(`Permission workspace-write, workspace ${dir}\n`));
   }
   store.updateGoal(goalId, { remote });
   for (const command of commands) {
     const json = await cli([...command, '--json']);
     assert.deepEqual([json.code, JSON.parse(json.stdout).remote], [3, remote], command[0]);
     const { stdout } = await cli(command);
-    assert.ok(stdout.includes(`permission workspace-write, remote workspace /work on host over SSH (local folder ${store.getGoal(goalId)!.cwd})\n`), stdout);
+    assert.ok(stdout.includes(`Permission workspace-write, remote workspace /work on host over SSH (local folder ${store.getGoal(goalId)!.cwd})\n`), stdout);
   }
   assert.deepEqual([store.listRunsForGoal(goalId), existsSync(join(dir, 'connected'))], [[], false]);
 });

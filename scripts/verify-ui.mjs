@@ -211,15 +211,17 @@ async function connect(browser, profile, report) {
   const file = join(profile, 'DevToolsActivePort');
   let url;
   // A cold CI runner can take over 15 seconds to start Chrome.
-  for (let attempt = 0; attempt < 600 && !url; attempt++) {
+  for (const deadline = Date.now() + 60_000; Date.now() < deadline && !url;) {
     if (browser.exitCode !== null || browser.signalCode) {
       throw new Error(`Chrome exited before CDP startup (${browser.signalCode ?? browser.exitCode}). Check CHROME_PATH and host permissions.`);
     }
     if (existsSync(file)) {
       const port = Number(readFileSync(file, 'utf8').split('\n')[0]);
       if (port) {
-        const response = await fetch(`http://${host}:${port}/json/list`, { signal: AbortSignal.timeout(3000) });
-        url = (await response.json()).find(page => page.type === 'page')?.webSocketDebuggerUrl;
+        try {
+          const response = await fetch(`http://${host}:${port}/json/list`, { signal: AbortSignal.timeout(3000) });
+          url = (await response.json()).find(page => page.type === 'page')?.webSocketDebuggerUrl;
+        } catch { /* Chrome can open its port before it answers. Try again. */ }
       }
     }
     if (!url) await sleep(100);
