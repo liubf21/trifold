@@ -281,7 +281,7 @@ test('the third failure in a row stays failed, and a run by a person starts the 
   assert.equal(calls(a).length, 5);
 });
 
-test('other errors, a missing session, a closed switch and DSH are never resumed', { timeout: 20000 }, async t => {
+test('other errors, a missing session, a closed switch, DSH and Cursor are never resumed', { timeout: 20000 }, async t => {
   const { store, goalId, taskId, dir, create, steps, calls, runs, status, newRunner } = fixture(t);
   const runner = newRunner();
   for (const step of ['fatal', 'nosession']) {
@@ -310,18 +310,22 @@ test('other errors, a missing session, a closed switch and DSH are never resumed
   assert.equal(runs(manual).length, 1);
   store.deletePoint(manual);
 
-  // DSH keeps failing for good, even with a session and a temporary error on record.
+  // DSH and Cursor keep failing for good, even with a session and a temporary error on record.
   store.updateGoal(goalId, { autoAdvance: true });
-  const dsh = store.createPoint({ goalId, taskId, title: 'DSH', prompt: 'DSH', harness: 'dsh' }).point.id;
-  const run = store.createRun({
-    goalId, pointId: dsh, mode: 'fresh', harness: 'dsh', model: 'default', compiledPrompt: 'DSH',
-    eventsPath: join(dir, 'runs', dsh, 'events.jsonl'), nativeSessionId: 'dsh-session',
-  });
-  store.updateRun(run.id, { status: 'failed', error: RATE_LIMIT, endedAt: new Date().toISOString() });
-  store.updatePointRuntime(dsh, { status: 'failed', lastRunId: run.id, nativeSessionId: 'dsh-session' });
-  assert.deepEqual(await runner.maybeAutoAdvance(goalId), { startedRuns: [], pausedReason: 'failed' });
-  await sleep(300);
-  assert.equal(runs(dsh).length, 1);
+  for (const harness of ['dsh', 'cursor'] as const) {
+    const id = store.createPoint({ goalId, taskId, title: harness, prompt: harness, harness }).point.id;
+    const run = store.createRun({
+      goalId, pointId: id, mode: 'fresh', harness, model: 'default', compiledPrompt: harness,
+      eventsPath: join(dir, 'runs', id, 'events.jsonl'), nativeSessionId: 'native-session',
+    });
+    store.updateRun(run.id, { status: 'failed', error: RATE_LIMIT, endedAt: new Date().toISOString() });
+    store.updatePointRuntime(id, { status: 'failed', lastRunId: run.id, nativeSessionId: 'native-session' });
+    assert.deepEqual(await runner.maybeAutoAdvance(goalId), { startedRuns: [], pausedReason: 'failed' });
+    assert.deepEqual(runner.getResumingPointIds(goalId), []);
+    await sleep(300);
+    assert.equal(runs(id).length, 1, harness);
+    store.deletePoint(id);
+  }
   assert.equal(calls().length, 3);
 });
 
@@ -473,6 +477,28 @@ test('shutting down cancels a waiting resume', { timeout: 20000 }, async t => {
   assert.equal(status(a), 'failed');
   assert.deepEqual(await runner.maybeAutoAdvance(goalId), { startedRuns: [] });
 });
+
+for (const kept of [false, true]) {
+  test(`a backend reload hands a waiting resume to the ${kept ? 'retained' : 'new'} server`, { timeout: 20000 }, async t => {
+    const { goalId, create, steps, runs, status, afterRun, newRunner } = fixture(t, [150, 150]);
+    const a = create('A');
+    steps(a, 'rate');
+    const runner = newRunner();
+    let waiting: string[] | undefined;
+    afterRun(a, () => { void runner.drainForReload(); waiting = runner.getDeferredGoalIds(); });
+    await runner.maybeAutoAdvance(goalId);
+    await until(() => Boolean(waiting), 'the drain');
+    assert.deepEqual(waiting, [goalId], 'handed over before it is due');
+    await sleep(500);
+    assert.equal(runs(a).length, 1, 'nothing starts during the drain');
+    assert.deepEqual(runner.getDeferredGoalIds(), [goalId], 'and after');
+    if (!kept) await runner.shutdown();
+    (kept ? runner : newRunner()).resumeAfterReload([goalId]);
+    await until(() => status(a) === 'done', 'A to resume');
+    assert.equal(runs(a).length, 2);
+    assert.ok(runs(a)[0].compiledPrompt.startsWith(mark(runs(a)[1])));
+  });
+}
 
 test('a run by a person replaces a waiting resume', { timeout: 20000 }, async t => {
   const { goalId, create, steps, calls, runs, status, afterRun, newRunner } = fixture(t, [150, 150]);

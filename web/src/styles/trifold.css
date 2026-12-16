@@ -142,7 +142,8 @@ pre,
   font-variant-numeric: tabular-nums;
 }
 
-:focus-visible {
+:focus-visible,
+.tf-language-icon:has(:focus-visible) {
   outline: 2px solid var(--color-link);
   outline-offset: 2px;
 }
@@ -185,6 +186,7 @@ pre,
 }
 
 .tf-main {
+  isolation: isolate;
   flex: 1;
   min-width: 0;
   display: flex;
@@ -195,6 +197,7 @@ pre,
 }
 
 .tf-topbar {
+  container-type: inline-size;
   height: 52px;
   flex-shrink: 0;
   display: flex;
@@ -206,8 +209,75 @@ pre,
   border-bottom: 1px solid var(--color-border);
 }
 
+.tf-topbar-heading,
+.tf-goal-title {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: 8px;
+}
+
+.tf-topbar-heading .tf-icon-btn,
+.tf-goal-title svg {
+  flex-shrink: 0;
+}
+
+.tf-goal-title {
+  max-width: 100%;
+  min-height: 32px;
+  font-size: inherit;
+  gap: 4px;
+  cursor: pointer;
+}
+
+.tf-goal-title:focus-visible {
+  outline-offset: -2px;
+}
+
+.tf-goal-info {
+  position: fixed;
+  inset: 52px 0 auto;
+  margin: 0 auto;
+  width: min(420px, 94vw);
+  max-height: 75dvh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  padding: 16px;
+  color: var(--color-ink);
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-card);
+  box-shadow: var(--shadow-float);
+}
+
+.tf-goal-info p {
+  margin-top: 8px;
+  white-space: pre-wrap;
+  color: var(--color-body);
+}
+
+.tf-topbar .tf-goal-usage {
+  max-width: 36%;
+  flex-shrink: 0;
+}
+
+@container (max-width: 940px) {
+  .tf-topbar-heading .tf-goal-usage,
+  .tf-topbar-heading span.tf-goal-cwd {
+    display: none;
+  }
+}
+
+.tf-topbar .tf-background-action {
+  flex-shrink: 0;
+  height: 32px;
+}
+
 .tf-commandbar-wrap {
   flex-shrink: 0;
+  max-height: 55dvh;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
   background: var(--color-surface);
   border-bottom: 1px solid var(--color-border);
   padding: 10px 20px;
@@ -219,6 +289,108 @@ pre,
   position: relative;
   display: flex;
   overflow: hidden;
+}
+
+/* Split scrolling views without resizing or refitting the graph canvas. */
+@media (width > 900px) {
+  .tf-shell[data-sidebar-collapsed="true"] .tf-sidebar {
+    display: none;
+  }
+
+  .tf-workspace-body:not([data-view="graph"]) .tf-drawer {
+    position: relative;
+    flex: none;
+    width: clamp(420px, 42vw, 560px);
+    box-shadow: none;
+  }
+}
+
+.tf-inbox-view,
+.tf-list-view {
+  flex: 1;
+  min-width: 0;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  padding: 20px 12px 48px;
+  container-type: inline-size;
+}
+
+.tf-list-view td {
+  padding: 10px 14px;
+  white-space: nowrap;
+}
+
+.tf-list-view tr:focus-visible {
+  outline-offset: -2px;
+}
+
+.tf-list-summary {
+  max-width: 420px;
+}
+
+.tf-list-title {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.tf-list-title .tf-mono {
+  max-width: 60%;
+}
+
+/* Respond to the actual pane, including sidebar and drawer toggles. */
+@container (min-width: 700px) {
+  :is(.tf-inbox-view, .tf-list-view) > div {
+    padding-inline: 12px;
+  }
+}
+
+@container (max-width: 850px) {
+  .tf-list-view table,
+  .tf-list-view tbody {
+    display: block;
+  }
+
+  .tf-list-view thead {
+    position: absolute;
+    clip-path: inset(50%);
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+  }
+
+  .tf-list-view tbody tr {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 10px;
+    padding: 10px 12px;
+  }
+
+  .tf-list-view td {
+    padding: 0;
+  }
+
+  .tf-list-view td:last-child {
+    margin-left: auto;
+  }
+
+  .tf-list-summary {
+    order: -1;
+    flex: 0 0 100%;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .tf-list-title {
+    flex-wrap: wrap;
+    gap: 2px 8px;
+  }
+
+  .tf-list-title .tf-mono {
+    max-width: 100%;
+    white-space: normal;
+  }
 }
 
 /* Controls — 6px tight radius per design.md */
@@ -335,6 +507,19 @@ pre,
   cursor: not-allowed;
 }
 
+.tf-language-icon {
+  position: relative;
+}
+
+.tf-language {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+
 /* Inputs & Selects */
 .tf-input,
 .tf-select,
@@ -353,15 +538,6 @@ pre,
 .tf-select {
   height: 32px;
   padding: 0 10px;
-}
-
-.tf-language {
-  width: auto;
-  max-width: 84px;
-  height: 26px;
-  padding: 0 3px;
-  font-size: var(--text-caption);
-  cursor: pointer;
 }
 
 .tf-textarea {
@@ -736,6 +912,12 @@ pre,
   color: var(--color-link);
 }
 
+.tf-point-config {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr) max-content;
+  gap: 6px;
+}
+
 .tf-point-actions,
 .tf-point-panel-row {
   display: flex;
@@ -743,16 +925,16 @@ pre,
   gap: 6px;
 }
 
-.tf-point-actions .tf-select,
+.tf-point-config .tf-select,
 .tf-point-panel-row .tf-select {
   min-width: 0;
-  width: 88px;
+  width: auto;
   height: 28px;
   padding: 0 4px;
   font-size: var(--text-caption);
+  text-overflow: ellipsis;
 }
 
-.tf-point-actions .tf-point-model,
 .tf-point-panel-row .tf-select,
 .tf-point-panel-row .tf-clamp-1 {
   flex: 1;
@@ -761,6 +943,7 @@ pre,
 .tf-point-actions .tf-icon-btn {
   width: 28px;
   height: 28px;
+  margin-left: auto;
 }
 
 .tf-point-actions .tf-icon-btn[aria-expanded="true"] {
@@ -776,26 +959,77 @@ pre,
   font-size: var(--text-caption);
 }
 
-@media (max-width: 480px) {
-  .tf-point-actions {
-    gap: 4px;
+.tf-point-decision {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  overflow-wrap: anywhere;
+}
+
+.tf-inbox-view .tf-point-decision {
+  padding: 16px 18px;
+  border-radius: var(--radius-card);
+  border: 1.5px solid var(--color-warning);
+  background: var(--color-surface);
+}
+
+.tf-drawer .tf-point-decision {
+  flex-shrink: 0;
+  gap: 8px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--color-border);
+  background: var(--color-warning-soft);
+  max-height: 50%;
+  overflow-y: auto;
+}
+
+.tf-decision-question {
+  white-space: pre-wrap;
+  line-height: var(--leading-prose);
+}
+
+.tf-inbox-view .tf-decision-question {
+  padding: 10px 12px;
+  border-radius: var(--radius-tight);
+  background: var(--color-warning-soft);
+}
+
+.tf-decision-buttons,
+.tf-decision-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.tf-decision-footer {
+  justify-content: space-between;
+  font-size: var(--text-caption);
+  color: var(--color-muted);
+}
+
+.tf-point-decision [aria-pressed="true"] {
+  border-color: var(--color-ink);
+  color: var(--color-ink);
+  font-weight: 600;
+}
+
+@media (max-width: 400px) {
+  .tf-point-config {
+    grid-template-columns: 1fr 1fr;
   }
 
-  .tf-point-actions .tf-select {
-    width: 70px;
-    padding: 0;
+  .tf-point-model {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
+
+  .tf-point-config:has(.tf-point-model:last-child) {
+    grid-template-columns: 1fr;
   }
 
   .tf-point-actions .tf-btn {
-    width: 28px;
-    padding: 0;
-  }
-
-  .tf-point-actions .tf-btn span {
-    position: absolute;
-    clip-path: inset(50%);
-    width: 1px;
-    overflow: hidden;
+    padding: 0 6px;
   }
 }
 
@@ -1078,6 +1312,18 @@ pre,
 }
 
 /* Modals */
+.tf-create-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+  align-items: end;
+  gap: 12px;
+  font-size: var(--text-caption);
+}
+
+@media (max-width: 580px) {
+  .tf-create-fields { grid-template-columns: minmax(0, 1fr); }
+}
+
 .tf-modal-backdrop {
   position: fixed;
   inset: 0;
@@ -1349,6 +1595,7 @@ pre,
 
 .tf-import-back {
   justify-content: space-between;
+  flex-wrap: wrap;
   padding-block: 8px;
 }
 
@@ -1392,13 +1639,27 @@ pre,
 
 .tf-import-assignment {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) minmax(0, 38%);
+  grid-template-columns: auto minmax(0, 1fr) auto minmax(0, 38%);
   align-items: center;
   gap: 8px;
 }
 
 .tf-import-assignment:not(:has(select)) {
-  grid-template-columns: auto minmax(0, 1fr);
+  grid-template-columns: auto minmax(0, 1fr) auto;
+}
+
+.tf-import-assignment .tf-icon-btn {
+  width: 32px;
+  height: 32px;
+}
+
+.tf-import-notice .tf-segmented {
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+
+.tf-import-notice p {
+  margin-top: 4px;
 }
 
 .tf-import-assignment select,
@@ -1472,7 +1733,7 @@ pre,
   }
 
   .tf-import-assignment {
-    grid-template-columns: auto minmax(0, 1fr);
+    grid-template-columns: auto minmax(0, 1fr) auto;
     gap: 5px;
   }
 
@@ -1547,6 +1808,10 @@ pre,
 }
 
 @media (max-width: 900px) {
+  .tf-topbar .tf-sidebar-toggle {
+    display: none;
+  }
+
   .tf-mobile-only {
     display: inline-flex;
   }
@@ -1557,11 +1822,14 @@ pre,
     left: 0;
     bottom: 0;
     transform: translateX(-100%);
-    transition: transform 200ms ease;
+    visibility: hidden;
+    transition: transform 200ms ease, visibility 0s 200ms;
     box-shadow: var(--shadow-float);
   }
 
   .tf-sidebar[data-open="true"] {
+    transition-delay: 0s;
+    visibility: visible;
     transform: translateX(0);
   }
 
@@ -1585,6 +1853,11 @@ pre,
     width: 100%;
   }
 
+  /* A full-width drawer must not leave run buttons underneath in the tab order. */
+  .tf-workspace-body:has(> .tf-drawer) > :is(.tf-list-view, .tf-inbox-view) {
+    visibility: hidden;
+  }
+
   .tf-goal-cwd {
     display: none;
   }
@@ -1606,6 +1879,10 @@ pre,
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
+}
+
+.tf-command-form[hidden] {
+  display: none;
 }
 
 .tf-command-input-wrap {
@@ -1752,6 +2029,38 @@ pre,
 }
 
 @media (max-width: 640px) {
+  .tf-topbar {
+    gap: 6px;
+    padding-inline: 8px;
+  }
+
+  .tf-topbar-heading {
+    gap: 5px;
+  }
+
+  .tf-topbar .tf-background-action {
+    width: 32px;
+    padding: 0;
+  }
+
+  .tf-topbar .tf-segmented-item {
+    height: 32px;
+    padding: 0 8px;
+  }
+
+  .tf-topbar-heading > .tf-badge,
+  .tf-background-action span {
+    display: none;
+  }
+
+  .tf-topbar .tf-segmented-item > span:first-of-type {
+    position: absolute;
+    clip-path: inset(50%);
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+  }
+
   .tf-graph-actions,
   .tf-graph-actions .tf-btn {
     gap: 4px;

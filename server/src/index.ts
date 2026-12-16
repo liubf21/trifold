@@ -16,7 +16,7 @@ const REPO_ROOT = path.resolve(import.meta.dirname, '../..');
 const STATIC_DIR = path.join(REPO_ROOT, 'dist/web');
 const CLI_PATH = path.join(REPO_ROOT, 'bin/trifold.mjs');
 
-type ServerOptions = { port?: number | string; host?: string; dataDir?: string; seed?: boolean };
+type ServerOptions = { port?: number | string; host?: string; dataDir?: string; seed?: boolean; /** Check unattended Goals on start (default true). */ recover?: boolean };
 
 export function startServer(options: ServerOptions = {}) {
   const rawPort = options.port ?? PORT;
@@ -58,7 +58,7 @@ export function startServer(options: ServerOptions = {}) {
       console.log(`[trifold] reconciled ${reconciled.length} orphaned run(s) from prior crash`);
     }
     // Unattended Goals carry on by themselves: resume what the last exit cut short, then dispatch what is ready.
-    for (const goal of store.listGoals()) if (goal.autoAdvance) void runner.maybeAutoAdvance(goal.id);
+    if (options.recover !== false) for (const goal of store.listGoals()) if (goal.autoAdvance) void runner.maybeAutoAdvance(goal.id);
   });
   installShutdownHandlers({ server, store, runner });
   return app;
@@ -91,8 +91,11 @@ function installShutdownHandlers({ server, store, runner }: { server: http.Serve
 }
 
 export async function listen(options?: ServerOptions) {
-  const app = startServer(options);
-  app.server.listen(app.port, app.host);
+  return bind(startServer(options));
+}
+
+export async function bind(app: ReturnType<typeof startServer>, port = app.port) {
+  app.server.listen(port, app.host);
   await once(app.server, 'listening');
   console.log(`[trifold] listening on ${app.apiUrl}`);
   console.log(`[trifold] data directory: ${app.store.dataDir}`);

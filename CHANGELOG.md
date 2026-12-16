@@ -1,0 +1,55 @@
+# Changelog
+
+All notable changes to Trifold are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses semantic-style pre-1.0 versioning (`0.x.y`).
+
+## [Unreleased]
+
+## [0.9.1] - 2026-12-16
+
+### Added
+- Run, resume, append and import local [Cursor Agent](./docs/agent-playbook.md#cursor-agent) sessions with `cursor-agent` (CLI and editor transcripts; native `--resume` binds only when a matching CLI chat store exists for the workspace). Cursor does not support native forks in Trifold.
+- Import interactive preset and legacy V0–V3 [DeepSeek Harness (`dsh`)](./docs/agent-playbook.md#deepseek-harness-dsh) transcripts alongside V4 headless sessions (only matching-workspace plain V4 headless sessions bind `nativeSessionId` for `--session-id` resume).
+- Use `npm start -- --watch` or `trifold serve --watch` to [reload the backend](./docs/agent-playbook.md#33-safe-rebuild--restart-after-code-edits) after workers and planners finish. Only deferred auto-advance requests are reconsidered, and they can start paid work.
+- Remove sessions from an import preview, append a batch to the current Goal, or import several sessions individually without reopening the dialog.
+- Start an empty Goal manually or with AI planning. Review affected Points before changing the Goal background.
+- Added a [security policy](./SECURITY.md), [code of conduct](./CODE_OF_CONDUCT.md), pull request template and Dependabot configuration.
+
+### Changed
+- The npm package now runs on Node.js 22.18+ in the 22.x line as well as Node.js 24+.
+- Deleting a Point, Task or Goal now removes unshared Trifold event logs and locks after the database commit. Cleanup is best-effort and leaves native sessions and workspace files untouched.
+- The inbox and Point details now highlight **Save decision** for planned approvals and **Save & run** for agent questions. To answer an agent without rerunning it, choose **Save & finish step**. Auto-advance can still start other ready Points.
+- The starter Goal now walks through **Add a to-do feature**. The sidebar has a compact language picker, and the [English](./docs/getting-started.md) and [Chinese](./docs/getting-started.zh-CN.md) guides cover first runs and CLI readiness.
+- Collapse the desktop sidebar or mobile planner for more space. Cards and lists show clearer summaries, errors and unfinished prerequisites.
+
+### Fixed
+- Read all frames of compressed DSH and Codex sessions on older Node.js versions so imports and compaction detection no longer miss later events.
+- New and follow-up Points only offer tools and models available under the current permissions. If a selection disappears, Trifold requires a new choice before running. Manual creation still works without a ready tool.
+- List runs and individual stale reruns in Review now use automatic session selection. Terminal resume commands use the selected historical Run rather than the current Point binding.
+- Editing a planned human gate no longer pauses auto-advance before its inputs are ready or makes the gate go stale when a prerequisite is added.
+- Fixed drawer overlap in split views, clipped controls and untranslated default task names in the English UI.
+- Verified `~/.cursor/sandbox.json` and `<workspace>/.cursor/sandbox.json` for sandboxed Cursor runs, suppressed auto-advance during Goal/Task/Point deletion cascades, added `bind` timeouts and Node 24.0/24.1 compatibility to `serve --watch`, preserved read-only planning when only workers are sandbox-restricted, blocked concurrent runs from inheriting a still-live upstream session, unified `needs_human` run confirmation across the list and drawer, dropped duplicate-target edges on batch append, and counted open worker questions in the Goal background impact check.
+
+## [0.9.0] - 2026-12-16
+
+### Added
+- **Compaction-aware context handoffs:** Detects native context compaction across Claude Code, Codex, and Antigravity (AGY), records compaction events in the session timeline, and automatically falls back from `auto` inheritance to a `fresh` session with L0 summary cards and on-demand `read-session`.
+- **DeepSeek Harness (`dsh`) support:** Added `dsh` as a fourth native harness covering CLI detection, headless execution, stream parsing, resume, session import, UI selection, and isolated tests.
+- **`npx trifold` packaging & cold-start diagnostics:** Added npm package bundling (`prepack` + `files` allowlist), one-line `npx trifold` startup that opens the local web UI, and `trifold doctor [--json]` environment checks for humans and agents.
+- **New-user onboarding & illustrated guides:** Added bilingual illustrated getting-started guides ([EN](./docs/getting-started.md) / [zh-CN](./docs/getting-started.zh-CN.md)) and starter Goal setup that adapts to locally installed harnesses.
+- **Remote SSH session browsing & directory picker:** Added read-only remote session discovery/import and a remote directory browser with slow-connection guidance.
+- **Model-aware reasoning effort & two-page settings:** Resolved default reasoning effort against model capabilities and reorganized Settings into clearer pages.
+
+### Fixed
+- Enforced minimum Claude Code sandbox version (`>= 2.1.314` on macOS) and unbound native sessions on harness switch.
+- Stopped active agent subprocess groups gracefully on server shutdown and fixed native server startup on Windows.
+- Revalidated SSH launches after pre-flight checks and tightened Codex/AGY workspace write boundaries.
+
+## Earlier Milestones (Pre-0.9)
+
+- **V0.8:** Bounded worker self-evolution (`spawn-point`, `link`, `Goal.maxAutoSpawns` quota) and Claude Code native harness support.
+- **V0.7:** Local native session organization and batch import into structured Goals.
+- **V0.6:** Goal pinning/archiving, same-Goal and cross-Goal Point moves with history preservation, and Markdown/KaTeX rendering.
+- **V0.5:** Optional Goal `autoAdvance` (off by default), compact inherited worker prompts, and portable `skills/trifold/SKILL.md`.
+- **V0.4:** Transactional causal consistency (`Point.version` / `upstreamVersions` snapshot validation), human lock sovereignty, progressive L0/L1/L2 cross-session reads, and KV-cache reuse strategies.

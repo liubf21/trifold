@@ -1,5 +1,7 @@
 import { closeSync, constants, fstatSync, openSync, readFileSync, readSync } from 'node:fs';
+import { StringDecoder } from 'node:string_decoder';
 import { zstdDecompressSync } from 'node:zlib';
+import { HARNESS_NAMES } from '../../../shared/types.ts';
 import type { HarnessKind, RunUsage, SessionEvent } from '../../../shared/types.ts';
 
 type Event = Omit<SessionEvent, 'index'>;
@@ -42,7 +44,7 @@ function event(timestamp: string, kind: Event['kind'], title: string, body: unkn
 }
 
 export function compactionEvent(now: string, harness: HarnessKind): Event {
-  const source = { codex: 'Codex', agy: 'Antigravity', claude: 'Claude Code', dsh: 'DSH' }[harness];
+  const source = HARNESS_NAMES[harness];
   return {
     ...event(now, 'system', '上下文已压缩 · ' + source,
       '原生会话可能丢失早期细节。下游自动继承时将改用洁净新会话，注入 L0 卡片并按需跨读。'),
@@ -63,13 +65,13 @@ function isAgyCompaction(type: unknown): boolean {
   return name === 'context_compacted' || name === 'context_compaction' || name === 'compact_boundary';
 }
 
-function isClaudeCompaction(row: Row): boolean {
+function isCompactBoundary(row: Row): boolean {
   return row.type === 'system' && row.subtype === 'compact_boundary' && !row.parent_tool_use_id && !row.isSidechain;
 }
 
 function nativeCompactionDetector(harness: HarnessKind) {
   if (harness === 'codex') return isCodexCompaction;
-  if (harness === 'claude') return isClaudeCompaction;
+  if (harness === 'claude' || harness === 'cursor') return isCompactBoundary;
   if (harness === 'dsh') {
     let summaryId = '';
     return (row: Row) => {
@@ -411,7 +413,7 @@ export function parseClaudeStreamLine(line: string, now = new Date().toISOString
   const blocks = object(row.message).content;
   switch (row.type) {
     case 'system':
-      if (isClaudeCompaction(row)) return { events: [compactionEvent(now, 'claude')] };
+      if (isCompactBoundary(row)) return { events: [compactionEvent(now, 'claude')] };
       // User hooks also emit system rows. Only init describes the session.
       if (row.subtype !== 'init') break;
       return { sessionId: string(row.session_id) || undefined, events: [event(now, 'system', 'Claude Code', row.model)] };
@@ -454,8 +456,52 @@ export function parseClaudeStreamLine(line: string, now = new Date().toISOString
   return { events: [] };
 }
 
-// The official adapter separates uncached input from cache reads and writes.
-function dshUsage(value: unknown): RunUsage {
+export function parseCursorStreamLine(line: string, now = new Date().toISOString()): Frame {
+  const row = decode(line);
+  const sessionId = string(row.session_id);
+  switch (row.type) {
+    case 'system':
+      if (row.subtype === 'init') return { sessionId, events: [event(now, 'system', 'Cursor', row.model)] };
+      if (isCompactBoundary(row)) return { events: [compactionEvent(now, 'cursor')] };
+      break;
+    case 'assistant': {
+      const blocks = object(row.message).content;
+      const body = Array.isArray(blocks) ? blocks.map(object).filter(b => b.type === 'text').map(b => string(b.text)).join('') : '';
+      if (body) return { events: [event(now, 'message', 'Cursor', body)] };
+      break;
+    }
+    case 'thinking':
+      if (row.text) return { events: [event(now, 'thinking', 'Cursor', row.text)] };
+      break;
+    case 'tool_call': {
+      const done = row.subtype === 'completed';
+      const tool = object(row.tool_call);
+      const [key, value] = Object.entries(tool).find(([k]) => k.endsWith('ToolCall')) ?? ['tool', tool];
+      const name = key.replace(/ToolCall$/, '');
+      const body = done ? object(value).result : object(value).args;
+      const failed = object(body).failure || object(body).error || object(body).rejected;
+      return { events: [{ ...event(now, done ? 'tool_result' : 'tool_call', done ? name : nativeToolTitle(name, body),
+        body ?? value, done ? failed ? 'error' : 'ok' : 'running'), toolName: name }] };
+    }
+    case 'error':
+    case 'result': {
+      if (row.type === 'error' || row.is_error || row.subtype !== 'success') {
+        const failure = string(row.result) || string(row.message) || text(row.error) || 'Cursor Agent error';
+        return { failure, events: [event(now, 'error', 'Cursor', failure, 'error')] };
+      }
+      const finalMessage = string(row.result);
+      const counts = row.usage ? uncachedInputUsage(row.usage) : undefined;
+      return { sessionId, finalMessage, usage: counts, events: [
+        ...(finalMessage ? [event(now, 'message', 'Cursor', finalMessage, 'ok')] : []),
+        ...(counts ? [event(now, 'usage', 'Cursor', counts, 'ok')] : []),
+      ] };
+    }
+  }
+  return { events: [] };
+}
+
+// Cursor and DSH report uncached input separately from cache reads and writes.
+function uncachedInputUsage(value: unknown): RunUsage {
   const u = object(value);
   const input = finiteNumber(u.inputTokens), output = finiteNumber(u.outputTokens);
   const total = finiteNumber(u.totalTokens);
@@ -490,7 +536,7 @@ export function parseDshStreamLine(line: string, now = new Date().toISOString())
     case 'session':
       return { events: [], sessionId };
     case 'status':
-      return row.phase === 'step_end' ? { events: [], usage: dshUsage(row.usage) } : { events: [] };
+      return row.phase === 'step_end' ? { events: [], usage: uncachedInputUsage(row.usage) } : { events: [] };
     case 'thinking':
     case 'text':
       return { events: body ? [{ ...event(now, row.type === 'thinking' ? 'thinking' : 'message', 'DSH', body), ...truncated }] : [] };
@@ -517,12 +563,28 @@ export function parseDshStreamLine(line: string, now = new Date().toISOString())
   }
 }
 
+export function decodeZstdTranscript(input: Buffer, maxOutputLength: number): string {
+  const decoder = new StringDecoder('utf8');
+  let text = '';
+  // Some supported Node versions stop at the first frame. bytesWritten counts
+  // compressed input consumed; UTF-8 characters and the output budget span frames.
+  do {
+    const { buffer, engine } = zstdDecompressSync(input, { info: true, maxOutputLength }) as unknown as
+      { buffer: Buffer; engine: { bytesWritten: number } };
+    if (!engine.bytesWritten) throw new Error('No Zstd input consumed');
+    text += decoder.write(buffer);
+    maxOutputLength -= buffer.length;
+    input = input.subarray(engine.bytesWritten);
+  } while (input.length);
+  return text + decoder.end();
+}
+
 function readTranscriptText(filePath: string): string {
   const fd = openSync(filePath, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
     const raw = readFileSync(fd);
     return filePath.endsWith('.zst')
-      ? zstdDecompressSync(raw, { maxOutputLength: 128 * 1024 * 1024 }).toString('utf8')
+      ? decodeZstdTranscript(raw, 128 * 1024 * 1024)
       : raw.toString('utf8');
   } finally {
     closeSync(fd);
@@ -624,6 +686,7 @@ export function parseCodexNativeRollout(filePath: string): SessionEvent[] {
 }
 
 export function parseNativeTranscript(harness: HarnessKind, transcript: string): SessionEvent[] {
+  if (harness === 'cursor') return parseCursorText(transcript);
   if (harness === 'dsh') return parseDshText(transcript);
   if (harness === 'codex') return parseCodexText(transcript);
   if (harness === 'claude') return parseClaudeText(transcript);
@@ -645,7 +708,7 @@ function parseDshText(transcript: string): SessionEvent[] {
       case 'assistant/message': {
         const sample = data.usage ?? (Array.isArray(data.stream)
           ? data.stream.map(object).findLast(chunk => chunk.type === 'usage')?.usage : undefined);
-        counts = addDshUsage(counts, dshUsage(sample));
+        counts = addDshUsage(counts, uncachedInputUsage(sample));
         if (row.type === 'assistant/attempt') return [];
         const result = blocks.filter(b => b.type === 'reasoning').map(b => event(now, 'thinking', 'DSH', b.text));
         if (body) result.push(event(now, 'message', 'DSH', body));
@@ -782,6 +845,48 @@ function parseClaudeText(transcript: string): SessionEvent[] {
         case 'text': return body && block === texts[0]
           ? [row.type === 'user' ? event(now, 'user', 'User', body) : event(now, 'message', 'Claude Code', body)] : [];
         case 'thinking': return string(block.thinking) ? [event(now, 'thinking', 'Thinking', block.thinking)] : [];
+        case 'tool_use': return [{ ...event(now, 'tool_call', nativeToolTitle(name, block.input), block.input), toolName: name }];
+        case 'tool_result': return [event(now, 'tool_result', 'Tool output', block.content, block.is_error ? 'error' : 'ok')];
+      }
+      return [];
+    });
+  });
+}
+
+export function cursorUserText(raw: string): string {
+  const query = /<user_query>([\s\S]*?)<\/user_query>/i.exec(raw)?.[1];
+  const body = query ?? raw
+    .replace(/<timestamp>[\s\S]*?<\/timestamp>/gi, '')
+    .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, '');
+  return body.trim();
+}
+
+export function parseCursorNativeTranscript(filePath: string): SessionEvent[] {
+  return parseCursorText(readTranscriptText(filePath));
+}
+
+function parseCursorText(transcript: string): SessionEvent[] {
+  return nativeEvents('cursor', transcript, (row, now) => {
+    if (row.type === 'turn_ended') {
+      const failure = row.status === 'error' ? string(row.error) : '';
+      return failure ? [event(now, 'error', 'Cursor', failure, 'error')] : [];
+    }
+    if (row.role !== 'user' && row.role !== 'assistant') return [];
+    const message = object(row.message);
+    const blocks = Array.isArray(message.content) ? message.content.map(object) : [{ type: 'text', text: message.content }];
+    const texts = blocks.filter(block => block.type === 'text');
+    let body = texts.map(block => string(block.text)).filter(Boolean).join('\n\n');
+    if (row.role === 'user') body = cursorUserText(body);
+    return blocks.flatMap((block): Event[] => {
+      const name = string(block.name);
+      switch (block.type) {
+        case 'text': return body && block === texts[0]
+          ? [row.role === 'user' ? event(now, 'user', 'User', body) : event(now, 'message', 'Cursor', body)] : [];
+        case 'thinking':
+        case 'reasoning': {
+          const thought = string(block.thinking ?? block.text);
+          return thought ? [event(now, 'thinking', 'Thinking', thought)] : [];
+        }
         case 'tool_use': return [{ ...event(now, 'tool_call', nativeToolTitle(name, block.input), block.input), toolName: name }];
         case 'tool_result': return [event(now, 'tool_result', 'Tool output', block.content, block.is_error ? 'error' : 'ok')];
       }

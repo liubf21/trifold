@@ -1,15 +1,18 @@
 import assert from 'node:assert/strict';
-import { fork, spawnSync } from 'node:child_process';
+import { fork, spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { cpSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { TrifoldStore } from '../server/src/core/store.ts';
+import { HARNESSES } from '../shared/types.ts';
 
 function fixture(t: TestContext) {
   const cwd = mkdtempSync(join(tmpdir(), 'trifold #entry-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true, maxRetries: 5 }));
-  for (const path of ['package.json', 'server/src', 'shared']) {
+  for (const path of ['package.json', 'bin', 'server/src', 'shared']) {
     cpSync(join(import.meta.dirname, '..', path), join(cwd, path), { recursive: true });
   }
   const env = {
@@ -72,3 +75,161 @@ test('importing the server entry point does not start a listener', t => {
   assert.ifError(result.error);
   assert.equal(result.status, 0, result.stderr);
 });
+
+test('serve --watch drains workers and planners, resumes only deferred Goals and survives bad edits',
+  { timeout: 30000 }, async t => {
+    const { cwd, env } = fixture(t);
+    const db = new TrifoldStore(env.TRIFOLD_DATA_DIR);
+    const seed = (title: string) => {
+      const goalId = db.createGoal({ title, cwd }).id;
+      const taskId = db.createTask({ goalId, title }).id;
+      return { goalId, taskId, title, prompt: title };
+    };
+    const goal = seed('active');
+    const a = db.createPoint(goal).point.id;
+    const b = db.createPoint({ ...goal, title: 'next', dependsOn: [a] }).point.id;
+    const c = db.createPoint({ ...goal, title: 'fallback', dependsOn: [b] }).point.id;
+    const idle = db.createPoint(seed('unrelated')).point.id;
+    const stub = join(cwd, 'agent.cjs');
+    writeFileSync(stub, `#!/usr/bin/env node
+const fs = require('node:fs');
+if (process.argv[2] !== 'exec' || process.argv.includes('--help')) process.exit();
+const tag = process.env.TRIFOLD_POINT_ID || 'planner';
+fs.writeFileSync(tag, String(process.ppid));
+const timer = setInterval(() => {
+  if (!fs.existsSync(tag + '.finish')) return;
+  clearInterval(timer);
+  const text = tag === 'planner' ? JSON.stringify({ summary: 'ok', ops: [] }) : 'ok';
+  console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text } }));
+}, 20);
+`, { mode: 0o755 });
+    const child = spawn(process.execPath, ['bin/trifold.mjs', 'serve', '--watch'], {
+      cwd, env: { HOME: cwd, PATH: process.env.PATH, TRIFOLD_DATA_DIR: env.TRIFOLD_DATA_DIR,
+        TRIFOLD_HOST: '127.0.0.1', TRIFOLD_PORT: '0',
+        ...Object.fromEntries(HARNESSES.map(kind => ['TRIFOLD_' + kind.toUpperCase() + '_BIN', stub])) },
+    });
+    const exited = once(child, 'exit');
+    let log = '';
+    for (const stream of [child.stdout, child.stderr]) stream.on('data', chunk => { log += chunk; });
+    const until = async (check: () => boolean) => {
+      for (let i = 0; i < 300 && child.exitCode === null; i++) {
+        if (check()) return;
+        await delay(25);
+      }
+      assert.fail(log);
+    };
+    try {
+      await until(() => /listening on http:.*\n/.test(log));
+      const url = log.match(/listening on (http:\/\/\S+)/)![1];
+      // Only now: a first start checks every unattended Goal, and this test is about what a reload checks.
+      for (const { id } of db.listGoals()) db.updateGoal(id, { autoAdvance: true });
+      const post = (path: string, body = {}) => fetch(url + '/api/' + path, { method: 'POST', body: JSON.stringify(body) });
+      assert.equal((await post('points/' + a + '/run')).status, 200);
+      const plan = post('goals/' + goal.goalId + '/plan', { instruction: 'plan' });
+      await until(() => existsSync(join(cwd, a)) && existsSync(join(cwd, 'planner')));
+      const events = await fetch(url + '/api/events');
+      const source = join(cwd, 'shared/types.ts');
+      appendFileSync(source, '\n// change\n');
+      await until(() => log.includes('draining'));
+      assert.equal((await post('points/' + idle + '/run')).status, 409);
+      assert.equal((await post('goals/' + goal.goalId + '/run-ready')).status, 409);
+      assert.equal((await post('goals/' + goal.goalId + '/plan', { instruction: 'plan' })).status, 409);
+      writeFileSync(join(cwd, a + '.finish'), '');
+      await until(() => db.getPoint(a)?.status === 'done');
+      assert.equal(db.listRunsForPoint(b).length, 0);
+      writeFileSync(join(cwd, 'planner.finish'), '');
+      assert.equal((await plan).status, 200);
+      await until(() => existsSync(join(cwd, b)));
+      assert.match(await events.text(), /run.completed/);
+      const parent = (id: string) => readFileSync(join(cwd, id), 'utf8');
+      assert.notEqual(parent(a), parent(b));
+      assert.equal(db.listRunsForPoint(idle).length, 0);
+      const entry = join(cwd, 'server/src/index.ts');
+      const original = readFileSync(entry, 'utf8');
+      appendFileSync(entry, '\nthis is not valid syntax\n');
+      await until(() => log.match(/draining/g)?.length === 2);
+      writeFileSync(join(cwd, b + '.finish'), '');
+      await until(() => log.includes('reload failed'));
+      assert.equal(db.getPoint(b)?.status, 'done');
+      assert.equal(db.listRunsForPoint(b).length, 1);
+      await until(() => existsSync(join(cwd, c)));
+      assert.equal(parent(c), parent(b));
+      assert.equal((await (await fetch(url + '/api/health')).json()).activeRunCount, 1);
+      // A candidate can also fail after import, when opening the store. The previous generation rebinds.
+      writeFileSync(entry, original + '\nTrifoldStore.prototype.listGoals = () => { throw new Error("startup failed"); };\n');
+      await until(() => log.match(/draining/g)?.length === 3);
+      writeFileSync(join(cwd, c + '.finish'), '');
+      await until(() => log.match(/reload failed/g)?.length === 2 && log.split('listening on ' + url).length === 4);
+      assert.equal((await fetch(url + '/api/health')).status, 200);
+      writeFileSync(entry, original);
+      await until(() => log.split('listening on ' + url).length === 5);
+      assert.equal(db.listRunsForPoint(idle).length, 0);
+      assert.equal((await post('points/' + idle + '/run')).status, 200);
+      await until(() => existsSync(join(cwd, idle)));
+      child.kill();
+      assert.equal((await exited)[0], 0, log);
+      assert.equal(db.listRunsForPoint(idle)[0].status, 'interrupted');
+    } finally {
+      child.kill();
+      await exited;
+      db.close();
+    }
+  });
+
+test('serve --watch handles missing import.meta.main and recovers when a replacement hangs in bind',
+  { timeout: 30000 }, async t => {
+    const { cwd, env } = fixture(t);
+    const watchFile = join(cwd, 'server/src/watch.ts');
+    const indexFile = join(cwd, 'server/src/index.ts');
+    // Simulate Node 24.0 / 24.1 where import.meta.main is undefined.
+    writeFileSync(watchFile, readFileSync(watchFile, 'utf8').replace('import.meta.main', 'undefined'));
+    const originalIndex = readFileSync(indexFile, 'utf8');
+    const stub = join(cwd, 'agent.cjs');
+    writeFileSync(stub, '#!/usr/bin/env node\nprocess.exit(0);\n', { mode: 0o755 });
+    const runnerScript = join(cwd, 'run-watch.mjs');
+    writeFileSync(runnerScript, `
+      import { listen } from './server/src/watch.ts';
+      await listen({ host: '127.0.0.1', port: 0, dataDir: process.env.TRIFOLD_DATA_DIR, reloadTimeoutMs: 1200 });
+    `);
+    const child = spawn(process.execPath, ['--experimental-strip-types', runnerScript], {
+      cwd,
+      env: {
+        HOME: cwd, PATH: process.env.PATH, TRIFOLD_DATA_DIR: env.TRIFOLD_DATA_DIR,
+        ...Object.fromEntries(HARNESSES.map(kind => ['TRIFOLD_' + kind.toUpperCase() + '_BIN', stub])),
+      },
+    });
+    const exited = once(child, 'exit');
+    let log = '';
+    for (const stream of [child.stdout, child.stderr]) stream.on('data', chunk => { log += chunk; });
+    const until = async (check: () => boolean) => {
+      for (let i = 0; i < 400 && child.exitCode === null; i++) {
+        if (check()) return;
+        await delay(25);
+      }
+      assert.fail(log);
+    };
+    try {
+      await until(() => /listening on http:.*\n/.test(log));
+      const url = log.match(/listening on (http:\/\/\S+)/)![1];
+      assert.equal((await fetch(url + '/api/health')).status, 200);
+
+      // Make bind() hang forever in the candidate; the supervisor must time out, kill it, and rebind the previous server.
+      writeFileSync(indexFile, originalIndex.replace(
+        'export async function bind(app: ReturnType<typeof startServer>, port = app.port) {',
+        'export async function bind(app: ReturnType<typeof startServer>, port = app.port) {\n  await new Promise(() => {});',
+      ));
+      await until(() => log.includes('reload failed; retaining previous server') && log.split('listening on ' + url).length === 3);
+      assert.equal((await fetch(url + '/api/health')).status, 200);
+
+      // Reverting the hang must trigger a fresh reload (proving busy was cleared).
+      writeFileSync(indexFile, originalIndex);
+      await until(() => log.split('listening on ' + url).length === 4);
+      assert.equal((await fetch(url + '/api/health')).status, 200);
+
+      child.kill();
+      assert.equal((await exited)[0], 0, log);
+    } finally {
+      child.kill();
+      await exited;
+    }
+  });
