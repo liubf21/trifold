@@ -29,6 +29,7 @@ import {
   TASK_DESCRIPTION_CHANGED,
   EdgeConflictError,
   gateNotDueReason,
+  runDriftReason,
   isGraphPatchOp,
   type TransactionalStore,
 } from '../core/graph.ts';
@@ -966,14 +967,17 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             // Someone else may have answered while the SSH check ran.
             const existing = openGate();
             const question = existing.pendingQuestion?.question;
+            const askedBy = existing.pendingQuestion?.runId;
+            // A decision about old inputs is kept but must not release later work.
+            const drift = body.rerunPoint ? null : runDriftReason(store, existing, askedBy ? store.getRun(askedBy) : null);
             const decision = `${question ? question + ' → ' : ''}拍板决定：${answer}`;
             const updated = store.updatePoint(pointId, {
               prompt: [existing.prompt, decision].filter(Boolean).join('\n\n'),
               lockedByHuman: true,
               pendingQuestion: null,
-              status: body.rerunPoint ? 'pending' : 'done',
+              status: body.rerunPoint ? 'pending' : drift ? 'stale' : 'done',
               // A rerun still has to tell the resumed session what changed while it waited.
-              staleReason: body.rerunPoint ? existing.staleReason : null,
+              staleReason: body.rerunPoint ? existing.staleReason : drift,
               conclusion: {
                 summary: [existing.conclusion?.summary, decision].filter(Boolean).join('\n\n'),
                 artifacts: existing.conclusion?.artifacts ?? [],

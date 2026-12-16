@@ -1729,10 +1729,11 @@ test('a gate is answered only when due, but a question from a worker can be answ
     await request('POST', `points/${asking.id}/agent/ask-human`, { question: 'Which zone?', runId: run.id });
     return asking.id;
   };
-  assert.equal((await answer(await ask('Live worker'))).point.status, 'done');
+  // Answered at once, but the work still lacks its input, so nothing after it may start.
+  assert.equal((await answer(await ask('Live worker'))).point.status, 'stale');
   const crashed = await ask('Crashed worker');
   store.reconcileOrphanedRuns();
-  assert.equal((await answer(crashed)).point.status, 'done', 'a restart keeps the question open');
+  assert.equal((await answer(crashed)).point.status, 'stale', 'a restart keeps the question open');
   assert.equal(store.getPoint(input.id)?.status, 'pending');
 });
 
@@ -1765,7 +1766,7 @@ test('an unanswered worker question survives the last input completing after res
   const result = await request('POST', `points/${input.id}/agent/commit`, { summary: 'OK', runId: upstream.id });
   assert.deepEqual(result.staledPointIds, []);
   assert.equal(store.getPoint(gate.id)?.status, 'needs_human');
-  assert.equal((await request('POST', `points/${gate.id}/answer`, { answer: 'Yes' })).point.status, 'done');
+  assert.equal((await request('POST', `points/${gate.id}/answer`, { answer: 'Yes' })).point.status, 'stale', 'it was asked without that input');
 });
 
 test('a legacy worker question recovered by an older server is still due', t => {
@@ -1781,6 +1782,38 @@ test('a legacy worker question recovered by an older server is still due', t => 
   assert.deepEqual(reopened.reconcileOrphanedRuns(), []);
   const points = new Map(reopened.listPoints(goalId).map(p => [p.id, p]));
   assert.equal(isActiveHumanGate(points.get(gate.id)!, points, reopened.listEdges(goalId)), true);
+});
+
+test('an answer cannot release later work after the inputs of the question changed', async t => {
+  const { store, goalId, point, request } = apiFixture(t);
+  const a = point('A'), b = point('B', a), c = point('C', b);
+  store.updatePoint(a.id, { status: 'done', conclusion });
+  const ask = async () => {
+    const asking = store.createRun({
+      goalId, pointId: b.id, harness: 'codex', model: 'm', mode: 'fresh', compiledPrompt: 'p',
+      eventsPath: join(store.runsDir, 'ask.jsonl'), upstreamVersions: { [a.id]: store.getPoint(a.id)!.version },
+    });
+    store.updatePointRuntime(b.id, { status: 'running', activeRunId: asking.id });
+    await request('POST', `points/${b.id}/agent/ask-human`, { question: 'Ship?', runId: asking.id });
+    store.updateRun(asking.id, { status: 'done' });
+    store.updatePointRuntime(b.id, { activeRunId: null, lastRunId: asking.id });
+    return questionId(store.getPoint(b.id)!);
+  };
+  const ready = () => getReadyPoints(store.listPoints(goalId), store.listEdges(goalId)).map(p => p.id);
+  const answer = async (id: string) =>
+    (await request('POST', `points/${b.id}/answer`, { answer: 'Yes', questionId: id, rerunPoint: false })).point;
+
+  const old = await ask();
+  await request('PATCH', 'points/' + a.id, { conclusion: { ...conclusion, summary: 'Revised' } });
+  assert.equal(store.getPoint(a.id)?.status, 'done');
+  const outdated = await answer(old);
+  assert.equal(outdated.status, 'stale');
+  assert.match(outdated.staleReason, /「A」版本已变更/);
+  assert.match(outdated.conclusion.summary, /Ship\? → .*Yes/, 'the decision is kept');
+  assert.deepEqual(ready(), []);
+
+  assert.equal((await answer(await ask())).status, 'done', 'a question about the current inputs completes the step');
+  assert.deepEqual(ready(), [c.id]);
 });
 
 test('a gate that stops being due before the answer is saved is refused', async t => {

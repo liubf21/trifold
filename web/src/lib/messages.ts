@@ -82,6 +82,7 @@ export const english = {
   '已保存决定，本分支已结束': 'Decision saved. This branch has ended.',
   '已确认决定并继续执行': 'Decision saved and run started',
   '已确认决定，{0} 个下游探索点标为需重算': 'Decision saved · Downstream points to rerun: {0}',
+  '决定已记录，但本步的输入已变更，后续步骤不会继续。请检查后重跑本步。': 'Decision saved, but the inputs of this step have changed, so later steps will not continue. Check it, then run this step again.',
   '以下上游还没完成：\n{0}\n\n现在运行会消耗额度，且结果会被标为过期。仍要运行吗？': 'Unfinished inputs:\n{0}\n\nRunning now uses credits and the result will be marked stale. Run anyway?',
   '删除探索点失败：{0}': 'Could not delete point: {0}',
   '探索点已删除': 'Point deleted',

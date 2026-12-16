@@ -157,7 +157,8 @@ export function propagateTaskStale(store: StoreLike, goalId: string, taskId: str
   });
 }
 
-function runDriftReason(store: StoreLike, point: Point, run: Run | null): string | null {
+/** Says what changed since the Run read its inputs, or returns null. Without a Run, checks only that inputs are done. */
+export function runDriftReason(store: StoreLike, point: Point, run: Run | null): string | null {
   if (run && point.version !== run.pointVersion) {
     return point.staleReason
       ? `运行期间${point.staleReason} (v${run.pointVersion} → v${point.version})`

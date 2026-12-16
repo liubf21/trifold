@@ -185,6 +185,7 @@ async function answer(argv: string[]) {
   }
   console.log(`Recorded the answer for ${result.point.title} (${pointId}).` +
     (result.run ? ` It is running again (${result.run.id}).` : '') +
+    (result.point.status === 'stale' ? `\nIts inputs changed, so later steps stay blocked until it runs again: ${result.point.staleReason}` : '') +
     (result.staledPointIds.length ? `\nNow stale: ${result.staledPointIds.join(', ')}` : ''));
 }
 

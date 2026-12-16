@@ -1126,7 +1126,7 @@ async function inspectPage(fixture, width, height) {
       if (!/\/(answer|run|stop)$/.test(url)) return fetch(url, init);
       live = url.endsWith('/run');
       requests.push({ url, ...JSON.parse(init.body ?? '{}') });
-      return Response.json({ staledPointIds: [] });
+      return Response.json({ point: { status: 'done' }, staledPointIds: [] });
     };
     try {
       run.click();
@@ -1410,7 +1410,7 @@ async function inspectPage(fixture, width, height) {
       runs += /\/run$/.test(url);
       if (!/\/answer$/.test(url)) return fetch(url, init);
       answers.push(JSON.parse(init.body));
-      return Promise.resolve(Response.json({ staledPointIds: [] }));
+      return Promise.resolve(Response.json({ point: { status: answers.length === 2 ? 'stale' : 'done' }, staledPointIds: [] }));
     };
     const submit = async (form, button) => {
       const input = $(form + ' textarea, ' + form + ' input:not([type="radio"])');
@@ -1449,6 +1449,7 @@ async function inspectPage(fixture, width, height) {
       await frame();
       planned.requestSubmit();
       await wait(() => !planned.querySelector('textarea').value, 'planned inbox decision');
+      check(!!find('.tf-toast', '本步的输入已变更'), 'an answer to changed inputs must say that later steps stay blocked');
       const worker = find('form', 'Approve the revised risk budget?');
       check(worker.querySelector('button[type="submit"].tf-btn-primary')?.textContent === '确认并继续执行',
         'inbox worker question should prioritize continuation');

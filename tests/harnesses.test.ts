@@ -1073,6 +1073,34 @@ test('a worker cannot take over a human gate that is not due', { timeout: 10000 
   assert.deepEqual(store.getPoint(gate), before);
 });
 
+test('a gate with earlier work pauses autoAdvance even while its inputs are unfinished', { timeout: 10000 }, async t => {
+  const { goalId, store, bin, create, apiUrl, runner, completed } = await httpFixture(t);
+  const input = create('Input'), gate = create('Gate', input), other = create('Other');
+  const past = store.createRun({
+    goalId, pointId: gate, harness: 'codex', model: 'm', mode: 'fresh',
+    eventsPath: join(store.runsDir, 'past.jsonl'), compiledPrompt: 'p',
+  });
+  store.updateRun(past.id, { status: 'done' });
+  store.updatePoint(input, { status: 'stale' });
+  store.updatePoint(gate, { status: 'needs_human' });
+  store.updateGoal(goalId, { autoAdvance: true });
+  stubSuccessfulWorker(bin);
+  const paused = { startedRuns: [], pausedReason: 'needs_human' };
+  store.updatePointRuntime(gate, { lastRunId: past.id });
+  assert.deepEqual(await runner.maybeAutoAdvance(goalId), paused);
+  store.updatePointRuntime(gate, { lastRunId: null, conclusion: {
+    summary: 'Earlier result', artifacts: [], highlights: [], updatedAt: past.startedAt, source: 'human_edit',
+  } });
+  assert.deepEqual(await runner.maybeAutoAdvance(goalId), paused);
+  const answer = await fetch(`${apiUrl}/api/points/${gate}/answer`, { method: 'POST', body: '{"answer":"Yes"}' });
+  assert.equal(answer.status, 409, 'pausing the Goal does not open the gate');
+
+  store.updatePoint(gate, { conclusion: null });
+  const { startedRuns } = await runner.maybeAutoAdvance(goalId);
+  assert.deepEqual(startedRuns.map(r => r.pointId), [other], 'a new planned gate does not pause independent work');
+  await completed;
+});
+
 test('answering the last human gate without rerunning resumes autoAdvance', { timeout: 10000 }, async t => {
   const { goalId, store, bin, create, apiUrl, completed } = await httpFixture(t);
   const gate = create('Choose'), next = create('Apply', gate);
