@@ -42,8 +42,9 @@ fs.writeFileSync(file, steps.join('\\n'));
 const out = row => console.log(JSON.stringify(row));
 let prompt = '';
 process.stdin.on('data', chunk => { prompt += chunk; }).on('end', () => {
-  fs.appendFileSync(dir + '/calls.jsonl', JSON.stringify({ point, resume, session, step, pid: process.pid, prompt }) + '\\n');
   if (step !== 'nosession') out({ type: 'thread.started', thread_id: session });
+  // Logged last: a test that sees this call may end the server at once, and the session must be out by then.
+  fs.appendFileSync(dir + '/calls.jsonl', JSON.stringify({ point, resume, session, step, pid: process.pid, prompt }) + '\\n');
   if (step === 'ok') return out({ type: 'item.completed', item: { type: 'agent_message', text: 'done ' + point } });
   if (step === 'rate' || step === 'nosession') {
     out({ type: 'turn.failed', error: { message: ${JSON.stringify(RATE_LIMIT)} } });
