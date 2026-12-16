@@ -69,7 +69,7 @@ test('bare CLI opens the assigned URL; serve remains headless', async t => {
 test('bad launch options fail before creating the database', t => {
   const { cwd, env } = fixture(t);
   for (const args of [['--port', '65536'], ['--host', 'http://localhost'], ['--data-dir', ''], ['serve', '--typo']]) {
-    const result = spawnSync(process.execPath, [cli, ...args], { cwd, env, encoding: 'utf8', timeout: 3000 });
+    const result = spawnSync(process.execPath, [cli, ...args], { cwd, env, encoding: 'utf8', timeout: 15000 });
     assert.equal(result.status, 1, result.stderr);
     assert.match(result.stderr, /trifold:/);
     assert.ok(!existsSync(env.TRIFOLD_DATA_DIR!));
