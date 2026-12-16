@@ -9,19 +9,23 @@
 
 **线性会话（Chat）是为人类的“单线程口语交流”设计的 UI，却成了 AI 推进复杂工作的最大瓶颈。**
 
-Trifold 把本机的 AI 会话连成一张任务图。Codex 审查 Webhook，Antigravity 同时压测结账流程。写迁移手册时，Codex 可以直接查阅 Antigravity 的压测记录，你也能从手册里的 `p99 = 318 ms` 追到原始输出。
+Trifold 把 Claude Code、Codex 等工具的本地会话连成一张任务图。
 
-![Billing v2 演示：查看迁移手册，跳转到压测会话，再修改 Webhook 审查要求](./docs/assets/trifold-demo.gif)
+在下面的演示中，Codex 审查 Webhook，Antigravity 同时压测结账流程。写迁移手册时，Codex 可以直接查阅 Antigravity 的压测记录，你也能从手册里的 `p99 = 318 ms` 追到原始输出。
+
+![Billing v2 演示：查看迁移手册，跳转到压测会话，再修改 Webhook 审查要求](https://raw.githubusercontent.com/liubf21/trifold/main/docs/assets/trifold-demo.gif)
 
 *Billing v2 · 模拟数据* — 给 Webhook 审查加一句「24 小时后重试，会不会重复扣款？」Trifold 自动把审查和迁移手册标为「已过期」，**结账压测不用重跑。**
 
 ## 快速开始
 
-使用 **Node.js 24+**。npm 版无需克隆仓库或构建前端：
+使用 **Node.js 22.x（22.18 起）或 24+**。npm 版无需克隆仓库或构建前端：
 
 ```bash
 npx trifold
 ```
+
+如果默认环境是 Node.js 20 或较早的 22.x，改用 `npx -p node@24 npx trifold`，仅本次使用 Node.js 24，不改全局版本。
 
 浏览器会自动打开 [本地界面](http://127.0.0.1:4319)。保持终端运行，按 Ctrl+C 停止服务。
 
@@ -31,13 +35,14 @@ npx trifold
 
 [**图文上手：跑完示例、新建自己的目标、排查工具离线**](./docs/getting-started.zh-CN.md) · [从源码启动](./CONTRIBUTING.md#run-a-local-checkout)
 
-要让 AI 规划或执行，先在本机配置 Codex、Antigravity (AGY)、Claude Code 或 DeepSeek Harness (DSH) 中的一种。预览和运行可能消耗额度；只选择可信的目录，AI 可以执行命令并修改文件。
+要让 AI 规划或执行，先在本机配置 Claude Code、Codex、Antigravity (AGY)、DeepSeek Harness (DSH) 或 [Cursor Agent](docs/agent-playbook.md#cursor-agent) 中的一种。预览和运行可能消耗额度；只选择可信的目录，AI 可以执行命令并修改文件。
 
 ### 自检与常用选项
 
 - `npx trifold doctor` 检查本机环境，不启动服务、不验证账号。给 Agent 使用时加 `--json`。
 - `npx trifold install-skill` 将可选的 Skill 写入 `~/.agents/skills/trifold/SKILL.md`，会替换同名文件。用 `--dir <目录>` 指定存放 `SKILL.md` 的目录。
 - `npx trifold --no-open --host 127.0.0.1 --port 0 --data-dir ./demo-data` 不打开浏览器，自动分配端口并打印地址。默认数据目录为 `~/.trifold`。请保持本机访问，不要把服务暴露到公网。
+- 开发 Trifold 时，`npm start -- --watch`（或 `trifold serve --watch`）会等待执行器和规划器结束后再[更新后端](docs/agent-playbook.md#33-safe-rebuild--restart-after-code-edits)。仅用于可信代码；恢复自动推进可能产生费用。
 
 常用时可执行 `npm install -g trifold`，之后直接用 `trifold`、`trifold doctor` 和 `trifold install-skill`。`trifold serve` 仍只启动服务，不打开浏览器。
 
@@ -57,7 +62,7 @@ npx trifold
 
 ### 上下文组织：按需复用缓存或跨点取证
 
-- **分叉或续接（复用 KV Cache）**：探索点默认可继承一个同执行器上游的 Session 前缀，用于复用 **KV Cache**（实际命中率取决于模型服务端）。同一任务内的单线路径，四种工具都可以续写原会话。分支或跨任务时，Codex 与 Claude Code 可通过 `fork` 另开分支；Antigravity（`agy`）和 DSH 遇到分支或跨任务时默认新开会话。检测到有损压缩时，自动继承也会改用新会话。
+- **分叉或续接（复用 KV Cache）**：探索点默认可继承一个同执行器上游的 Session 前缀，用于复用 **KV Cache**（实际命中率取决于模型服务端）。同一任务内的单线路径，五种工具都可以续写原会话。分支或跨任务时，Claude Code 与 Codex 可通过 `fork` 另开分支；Antigravity（`agy`）、DSH 和 Cursor 遇到分支或跨任务时默认新开会话。检测到有损压缩时，自动继承也会改用新会话。
 - **跨执行器读 Session**：先看结论卡片，再检索事件索引，最后按编号读取单条事件。两个执行器不必共享原生会话。
 - **内联人工决策**：没有独立 Session 的人工结论（如「p99 超过 400 ms 就回滚」）直接写入输入上下文。
 
@@ -73,11 +78,11 @@ npx trifold
 
 ### 导入原生 Session
 
-如果排查或开发已经进行到一半，可点击侧栏的 **导入本地会话**，把 Codex、Antigravity、Claude Code 或 DSH 的可用历史会话整理为目标，回看记录或接着做。
+如果排查或开发已经进行到一半，可点击侧栏的 **导入本地会话**，把 Antigravity、Claude Code、Codex、Cursor 或 DSH 的可用历史会话整理为目标，回看记录或接着做。
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/trifold-hero-dark.png">
-  <img src="./docs/assets/trifold-hero.png" alt="Billing v2 任务图：Webhook 审查、结账压测和灰度决策共同支撑一份迁移手册">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/liubf21/trifold/main/docs/assets/trifold-hero-dark.png">
+  <img src="https://raw.githubusercontent.com/liubf21/trifold/main/docs/assets/trifold-hero.png" alt="Billing v2 任务图：Webhook 审查、结账压测和灰度决策共同支撑一份迁移手册">
 </picture>
 
 ## 研究方向
@@ -88,7 +93,7 @@ Trifold 既是可直接使用的本地工具，也是验证“图式 Agent 范�
 | --- | --- | --- |
 | [KV Cache 复用与防压缩](https://github.com/liubf21/trifold/issues/1) | 什么时候新开会话比继续使用已压缩的上下文更准确？ | 实测中 |
 | [并行因果一致性与人类主权](https://github.com/liubf21/trifold/issues/2) | 依赖快照防漂移、人工思想钢印锁定，以及并行分支冲突检测与最小重算边界 | 部分已实现 |
-| [多执行器通用编排](https://github.com/liubf21/trifold/issues/3) | 基于可移植 `SKILL.md` 与极简适配器，在 Codex、Antigravity、Claude Code、DSH 之外拓展 Cursor 等主流 CLI | 进行中 |
+| [多执行器通用编排](https://github.com/liubf21/trifold/issues/3) | 基于可移植 `SKILL.md` 与极简适配器，在 Claude Code、Codex、Antigravity、DSH、Cursor 之外拓展其他主流 CLI | 进行中 |
 | [零成本轨迹诊断与安全自举（RSI）](https://github.com/liubf21/trifold/issues/4) | 基于确定性遥测诊断冗余循环，以及 Agent 团队安全自举迭代协议 | 进行中 |
 
 ## 参与贡献
