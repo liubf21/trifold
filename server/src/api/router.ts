@@ -311,6 +311,16 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
   const { store, eventBus, runner, staticDir } = deps;
   const configuredHostname = parseUrl(deps.apiUrl ?? '')?.hostname;
 
+  async function stopForCascade(goalId: string, taskId?: string) {
+    const affected = () => store.listPoints(goalId).filter(p => !taskId || p.taskId === taskId);
+    await Promise.all(affected().map(p => runner.stopPointRun(p.id)));
+    // A new writer can start while the original workers are exiting.
+    const live = new Set(runner.getLiveRunIds());
+    if (live.size && affected().some(p => p.activeRunId && live.has(p.activeRunId))) {
+      throw new WorkerConflictError('A new run started during deletion; stop it and retry');
+    }
+  }
+
   function publishGraphOp(run: Run, event: Pick<SessionEvent, 'title' | 'text' | 'targetPointId'>, timestamp = new Date().toISOString()) {
     const payload = eventBus.appendSessionEvent(run.eventsPath, { timestamp, kind: 'graph_op', status: 'ok', ...event });
     eventBus.publish({ type: 'run.event', goalId: run.goalId, pointId: run.pointId, runId: run.id, payload });
@@ -598,6 +608,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
         }
 
         if (!sub && method === 'DELETE') {
+          await stopForCascade(goalId);
           const ok = store.deleteGoal(goalId);
           if (!ok) return sendError(res, 404, 'Goal not found');
           eventBus.publish({ type: 'graph.changed', goalId });
@@ -827,9 +838,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           return;
         }
         if (method === 'DELETE') {
-          for (const point of store.listPoints(existing.goalId)) {
-            if (point.taskId === taskId) await runner.stopPointRun(point.id);
-          }
+          await stopForCascade(existing.goalId, taskId);
           store.deleteTask(taskId);
           eventBus.publish({ type: 'graph.changed', goalId: existing.goalId });
           sendJson(res, 200, { ok: true });

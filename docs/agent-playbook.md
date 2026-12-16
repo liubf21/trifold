@@ -134,6 +134,10 @@ The server parses each distinct transcript locally before the SQLite transaction
 | `POST /api/goals/:goalId/edges` | `{ fromPointId, toPointId, callerPointId?, runId? }` | `201 { edge }` ("`toPoint` builds on `fromPoint`"). Returns `409` on cycle, self-edge, or duplicate pair. |
 | `DELETE /api/edges/:edgeId` | — | `200 { ok: true }`. |
 
+**Deletion and retention.** Deleting a Point, directly or through its Task or Goal, removes its Run records. After SQLite commits and before responding, Trifold attempts to remove each local event log and lock under `<dataDir>/runs/<uuid>/` unless another Run still references the log. Rollback preserves logs. Task and Goal deletion return `409` if a new worker is still active after stopping the original workers.
+
+This is not a secure erase. A crash or filesystem error can leave files behind; unexpected cleanup errors are logged, not reported as failed database deletes. Trifold does not sweep old or unrecognized paths, edit surviving Runs, delete native sessions or undo workspace changes. A native session can appear as unimported once its last binding is gone.
+
 **Bounded worker changes (V0.8).** `Goal.maxAutoSpawns` defaults to 20 for new Goals. POST and PATCH accept only integers from 0 through 200; invalid values return `400` without partial writes. Upgrades preserve every stored limit (including 0); Goals predating the quota keep the historical migration default of 4. Changing the limit alone neither enables dispatch nor removes Points, and does not change the three-run auto-advance cap. The bottom-left Settings modal shows current usage / limit with a numeric stepper and wheel control.
 
 - **Add only.** `dependsOn` and `insertBefore` are arrays of nonblank Point IDs in this Goal. Each dependency points to the new Point; the new Point points to each insertion target. Existing edges remain. A malformed list, missing endpoint or foreign endpoint returns `400`; a cycle or duplicate returns `409`. Either failure rolls back the Point and all its edges.

@@ -1904,6 +1904,77 @@ async function nativeApi(t: TestContext) {
 
 type SessionPreview = { plan: OrganizeSessionsPlan; digests: NativeSessionSummary[] };
 
+test('DELETE point removes all its run logs but keeps native history, workspace files and other imports', async t => {
+  const { apiUrl, goalId, taskId, runner, store, bus, request, sessions: [session] } = await nativeApi(t);
+  const source = readFileSync(session.path);
+  const first = await runner.importNativeSession({ ...session, goalId, taskId });
+  const other = await runner.importNativeSession({ ...session, goalId, taskId });
+  const extra = join(dirname(first.run.eventsPath), 'keep.txt');
+  writeFileSync(extra, 'unrelated');
+  const retry = store.createRun({ ...first.run, eventsPath: join(store.runsDir, crypto.randomUUID(), 'events.jsonl') });
+  bus.appendSessionEvent(retry.eventsPath, { kind: 'message', timestamp: now, title: 'Reply', text: 'Test' });
+
+  const remove = async (id: string) => {
+    const response = await fetch(apiUrl + '/api/points/' + id, { method: 'DELETE' });
+    assert.equal(response.status, 200);
+    const { sessions } = await request<{ sessions: NativeSessionSummary[] }>('');
+    return sessions.find(s => s.sessionId === session.sessionId)?.alreadyImported;
+  };
+  assert.equal(await remove(first.point.id), true);
+  assert.equal(existsSync(first.run.eventsPath), false);
+  assert.equal(existsSync(dirname(retry.eventsPath)), false);
+  assert.equal(readFileSync(extra, 'utf8'), 'unrelated');
+  assert.ok(bus.readSessionEvents(other.run.eventsPath).length);
+  assert.equal(await remove(other.point.id), false);
+  assert.deepEqual(readFileSync(session.path), source);
+});
+
+for (const scope of ['tasks', 'goals'] as const) {
+  test('DELETE ' + scope + ' stops workers and cleans cascaded run logs', async t => {
+    const { apiUrl, goalId, taskId, runner, store, bus, bin, create } = await httpFixture(t);
+    writeFileSync(bin, '#!/usr/bin/env node\nsetInterval(() => {}, 5000);', { mode: 0o755 });
+    const { run } = await runner.startPointRun({ pointId: create('Working') });
+    try {
+      bus.appendSessionEvent(run.eventsPath, { kind: 'message', timestamp: now, title: 'In progress', text: 'Test' });
+      const id = scope === 'tasks' ? taskId : goalId;
+      const response = await fetch(apiUrl + '/api/' + scope + '/' + id, { method: 'DELETE' });
+      assert.equal(response.status, 200);
+      assert.deepEqual(runner.getLiveRunIds(), []);
+      assert.equal(store.getRun(run.id), null);
+      assert.equal(existsSync(dirname(run.eventsPath)), false);
+      assert.ok(existsSync(bin));
+    } finally { await runner.shutdown(); }
+  });
+}
+
+test('log cleanup waits for commit and the last reference, and never follows redirected paths', t => {
+  const { store, goalId, create, bus } = fixture(t);
+  const pointId = create('First'), second = create('Second');
+  const eventsPath = join(store.runsDir, crypto.randomUUID(), 'events.jsonl');
+  const run = store.createRun({ goalId, pointId, harness: 'codex', model: 'default', mode: 'fresh', compiledPrompt: '', eventsPath });
+  bus.appendSessionEvent(eventsPath, { kind: 'message', timestamp: now, title: 'Reply', text: 'Test' });
+  assert.throws(() => store.transaction(() => {
+    store.deletePoint(pointId);
+    throw new Error('abort');
+  }), /abort/);
+  assert.ok(store.getRun(run.id));
+  assert.ok(existsSync(eventsPath));
+  store.createRun({ ...run, pointId: second });
+  const workspace = join(store.dataDir, crypto.randomUUID());
+  mkdirSync(workspace);
+  const file = join(workspace, 'events.jsonl');
+  writeFileSync(file, 'workspace');
+  const link = join(store.runsDir, crypto.randomUUID());
+  symlinkSync(workspace, link, 'dir');
+  store.createRun({ ...run, eventsPath: file });
+  store.createRun({ ...run, eventsPath: join(link, 'events.jsonl') });
+  store.deletePoint(pointId);
+  assert.equal(readFileSync(file, 'utf8'), 'workspace');
+  assert.ok(existsSync(eventsPath));
+  store.deletePoint(second);
+  assert.equal(existsSync(eventsPath), false);
+});
+
 test('native API annotates Point and historical Run bindings without double counting, and flags metadata', async t => {
   const { goalId, taskId, runner, store, create, request, sessions: [a, b, c] } = await nativeApi(t);
   const { point } = await runner.importNativeSession({ ...a, goalId, taskId });

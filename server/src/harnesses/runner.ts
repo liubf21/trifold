@@ -12,6 +12,7 @@ import type {
   Point, ReasoningEffort, Run, RunUsage, SessionEvent, TrifoldSettings,
 } from '../../../shared/types.ts';
 import { planPointContext } from '../core/context-compiler.ts';
+import { newEventsPath, removeRunEvents } from '../core/events.ts';
 import {
   getReadyPoints, graphPatchFields, isActiveHumanGate, isGraphPatchOp, propagateStale, runConclusionPatch, type TransactionalStore,
 } from '../core/graph.ts';
@@ -547,10 +548,6 @@ export class HarnessRunner implements HarnessRunnerLike {
     return point;
   }
 
-  private eventsPath() {
-    return join(this.options.store.runsDir, crypto.randomUUID(), 'events.jsonl');
-  }
-
   private append(run: Run, event: Event) {
     const { eventBus } = this.options;
     const payload = eventBus.appendSessionEvent(run.eventsPath, event);
@@ -632,7 +629,7 @@ export class HarnessRunner implements HarnessRunnerLike {
     const persistedMode: 'fresh' | 'resume' = inheritedId ? 'resume' : 'fresh';
     const initialNativeId = sessionStrategy === 'resume_self' ? resumeId : null;
     let run = store.createRun({
-      goalId, pointId, mode: persistedMode, sessionStrategy, harness, model, compiledPrompt, eventsPath: this.eventsPath(),
+      goalId, pointId, mode: persistedMode, sessionStrategy, harness, model, compiledPrompt, eventsPath: newEventsPath(store.runsDir),
       pointVersion: point.version,
       upstreamVersions: Object.fromEntries(plan.upstreams.map(u => [u.pointId, u.version])),
       nativeSessionId: initialNativeId, nativeSessionPath: initialNativeId ? point.nativeSessionPath : null,
@@ -970,7 +967,7 @@ export class HarnessRunner implements HarnessRunnerLike {
         const prompt = events.find(e => e.kind === 'user')?.text || item.title || sessionId;
         const summary = events.findLast(e => e.kind === 'message' && e.text.trim())?.text || prompt;
         const usage = extractUsageFromEvents(events);
-        const eventsPath = this.eventsPath();
+        const eventsPath = newEventsPath(this.options.store.runsDir);
         mkdirSync(dirname(eventsPath));
         prepared.set(sessionId, { harness, sessionId, path, dshCwd, title: item.title, prompt, summary: truncateSummary(summary), usage, eventsPath, saved: false });
         // Parsers already assign contiguous indices. No other writer can see this new file before commit.
@@ -985,8 +982,7 @@ export class HarnessRunner implements HarnessRunnerLike {
     } finally {
       for (const session of prepared.values()) {
         if (committed && session.saved) continue;
-        try { rmSync(dirname(session.eventsPath), { recursive: true, force: true }); }
-        catch (error) { console.error('Failed to clean up staged native session', error); }
+        removeRunEvents(this.options.store.runsDir, session.eventsPath);
       }
     }
   }
