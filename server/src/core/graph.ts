@@ -1,4 +1,5 @@
-import { hasGateWork } from '../../../shared/human-gate.ts';
+import { createHash } from 'node:crypto';
+import { hasGateWork, isActiveHumanGate } from '../../../shared/human-gate.ts';
 import type { StoreLike, UpdatePointRuntimeInput } from '../../../shared/interfaces.ts';
 import { isHarness } from '../../../shared/types.ts';
 import type { Edge, GraphPatchOp, HarnessKind, Point, PointConclusion, Run } from '../../../shared/types.ts';
@@ -49,6 +50,24 @@ function requirePoint(store: StoreLike, id: string): Point {
   const point = store.getPoint(id);
   if (!point) throw new Error(`Point not found: ${id}`);
   return point;
+}
+
+/** Says why a human gate cannot be answered or run yet, or returns null. */
+export function gateNotDueReason(store: StoreLike, point: Point): string | null {
+  if (point.status !== 'needs_human') return null;
+  const points = new Map(store.listPoints(point.goalId).map(p => [p.id, p]));
+  const edges = store.listEdges(point.goalId);
+  if (isActiveHumanGate(point, points, edges)) return null;
+  const unfinished = edges.filter(e => e.toPointId === point.id).map(e => points.get(e.fromPointId))
+    .filter(p => p?.status !== 'done').map(p => p?.title);
+  return `This decision is not due yet. Unfinished inputs: ${unfinished.join(', ')}`;
+}
+
+/** Names one question of a gate, so an answer to an older question, or for another Goal, can be refused. */
+export function questionId({ goalId, pendingQuestion: asked, version }: Point): string {
+  // Covers the text too: editing a question keeps its askedAt. A gate made by hand may carry its question in the prompt only.
+  const parts = asked ? [goalId, asked.question, asked.options, asked.askedAt] : [goalId, version];
+  return createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, 12);
 }
 
 function markStale(store: StoreLike, points: Point[], edges: Edge[], reason: string): string[] {

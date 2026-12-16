@@ -9,7 +9,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { Worker } from 'node:worker_threads';
-import { isActiveHumanGate } from '../shared/human-gate.ts';
+import { isActiveHumanGate, isPausingHumanGate } from '../shared/human-gate.ts';
 import { HARNESSES } from '../shared/types.ts';
 import type {
   GoalRemoteConfig, NativeSessionSummary, Point, PointConclusion, Run, SessionEvent, SshTestResult,
@@ -21,7 +21,7 @@ import { listSshHosts } from '../server/src/harnesses/ssh.ts';
 import { InvalidEdgeEndpointError, TrifoldStore } from '../server/src/core/store.ts';
 import {
   applyGraphPatch, EdgeConflictError, forkPoint, getDownstreamPointIds, getReadyPoints,
-  propagateGoalStale, propagateStale, wouldCreateCycle,
+  propagateGoalStale, propagateStale, questionId, wouldCreateCycle,
 } from '../server/src/core/graph.ts';
 import { compilePointPrompt, isTrifoldSkillInstalled, planPointContext } from '../server/src/core/context-compiler.ts';
 import { TrifoldEventBus } from '../server/src/core/events.ts';
@@ -233,8 +233,9 @@ test('editing a future human gate does not pause work before all direct inputs a
   assert.equal(active(gate), false);
   const edited = store.updatePoint(gate.id, { prompt: 'Check the release version', bumpVersion: true })!;
   assert.equal(active(edited), false);
-  for (const change of [{ lastRunId: 'previous' }, { activeRunId: 'asking' }, { conclusion }]) {
-    assert.equal(active({ ...gate, ...change }), true);
+  for (const change of [{ lastRunId: 'previous' }, { activeRunId: 'running' }, { conclusion }]) {
+    assert.equal(active({ ...gate, ...change }), false);
+    assert.equal(isPausingHumanGate({ ...gate, ...change }, points, edges), true, 'earlier work still pauses the Goal');
   }
   points.set(b.id, { ...b, status: 'done' });
   assert.equal(active(gate), true);
@@ -1561,6 +1562,7 @@ test('same-task inheritance and resume send the human decision without replaying
   assert.equal(before.sessionStrategy, 'append_upstream');
   assert.equal(before.kvCacheAttempted, true);
   assert.doesNotMatch(before.compiledPrompt, /\[SYNC DELTA/);
+  store.updatePoint(a.id, { status: 'needs_human' });
   const { point: answered } = await request('POST', 'points/' + a.id + '/answer', { answer: 'Use UTC only' });
   assert.equal(answered.sessionVersion, a.version);
   assert.equal(answered.version, a.version + 1);
@@ -1664,7 +1666,11 @@ test('API locks prompt edits and decisions, supports explicit unlock and stales 
   await request('POST', path + '/agent/ask-human', { question: 'Which zone?', runId: askRun.id });
   store.updateRun(askRun.id, { status: 'done' });
   store.updatePointRuntime(a.id, { activeRunId: null, lastRunId: askRun.id });
-  const { point: answered } = await request('POST', path + '/answer', { answer: 'UTC' });
+  const gate = store.getPoint(a.id)!;
+  await request('POST', path + '/answer', { answer: 'UTC', questionId: 'v1' }, 409);
+  await request('POST', path + '/answer', { answer: 'UTC', questionId: 1 }, 400);
+  assert.deepEqual(store.getPoint(a.id), gate);
+  const { point: answered } = await request('POST', path + '/answer', { answer: 'UTC', questionId: questionId(gate) });
   assert.equal(answered.lockedByHuman, true);
   assert.match(answered.prompt, /^Revised[\s\S]*Which zone\?[\s\S]*UTC/);
   assert.match(answered.conclusion.summary, /Validated the data[\s\S]*UTC/);
@@ -1679,14 +1685,73 @@ test('API locks prompt edits and decisions, supports explicit unlock and stales 
   await request('PATCH', path, { lockedByHuman: false });
   const startMock = t.mock.method(runner, 'startPointRun', async (_args: Parameters<HarnessRunner['startPointRun']>[0], applyAnswer: () => Point) =>
     ({ point: applyAnswer(), run: null }));
+  await request('POST', path + '/answer', { answer: 'No weekends', rerunPoint: true }, 409);
+  assert.equal(startMock.mock.calls.length, 0, 'a settled Point does not start');
+  store.updatePoint(a.id, { status: 'needs_human' });
   const rerun = await request('POST', path + '/answer', { answer: 'No weekends', rerunPoint: true });
   assert.equal(rerun.point.lockedByHuman, true);
   assert.match(rerun.point.prompt, /UTC[\s\S]*No weekends/);
   assert.match(rerun.point.conclusion.summary, /UTC[\s\S]*No weekends/);
   assert.equal(startMock.mock.calls.length, 1);
   assert.equal(startMock.mock.calls[0]?.arguments[0]?.extraInstruction, undefined);
-  await Promise.all(['First', 'Second'].map(answer => request('POST', path + '/answer', { answer })));
-  for (const answer of ['First', 'Second']) assert.ok(store.getPoint(a.id)?.prompt.includes(answer));
+  store.updatePoint(a.id, { status: 'needs_human' });
+  const both = await Promise.allSettled(['First', 'Second'].map(answer => request('POST', path + '/answer', { answer })));
+  assert.deepEqual(both.map(r => r.status).sort(), ['fulfilled', 'rejected'], 'only one of two answers wins');
+  await request('POST', 'points/missing/answer', { answer: 'A' }, 404);
+});
+
+test('a decision stays with the Goal where its question was read', async t => {
+  const { store, goalId, task, point, request } = apiFixture(t);
+  const other = store.createGoal({ title: 'Other' });
+  store.createTask({ goalId: other.id, title: 'Task' });
+  for (const pendingQuestion of [null, { question: 'Ship?', options: [], askedAt: '2026-01-01T00:00:00.000Z' }]) {
+    const gate = store.updatePoint(point('Ship?').id, { status: 'needs_human', pendingQuestion })!;
+    const old = questionId(gate);
+    await request('POST', `points/${gate.id}/move`, { targetGoalId: other.id });
+    const moved = store.getPoint(gate.id)!;
+    assert.deepEqual([moved.goalId, moved.status], [other.id, 'needs_human']);
+    await request('POST', `points/${gate.id}/answer`, { answer: 'Yes', questionId: old }, 409);
+    assert.deepEqual(store.getPoint(gate.id), moved);
+    assert.deepEqual(store.listRunsForPoint(gate.id), []);
+    assert.equal((await request('POST', `points/${gate.id}/answer`, { answer: 'Yes', questionId: questionId(moved) })).point.status, 'done');
+  }
+  assert.ok(store.getTask(task.id)?.goalId === goalId);
+});
+
+test('a planned gate must be due when its answer is saved, but a worker question is due at once', async t => {
+  const { store, goalId, point, request, runner } = apiFixture(t);
+  const review = point('Review'), gate = point('Gate', review);
+  store.updatePoint(review.id, { status: 'done', conclusion });
+  const open = store.updatePoint(gate.id, { status: 'needs_human' })!;
+  const path = `points/${gate.id}/answer`;
+  const body = { answer: 'Ship', questionId: questionId(open) };
+
+  store.updatePoint(review.id, { status: 'stale' });
+  assert.match((await request('POST', path, body, 409)).error, /not due yet.*Review/);
+
+  // The input changes while the SSH check runs.
+  store.updatePoint(review.id, { status: 'done' });
+  store.updateGoal(goalId, { remote: { sshTarget: 'host', remoteCwd: '/work' } });
+  const preflight = t.mock.method(runner as unknown as { preflight: (remote: unknown, points: Point[]) => Promise<Point[]> },
+    'preflight', async (_remote: unknown, points: Point[]) => {
+      store.updatePoint(review.id, { status: 'stale' });
+      return points;
+    });
+  assert.match((await request('POST', path, { ...body, rerunPoint: true }, 409)).error, /not due yet/);
+  assert.equal(preflight.mock.callCount(), 1);
+  assert.deepEqual(store.getPoint(gate.id), open, 'the question stays open and no decision is recorded');
+  assert.deepEqual(store.listRunsForGoal(goalId), []);
+
+  const worker = point('Worker', review);
+  const asking = store.createRun({
+    goalId, pointId: worker.id, harness: 'codex', model: 'm', mode: 'fresh',
+    eventsPath: join(store.runsDir, 'ask.jsonl'), compiledPrompt: 'p',
+  });
+  store.updatePointRuntime(worker.id, { status: 'running', activeRunId: asking.id });
+  await request('POST', `points/${worker.id}/agent/ask-human`, { question: 'Which zone?', runId: asking.id });
+  await request('PATCH', `points/${gate.id}`, { pendingQuestion: { question: 'Ready?', options: [], askedAt: '', runId: asking.id } });
+  await request('POST', path, { answer: 'Ship' }, 409); // An edit cannot pass a planned gate off as a worker question.
+  assert.equal((await request('POST', `points/${worker.id}/answer`, { answer: 'UTC' })).point.status, 'done');
 });
 
 test('planPointContext distinguishes KV-cache fork/append, inline human decision, and cross-harness read', t => {

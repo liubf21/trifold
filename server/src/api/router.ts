@@ -24,9 +24,11 @@ import {
   propagateGoalStale,
   propagateStale,
   propagateTaskStale,
+  questionId,
   runConclusionPatch,
   TASK_DESCRIPTION_CHANGED,
   EdgeConflictError,
+  gateNotDueReason,
   isGraphPatchOp,
   type TransactionalStore,
 } from '../core/graph.ts';
@@ -887,6 +889,8 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             JSON.stringify(body.conclusion) !== JSON.stringify(existing.conclusion);
           const semanticChanged = promptChanged || conclusionChanged;
           const invalidate = promptChanged && !conclusionChanged && !body.status && existing.status === 'done';
+          // Editing a question cannot manufacture a worker request.
+          if (body.pendingQuestion) body.pendingQuestion = { ...body.pendingQuestion, runId: existing.pendingQuestion?.runId ?? null };
           const updated = store.updatePoint(pointId, {
             ...body,
             lockedByHuman: body.lockedByHuman ?? (promptChanged ? true : undefined),
@@ -936,13 +940,31 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           const body = await readJsonBody<{
             answer?: string;
             rerunPoint?: boolean;
+            questionId?: string;
           }>(req);
           if (!body.answer?.trim()) return sendError(res, 400, 'answer is required');
-          const existing = store.getPoint(pointId);
-          if (!existing) return sendError(res, 404, 'Point not found');
+          if (body.questionId !== undefined && typeof body.questionId !== 'string') {
+            return sendError(res, 400, 'questionId must be a string');
+          }
+          const openGate = () => {
+            const point = store.getPoint(pointId);
+            if (!point) throw new TargetGoalNotFoundError('Point not found');
+            if (point.status !== 'needs_human') {
+              throw new PointRunConflictError('This Point is not waiting for a decision. It may already have been answered');
+            }
+            if (body.questionId !== undefined && body.questionId !== questionId(point)) {
+              throw new PointRunConflictError('The question has changed. Read it again before answering');
+            }
+            const notDue = gateNotDueReason(store, point);
+            if (notDue) throw new PointRunConflictError(notDue);
+            return point;
+          };
+          const { goalId, nativeSessionId } = openGate();
           const answer = body.answer.trim();
           let staledPointIds: string[] = [];
           const applyAnswer = () => store.transaction(() => {
+            // Someone else may have answered while the SSH check ran.
+            const existing = openGate();
             const question = existing.pendingQuestion?.question;
             const decision = `${question ? question + ' → ' : ''}拍板决定：${answer}`;
             const updated = store.updatePoint(pointId, {
@@ -968,15 +990,15 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           if (body.rerunPoint) {
             const started = await runner.startPointRun({
               pointId,
-              mode: existing.nativeSessionId ? 'resume' : 'fresh',
+              mode: nativeSessionId ? 'resume' : 'fresh',
             }, applyAnswer);
             run = started.run;
           } else {
             applyAnswer();
-            void runner.maybeAutoAdvance(existing.goalId);
+            void runner.maybeAutoAdvance(goalId);
           }
 
-          eventBus.publish({ type: 'graph.changed', goalId: existing.goalId, pointId });
+          eventBus.publish({ type: 'graph.changed', goalId, pointId });
           sendJson(res, 200, { point: store.getPoint(pointId), staledPointIds, run });
           return;
         }
@@ -1221,6 +1243,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             const updated = store.updatePoint(pointId, {
               status: 'needs_human',
               pendingQuestion: {
+                runId: run.id,
                 question: body.question!.trim(),
                 options: Array.isArray(body.options) ? body.options.filter(Boolean) : [],
                 askedAt: now,
