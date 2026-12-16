@@ -42,6 +42,7 @@ To plan or run work with AI, configure one local CLI: Codex, Antigravity (AGY), 
 - `npx trifold doctor` checks local prerequisites without starting a server or testing login. Add `--json` for agents.
 - `npx trifold install-skill` writes the optional Skill to `~/.agents/skills/trifold/SKILL.md`, replacing any previous copy. Use `--dir <directory>` to choose the folder containing `SKILL.md`.
 - `npx trifold --no-open --host 127.0.0.1 --port 0 --data-dir ./demo-data` skips the browser, picks a free port and prints the URL. The default data directory is `~/.trifold`. Keep the server on loopback; don't expose it to the public internet.
+- Developing Trifold? `npm start -- --watch` (or `trifold serve --watch`) waits for workers and planners to finish before [reloading the backend](docs/agent-playbook.md#33-safe-rebuild--restart-after-code-edits). Use only with trusted code. Deferred auto-advance can start paid work.
 
 For regular use, `npm install -g trifold` gives you `trifold`, `trifold doctor` and `trifold install-skill`. The explicit `trifold serve` command stays headless.
 

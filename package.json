@@ -29,6 +29,7 @@
   "files": [
     "bin/trifold.mjs",
     "server/src/index.js",
+    "server/src/watch.js",
     "server/src/api/{router,seed}.js",
     "server/src/core/{context-compiler,events,graph,session-organizer,store}.js",
     "server/src/harnesses/{detect,native-sessions,parsers,remote-sessions,runner,ssh}.js",

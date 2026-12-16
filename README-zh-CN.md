@@ -42,6 +42,7 @@ npx trifold
 - `npx trifold doctor` 检查本机环境，不启动服务、不验证账号。给 Agent 使用时加 `--json`。
 - `npx trifold install-skill` 将可选的 Skill 写入 `~/.agents/skills/trifold/SKILL.md`，会替换同名文件。用 `--dir <目录>` 指定存放 `SKILL.md` 的目录。
 - `npx trifold --no-open --host 127.0.0.1 --port 0 --data-dir ./demo-data` 不打开浏览器，自动分配端口并打印地址。默认数据目录为 `~/.trifold`。请保持本机访问，不要把服务暴露到公网。
+- 开发 Trifold 时，`npm start -- --watch`（或 `trifold serve --watch`）会等待执行器和规划器结束后再[更新后端](docs/agent-playbook.md#33-safe-rebuild--restart-after-code-edits)。仅用于可信代码；恢复自动推进可能产生费用。
 
 常用时可执行 `npm install -g trifold`，之后直接用 `trifold`、`trifold doctor` 和 `trifold install-skill`。`trifold serve` 仍只启动服务，不打开浏览器。
 

@@ -28,7 +28,8 @@ const { version } = createRequire(import.meta.url)('../package.json');
 
 const usage = `Usage: trifold [--host <host>] [--port <port>] [--data-dir <dir>] [--no-open]
   Start the local app and open a browser (default: http://127.0.0.1:4319).
-  serve [same options]  Start without opening a browser
+  serve [same options] [--watch]  Start without opening a browser
+  --watch  Reload backend changes after workers and planners finish
   --help | --version
   doctor [--json] [--ssh <target> [--remote-cwd <dir>]]  Check local setup; SSH is opt-in
   graph [--goal <id>]
@@ -258,9 +259,9 @@ async function main([command, ...argv]) {
   if (command === undefined || command === 'serve' || command.startsWith('-')) {
     const { values } = parseArgs({
       args: command?.startsWith('-') ? [command, ...argv] : argv,
-      options: { host: string, port: string, 'data-dir': string, 'no-open': { type: 'boolean' } },
+      options: { host: string, port: string, 'data-dir': string, 'no-open': { type: 'boolean' }, watch: { type: 'boolean' } },
     });
-    const { listen } = await import(`../server/src/index.${ext}`);
+    const { listen } = await import(`../server/src/${values.watch ? 'watch' : 'index'}.${ext}`);
     const url = await listen({ host: values.host, port: values.port, dataDir: values['data-dir'] });
     if (command !== 'serve' && !values['no-open']) openBrowser(url);
     return;

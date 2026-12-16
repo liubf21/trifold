@@ -169,6 +169,13 @@ export class TrifoldEventBus implements EventBusLike {
     return unsubscribe;
   }
 
+  endStreams() {
+    for (const { res } of this.subscribers) {
+      res.shouldKeepAlive = false;
+      res.end();
+    }
+  }
+
   publish(event: Omit<TrifoldSseEvent, 'timestamp'> & { timestamp?: string }): void {
     if (event.type === 'run.completed' && event.payload) {
       this.checkCodexRollout(event.payload as Run);

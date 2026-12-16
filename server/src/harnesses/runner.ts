@@ -527,6 +527,7 @@ export class HarnessRunner implements HarnessRunnerLike {
   private readonly options: RunnerOptions;
   private readonly activeProcesses = new Map<string, Active>();
   private readonly plannerProcesses = new Set<ChildProcess>();
+  private deferredGoals?: Set<string>;
   private shutdownPromise: Promise<void> | undefined;
   private readonly checking = new Map<string, Point>();
 
@@ -573,7 +574,7 @@ export class HarnessRunner implements HarnessRunnerLike {
 
   async startPointRun(args: Args<'startPointRun'>, applyAnswer?: () => Point) {
     const { store } = this.options;
-    if (this.shutdownPromise) throw new Error('Server is shutting down');
+    this.checkDispatch();
     const point = store.getPoint(args.pointId);
     if (!point) throw new Error('Point not found');
     if (this.checking.has(point.id) || this.activeProcesses.has(point.id) || point.activeRunId || point.status === 'running') {
@@ -822,9 +823,35 @@ export class HarnessRunner implements HarnessRunnerLike {
     for (const child of this.plannerProcesses) terminate(child, 'SIGKILL');
   }
 
+  private checkDispatch() {
+    if (this.shutdownPromise) throw new Error('Server is shutting down');
+    if (this.deferredGoals) throw new WorkerConflictError('Server is reloading; retry shortly');
+  }
+
+  async drainForReload() {
+    this.deferredGoals = new Set();
+    // An already accepted SSH preflight may still become a live worker.
+    while (this.checking.size || this.activeProcesses.size || this.plannerProcesses.size) {
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+  }
+
+  getDeferredGoalIds() {
+    return Array.from(this.deferredGoals ?? []);
+  }
+
+  resumeAfterReload(goalIds: string[]) {
+    this.deferredGoals = undefined;
+    for (const id of goalIds) void this.maybeAutoAdvance(id);
+  }
+
   async maybeAutoAdvance(goalId: string): Promise<{ startedRuns: Run[]; pausedReason?: string }> {
     try {
       if (this.shutdownPromise || !this.options.store.getGoal(goalId)?.autoAdvance) return { startedRuns: [] };
+      if (this.deferredGoals) {
+        this.deferredGoals.add(goalId);
+        return { startedRuns: [], pausedReason: 'reloading' };
+      }
       const { startedRuns, pausedReason } = await this.runReadyPoints({ goalId }, true);
       return pausedReason ? { startedRuns, pausedReason } : { startedRuns };
     } catch (error) {
@@ -837,7 +864,7 @@ export class HarnessRunner implements HarnessRunnerLike {
     { goalId, includeStale, maxConcurrency = 3 }: Args<'runReadyPoints'>, automatic = false,
   ) {
     const { store } = this.options;
-    if (this.shutdownPromise) throw new Error('Server is shutting down');
+    this.checkDispatch();
     const goal = store.getGoal(goalId);
     if (!goal) throw new Error('Goal not found');
     const select = () => {
@@ -905,7 +932,7 @@ export class HarnessRunner implements HarnessRunnerLike {
 
   private async planJson(harness: HarnessKind, prompt: string, cwd: string, timeoutMs: number, model?: string) {
     const settings = this.options.store.getSettings();
-    if (this.shutdownPromise) throw new Error('Server is shutting down');
+    this.checkDispatch();
     const plannerModel = model || settings.defaultModels[harness] || 'default';
     const result = await execute({
       harness, prompt, cwd, planning: { timeoutMs }, stopped: () => !!this.shutdownPromise,
@@ -940,6 +967,7 @@ export class HarnessRunner implements HarnessRunnerLike {
         throw new Error('Invalid planner response');
       }
     } catch (cause) {
+      if (cause instanceof WorkerConflictError) throw cause;
       throw new SessionPlannerError('AI 整理失败，请重试或改用按目录整理（0 Token）。', { cause });
     }
     return { ...validateOrganizePlan(raw, digests, 'ai', cwd), digests };

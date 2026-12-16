@@ -292,6 +292,14 @@ export function App() {
   );
 
   const sseState = useTrifoldEvents(selectedGoalId, handleSseEvent);
+  const wasReconnecting = useRef(false);
+  useEffect(() => {
+    // SSE has no replay: a whole auto-advance wave can finish during a backend reload.
+    if (wasReconnecting.current && sseState.connected && selectedGoalId) {
+      scheduleSilentRefresh(selectedGoalId);
+    }
+    wasReconnecting.current = sseState.reconnecting;
+  }, [sseState, selectedGoalId, scheduleSilentRefresh]);
 
   // Keyboard Escape handler (closes modals first, then drawer, then preview)
   useEffect(() => {

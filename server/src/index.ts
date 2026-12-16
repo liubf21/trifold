@@ -89,8 +89,11 @@ function installShutdownHandlers({ server, store, runner }: { server: http.Serve
 }
 
 export async function listen(options?: ServerOptions) {
-  const app = startServer(options);
-  app.server.listen(app.port, app.host);
+  return bind(startServer(options));
+}
+
+export async function bind(app: ReturnType<typeof startServer>, port = app.port) {
+  app.server.listen(port, app.host);
   await once(app.server, 'listening');
   console.log(`[trifold] listening on ${app.apiUrl}`);
   console.log(`[trifold] data directory: ${app.store.dataDir}`);
