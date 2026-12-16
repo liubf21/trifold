@@ -9,6 +9,7 @@ import type { TestContext } from 'node:test';
 import { TrifoldEventBus } from '../server/src/core/events.ts';
 import { TrifoldStore } from '../server/src/core/store.ts';
 import { HarnessRunner } from '../server/src/harnesses/runner.ts';
+import { HARNESSES } from '../shared/types.ts';
 
 const root = join(import.meta.dirname, '..');
 
@@ -70,13 +71,13 @@ async function realServer(t: TestContext, mode: string, entry: string[], points 
     seed.createPoint({ goalId, taskId, title: 'P' + i, prompt: 'P' + i, dependsOn: [] }).point.id);
   seed.close();
   const port = await freePort();
-  // Every harness points at the stub, so no real codex/agy is ever resolved from PATH (not even for `--version`).
+  // Server startup probes every harness, not just the one running the worker.
+  const harnessBins = Object.fromEntries(HARNESSES.map(kind => [`TRIFOLD_${kind.toUpperCase()}_BIN`, stub]));
   const launch = () => {
     const child: ChildProcess = spawn(process.execPath, ['--experimental-strip-types', ...entry], {
       cwd: root, stdio: ['ignore', 'pipe', 'pipe'],
       env: { ...process.env, HOME: dir, CODEX_HOME: '', TRIFOLD_DATA_DIR: dir, TRIFOLD_HOST: '127.0.0.1',
-        TRIFOLD_PORT: String(port), TRIFOLD_CODEX_BIN: stub, TRIFOLD_AGY_BIN: stub, TRIFOLD_CLAUDE_BIN: stub, TRIFOLD_DSH_BIN: stub,
-        STUB_DIR: dir, STUB_MODE: mode },
+        TRIFOLD_PORT: String(port), ...harnessBins, STUB_DIR: dir, STUB_MODE: mode },
     });
     let text = '';
     for (const stream of [child.stdout!, child.stderr!]) stream.on('data', chunk => { text += chunk; });
