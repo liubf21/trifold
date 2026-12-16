@@ -119,6 +119,7 @@ Runtime & dev:
 3. **Public npm registry only**: Every `"resolved"` URL in `package-lock.json` MUST point to `https://registry.npmjs.org/`. Reject any internal mirror URLs before commit.
 4. **Never mutate live `~/.trifold` in tests**: Always pass an isolated temp directory via `TRIFOLD_DATA_DIR` (or `new TrifoldStore(tmpDir)`) and use an ephemeral port for smoke tests.
 5. **Respect file ownership in parallel runs**: When executing as a Point worker, edit ONLY files explicitly owned by your Point brief.
+6. **PR-only `main`**: Every change, including documentation and agent-generated work, must reach `main` through a pull request. Never commit or push directly to `main`, force-push it, delete it or bypass its rules. Use one short-lived branch and PR per independently deliverable change. [Squash and merge](docs/agent-playbook.md#34-end-to-end-verification--public-safety-pre-push-checklist) only after the required checks pass and review threads are resolved. Agents need explicit human authorization for each action: committing, pushing a topic branch, opening a PR, merging and publishing. Approval for one does not imply approval for another.
 
 ## 5. Deep Operational Protocol
 

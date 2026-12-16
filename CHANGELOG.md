@@ -6,17 +6,32 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-### Changed
-- Refined [README.md](./README.md), [README-zh-CN.md](./README-zh-CN.md), and the illustrated Getting Started guides.
-- Switched the default first-run starter Goal to **Add a to-do feature** and replaced the sidebar language switch with a compact icon picker.
+## [0.9.1] - 2026-12-16
 
 ### Added
-- Added open-source governance and security documentation ([SECURITY.md](./SECURITY.md), [CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md), [CHANGELOG.md](./CHANGELOG.md), PR template, and Dependabot configuration).
+- Run, resume and append to [Cursor Agent](./docs/agent-playbook.md#cursor-agent) sessions with `cursor-agent`. Cursor does not support native forks or transcript import in Trifold.
+- Use `npm start -- --watch` or `trifold serve --watch` to [reload the backend](./docs/agent-playbook.md#33-safe-rebuild--restart-after-code-edits) after workers and planners finish. Only deferred auto-advance requests are reconsidered, and they can start paid work.
+- Remove sessions from an import preview, append a batch to the current Goal, or import several sessions individually without reopening the dialog.
+- Start an empty Goal manually or with AI planning. Review affected Points before changing the Goal background.
+- Added a [security policy](./SECURITY.md), [code of conduct](./CODE_OF_CONDUCT.md), pull request template and Dependabot configuration.
+
+### Changed
+- The npm package now runs on Node.js 22.18+ in the 22.x line as well as Node.js 24+.
+- Deleting a Point, Task or Goal now removes unshared Trifold event logs and locks after the database commit. Cleanup is best-effort and leaves native sessions and workspace files untouched.
+- **Save decision** now completes the Point without rerunning it. Choose **Save & run** to continue it. Auto-advance can still start other ready Points.
+- The starter Goal now walks through **Add a to-do feature**. The sidebar has a compact language picker, and the [English](./docs/getting-started.md) and [Chinese](./docs/getting-started.zh-CN.md) guides cover first runs and CLI readiness.
+- Collapse the desktop sidebar or mobile planner for more space. Cards and lists show clearer summaries, errors and unfinished prerequisites.
+
+### Fixed
+- New and follow-up Points only offer tools and models available under the current permissions. If a selection disappears, Trifold requires a new choice before running. Manual creation still works without a ready tool.
+- List runs and individual stale reruns in Review now use automatic session selection. Terminal resume commands use the selected historical Run rather than the current Point binding.
+- Editing a planned human gate no longer pauses auto-advance before its inputs are ready or makes the gate go stale when a prerequisite is added.
+- Fixed drawer overlap in split views, clipped controls and untranslated default task names in the English UI.
 
 ## [0.9.0] - 2026-12-16
 
 ### Added
-- **Compaction-aware context handoffs:** Detects native context compaction across Codex, Antigravity (AGY), and Claude Code, records compaction events in the session timeline, and automatically falls back from `auto` inheritance to a `fresh` session with L0 summary cards and on-demand `read-session`.
+- **Compaction-aware context handoffs:** Detects native context compaction across Claude Code, Codex, and Antigravity (AGY), records compaction events in the session timeline, and automatically falls back from `auto` inheritance to a `fresh` session with L0 summary cards and on-demand `read-session`.
 - **DeepSeek Harness (`dsh`) support:** Added `dsh` as a fourth native harness covering CLI detection, headless execution, stream parsing, resume, session import, UI selection, and isolated tests.
 - **`npx trifold` packaging & cold-start diagnostics:** Added npm package bundling (`prepack` + `files` allowlist), one-line `npx trifold` startup that opens the local web UI, and `trifold doctor [--json]` environment checks for humans and agents.
 - **New-user onboarding & illustrated guides:** Added bilingual illustrated getting-started guides ([EN](./docs/getting-started.md) / [zh-CN](./docs/getting-started.zh-CN.md)) and starter Goal setup that adapts to locally installed harnesses.

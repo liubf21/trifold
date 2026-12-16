@@ -424,7 +424,9 @@ When Trifold orchestrates agents that edit Trifold's own repository (`goal.cwd` 
 
 ### 3.1 Strict Disjoint File Ownership for Parallel Points
 
-Parallel Points under one `goal.cwd` share a single git working tree (Codex, AGY, Claude Code and DSH alike). Concurrent edits to the same file cause silent overwrites and merge corruption.
+Follow the [PR-only contract](../AGENTS.md#4-public-safety--hygiene-rules-hard-constraints). The Steward prepares the topic branch before dispatch. Points contributing to the same deliverable share one PR. Use separate Git worktrees for independent PRs running in parallel. Never switch branches under active workers.
+
+Parallel Points under one `goal.cwd` share a single git working tree (Claude Code, Codex, AGY, DSH and Cursor alike). Concurrent edits to the same file cause silent overwrites and merge corruption.
 
 1. Partition work across parallel Points by **strictly disjoint file/directory allowlists** (e.g., Point A owns `.github/workflows/**`; Point B owns `AGENTS.md` + `docs/agent-playbook.md`; Point C owns `web/**`).
 2. State `EXCLUSIVE FILE OWNERSHIP: ONLY create/edit <paths> (do NOT touch <other paths>!)` explicitly in every parallel Point's `prompt`, and set `lockedByHuman: true`.
@@ -496,7 +498,8 @@ Before committing or pushing any RSI milestone to a public repository:
    - Zero machine-local absolute paths (OS user-home or local workspace roots), personal usernames, or private/internal URLs.
    - Zero non-`https://registry.npmjs.org/` `"resolved"` entries in `package-lock.json`.
    - Zero secrets, tokens, or `~/.trifold` dumps.
-4. **Human approval gate**: Raise a `needs_human` gate (`ask-human` or dedicated decision Point) and wait for explicit human confirmation (`POST /api/points/:id/answer`) before pushing to a public remote or publishing releases.
+4. **Human approval gate**: Use `ask-human` or a dedicated `needs_human` Point and wait for explicit confirmation (`POST /api/points/:id/answer`) of the intended actions. Push only the authorized topic branch and open the PR against `main`. A green check or zero required GitHub approvals is not permission to merge or publish.
+5. **Merge gate**: Keep the PR branch up to date with `main`. Confirm the [GitHub Actions `verify` job](../.github/workflows/ci.yml) passed on the current revision and all review threads are resolved. With merge authorization, use **Squash and merge** only. If blocked, report the blocker instead of bypassing protection. Publishing to npm requires separate authorization.
 
 ### 3.5 Review limits
 
