@@ -24,7 +24,7 @@ import {
   type PlanResult,
   type Point,
 } from '../../../shared/types.ts';
-import { isActiveHumanGate } from '../../../shared/human-gate.ts';
+import { isActiveHumanGate, isPausingHumanGate } from '../../../shared/human-gate.ts';
 import { getHarnessShortName } from '../lib/layout.ts';
 
 interface CommandBarProps {
@@ -88,9 +88,10 @@ export function CommandBar({
   // Mirrors maybeAutoAdvance on the server: these points pause new automatic starts.
   const points = [...pointsById.values()];
   const gates = points.filter((p) => isActiveHumanGate(p, pointsById, edges));
+  const pausingGates = points.filter((p) => isPausingHumanGate(p, pointsById, edges)).length;
   const failures = points.filter((p) => p.status === 'failed').length;
   const pausedBy = goal.autoAdvance && [
-    gates.length && tr('{0} 个点待拍板', gates.length),
+    pausingGates && tr('{0} 个点待拍板', pausingGates),
     failures && tr('{0} 个点执行失败', failures),
   ]
     .filter(Boolean)

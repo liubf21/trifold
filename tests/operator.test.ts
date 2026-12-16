@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
-import type { Server, ServerResponse } from 'node:http';
+import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -38,6 +38,13 @@ function fixture(t: TestContext) {
   return { dir, store, goalId, create, createRun, ask, graph };
 }
 
+/** The runner reads these in the test process, which hosts the server. */
+function setEnv(t: TestContext, name: string, value: string) {
+  const before = process.env[name];
+  process.env[name] = value;
+  t.after(() => before === undefined ? delete process.env[name] : process.env[name] = before);
+}
+
 async function serve(t: TestContext) {
   const setup = fixture(t);
   const { store, dir } = setup;
@@ -45,6 +52,7 @@ async function serve(t: TestContext) {
   const streams = new Set<ServerResponse>();
   let graphReads = 0;
   let dropGraph = false;
+  let beforeRequest: ((req: IncomingMessage) => void) | undefined;
   const start = async (port = 0): Promise<Server> => {
     const server = createServer();
     server.listen(port, '127.0.0.1');
@@ -53,6 +61,7 @@ async function serve(t: TestContext) {
     const runner = new HarnessRunner({ store, eventBus, apiUrl, cliPath });
     const handle = createRequestHandler({ store, eventBus, runner, apiUrl, staticDir: dir });
     server.on('request', (req, res) => {
+      beforeRequest?.(req);
       if (req.url?.startsWith('/api/events')) streams.add(res.once('close', () => streams.delete(res)));
       if (req.url?.endsWith('/graph')) {
         graphReads += 1;
@@ -91,7 +100,8 @@ async function serve(t: TestContext) {
     await stop();
     server = await start(port);
   };
-  return { ...setup, eventBus, cli, waiting, reads, changed, restart, dropNextGraph: () => { dropGraph = true; } };
+  return { ...setup, eventBus, cli, waiting, reads, changed, restart, dropNextGraph: () => { dropGraph = true; },
+    onRequest: (handler: typeof beforeRequest) => { beforeRequest = handler; } };
 }
 
 test('assessGoal reports each question and failure once per cursor', t => {
@@ -305,10 +315,7 @@ if (process.argv.includes('--version')) { console.log('codex-cli 1.0.0'); proces
 console.log(JSON.stringify({ type: 'thread.started', thread_id: 'thread' }));
 console.log(JSON.stringify({ type: 'item.completed', item: { id: '1', type: 'agent_message', text: 'Finished' } }));
 `, { mode: 0o755 });
-  // The runner reads this in the test process, which hosts the server.
-  const before = process.env.TRIFOLD_CODEX_BIN;
-  process.env.TRIFOLD_CODEX_BIN = bin;
-  t.after(() => before === undefined ? delete process.env.TRIFOLD_CODEX_BIN : process.env.TRIFOLD_CODEX_BIN = before);
+  setEnv(t, 'TRIFOLD_CODEX_BIN', bin);
 
   const a = create('A'), b = create('B', a), c = create('C', b), gate = create('Gate', c);
   ask(gate, '2026-01-01T00:00:00.000Z');
@@ -444,4 +451,50 @@ test('delete shows what would be lost and settings changes the defaults', async 
   for (const args of [['--effort', 'x'], ['--model', 'm1'], ['--model', 'x=m1'], ['--model', 'dsh=m1']]) {
     assert.equal((await json('settings', ...args)).code, 2, args.join(' '));
   }
+});
+
+test('run refuses to drop a question that opens after the CLI read the Point', async t => {
+  const { dir, goalId, store, create, ask, cli, onRequest } = await serve(t);
+  const a = create('A');
+  onRequest(req => { if (req.url === `/api/points/${a}/run`) ask(a, '2026-01-01T00:00:00.000Z'); });
+  const raced = await cli(['run', a, '--yes']);
+  assert.deepEqual([raced.code, /waiting for a decision/.test(raced.stderr)], [4, true]);
+  const { status, pendingQuestion } = store.getPoint(a)!;
+  assert.deepEqual([status, pendingQuestion?.question], ['needs_human', 'Which one?']);
+  onRequest(undefined);
+
+  // The same over SSH, with the question opening during the connection check.
+  const ssh = join(dir, 'ssh');
+  writeFileSync(ssh, `#!/bin/sh\ntouch '${dir}/checking'\nwhile [ ! -f '${dir}/go' ]; do sleep 0.02; done\necho /work\n`, { mode: 0o755 });
+  setEnv(t, 'TRIFOLD_SSH_BIN', ssh);
+  store.updateGoal(goalId, { remote: { sshTarget: 'host', remoteCwd: '/work' } });
+  const b = create('B');
+  const remote = cli(['run', b, '--yes']);
+  while (!existsSync(join(dir, 'checking'))) await new Promise(r => setTimeout(r, 10));
+  ask(b, '2026-01-01T00:00:00.000Z');
+  writeFileSync(join(dir, 'go'), '');
+  assert.equal((await remote).code, 4);
+  assert.equal(store.getPoint(b)?.pendingQuestion?.question, 'Which one?');
+  assert.equal(store.listRunsForGoal(goalId).length, 0);
+});
+
+test('previews of a remote Goal show where the work runs, without connecting', async t => {
+  const { dir, goalId, store, create, cli } = await serve(t);
+  setEnv(t, 'TRIFOLD_SSH_BIN', join(dir, 'ssh'));
+  writeFileSync(join(dir, 'ssh'), `#!/bin/sh\ntouch '${dir}/connected'\necho /work\n`, { mode: 0o755 });
+  const a = create('A');
+  const remote = { sshTarget: 'host', remoteCwd: '/work' };
+  const commands = [['run', a], ['run-ready', '--goal', goalId], ['auto', goalId, 'on']];
+  for (const command of commands) {
+    assert.equal('remote' in JSON.parse((await cli([...command, '--json'])).stdout), false);
+    assert.ok((await cli(command)).stdout.includes(`permission workspace-write, workspace ${dir}\n`));
+  }
+  store.updateGoal(goalId, { remote });
+  for (const command of commands) {
+    const json = await cli([...command, '--json']);
+    assert.deepEqual([json.code, JSON.parse(json.stdout).remote], [3, remote], command[0]);
+    const { stdout } = await cli(command);
+    assert.ok(stdout.includes(`permission workspace-write, remote workspace /work on host over SSH (local folder ${store.getGoal(goalId)!.cwd})\n`), stdout);
+  }
+  assert.deepEqual([store.listRunsForGoal(goalId), existsSync(join(dir, 'connected'))], [[], false]);
 });

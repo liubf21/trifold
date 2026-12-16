@@ -218,6 +218,8 @@ export interface HarnessRunnerLike {
     inheritFromPointId?: string | null;
     inheritStrategy?: InheritStrategy;
     extraInstruction?: string;
+    /** Refuse to launch if the Point waits for a decision, instead of dropping its question. */
+    refuseNeedsHuman?: boolean;
   }): Promise<{ run: Run; point: Point }>;
   stopPointRun(pointId: string): Promise<Point | null>;
   runReadyPoints(args: {
