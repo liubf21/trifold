@@ -628,13 +628,123 @@ async function archiveTask(argv: string[], archived: boolean) {
   console.log(`${archived ? 'Archived' : 'Restored'} ${result.task.title} (${result.task.id}).`);
 }
 
+type ServerHealth = {
+  ok: boolean;
+  dataDir: string;
+  activeRunCount: number;
+  activeRunGoalIds?: string[];
+  activePlannerCount?: number;
+  launchingCount?: number;
+  reloadable?: boolean;
+  reloading?: boolean;
+  generation?: number;
+  lastReloadError?: string;
+};
+
+type ReloadReply = {
+  ok: boolean;
+  status: 'draining';
+  alreadyDraining: boolean;
+  generation: number;
+  activeRunCount: number;
+  activePlannerCount: number;
+  launchingCount: number;
+};
+
+async function reloadServer(argv: string[]) {
+  const { values, positionals } = parseArgs({
+    args: argv, allowPositionals: true,
+    options: { yes: boolean, wait: boolean, timeout: string, json: boolean },
+  });
+  if (positionals.length) {
+    throw new CliError('Usage: trifold reload [--yes] [--wait [--timeout <seconds>]] [--json]', EXIT.usage);
+  }
+  const inWorker = Boolean(process.env.TRIFOLD_POINT_ID || process.env.TRIFOLD_RUN_ID);
+  if (inWorker && values.wait) {
+    throw new CliError('Cannot use --wait from inside a running Point: exit so the server can finish draining and reload.', EXIT.usage);
+  }
+  if (values.timeout !== undefined && !values.wait) {
+    throw new CliError('--timeout requires --wait.', EXIT.usage);
+  }
+  const seconds = values.timeout === undefined ? 60 : Number(values.timeout);
+  if (!(seconds > 0 && seconds <= 2_000_000)) {
+    throw new CliError('--timeout must be a number of seconds above 0.', EXIT.usage);
+  }
+  const health = await request<ServerHealth>('health');
+  if (!health.reloadable) {
+    throw new CliError(
+      'This server does not support graceful reload. Start it with `trifold serve --supervised` (or `--watch`).',
+      EXIT.conflict,
+    );
+  }
+  const activePlanners = health.activePlannerCount ?? 0;
+  const launching = health.launchingCount ?? 0;
+  if (!values.yes) {
+    return showPreview(values.json, {
+      reloadable: true,
+      reloading: Boolean(health.reloading),
+      generation: health.generation ?? null,
+      dataDir: health.dataDir,
+      activeRunCount: health.activeRunCount,
+      activePlannerCount: activePlanners,
+      launchingCount: launching,
+    }, [
+      `Would drain and reload Trifold at ${apiBase()} (generation ${health.generation ?? 1}, dataDir ${health.dataDir}).`,
+      `Active now: ${health.activeRunCount} run(s), ${activePlanners} planner(s), ${launching} launching.`,
+      'New runs and auto-advance pause while active work finishes, then deferred auto-advance Goals resume on the new server.',
+    ]);
+  }
+  const scheduled = await request<ReloadReply>('server/reload', {});
+  if (!values.wait) {
+    if (values.json) return printJson(scheduled);
+    const active = scheduled.activeRunCount + scheduled.activePlannerCount + scheduled.launchingCount;
+    console.log(
+      `Reload scheduled (generation ${scheduled.generation}, draining ${active} active item(s)). ` +
+      (inWorker
+        ? 'Exit this Point so the server can finish draining and reload.'
+        : 'New runs and auto-advance are paused until the new server binds.'),
+    );
+    return;
+  }
+  const beforeGeneration = scheduled.generation;
+  const deadline = AbortSignal.timeout(seconds * 1000);
+  for (;;) {
+    try {
+      const current = await request<ServerHealth>('health', undefined, deadline, { timeoutMs: 5000 });
+      if (typeof current.generation === 'number' && current.generation > beforeGeneration) {
+        if (values.json) return printJson({ reloaded: true, generation: current.generation, dataDir: current.dataDir });
+        return console.log(`Reloaded Trifold at ${apiBase()} (generation ${current.generation}).`);
+      }
+      if (!current.reloading) {
+        throw new CliError(
+          `Reload failed; previous server retained (generation ${current.generation ?? beforeGeneration})` +
+          (current.lastReloadError ? `: ${current.lastReloadError}` : '.'),
+          EXIT.error,
+        );
+      }
+    } catch (error) {
+      if (deadline.aborted) {
+        throw new CliError('Timed out waiting for reload to finish. Active work may still be draining.', EXIT.timeout);
+      }
+      const { exitCode, name } = error as CliError;
+      const transient = exitCode === EXIT.unreachable || ['AbortError', 'TimeoutError'].includes(name);
+      if (!transient) throw error;
+    }
+    try {
+      await sleep(100, undefined, { signal: deadline });
+    } catch {
+      throw new CliError('Timed out waiting for reload to finish. Active work may still be draining.', EXIT.timeout);
+    }
+  }
+}
+
 const commands: Record<string, (argv: string[]) => Promise<void>> = {
   'archive-task': args => archiveTask(args, true), 'restore-task': args => archiveTask(args, false),
-  status, wait, answer, run, 'run-ready': runReady, auto, stop,
+  status, wait, answer, run, 'run-ready': runReady, auto, stop, reload: reloadServer,
   'create-goal': createGoal, apply, edit, unlink, move, fork, delete: remove, settings,
 };
 
-const WORKER_ALLOWED = new Set(['status', 'archive-task', 'restore-task']);
+const WORKER_ALLOWED = new Set(['status', 'reload', 'archive-task', 'restore-task']);
 
 /** Runs a command meant for the person or agent operating Trifold. Returns false for any other command. */
 export async function runOperatorCommand(name: string, argv: string[]): Promise<boolean> {
@@ -642,7 +752,7 @@ export async function runOperatorCommand(name: string, argv: string[]): Promise<
   try {
     if ((process.env.TRIFOLD_POINT_ID || process.env.TRIFOLD_RUN_ID) && !WORKER_ALLOWED.has(name)) {
       throw new CliError(
-        `${name} is for operators. Workers use status, spawn-point, link, archive-task, restore-task, ask-human and commit.`,
+        `${name} is for operators. Workers use status, reload, spawn-point, link, archive-task, restore-task, ask-human and commit.`,
         EXIT.usage,
       );
     }

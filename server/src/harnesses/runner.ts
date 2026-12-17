@@ -642,6 +642,18 @@ export class HarnessRunner implements HarnessRunnerLike {
     return this.checking.size;
   }
 
+  isReloading() {
+    return this.deferredGoals !== undefined;
+  }
+
+  /** Synchronously enter drain so no new run or auto-advance can start after an explicit reload is accepted. */
+  beginDrain() {
+    if (this.shutdownPromise) throw new WorkerConflictError('Server is shutting down');
+    const alreadyDraining = this.deferredGoals !== undefined;
+    this.deferredGoals ??= new Set();
+    return alreadyDraining;
+  }
+
   private runtime(pointId: string, patch: UpdatePointRuntimeInput): Point {
     const { store } = this.options;
     const point = store.updatePointRuntime(pointId, patch);
@@ -1064,7 +1076,7 @@ export class HarnessRunner implements HarnessRunnerLike {
   }
 
   async drainForReload() {
-    this.deferredGoals = new Set();
+    this.deferredGoals ??= new Set();
     // An already accepted SSH preflight may still become a live worker.
     while (this.checking.size || this.activeProcesses.size || this.activePlanners || this.plannerProcesses.size) {
       await new Promise(resolve => setTimeout(resolve, 50));
