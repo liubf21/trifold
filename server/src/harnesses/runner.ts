@@ -58,7 +58,7 @@ type Active = {
   stopping: boolean; finished: Promise<void>;
   /** Stopped by the server exiting, not by a person. */
   shutdown?: boolean;
-  /** That, in a Goal that resumes the session after the restart. */
+  /** That, in an unattended Goal: the Point ends `failed`, so a restart cannot dispatch it as new work. */
   interrupted?: boolean;
 };
 type ResumeTimer = { timer: NodeJS.Timeout; runId: string };
@@ -1032,15 +1032,17 @@ export class HarnessRunner implements HarnessRunnerLike {
       const { store } = this.options;
       for (const active of actives) {
         const run = store.getRun(active.runId);
-        // An unattended Goal resumes the session after the restart. A run a person is already stopping, and every
-        // other Goal, stay stopped.
+        // An unattended Goal must not start the Point over after the restart: it resumes the session, or leaves the
+        // Point failed if the harness cannot. A run a person is already stopping, and every other Goal, stay stopped.
         active.shutdown = !active.stopping;
-        active.interrupted = active.shutdown && Boolean(run && canAutoResume(run.harness) && store.getGoal(run.goalId)?.autoAdvance);
+        active.interrupted = active.shutdown && Boolean(run && store.getGoal(run.goalId)?.autoAdvance);
         if (run) this.append(run, {
           timestamp: now(), kind: 'system', title: 'Server shutting down',
-          text: active.interrupted
-            ? 'Trifold is exiting; this run was interrupted. With auto-advance still on, its session is resumed after the restart.'
-            : 'Trifold is exiting; this run was stopped and the Point can be run again.',
+          text: !active.interrupted
+            ? 'Trifold is exiting; this run was stopped and the Point can be run again.'
+            : canAutoResume(run.harness)
+              ? 'Trifold is exiting; this run was interrupted. With auto-advance still on, its session is resumed after the restart.'
+              : 'Trifold is exiting; this run was interrupted. This harness is not resumed automatically: run the Point again yourself.',
           status: 'ok',
         });
       }
