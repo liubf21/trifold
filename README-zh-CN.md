@@ -1,5 +1,7 @@
 [English](./README.md) | **简体中文**
 
+![Trifold 横幅：Your agents, one graph. · npx trifold](https://raw.githubusercontent.com/liubf21/trifold/main/docs/assets/trifold-banner-light.webp)
+
 # Trifold
 
 > **打造硅基生命的启动程序。**
