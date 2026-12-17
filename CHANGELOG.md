@@ -15,6 +15,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - The sidebar, first Goal form and browser tab share a new folded T logo that adapts to light and dark backgrounds.
 
 ### Fixed
+- Jumping from the global inbox to a Point now re-fits the graph viewport onto that Point instead of restoring a stale cached viewport, and accounts for the open right-hand Point drawer so the jumped node is never hidden behind it.
 - Keep pinned Goals in fixed pin order (earliest pinned first) instead of reordering them on later edits or `autoAdvance` toggles, preserving existing pinned order on upgrade.
 - Hide archived Tasks and their Points from the Move Point destination selector and upstream/downstream link pickers (in both the Point drawer and Create Point modal).
 - With auto-advance on, a normal server restart no longer starts an unfinished DSH (without an opened session) or Cursor run over from scratch. The Point stays `failed` until you run it again, as after a crash, and automatic starts in that Goal wait until then.

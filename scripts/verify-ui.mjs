@@ -1806,6 +1806,30 @@ function createPageChecks(fixture, width, height) {
   });
 
   scenarios.set('global inbox', async () => {
+    const checkJumpedCardVisible = async (title) => {
+      await wait(() => !$('.tf-canvas-viewport > div')?.getAnimations()
+        .some(animation => animation.transitionProperty === 'transform'), 'global jump canvas transition');
+      const viewport = $('.tf-canvas-viewport');
+      const card = find('.tf-node-card', title);
+      const drawer = $('.tf-drawer');
+      check(Boolean(viewport && card && drawer), `global jump missing viewport/card/drawer for ${title}`);
+      if (!viewport || !card || !drawer) return;
+      const vRect = viewport.getBoundingClientRect();
+      const cRect = card.getBoundingClientRect();
+      const dRect = drawer.getBoundingClientRect();
+      const visibleRight = vRect.width - dRect.width >= 200 ? dRect.left : vRect.right;
+      check(zoom() >= 85, `global jump zoom=${zoom()}% for ${title} (expected >=85%)`);
+      check(
+        cRect.left >= vRect.left - 1 && cRect.right <= visibleRight + 1
+          && cRect.top >= vRect.top - 1 && cRect.bottom <= vRect.bottom + 1,
+        `global jump card "${title}" out of unobstructed canvas: card=[${Math.round(cRect.left)}..${Math.round(cRect.right)}, ${Math.round(cRect.top)}..${Math.round(cRect.bottom)}], visible=[${Math.round(vRect.left)}..${Math.round(visibleRight)}, ${Math.round(vRect.top)}..${Math.round(vRect.bottom)}]`,
+      );
+    };
+
+    // Pan the current Goal far off-screen first so the saved viewport would hide a jumped node if not re-fit.
+    $('.tf-canvas-viewport')?.dispatchEvent(new WheelEvent('wheel', { deltaX: -900, deltaY: -700 }));
+    await frame();
+
     await view('全局');
     await audit('global inbox recent completions', () =>
       !!find('.tf-global-counts', '最近完成 2')
@@ -1885,7 +1909,17 @@ function createPageChecks(fixture, width, height) {
       );
       await click('.tf-global-row[data-status="done"]', 'Publish simulation verdict');
       await wait(() => !!find('.tf-drawer', 'Simulation verdict published cleanly.'), 'clicking done row opens its drawer');
+      await checkJumpedCardVisible('Publish simulation verdict');
       await closeDrawer();
+
+      // Cross-Goal jump from global inbox must also land cleanly inside the unobstructed canvas.
+      await view('全局');
+      await wait(() => !!find('.tf-global-row[data-status="done"]', 'Release notes drafted'), 'global inbox reloaded for cross-goal jump');
+      await click('.tf-global-row[data-status="done"]', 'Release notes drafted');
+      await wait(() => !!find('.tf-drawer', 'Release notes ready for review.'), 'clicking cross-goal row opens its drawer');
+      await checkJumpedCardVisible('Release notes drafted');
+      await closeDrawer();
+      await goal('Portfolio risk review');
     } finally {
       await Promise.all([
         fetch(`/api/points/${nextId}`, { method: 'DELETE' }),

@@ -1341,6 +1341,8 @@ export function App() {
               refreshRef={refreshInbox}
               onAnswer={(scope, id, body) => handleAnswerPoint(id, body, scope)}
               onOpen={point => {
+                // Re-fit onto the jumped node instead of restoring a stale cached viewport.
+                viewports.current.delete(point.goalId);
                 setFocusedTaskId(null);
                 if (point.goalId === selectedGoalId) handleSelectPoint(point.id);
                 else {
