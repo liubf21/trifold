@@ -67,3 +67,13 @@ test('lines into a card mirror lines out of one', () => {
     }
   }
 });
+
+test('a change on the right never reorders the first column', () => {
+  const task = { id: 't', title: 'T', position: 0 } as unknown as Task;
+  const points = ['a', 'b', 'c', 'd'].map((id, i) => ({ id, taskId: 't', title: '', status: 'pending', createdAt: String(i) }) as unknown as Point);
+  const link = ([from, to]: string[]) => ({ id: `${from}>${to}`, fromPointId: from, toPointId: to }) as unknown as Edge;
+  for (const pairs of [[['a', 'c'], ['b', 'd']], [['a', 'd'], ['b', 'c']], [['a', 'd'], ['b', 'c'], ['b', 'd']]]) {
+    const { nodesById } = computeGraphLayout([task], points, pairs.map(link), [], new Map());
+    assert.ok(nodesById.get('a')!.y < nodesById.get('b')!.y);
+  }
+});

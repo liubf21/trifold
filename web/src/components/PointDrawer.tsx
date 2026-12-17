@@ -20,7 +20,6 @@ import {
   GitFork,
   History,
   Loader2,
-  Lock,
   Pencil,
   Play,
   Plus,
@@ -29,8 +28,8 @@ import {
   Square,
   Terminal,
   Trash2,
-  Unlock,
   X,
+  LockKeyhole,
 } from 'lucide-react';
 import { archivedTaskIds, HARNESSES, supportsSeparateEffort } from '../../../shared/types.ts';
 import type {
@@ -744,19 +743,6 @@ export function PointDrawer({
             {!needsDecision && <StatusLabel meta={statusMeta} />}
             <span className="tf-point-attributes">
               <span>{tr('版本 {0}', point.version)}</span>
-              <button
-                type="button"
-                className="tf-lock-toggle"
-                disabled={togglingLock || savingPrompt}
-                onClick={() => void handleToggleLock()}
-                title={point.lockedByHuman
-                  ? tr('AI 规划不会修改，点击解锁')
-                  : tr('AI 规划可以修改，点击锁定')}
-                aria-pressed={point.lockedByHuman}
-              >
-                {point.lockedByHuman ? <Lock size={13} /> : <Unlock size={13} />}
-                <span>{point.lockedByHuman ? tr('已锁定') : tr('未锁定')}</span>
-              </button>
               </span>
           </div>
           {point.status === 'stale' && (
@@ -801,6 +787,13 @@ export function PointDrawer({
                   {tr('要求')}
                 </label>
               </div>
+              <button type="button" className="tf-switch tf-lock-toggle" aria-pressed={point.lockedByHuman}
+                title={tr('用一句话让 AI 改图时，不改写这个探索点的标题和要求。你仍可编辑和运行。')}
+                disabled={togglingLock || savingPrompt} onClick={() => void handleToggleLock()}>
+                <LockKeyhole size={14} aria-hidden="true" />
+                <span>{tr('AI 改图时保留此要求')}</span>
+                <span className="tf-switch-track" aria-hidden="true" />
+              </button>
               {promptDirty && (
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                   <button
@@ -1519,7 +1512,6 @@ function SessionPanel({
       <details className="tf-session-card">
         <summary>
           {tr('当前结论')} <span className="tf-mono">v{point.version}</span>
-          {point.lockedByHuman && <Lock size={11} aria-label={tr('已锁定')} />}
           <span className="tf-clamp-1">
             {point.conclusion ? markdownPreview(point.conclusion.summary) : tr('暂无已提交的结论')}
           </span>

@@ -60,7 +60,14 @@ export function SettingsModal({
   const [defaultDraft, setDefaultDraft] = useState<string | null>(null);
   const defaultLimit = health?.settings?.maxAutoSpawns;
   const parsedDefault = parseAutoSpawnLimit(defaultDraft ?? undefined);
-  useEffect(() => setDefaultDraft(null), [open, defaultLimit]);
+  const limitChanged = parsedDefault !== undefined && parsedDefault !== defaultLimit;
+  // Not through handleSaveSettings: that disables the form, and would swallow the click that took the focus away.
+  const commitLimit = () => {
+    if (limitChanged) void onUpdateSettings({ maxAutoSpawns: parsedDefault });
+    setDefaultDraft(null);
+  };
+  // Escape closes the dialog without a blur.
+  useEffect(() => { if (!open) commitLimit(); }, [open]);
   const harnesses = HARNESSES.map(kind => ({
     kind, label: getHarnessShortName(kind), info: health?.harnesses.find(h => h.kind === kind),
   }));
@@ -70,7 +77,8 @@ export function SettingsModal({
   const effortLevels = REASONING_EFFORTS.filter(level => level !== 'max' || defaultEffort === level ||
     harnesses.some(({ info }) => info?.available && info.efforts.includes(level)));
   const chosenModels = harnesses.flatMap(({ kind, label, info }) => {
-    const model = defaultModels[kind];
+    // The detected one counts only for a harness that can run.
+    const model = defaultModels[kind] || (info?.available && info.defaultModel);
     return model ? `${label} ${info?.modelLabels?.[model] ?? model}` : [];
   });
   const permissionMode: PermissionMode = health?.settings?.permissionMode ?? 'workspace-write';
@@ -97,7 +105,7 @@ export function SettingsModal({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="tf-modal" style={{ maxWidth: 540, maxHeight: 'min(100dvh - 40px, 760px)' }}>
+      <div className="tf-modal" style={{ maxWidth: 540, height: 'min(100dvh - 40px, 700px)' }}>
         {/* Header */}
         <div
           style={{
@@ -133,6 +141,7 @@ export function SettingsModal({
         {/* Body */}
         <div
           style={{
+            flex: 1,
             padding: '14px 20px 18px',
             display: 'flex',
             flexDirection: 'column',
@@ -295,30 +304,20 @@ export function SettingsModal({
 
             <button type="button" className="tf-settings-link" onClick={() => onTabChange('models')}>
               <span className="tf-settings-label">{tr('默认模型')}</span>
-              <span className="tf-clamp-1">{chosenModels.length ? chosenModels.join(tr('，')) : tr('使用各执行器的默认模型')}</span>
+              <span className="tf-clamp-2">{chosenModels.length ? chosenModels.join(tr('，')) : tr('使用各执行器的默认模型')}</span>
               <ChevronRight size={16} aria-hidden="true" />
             </button>
-            <form className="tf-settings-field" onSubmit={e => {
-              e.preventDefault();
-              if (!settingsBusy && parsedDefault !== undefined && parsedDefault !== defaultLimit) {
-                void handleSaveSettings({ maxAutoSpawns: parsedDefault });
-              }
-            }}>
+            <div className="tf-settings-field">
               <div className="tf-settings-label-row">
                 <label className="tf-settings-label" htmlFor="settings-default-limit">{tr('探索点自动新增上限')}</label>
-                <div className="tf-stepper">
-                  <input id="settings-default-limit" className="tf-input tf-mono tf-stepper-input"
-                    type="number" inputMode="numeric" min={AUTO_SPAWNS.min} max={AUTO_SPAWNS.max} step={1}
-                    disabled={settingsBusy || defaultLimit === undefined}
-                    value={defaultDraft ?? defaultLimit ?? ''} onChange={e => setDefaultDraft(e.target.value)} />
-                  <button type="submit" className="tf-btn tf-btn-sm"
-                    disabled={settingsBusy || parsedDefault === undefined || parsedDefault === defaultLimit}>
-                    {tr('保存')}
-                  </button>
-                </div>
+                <input id="settings-default-limit" className="tf-input tf-mono tf-stepper-input"
+                  type="number" inputMode="numeric" min={AUTO_SPAWNS.min} max={AUTO_SPAWNS.max} step={1}
+                  disabled={settingsBusy || defaultLimit === undefined}
+                  value={defaultDraft ?? defaultLimit ?? ''} onChange={e => setDefaultDraft(e.target.value)}
+                  onBlur={commitLimit} onKeyDown={e => { if (e.key === 'Enter') commitLimit(); }} />
               </div>
               <small>{tr('新建目标的默认值，范围 {0}–{1}；设为 0 则禁止 AI 自动新增。现有目标请在「目标设置」中单独调整。', AUTO_SPAWNS.min, AUTO_SPAWNS.max)}</small>
-            </form>
+            </div>
             <div>
               <div className="tf-settings-label-row">
                 <span className="tf-settings-label">{tr('Trifold 服务')}</span>
@@ -345,6 +344,8 @@ export function SettingsModal({
                 {group.map(({ kind, label, info }) => {
                   const models = info?.models ?? [];
                   const current = defaultModels[kind] ?? '';
+                  // Once a model is chosen the server reports that one here, not what the CLI would pick.
+                  const detected = !current && info?.defaultModel;
                   return (
                     <div key={kind} className="tf-settings-model-row">
                       <span className="tf-clamp-1" title={label}><HarnessIcon kind={kind} />{label}</span>
@@ -355,7 +356,7 @@ export function SettingsModal({
                         value={current}
                         onChange={(e) => void handleSaveSettings({ defaultModels: { [kind]: e.target.value || null } })}
                       >
-                        <option value="">{kind === 'dsh' ? tr('由 dsh 配置') : tr('自动（CLI 默认）')}</option>
+                        <option value="">{kind === 'dsh' ? tr('由 dsh 配置') : detected ? tr('自动（CLI 默认 · {0}）', info.modelLabels?.[detected] ?? detected) : tr('自动（CLI 默认）')}</option>
                         {models.map((m) => (
                           <option key={m} value={m}>
                             {info?.modelLabels?.[m] ?? m}

@@ -294,7 +294,7 @@ export function ListView({
                         {tr('执行器')}
                       </th>
                       <th style={{ padding: '8px 14px', fontWeight: 500, width: 100 }}>
-                        {tr('锁定 / 跨读')}
+                        {tr('保留 / 跨读')}
                       </th>
                       <th style={{ padding: '8px 14px', fontWeight: 500, width: 92 }}>
                         {tr('依赖 / 版本')}
@@ -375,17 +375,7 @@ export function ListView({
                           <td>
                             <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                               {point.lockedByHuman && (
-                                <span
-                                  style={{
-                                    display: 'inline-flex',
-                                    alignItems: 'center',
-                                    color: 'var(--color-muted)',
-                                  }}
-                                  title={tr('已锁定')}
-                                  aria-label={tr('已锁定')}
-                                >
-                                  <LockKeyhole size={14} />
-                                </span>
+                                <span className="tf-node-lock" title={tr('AI 改图时保留此要求，不影响运行')}><LockKeyhole size={14} role="img" aria-label={tr('AI 改图时保留此要求，不影响运行')} /></span>
                               )}
                               {xCount > 0 && (
                                 <span

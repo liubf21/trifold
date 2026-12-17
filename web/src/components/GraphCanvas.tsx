@@ -78,16 +78,6 @@ function dots({ x, y, scale }: ViewportTransform) {
 }
 const DOT_STEP = 28;
 
-/** The same dots seen through a lane. A lane is drawn at canvas scale, so undo that for the size of a dot. */
-function laneDots(lane: { x: number; y: number }, scale: number): React.CSSProperties {
-  const step = dotStep(scale) / scale;
-  return {
-    '--dot': `${1.1 / scale}px`,
-    backgroundSize: `${step}px ${step}px`,
-    // Positions start inside the 1px border.
-    backgroundPosition: `${-lane.x - 1 - step / 2}px ${-lane.y - 1 - step / 2}px`,
-  } as React.CSSProperties;
-}
 /** Fitting a wide graph can go below the limit for zooming by hand. Zooming out stops there, and never jumps back in. */
 const clampScale = (scale: number, from: number) => Math.min(MAX_SCALE, Math.max(Math.min(MIN_SCALE, from), scale));
 const toCss = (view: ViewportTransform) => `translate(${view.x}px, ${view.y}px) scale(${view.scale})`;
@@ -578,7 +568,6 @@ export function GraphCanvas({
                 top: lane.y,
                 width: lane.width,
                 height: lane.height,
-                ...laneDots(lane, transform.scale),
               }}
             >
               <div className="tf-lane-header">
@@ -725,6 +714,7 @@ export function GraphCanvas({
           const notDue = isFutureHumanGate(point, pointsById, edges);
           const statusMeta = getStatusPresentation(point.status, live, notDue);
           const selected = selectedPointId === point.id;
+          const model = `${getHarnessShortName(point.harness)} / ${pointModel(point, harnesses?.find(h => h.kind === point.harness))}`;
           const xReadCount = crossReadsByCaller.get(point.id)?.size ?? 0;
 
           const isActive = focusLineage?.activeId === point.id;
@@ -791,8 +781,12 @@ export function GraphCanvas({
                       </span>
                     )}
                     {point.lockedByHuman && (
-                      <span title={tr('已锁定')} aria-label={tr('已锁定')}><LockKeyhole size={16} /></span>
+                      <span className="tf-node-lock" title={tr('AI 改图时保留此要求，不影响运行')}><LockKeyhole size={15} role="img" aria-label={tr('AI 改图时保留此要求，不影响运行')} /></span>
                     )}
+                    <span className="tf-node-harness" title={model}>
+                      <span className="tf-node-model tf-clamp-1">{model}</span>
+                      <HarnessIcon kind={point.harness} />
+                    </span>
                   </span>
                 </span>
                 <span className="tf-node-title" title={point.title}>
@@ -800,12 +794,7 @@ export function GraphCanvas({
                   <ChevronRight size={16} aria-hidden="true" />
                 </span>
                 {runningId ? <RunProgress runId={runningId} /> : (
-                  <>
-                    <span className="tf-node-preview tf-clamp-1">{pointPreview(point, runsByPoint[point.id]?.[0])}</span>
-                    <span className="tf-node-model tf-clamp-1">
-                      <HarnessIcon kind={point.harness} />{getHarnessShortName(point.harness)}<i>/</i>{pointModel(point, harnesses?.find(h => h.kind === point.harness))}
-                    </span>
-                  </>
+                  <span className="tf-node-preview tf-clamp-2">{pointPreview(point, runsByPoint[point.id]?.[0])}</span>
                 )}
               </button>
 

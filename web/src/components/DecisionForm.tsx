@@ -139,7 +139,7 @@ export function DecisionForm({
       <div className="tf-decision-footer">
         <span>
           {downstreamCount
-            ? tr('决定将锁定，影响 {0} 个下游探索点。', downstreamCount)
+            ? tr('AI 改图时会保留这个决定。影响 {0} 个下游探索点。', downstreamCount)
             : tr('没有下游探索点。只保存将结束本分支。')}
           {' '}
           {waitingForExit

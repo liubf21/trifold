@@ -1185,9 +1185,9 @@ export function App() {
                 )}
                 <div className="tf-goal-tools">
                   <button type="button" className="tf-btn tf-btn-ghost" popoverTarget="tf-usage-info"
-                    aria-label={tr('目标用量')} title={tr('目标用量')}>
+                    aria-label={tr('用量')} title={tr('用量')}>
                     <ChartNoAxesColumn size={16} aria-hidden="true" />
-                    <span>{tr('目标用量')}</span>
+                    <span>{tr('用量')}</span>
                   </button>
                   <button type="button" className="tf-btn tf-btn-ghost" aria-haspopup="dialog"
                     aria-label={tr('目标设置')} title={tr('目标的名称、背景和工作目录')}
@@ -1197,7 +1197,7 @@ export function App() {
                   </button>
                 </div>
                 <div id="tf-usage-info" className="tf-popover" popover="auto" key={selectedGoal.id}>
-                  <strong>{tr('目标用量')}</strong>
+                  <strong>{tr('用量')}</strong>
                   {(selectedGoal.archived || livePointCount > 0) && (
                     <p>{[selectedGoal.archived && tr('已归档'), livePointCount > 0 && `${livePointCount} ${tr('运行中')}`].filter(Boolean).join(' · ')}</p>
                   )}

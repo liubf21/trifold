@@ -1172,9 +1172,31 @@ function createPageChecks(fixture, width, height) {
       !!$(permGroup) && find(permGroup + ' button', '工作区沙盒')?.getAttribute('aria-pressed') === 'true' &&
       !!find(dialog + ' [aria-label="默认思考强度"] button', 'max'));
     check(!$(dialog + ' .tf-settings-model-row'), 'the run page should only link to the model list');
+    const modalHeight = $(dialog + ' .tf-modal').offsetHeight;
     await click(dialog + ' .tf-settings-link', '默认模型');
     await audit('default models', () => !!find(dialog, '实际强度') && !!$(dialog + ' .tf-settings-model-row'));
+    check($(dialog + ' .tf-modal').offsetHeight === modalHeight, 'the dialog changed height between tabs');
     await click(dialog + ' [role="tab"]', '运行设置');
+    // Every other setting applies at once, so a typed limit must not be lost by closing the dialog.
+    const spawnLimit = dialog + ' #settings-default-limit';
+    const savedLimit = async () => (await (await fetch('/api/health')).json()).settings.maxAutoSpawns;
+    const original = $(spawnLimit).value;
+    const closers = {
+      done: () => { $(spawnLimit).blur(); find(dialog + ' button', '完成').click(); },
+      escape: () => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })),
+    };
+    for (const [how, value] of [['done', '37'], ['escape', original]]) {
+      $(spawnLimit).focus();
+      setVal($(spawnLimit), value);
+      await frame();
+      closers[how]();
+      await wait(() => !$(dialog), 'settings closed by ' + how);
+      for (let i = 0; i < 40 && await savedLimit() !== Number(value); i++) await new Promise(r => setTimeout(r, 50));
+      check(await savedLimit() === Number(value), `closing with ${how} lost the typed limit ${value}`);
+      await openSidebar();
+      await click('.tf-sidebar button[aria-label="打开设置"]');
+      await wait(() => $(spawnLimit + ':enabled')?.value === value, 'saved limit shown again');
+    }
     const defaults = dialog + ' [aria-label="默认执行器"]';
     check($(defaults)?.value === 'codex', 'default harness should not follow alphabetical order');
     choose(defaults, 'cursor');
@@ -1930,6 +1952,21 @@ function createPageChecks(fixture, width, height) {
     } finally { window.fetch = fetch; }
   });
 
+  scenarios.set('kept prompt', async () => {
+    const card = () => find('.tf-node-card', fixture.rich.title);
+    const locked = () => !!card()?.querySelector('.tf-node-lock');
+    const before = locked();
+    await drawer(fixture.rich, 'kept prompt');
+    const toggle = '.tf-drawer .tf-lock-toggle';
+    check($(toggle).getAttribute('aria-pressed') === String(before), 'the switch and the lock on the card disagree');
+    for (const want of [!before, before]) {
+      await click(toggle + ':enabled');
+      await audit('kept prompt ' + (want === before ? 'restored' : 'switched'), () =>
+        $(toggle + ':enabled')?.getAttribute('aria-pressed') === String(want) && locked() === want);
+    }
+    await closeDrawer();
+  });
+
   scenarios.set('archived point over the graph', async () => {
     const confirm = window.confirm;
     window.confirm = () => true;
@@ -2263,6 +2300,9 @@ function createPageChecks(fixture, width, height) {
     const bar = '.tf-commandbar-wrap';
     const sidebar = '.tf-sidebar-toggle';
     const at = () => $('.tf-node-card').getBoundingClientRect();
+    // Opening the sidebar pushes a half hidden first column clear of it, so do not start from wherever the last scenario stopped.
+    await click('.tf-canvas button', '重置');
+    await wait(() => !$('.tf-canvas-viewport > div').getAnimations().length, 'canvas at rest');
     const initial = at();
     // The canvas resizes with the panels around it. The cards must not move on screen.
     const still = () => Math.abs(at().left - initial.left) <= 0.5 && Math.abs(at().top - initial.top) <= 0.5;

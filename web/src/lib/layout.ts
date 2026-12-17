@@ -658,17 +658,17 @@ export function computeGraphLayout(
     }
   }
 
-  // Cards that share a column of a box follow the height of the cards they are joined to, so lines cross less.
-  // ponytail: one pass from left to right. It matched a search for the best order on most real graphs tried.
-  const joined = new Map<string, LayoutNode[]>(nodes.map(n => [n.point.id, []]));
+  // Cards that share a column of a box follow the height of their inputs, so lines cross less.
+  // The first column keeps its own order: nothing on the right may reorder where the graph starts.
+  const inputs = new Map<string, LayoutNode[]>(nodes.map(n => [n.point.id, []]));
   for (const { fromPointId, toPointId } of uniqueEdges) {
     const [from, to] = [nodesById.get(fromPointId), nodesById.get(toPointId)];
     if (!from || !to) continue;
-    joined.get(fromPointId)!.push(to);
-    joined.get(toPointId)!.push(from);
+    inputs.get(toPointId)!.push(from);
   }
   const stacks = new Map<string, LayoutNode[]>();
   for (const n of nodes) {
+    if (n.col === 0) continue;
     const key = `${n.taskId} ${n.col}`;
     const stack = stacks.get(key);
     if (stack) stack.push(n);
@@ -677,7 +677,7 @@ export function computeGraphLayout(
   for (const stack of [...stacks.values()].sort((a, b) => a[0]!.col - b[0]!.col)) {
     const rows = stack.map(n => n.y);
     const height = new Map(stack.map(n => {
-      const near = joined.get(n.point.id)!;
+      const near = inputs.get(n.point.id)!;
       return [n, near.length ? near.reduce((sum, other) => sum + other.y, 0) / near.length : n.y];
     }));
     stack.sort((a, b) => height.get(a)! - height.get(b)!).forEach((n, i) => { n.y = rows[i]!; n.rowInCol = i; });
