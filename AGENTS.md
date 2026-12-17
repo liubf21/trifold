@@ -110,7 +110,7 @@ npm run build:web && npm run verify:ui -- --desktop-only --scenario canvas --sce
 
 Install Chrome or Chromium or set `CHROME_PATH` to the executable. A blocked browser is not a pass. Report the scope actually verified. See the [browser gate](docs/agent-playbook.md#browser-gate).
 
-**[GitHub CI](.github/workflows/ci.yml) runs the full regression suite.** See [the six-job matrix and portable Windows subsets](CONTRIBUTING.md#open-a-pull-request). Workers need not repeat the full suite locally. Run `npm run test:pack` locally when packaging or launch behavior is affected.
+**[GitHub CI](.github/workflows/ci.yml) runs the full regression suite.** See [the five-job matrix and portable Windows subsets](CONTRIBUTING.md#open-a-pull-request). Workers need not repeat the full suite locally. Run `npm run test:pack` locally when packaging or launch behavior is affected.
 
 The test suite verifies the benchmark with isolated stub executables. For an **authorized, billable** run, see [KV-cache comparison](docs/agent-playbook.md#14-kv-cache-comparison). Keep Claude Code and Codex in fresh → fork → append order and AGY in fresh → append order so a fork never copies an appended seed. Never use stub metrics as evidence.
 
