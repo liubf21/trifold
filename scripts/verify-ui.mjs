@@ -1129,8 +1129,8 @@ function createPageChecks(fixture, width, height) {
     check(!!find(section, 'Codex') && !!find(section, '1.0') && !!find(section, '就绪') &&
       !!find(section, '离线') && !!find(section, 'TRIFOLD_AGY_BIN') && !!find(section, 'TRIFOLD_CURSOR_BIN'), 'missing ready version or offline install hint');
     const path = $(section + ' [title$="/codex"]');
-    check(visible(path) && path.scrollWidth > path.clientWidth && getComputedStyle(path).textOverflow === 'ellipsis',
-      'long Codex binary path should be truncated with a full title');
+    check(visible(path) && path.innerText.startsWith('…/') && path.innerText.endsWith('/codex') && path.scrollWidth <= path.clientWidth,
+      'a long Codex binary path should show its end, with the full path on hover');
     await click(refresh);
     await audit('harnesses refreshed', () => !!$(refresh + ':enabled') && !!find(section, '2.0') &&
       !find(section, '离线') && !!find('.tf-toast', 'AGY 就绪'));
@@ -1141,11 +1141,9 @@ function createPageChecks(fixture, width, height) {
     check(!!find(summaryBar, '5/5 就绪') && $(summaryBar).title.includes('Codex（默认）'),
       `expected a refreshed harness row saying 5/5 ready, got ${$(summaryBar)?.textContent}`);
     await click('.tf-sidebar button[aria-label="打开设置"]');
-    const inputSelector = dialog + ' input[aria-label="Agent 自动派生上限"]';
     const permGroup = dialog + ' [aria-label="执行权限"]';
     await audit('settings modal', () => !!$(dialog + ' .tf-modal') && !!$(dialog + ' [aria-label="默认思考强度"]') &&
       !!$(permGroup) && find(permGroup + ' button', '工作区沙盒')?.getAttribute('aria-pressed') === 'true' &&
-      $(inputSelector)?.value === '20' && !!find(dialog, '已派生 1 / 20') &&
       !!find(dialog + ' [aria-label="默认思考强度"] button', 'max'));
     check(!$(dialog + ' .tf-settings-model-row'), 'the run page should only link to the model list');
     await click(dialog + ' .tf-settings-link', '默认模型');
@@ -1185,20 +1183,61 @@ function createPageChecks(fixture, width, height) {
     await audit('permission mode workspace-write', () =>
       find(permGroup + ' button', '工作区沙盒')?.getAttribute('aria-pressed') === 'true' &&
       !!find(dialog, 'workspace-write'));
-    const input = $(inputSelector);
-    input.dispatchEvent(new WheelEvent('wheel', { deltaY: -100, bubbles: true, cancelable: true }));
-    await audit('wheel quota', () => $(inputSelector)?.value === '21' && !!find(dialog, '已派生 1 / 21'));
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, '199');
-    input.dispatchEvent(new Event('input', { bubbles: true }));
-    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
-    await audit('typed quota', () => !input.disabled && $(inputSelector)?.value === '199' && !!find(dialog, '已派生 1 / 199'));
-    await click(dialog + ' button[aria-label="增加自动派生上限"]');
-    await audit('stepped quota', () => !input.disabled && $(inputSelector)?.value === '200' &&
-      !!find(dialog, '已派生 1 / 200') && $(dialog + ' button[aria-label="增加自动派生上限"]')?.disabled);
+    check(!find(dialog, '当前目标'), 'settings for every goal should not mix in those of one goal');
     await click(dialog + ' [aria-label="关闭窗口"]');
     await audit('settings closed', () => !$(dialog));
+    // The limit of one Goal lives with that Goal, and is saved with the rest of the dialog.
+    const limit = '.tf-goal-form #goal-limit';
+    const save = '.tf-goal-form button[type="submit"]';
+    await click('.tf-topbar button[aria-label="目标设置"]');
+    await audit('goal limit', () => $(limit)?.value === '20' && !!find('.tf-goal-form', '已新增 1 个'));
+    for (const bad of ['', '201', '1.5']) {
+      setVal($(limit), bad);
+      await frame();
+      check($(save).disabled, `limit "${bad}" must not be saved`);
+    }
+    setVal($(limit), '200');
+    await click(save);
+    await wait(() => !$(limit), 'goal limit saved');
     await closeSidebar();
   }
+
+  scenarios.set('folding and resizing the sidebar', async () => {
+    await openSidebar();
+    const tasks = nav + ' section[aria-label="任务列表"]';
+    const list = tasks + ' .tf-nav-points button';
+    check(!$(list), 'tasks should start folded');
+    await click(tasks + ' .tf-nav-task > .tf-icon-btn:enabled');
+    await audit('task unfolded', () => all(list).length > 0);
+    const title = $(list).title;
+    await click(list);
+    await wait(() => $('.tf-drawer-title')?.title.startsWith(title), 'a point in the list opens its panel');
+    if (overlayNav) check($(nav).dataset.open !== 'true', 'opening a point should close the overlay sidebar');
+    await closeDrawer();
+    await openSidebar();
+    await click(tasks + ' .tf-nav-task > .tf-icon-btn:enabled');
+    check(!$(list), 'the arrow should fold the task again');
+    await click(tasks + ' .tf-nav-fold');
+    await audit('tasks folded', () => !visible($(tasks + ' .tf-nav-task')));
+    await click(tasks + ' .tf-nav-fold');
+    const handle = $(nav + ' .tf-resize');
+    if (visible(handle)) {
+      const before = $(nav).offsetWidth;
+      const drag = (type, x) => handle.dispatchEvent(new PointerEvent(type, { bubbles: true, button: 0, pointerId: 1, clientX: x }));
+      handle.setPointerCapture = () => {};
+      handle.hasPointerCapture = () => true;
+      drag('pointerdown', before);
+      drag('pointermove', before + 80);
+      await audit('wider sidebar', () => $(nav).offsetWidth === before + 80);
+      drag('pointermove', 5000);
+      await audit('widest sidebar', () => $(nav).offsetWidth === 420);
+      drag('pointermove', 0);
+      await audit('narrowest sidebar', () => $(nav).offsetWidth === 180);
+      handle.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+      await audit('standard sidebar', () => $(nav).offsetWidth === before);
+    }
+    await closeSidebar();
+  });
 
   scenarios.set('spawn lineage', async () => {
     await settled(); // The last panel may still be gliding shut.

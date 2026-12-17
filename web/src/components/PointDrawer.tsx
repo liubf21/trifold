@@ -62,6 +62,7 @@ import {
 import { COST_NOTE, formatCost, SESSION_STRATEGY_LABEL, UsagePanel, zeroOutput } from './UsagePanel.tsx';
 import { markdownPreview, MarkdownView } from './MarkdownView.tsx';
 import { RunProgress } from './RunProgress.tsx';
+import { ResizeHandle } from './ResizeHandle.tsx';
 import { StatusLabel } from './StatusIcon.tsx';
 import {
   computeStaleBlastRadius,
@@ -1256,7 +1257,7 @@ export function PointDrawer({
                 setActionBusy(null);
               }
             }}
-            title={tr('分叉：复制成一个平行的点，前置和要求相同，用来对比另一种做法')}
+            title={tr('复制为并行探索点，沿用相同的前置和要求，用于对比不同方案')}
           >
             {actionBusy === 'fork' ? (
               <Loader2 size={16} className="animate-spin" />
@@ -1271,13 +1272,14 @@ export function PointDrawer({
             className={point.status === 'done' && !promptDirty ? 'tf-btn tf-btn-primary' : 'tf-btn'}
             disabled={actionBusy !== null}
             onClick={() => onContinuePoint(point)}
-            title={tr('续接：在它后面新建一个点，以它的结论为输入')}
+            title={tr('在此之后新建探索点，并以当前结论作为输入')}
           >
             <CornerDownRight size={16} />
             <span>{tr('新建下一步')}</span>
           </button>
         </div>
       )}
+      <ResizeHandle name="drawer" edge="left" min={380} max={900} label={tr('调整详情面板宽度')} />
     </aside>
   );
 }

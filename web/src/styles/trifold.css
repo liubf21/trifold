@@ -198,13 +198,58 @@ pre {
 }
 
 .tf-sidebar {
-  width: 216px;
+  position: relative;
+  width: min(var(--sidebar-width, 216px), 100vw - 48px);
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
   background: var(--color-sidebar);
   height: 100%;
   z-index: 20;
+}
+
+.tf-resize {
+  position: absolute;
+  z-index: 5;
+  top: 0;
+  bottom: 0;
+  width: 8px;
+  cursor: col-resize;
+  touch-action: none;
+}
+
+.tf-resize[data-edge="right"] {
+  right: -4px;
+}
+
+.tf-resize[data-edge="left"] {
+  left: -4px;
+}
+
+.tf-resize::after {
+  content: '';
+  position: absolute;
+  inset: 0 3px;
+}
+
+.tf-resize:is(:hover, :active, :focus-visible)::after {
+  background: var(--color-accent);
+}
+
+.tf-resize:focus-visible {
+  outline: none;
+}
+
+@media (width < 1080px) {
+  .tf-drawer > .tf-resize {
+    display: none;
+  }
+}
+
+@media (width <= 640px) {
+  .tf-sidebar > .tf-resize {
+    display: none;
+  }
 }
 
 .tf-brand {
@@ -267,7 +312,7 @@ pre {
   background: var(--color-accent-soft);
 }
 
-.tf-nav-row > button:first-child {
+.tf-nav-row > button:not(.tf-icon-btn) {
   flex: 1;
   min-width: 0;
   align-self: stretch;
@@ -291,15 +336,89 @@ pre {
   color: var(--color-accent);
 }
 
+.tf-nav-list:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.tf-nav-fold {
+  flex: 1;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  text-align: left;
+  color: inherit;
+  cursor: pointer;
+}
+
+.tf-nav-fold:hover {
+  color: var(--color-ink);
+}
+
 .tf-nav-task {
   min-height: 40px;
 }
 
-.tf-nav-task > button:first-child {
+.tf-nav-task > .tf-icon-btn {
+  flex-shrink: 0;
+  width: 24px;
+  height: 32px;
+  margin-left: 3px;
+}
+
+.tf-nav-task > .tf-icon-btn:disabled {
+  visibility: hidden;
+}
+
+.tf-nav-task > button:not(.tf-icon-btn) {
+  padding-left: 4px;
+}
+
+.tf-nav-points {
+  margin: 0 0 4px;
+  padding: 0;
+  list-style: none;
+}
+
+.tf-nav-points button {
+  width: 100%;
+  min-height: 32px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 8px 0 31px;
+  border-radius: var(--radius-tight);
+  font-size: 0.8125rem;
+  text-align: left;
+  color: var(--color-body);
+  cursor: pointer;
+}
+
+.tf-nav-points button:hover {
+  background: var(--color-surface-soft);
+}
+
+.tf-nav-points button[data-current="true"] {
+  background: var(--color-accent-soft);
+  color: var(--color-ink);
+}
+
+/* The icon is enough to see. The word stays for screen readers. */
+.tf-nav-points .tf-status > span {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+.tf-nav-task > button:not(.tf-icon-btn) {
   font-size: var(--text-body);
 }
 
-.tf-nav-task > button:first-child .tf-clamp-1 {
+.tf-nav-task > button:not(.tf-icon-btn) .tf-clamp-1 {
   flex: 1;
 }
 
@@ -421,6 +540,10 @@ pre {
   padding: 0 16px 0 15px;
   background: var(--color-surface);
   border-bottom: 1px solid var(--color-border);
+}
+
+.tf-topbar-heading {
+  flex: 1;
 }
 
 .tf-topbar-heading,
@@ -706,9 +829,7 @@ pre {
   display: flex;
   flex-shrink: 0;
   gap: 2px;
-  margin-left: 4px;
-  padding-left: 8px;
-  border-left: 1px solid var(--color-border);
+  margin-left: auto;
 }
 
 .tf-goal-tools .tf-btn {
@@ -722,12 +843,6 @@ pre {
 }
 
 @container (max-width: 560px) {
-  .tf-goal-tools {
-    margin-left: auto;
-    padding-left: 0;
-    border-left: 0;
-  }
-
   .tf-goal-tools span {
     display: none;
   }
@@ -874,7 +989,7 @@ pre {
   .tf-workspace-body .tf-drawer {
     position: relative;
     flex: none;
-    width: clamp(456px, 34vw, 528px);
+    width: min(var(--drawer-width, clamp(456px, 34vw, 528px)), 100% - 480px);
     box-shadow: none;
   }
 }
@@ -1103,17 +1218,6 @@ pre {
   border-color: var(--color-danger);
 }
 
-.tf-btn-stale {
-  color: var(--color-stale);
-  border-color: var(--color-stale);
-  border-style: dashed;
-  background: var(--color-stale-soft);
-}
-
-.tf-btn-stale:hover:not(:disabled) {
-  background: var(--color-warning-soft);
-}
-
 .tf-btn-sm {
   height: 30px;
   padding: 0 11px;
@@ -1304,6 +1408,13 @@ pre {
   display: inline-block;
 }
 
+.tf-ready {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  gap: 6px;
+}
+
 .tf-dot-pending {
   background: var(--color-faint);
 }
@@ -1378,7 +1489,6 @@ pre {
 
 .tf-badge-stale {
   border-color: var(--color-stale);
-  border-style: dashed;
   background: var(--color-stale-soft);
   color: var(--color-stale);
 }
@@ -1487,6 +1597,10 @@ pre {
 }
 
 .tf-lane-title {
+  /* Edges run over the box but not through its name. */
+  position: relative;
+  z-index: 3;
+  background: var(--color-lane);
   margin-left: 2px;
   font-size: var(--text-lead);
   font-weight: 500;
@@ -1600,11 +1714,18 @@ pre {
 /* Zoomed out, a card keeps its place and size but says less, in larger type. */
 [data-far="true"] .tf-node-card {
   justify-content: center;
-  gap: 10px;
+  gap: 6px;
 }
 
-[data-far="true"] :is(.tf-node-preview, .tf-node-model, .tf-node-title > svg, .tf-node-marks > .tf-badge) {
+[data-far="true"] :is(.tf-node-preview, .tf-node-title > svg, .tf-node-marks > .tf-badge),
+[data-tiny="true"] .tf-node-card .tf-node-model {
   display: none;
+}
+
+[data-far="true"] .tf-node-model {
+  margin: 0;
+  font-size: 1rem;
+  line-height: 1.375rem;
 }
 
 [data-far="true"] .tf-node-card .tf-status {
@@ -1647,8 +1768,9 @@ pre {
   background: transparent;
 }
 
-.tf-node-card[data-dimmed="true"] {
-  opacity: 0.3;
+/* Fade what is on the card, not the card: the dots and lines behind it must not show through. */
+.tf-node-card[data-dimmed="true"] > * {
+  opacity: 0.45;
 }
 
 .tf-node-card[data-blast="true"] {
@@ -2001,7 +2123,7 @@ pre {
 .tf-commandbar-wrap .tf-notice {
   align-items: center;
   justify-content: flex-start;
-  margin-block: 0;
+  margin: 0 auto;
 }
 
 .tf-point-panel {
@@ -2019,11 +2141,16 @@ pre {
   overflow-wrap: anywhere;
 }
 
-.tf-inbox-view .tf-point-decision[data-current="true"] {
-  border-color: var(--color-accent);
-  background: var(--color-accent-soft);
+/* One card for everything that waits for a person. The section heading says which kind it is. */
+.tf-inbox-card {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
 }
 
+.tf-inbox-card,
 .tf-inbox-view .tf-point-decision {
   padding: 16px 18px;
   border-radius: var(--radius-card);
@@ -2054,12 +2181,6 @@ pre {
   gap: 6px;
   font-size: var(--text-caption);
   white-space: pre-wrap;
-}
-
-.tf-inbox-view .tf-decision-question {
-  padding: 10px 12px;
-  border-radius: var(--radius-tight);
-  background: var(--color-warning-soft);
 }
 
 .tf-decision-buttons,
@@ -3241,11 +3362,15 @@ pre.tf-raw {
 /* Above the composer and the panel's buttons. Clicks go through to what is underneath. */
 .tf-toast-stack {
   position: fixed;
-  right: 20px;
-  bottom: 150px;
+  /* The middle of the top bar is empty. Anywhere lower, a message lands on cards, buttons or the zoom controls. */
+  top: 12px;
+  left: 50%;
+  width: max-content;
+  translate: -50%;
   pointer-events: none;
   display: flex;
   flex-direction: column;
+  align-items: center;
   gap: 8px;
   z-index: 60;
   max-width: min(400px, calc(100vw - 32px));

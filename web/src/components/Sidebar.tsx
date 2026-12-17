@@ -29,6 +29,7 @@ import {
 import type { UpdateGoalInput } from '../../../shared/interfaces.ts';
 import { HARNESSES } from '../../../shared/types.ts';
 import type {
+  Edge,
   Goal,
   HarnessKind,
   Point,
@@ -38,9 +39,11 @@ import {
   type HealthResponse,
   type SseConnectionState,
 } from '../lib/api.ts';
-import { getHarnessShortName, harnessStatusLabel } from '../lib/layout.ts';
+import { getHarnessShortName, getStatusPresentation, harnessStatusLabel, isFutureHumanGate, isPointLive } from '../lib/layout.ts';
+import { StatusLabel } from './StatusIcon.tsx';
 import type { SettingsTab } from './SettingsModal.tsx';
 import { PathField } from './PathField.tsx';
+import { ResizeHandle } from './ResizeHandle.tsx';
 
 interface SidebarProps {
   open: boolean;
@@ -61,6 +64,11 @@ interface SidebarProps {
   onDeleteGoal: (goalId: string) => Promise<void>;
   tasks: Task[];
   points: Point[];
+  edges: Edge[];
+  pointsById: ReadonlyMap<string, Point>;
+  liveRunIds: string[];
+  selectedPointId: string | null;
+  onSelectPoint: (pointId: string) => void;
   focusedTaskId: string | null;
   onFocusTask: (taskId: string | null) => void;
   onCreateTask: (data: { title: string; description?: string }) => Promise<void>;
@@ -105,6 +113,17 @@ export function TrifoldLogo({ size = 20 }: { size?: number }) {
   );
 }
 
+/** A section title that folds what is under it. */
+function NavToggle({ open, onToggle, children }: { open: boolean; onToggle: () => void; children: React.ReactNode }) {
+  const Icon = open ? ChevronDown : ChevronRight;
+  return (
+    <button type="button" className="tf-nav-fold" aria-expanded={open} onClick={onToggle}>
+      <span>{children}</span>
+      <Icon size={14} aria-hidden="true" />
+    </button>
+  );
+}
+
 function GoalAction({ icon: Icon, label, onClick, disabled }: {
   icon: LucideIcon;
   label: string;
@@ -138,6 +157,11 @@ export function Sidebar({
   onDeleteGoal,
   tasks,
   points,
+  edges,
+  pointsById,
+  liveRunIds,
+  selectedPointId,
+  onSelectPoint,
   focusedTaskId,
   onFocusTask,
   onCreateTask,
@@ -150,6 +174,9 @@ export function Sidebar({
   const [savingGoal, setSavingGoal] = useState(false);
 
   const [archiveOpen, setArchiveOpen] = useState(false);
+  const [goalsOpen, setGoalsOpen] = useState(true);
+  const [tasksOpen, setTasksOpen] = useState(true);
+  const [openTasks, setOpenTasks] = useState<ReadonlySet<string>>(new Set());
   const visibleGoals = goals.filter(g => !g.archived)
     .sort((a, b) => Number(b.pinned) - Number(a.pinned));
   const archivedGoals = goals.filter(g => g.archived);
@@ -263,7 +290,7 @@ export function Sidebar({
         <div className="tf-nav">
           {/* Not about one Goal, so it stands above them all. */}
           <div className="tf-nav-row" data-current={globalOpen}>
-            <button type="button" aria-current={globalOpen} title={tr('所有目标里运行中、待拍板和失败的步骤')} onClick={onOpenGlobal}>
+            <button type="button" aria-current={globalOpen} title={tr('所有目标中运行中、待拍板和失败的步骤')} onClick={onOpenGlobal}>
               <Globe size={16} aria-hidden="true" />
               <span>{tr('全局指挥台')}</span>
             </button>
@@ -272,7 +299,7 @@ export function Sidebar({
           {/* Goals Section */}
           <section aria-label={tr('目标列表')}>
             <div className="tf-nav-heading">
-              <span>{tr('目标')}</span>
+              <NavToggle open={goalsOpen} onToggle={() => setGoalsOpen(v => !v)}>{tr('目标')}</NavToggle>
               <button
                 type="button"
                 className="tf-icon-btn"
@@ -285,7 +312,7 @@ export function Sidebar({
               </button>
             </div>
 
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+            <div hidden={!goalsOpen} className="tf-nav-list">
               {goals.length === 0 ? (
                 <div
                   style={{
@@ -406,11 +433,11 @@ export function Sidebar({
           {selectedGoalId && (
             <section aria-label={tr('任务列表')}>
               <div className="tf-nav-heading">
-                <span>{tr('任务')}<i>/</i>{sortedTasks.length}</span>
+                <NavToggle open={tasksOpen} onToggle={() => setTasksOpen(v => !v)}>{tr('任务')}<i>/</i>{sortedTasks.length}</NavToggle>
                 <button
                   type="button"
                   className="tf-icon-btn"
-                  onClick={() => setShowNewTask((v) => !v)}
+                  onClick={() => { setTasksOpen(true); setShowNewTask((v) => !v); }}
                   aria-label={tr('新建任务')}
                   title={tr('新建任务')}
                 >
@@ -468,7 +495,7 @@ export function Sidebar({
                 </form>
               )}
 
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+              <div hidden={!tasksOpen} className="tf-nav-list">
                 {sortedTasks.length === 0 ? (
                   <div
                     style={{
@@ -540,11 +567,21 @@ export function Sidebar({
                     }
 
                     return (
+                      <div key={t.id}>
                       <div
-                        key={t.id}
                         className="tf-nav-row tf-nav-task"
                         data-current={focused}
                       >
+                        {/* Folding and jumping are separate: the arrow only folds, the name only jumps. */}
+                        <button type="button" className="tf-icon-btn" disabled={!taskPoints.length}
+                          aria-expanded={openTasks.has(t.id)} aria-label={tr('{0} 的探索点', t.title)}
+                          onClick={() => setOpenTasks(prev => {
+                            const next = new Set(prev);
+                            if (!next.delete(t.id)) next.add(t.id);
+                            return next;
+                          })}>
+                          {openTasks.has(t.id) ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                        </button>
                         <button
                           type="button"
                           onClick={() => onFocusTask(focused ? null : t.id)}
@@ -614,6 +651,19 @@ export function Sidebar({
                           </div>
                         )}
                       </div>
+                      {openTasks.has(t.id) && (
+                        <ul className="tf-nav-points">
+                          {taskPoints.map(p => (
+                            <li key={p.id}>
+                              <button type="button" title={p.title} data-current={p.id === selectedPointId} onClick={() => onSelectPoint(p.id)}>
+                                <StatusLabel meta={getStatusPresentation(p.status, isPointLive(p, liveRunIds), isFutureHumanGate(p, new Map(pointsById), edges))} />
+                                <span className="tf-clamp-1">{p.title}</span>
+                              </button>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                      </div>
                     );
                   })
                 )}
@@ -648,8 +698,8 @@ export function Sidebar({
               <strong>{tr('页面和本机 Trifold 后台的连接')}</strong>
               <p>{sseState.connected
                 ? tr('运行进度、结论和图谱改动会自动出现，不用刷新页面。')
-                : tr('连上之前，这里的内容可能不是最新的。会自动重试。')}</p>
-              <p>{tr('它不代表互联网连接，也不代表 AI 工具已登录。')}</p>
+                : tr('连接恢复前，页面内容可能不是最新。系统会自动重试。')}</p>
+              <p>{tr('此状态不代表互联网连接，也不代表 AI 工具已登录。')}</p>
               {health?.dataDir && <PathField label={tr('Trifold 数据目录（目标和运行记录）')} path={health.dataDir} />}
             </div>
             <label className="tf-icon-btn tf-language-icon">
@@ -677,6 +727,7 @@ export function Sidebar({
             </button>
           </div>
         </div>
+        <ResizeHandle name="sidebar" edge="right" min={180} max={420} label={tr('调整侧边栏宽度')} />
       </aside>
     </>
   );
@@ -699,7 +750,7 @@ function HarnessSummaryBar({
   const total = HARNESSES.length;
   const summary = !loaded
     ? hasError ? tr('未连接') : tr('检测中')
-    : ready.length ? tr('{0}/{1} 就绪', ready.length, total) : tr('都不可用');
+    : ready.length ? tr('{0}/{1} 就绪', ready.length, total) : tr('均不可用');
 
   const tooltipLines = harnesses.map((h) => {
     const name = getHarnessShortName(h.kind);

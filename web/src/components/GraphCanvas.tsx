@@ -95,6 +95,7 @@ const UNFITTED_VIEW: ViewportTransform = { x: 24, y: 24, scale: 1 };
 const MIN_SCALE = 0.35;
 const MAX_SCALE = 1.8;
 const READABLE_MIN_SCALE = 0.85;
+const OPEN_WHOLE_SCALE = 0.6;
 
 export function GraphCanvas({
   goalId,
@@ -166,13 +167,14 @@ export function GraphCanvas({
     (mode: 'readable' | 'overview', rect: DOMRect): ViewportTransform => {
       const pad = rect.width < 640 ? 8 : 16;
       const availW = Math.max(1, rect.width - pad * 2);
-      // 适配 also keeps the last row clear of the zoom controls.
-      const availH = Math.max(1, rect.height - pad - (mode === 'overview' ? 60 : pad));
+      // Keep the last row clear of the zoom controls.
+      const availH = Math.max(1, rect.height - pad - 60);
       // The world already includes CANVAS_PAD on each side of the lanes.
       const contentW = Math.max(1, layout.width - 2 * CANVAS_PAD);
       const contentH = Math.max(1, layout.height - 2 * CANVAS_PAD);
-      const rawFitScale = Math.min(availW / contentW, availH / contentH);
-      const scale = Math.min(1, mode === 'overview' ? rawFitScale : Math.max(READABLE_MIN_SCALE, rawFitScale));
+      const all = Math.min(1, availW / contentW, availH / contentH);
+      // A Goal opens on its whole graph, unless that would be too small to read.
+      const scale = mode === 'overview' || all >= OPEN_WHOLE_SCALE ? all : READABLE_MIN_SCALE;
 
       const focusNode =
         mode === 'readable'
@@ -182,14 +184,11 @@ export function GraphCanvas({
             layout.nodes.find((n) => n.point.status === 'failed' || n.point.status === 'stale')
           : undefined;
 
-      // Start at the top left, and pan only as far as the point that needs attention.
-      const start = { x: pad - CANVAS_PAD * scale, y: pad - CANVAS_PAD * scale, scale };
-      const fitsX = contentW * scale <= availW;
-      const fitsY = contentH * scale <= availH;
-      if (fitsX) start.x = 0;
-      if (fitsY) start.y = 0;
-      if (mode === 'overview') return { x: 0, y: 0, scale, whole: true };
-      return focusNode && !(fitsX && fitsY) ? reveal(start, focusNode, rect) : start;
+      // In the middle where there is room. Otherwise from the top left, panned only as far as the point that needs attention.
+      const place = (content: number, avail: number) => pad - CANVAS_PAD * scale + Math.max(0, avail - content * scale) / 2;
+      const start = { x: place(contentW, availW), y: place(contentH, availH), scale };
+      if (mode === 'overview') return { ...start, whole: true };
+      return focusNode && scale > all ? reveal(start, focusNode, rect) : start;
     },
     [layout.width, layout.height, layout.nodes, layout.nodesById, selectedPointId, liveRunIds, pointsById, edges],
   );
@@ -284,6 +283,8 @@ export function GraphCanvas({
       next = fitFor('overview', pane);
       home = undefined;
     }
+    // The first Points of an empty Goal.
+    if (last && !last.layout.nodes.length && layout.nodes.length) next = fitFor('readable', pane);
     // Whatever the reader was looking at may be gone, for example with an archived Task.
     if (last && layout !== last.layout) next = inReach(next, layout, pane);
     detour.current = home ? { view: next, home } : null;
@@ -494,6 +495,7 @@ export function GraphCanvas({
       <div
         ref={worldRef}
         data-far={transform.scale < 0.8}
+        data-tiny={transform.scale < 0.5}
         style={{
           position: 'absolute',
           left: 0,
@@ -504,19 +506,8 @@ export function GraphCanvas({
           transformOrigin: '0 0',
         }}
       >
-        {/* 0. Cross-Task Structural Edges (behind Task swimlanes so they never slash over other Task blocks) */}
-        <svg
-          width={layout.width}
-          height={layout.height}
-          data-edge-layer="under-lanes"
-          style={{
-            position: 'absolute',
-            inset: 0,
-            zIndex: 0,
-            pointerEvents: 'none',
-            overflow: 'visible',
-          }}
-        >
+        {/* 0. Arrowheads */}
+        <svg width={0} height={0} style={{ position: 'absolute' }} aria-hidden="true">
           <defs>
             <marker
               id="tf-arrow-default"
@@ -563,29 +554,6 @@ export function GraphCanvas({
               <path d="M 2 1.5 L 8 5 L 2 8.5" fill="none" stroke="var(--color-link)" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
             </marker>
           </defs>
-
-          {layout.edges
-            .filter(({ edge }) => {
-              const fromTask = layout.nodesById.get(edge.fromPointId)?.taskId;
-              const toTask = layout.nodesById.get(edge.toPointId)?.taskId;
-              const isHighlighted = focusLineage?.highlightedEdgeIds.has(edge.id) ?? false;
-              return fromTask !== toTask && !isHighlighted;
-            })
-            .map(({ edge, path }) => {
-              const dimmed = focusLineage !== null;
-              return (
-                <path
-                  key={edge.id}
-                  d={path}
-                  fill="none"
-                  stroke="var(--color-edge)"
-                  strokeWidth={1.6}
-                  markerEnd="url(#tf-arrow-default)"
-                  opacity={dimmed ? (isHoverFocus ? 0.16 : 0.42) : 0.9}
-                  style={{ transition: 'opacity 160ms ease, stroke 160ms ease, stroke-width 160ms ease' }}
-                />
-              );
-            })}
         </svg>
 
         {/* 1. Task Swimlanes */}
@@ -601,7 +569,6 @@ export function GraphCanvas({
                 top: lane.y,
                 width: lane.width,
                 height: lane.height,
-                zIndex: 1,
                 ...laneDots(lane, transform.scale),
               }}
             >
@@ -654,11 +621,10 @@ export function GraphCanvas({
           );
         })}
 
-        {/* 2. Same-Task & Highlighted Lineage Edges (above Task swimlanes, below Point cards) */}
+        {/* 2. Every edge, above the Task boxes and below their titles and the Point cards */}
         <svg
           width={layout.width}
           height={layout.height}
-          data-edge-layer="over-lanes"
           style={{
             position: 'absolute',
             inset: 0,
@@ -669,12 +635,8 @@ export function GraphCanvas({
         >
           {/* ONE crisp 1px structural cubic bezier line per linked (A, B) pair */}
           {layout.edges
-            .filter(({ edge }) => {
-              const fromTask = layout.nodesById.get(edge.fromPointId)?.taskId;
-              const toTask = layout.nodesById.get(edge.toPointId)?.taskId;
-              const isHighlighted = focusLineage?.highlightedEdgeIds.has(edge.id) ?? false;
-              return fromTask === toTask || isHighlighted;
-            })
+            // Lines share trunks, so the highlighted ones go on top.
+            .toSorted((a, b) => Number(focusLineage?.highlightedEdgeIds.has(a.edge.id) ?? false) - Number(focusLineage?.highlightedEdgeIds.has(b.edge.id) ?? false))
             .map(({ edge, path }) => {
             const isHighlighted =
               focusLineage?.highlightedEdgeIds.has(edge.id) ?? false;
@@ -689,7 +651,9 @@ export function GraphCanvas({
             let stroke = 'var(--color-edge)';
             let marker = 'url(#tf-arrow-default)';
             let strokeWidth = 1.6;
-            let opacity = 0.9;
+            // The steps of one Task are the main line. What a Task takes from another stays quieter until asked for.
+            const crossTask = layout.nodesById.get(edge.fromPointId)?.taskId !== layout.nodesById.get(edge.toPointId)?.taskId;
+            let opacity = crossTask ? 0.6 : 0.95;
 
             if (isReadEdge) {
               // Active card actually read this upstream node's Session
@@ -888,7 +852,7 @@ export function GraphCanvas({
           <Scan size={15} />
           <span>{tr('适配')}</span>
         </button>
-        <button type="button" className="tf-btn" onClick={() => fitView('readable')} title={tr('回到适读大小 (85%+)')}>
+        <button type="button" className="tf-btn" onClick={() => fitView('readable')} title={tr('回到刚打开时的位置和大小')}>
           {tr('重置')}
         </button>
       </div>

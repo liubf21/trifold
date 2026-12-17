@@ -12,6 +12,8 @@ import type {
   Task,
 } from '../../../shared/types.ts';
 
+import { routeEdges } from './edges.ts';
+
 export const NODE_WIDTH = 250;
 export const NODE_HEIGHT = 122;
 export const COL_GAP = 126;
@@ -49,8 +51,6 @@ export interface LayoutLane {
 export interface LayoutEdge {
   edge: Edge;
   path: string;
-  labelX: number;
-  labelY: number;
   crossReadCount: number;
 }
 
@@ -358,29 +358,9 @@ export function isFutureHumanGate(point: Point, pointsById: Map<string, Point>, 
   return point.status === 'needs_human' && !isActiveHumanGate(point, pointsById, edges);
 }
 
-function buildEdgePath(from: LayoutNode, to: LayoutNode): {
-  path: string;
-  labelX: number;
-  labelY: number;
-} {
+/** Only for links that do not go to a later column, which the column layout normally rules out. */
+function buildEdgePath(from: LayoutNode, to: LayoutNode): string {
   const sameCol = Math.abs(from.x - to.x) < 4;
-  const forward = to.x > from.x + 4;
-
-  if (forward) {
-    const x1 = from.x + from.width;
-    const y1 = from.y + from.height / 2;
-    const x2 = to.x;
-    // Separate converging arrowheads without moving them onto the rounded corners.
-    const inset = to.height / 3;
-    const offset = Math.max(-inset, Math.min(inset, (from.y - to.y) / 10));
-    const y2 = to.y + to.height / 2 + offset;
-    const dx = Math.max(40, (x2 - x1) * 0.48);
-    return {
-      path: `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`,
-      labelX: (x1 + x2) / 2,
-      labelY: (y1 + y2) / 2,
-    };
-  }
 
   if (sameCol) {
     const goingDown = to.y > from.y;
@@ -393,11 +373,7 @@ function buildEdgePath(from: LayoutNode, to: LayoutNode): {
     // Adjacent vertical nodes in same column: direct subtle curve
     if (dist <= ROW_GAP + LANE_GAP + LANE_PADDING_TOP + 24) {
       const cy = (y1 + y2) / 2;
-      return {
-        path: `M ${x1} ${y1} C ${x1} ${cy}, ${x2} ${cy}, ${x2} ${y2}`,
-        labelX: x1 + 8,
-        labelY: cy,
-      };
+      return `M ${x1} ${y1} C ${x1} ${cy}, ${x2} ${cy}, ${x2} ${y2}`;
     }
 
     // Distant vertical nodes in same column: route along right edge cleanly
@@ -405,11 +381,7 @@ function buildEdgePath(from: LayoutNode, to: LayoutNode): {
     const ry1 = from.y + from.height / 2;
     const ry2 = to.y + to.height / 2;
     const offset = Math.min(64, Math.max(36, dist * 0.16));
-    return {
-      path: `M ${rx} ${ry1} C ${rx + offset} ${ry1}, ${rx + offset} ${ry2}, ${rx} ${ry2}`,
-      labelX: rx + offset * 0.78,
-      labelY: (ry1 + ry2) / 2,
-    };
+    return `M ${rx} ${ry1} C ${rx + offset} ${ry1}, ${rx + offset} ${ry2}, ${rx} ${ry2}`;
   }
 
   // Backward edge (e.g., layout fallback): smooth top arch
@@ -418,11 +390,7 @@ function buildEdgePath(from: LayoutNode, to: LayoutNode): {
   const x2 = to.x + to.width * 0.5;
   const y2 = to.y;
   const archY = Math.min(y1, y2) - Math.min(72, Math.max(38, Math.abs(x1 - x2) * 0.14));
-  return {
-    path: `M ${x1} ${y1} C ${x1} ${archY}, ${x2} ${archY}, ${x2} ${y2}`,
-    labelX: (x1 + x2) / 2,
-    labelY: archY + 8,
-  };
+  return `M ${x1} ${y1} C ${x1} ${archY}, ${x2} ${archY}, ${x2} ${y2}`;
 }
 
 function buildCrossReadArcPath(from: LayoutNode, to: LayoutNode): {
@@ -697,17 +665,17 @@ export function computeGraphLayout(
 
   // ONE crisp structural edge per linked (fromPointId, toPointId) pair
   const layoutEdges: LayoutEdge[] = [];
-  for (const edge of uniqueEdges) {
+  const links = uniqueEdges.flatMap(edge => {
     const from = nodesById.get(edge.fromPointId);
     const to = nodesById.get(edge.toPointId);
-    if (!from || !to) continue;
-    const geom = buildEdgePath(from, to);
+    return from && to ? [{ id: edge.id, edge, from, to }] : [];
+  });
+  const routes = routeEdges(links.filter(l => l.to.col > l.from.col), nodes, lanes);
+  for (const { edge, from, to } of links) {
     const pairKey = `${edge.fromPointId}=>${edge.toPointId}`;
     layoutEdges.push({
       edge,
-      path: geom.path,
-      labelX: geom.labelX,
-      labelY: geom.labelY,
+      path: routes.get(edge.id) ?? buildEdgePath(from, to),
       crossReadCount: crossByPair.get(pairKey)?.length ?? 0,
     });
   }

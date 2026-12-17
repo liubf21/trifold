@@ -183,7 +183,8 @@ export function App() {
   const pushToast = useCallback(
     (message: string, tone: ToastItem['tone'] = 'info') => {
       const id = nextToastId.current++;
-      setToasts((prev) => [...prev.slice(-3), { id, tone, message }]);
+      // Saying it again replaces the first one.
+      setToasts((prev) => [...prev.filter((t) => t.message !== message).slice(-3), { id, tone, message }]);
       window.setTimeout(() => {
         setToasts((prev) => prev.filter((t) => t.id !== id));
       }, tone === 'error' ? 6500 : 4200);
@@ -1066,6 +1067,11 @@ export function App() {
         onDeleteGoal={handleDeleteGoal}
         tasks={activeTasks}
         points={activePoints}
+        edges={edges}
+        pointsById={pointsById}
+        liveRunIds={stoppableRunIds}
+        selectedPointId={selectedPointId}
+        onSelectPoint={(id) => { setSidebarOpen(false); handleSelectPoint(id); }}
         focusedTaskId={focusedTaskId}
         onFocusTask={(id) => {
           if (activeView === 'global') setActiveView('graph');
@@ -1173,7 +1179,7 @@ export function App() {
                   {(selectedGoal.archived || livePointCount > 0) && (
                     <p>{[selectedGoal.archived && tr('已归档'), livePointCount > 0 && `${livePointCount} ${tr('运行中')}`].filter(Boolean).join(' · ')}</p>
                   )}
-                  <p>{tr('「{0}」里所有探索点、全部运行的累计，共 {1} 次运行。', goalLabel(selectedGoal), goalRuns.length)}</p>
+                  <p>{tr('「{0}」全部探索点的累计用量，共 {1} 次运行。', goalLabel(selectedGoal), goalRuns.length)}</p>
                   <UsagePanel usage={ledger && ledger.usage} runs={goalRuns} />
                   {selectedGoal.remote && (
                     <>
@@ -1496,6 +1502,7 @@ export function App() {
           key={goalModal.goal?.id ?? 'new'}
           {...goalModal}
           goals={goals}
+          autoSpawnedCount={autoSpawnedCount}
           fullAccess={health?.settings?.permissionMode === 'full-access'}
           onClose={() => setGoalModal(null)}
           onCreate={handleCreateGoal}
@@ -1527,12 +1534,7 @@ export function App() {
         healthError={healthError}
         refreshingHealth={refreshingHealth}
         onRefreshHealth={handleRefreshHealth}
-        goal={selectedGoal ?? null}
-        autoSpawnedCount={autoSpawnedCount}
         onUpdateSettings={handleUpdateSettings}
-        onUpdateMaxAutoSpawns={(goalId, maxAutoSpawns) =>
-          handleUpdateGoal(goalId, { maxAutoSpawns })
-        }
       />
 
       {/* Non-intrusive Hairline Toast Stack */}
@@ -1541,6 +1543,8 @@ export function App() {
           {toasts.map((t) => (
             <div key={t.id} className="tf-toast" data-tone={t.tone}>
               <span>{t.message}</span>
+              {/* A passing message goes by itself. Its button would only catch a second click meant for what is below. */}
+              {t.tone === 'error' && (
               <button
                 type="button"
                 className="tf-icon-btn"
@@ -1552,6 +1556,7 @@ export function App() {
               >
                 <X size={13} />
               </button>
+              )}
             </div>
           ))}
         </div>

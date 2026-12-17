@@ -53,7 +53,9 @@ runner.detectHarnesses = async () => HARNESSES.map(kind => ({
   detail: ['codex', 'agy'].includes(kind) ? undefined : '预览只模拟 Codex 和 AGY',
   // Codex reports its default model, the others do not: the page must show one and not guess the rest.
   defaultModel: kind === 'codex' ? 'sample-a' : '', defaultEffort: 'high', efforts: ['low', 'medium', 'high'],
-  models: ['sample-a', 'sample-b'], binaryPath: stub, version: 'preview',
+  models: ['sample-a', 'sample-b'], binaryPath: stub,
+  // A real CLI reports a version number here.
+  version: ['codex', 'agy'].includes(kind) ? '合成执行器' : null,
 }));
 
 const at = minute => new Date(Date.UTC(2026, 0, 5, 14, minute)).toISOString();
@@ -125,7 +127,8 @@ const rows = ['用户研究', '流程设计', '异常处理', '效果评估'].ma
   }).point);
   return row;
 });
-for (const [r, i, r2, i2] of [[0, 1, 1, 2], [1, 1, 0, 2], [2, 0, 1, 1], [1, 3, 2, 4], [2, 2, 3, 3], [3, 1, 2, 2]]) {
+for (const [r, i, r2, i2] of [[0, 1, 1, 2], [1, 1, 0, 2], [2, 0, 1, 1], [1, 3, 2, 4], [2, 2, 3, 3], [3, 1, 2, 2],
+  [0, 0, 2, 3], [1, 0, 1, 3], [3, 0, 0, 4]]) {
   store.createEdge({ goalId: big.id, fromPointId: rows[r][i].id, toPointId: rows[r2][i2].id });
 }
 

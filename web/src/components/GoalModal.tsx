@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { FolderOpen, Loader2, X } from 'lucide-react';
 import type { UpdateGoalInput } from '../../../shared/interfaces.ts';
-import { archivedTaskIds, isArchivedConclusion } from '../../../shared/types.ts';
+import { archivedTaskIds, AUTO_SPAWNS, isArchivedConclusion, parseAutoSpawnLimit } from '../../../shared/types.ts';
 import type { Goal, GoalRemoteConfig, SshHostEntry, SshTestResult } from '../../../shared/types.ts';
 import {
   fetchGoalGraph, fetchSshHosts, getErrorMessage, pickDirectory, testSshConnection,
@@ -78,13 +78,15 @@ interface GoalModalProps {
   goal?: Goal;
   focusBackground?: boolean;
   goals: Goal[];
+  /** Points AI has added to `goal` so far. */
+  autoSpawnedCount: number;
   fullAccess: boolean;
   onClose: () => void;
   onCreate: (data: { title: string; description?: string; cwd?: string; remote?: GoalRemoteConfig | null }) => Promise<void>;
   onUpdate: (goalId: string, data: UpdateGoalInput) => Promise<void>;
 }
 
-export function GoalModal({ goal, focusBackground, goals, fullAccess, onClose, onCreate, onUpdate }: GoalModalProps) {
+export function GoalModal({ goal, focusBackground, goals, autoSpawnedCount, fullAccess, onClose, onCreate, onUpdate }: GoalModalProps) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [initial] = useState({
     title: goal?.title ?? '',
@@ -93,6 +95,7 @@ export function GoalModal({ goal, focusBackground, goals, fullAccess, onClose, o
     cwd: goal?.cwd ?? '',
     sshTarget: goal?.remote?.sshTarget ?? '',
     remoteCwd: goal?.remote?.remoteCwd ?? '',
+    limit: String(goal?.maxAutoSpawns ?? ''),
   });
   const [draft, setDraft] = useState(initial);
   const change = (patch: Partial<typeof initial>) => setDraft(prev => ({ ...prev, ...patch }));
@@ -125,12 +128,13 @@ export function GoalModal({ goal, focusBackground, goals, fullAccess, onClose, o
   const description = draft.description.trim();
   const cwd = draft.cwd.trim();
   const remote = draft.ssh ? { sshTarget: draft.sshTarget.trim(), remoteCwd: draft.remoteCwd.trim() } : null;
-  const valid = Boolean(title && (remote ? remote.sshTarget && remote.remoteCwd : cwd));
+  const limit = parseAutoSpawnLimit(draft.limit);
+  const valid = (!goal || limit !== undefined) && Boolean(title && (remote ? remote.sshTarget && remote.remoteCwd : cwd));
   const heading = goal ? tr('目标设置') : tr('新建目标');
 
   function close() {
     if (saving) return;
-    if (JSON.stringify(draft) !== JSON.stringify(initial) && !window.confirm(tr('有未保存的内容，确定放弃吗？'))) return;
+    if (JSON.stringify(draft) !== JSON.stringify(initial) && !window.confirm(tr('有未保存的更改，确定放弃吗？'))) return;
     onClose();
   }
 
@@ -150,6 +154,7 @@ export function GoalModal({ goal, focusBackground, goals, fullAccess, onClose, o
   async function update(goal: Goal) {
     const patch: UpdateGoalInput = {};
     if (title !== goal.title) patch.title = title;
+    if (limit !== goal.maxAutoSpawns) patch.maxAutoSpawns = limit;
     if (!remote && cwd !== goal.cwd) patch.cwd = cwd;
     if (remote?.sshTarget !== goal.remote?.sshTarget || remote?.remoteCwd !== goal.remote?.remoteCwd) patch.remote = remote;
     if (draft.description !== goal.description && description !== goal.description) {
@@ -287,6 +292,17 @@ export function GoalModal({ goal, focusBackground, goals, fullAccess, onClose, o
               </>
             )}
           </div>
+          {goal && (
+            <div className="tf-field">
+              <label htmlFor="goal-limit">{tr('探索点自动新增上限')}</label>
+              <input id="goal-limit" className="tf-input" type="number" inputMode="numeric" required disabled={goal.archived}
+                min={AUTO_SPAWNS.min} max={AUTO_SPAWNS.max} step={1}
+                value={draft.limit} onChange={e => change({ limit: e.target.value })} />
+              <small>{goal.archived
+                ? tr('已归档目标不可修改，取消归档后可调整。')
+                : tr('范围 {0}–{1}；设为 0 则禁止 AI 自动新增。已新增 {2} 个（含已完成）。', AUTO_SPAWNS.min, AUTO_SPAWNS.max, autoSpawnedCount)}</small>
+            </div>
+          )}
           {error && <div role="alert">{error}</div>}
         </div>
         <footer>

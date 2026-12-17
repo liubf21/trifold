@@ -1,19 +1,19 @@
 import { tr, type Message } from '../lib/i18n.ts';
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { ChevronRight, Minus, Plus, RefreshCw, X } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { ChevronRight, RefreshCw, X } from 'lucide-react';
 import {
   AUTO_SPAWNS,
   HARNESSES,
   parseAutoSpawnLimit,
   PERMISSION_MODES,
   REASONING_EFFORTS,
-  type Goal,
   type HarnessKind,
   type PermissionMode,
   type ReasoningEffort,
 } from '../../../shared/types.ts';
 import type { HealthResponse, SettingsPatch } from '../lib/api.ts';
 import { getHarnessShortName, harnessStatusLabel } from '../lib/layout.ts';
+import { shortPath } from '../lib/path.ts';
 
 const PERMISSION_MODE_META: Record<PermissionMode, { label: Message; title: Message }> = {
   'workspace-write': {
@@ -37,14 +37,7 @@ interface SettingsModalProps {
   healthError: string | null;
   refreshingHealth: boolean;
   onRefreshHealth: () => Promise<void>;
-  goal: Goal | null;
-  autoSpawnedCount: number;
   onUpdateSettings: (body: SettingsPatch) => Promise<void>;
-  onUpdateMaxAutoSpawns: (goalId: string, maxAutoSpawns: number) => Promise<void>;
-}
-
-function clampAutoSpawns(value: number): number {
-  return Math.min(AUTO_SPAWNS.max, Math.max(AUTO_SPAWNS.min, Math.round(value)));
 }
 
 export function SettingsModal({
@@ -55,10 +48,7 @@ export function SettingsModal({
   healthError,
   refreshingHealth,
   onRefreshHealth,
-  goal,
-  autoSpawnedCount,
   onUpdateSettings,
-  onUpdateMaxAutoSpawns,
 }: SettingsModalProps) {
   const open = tab !== null;
   const [savingSettings, setSavingSettings] = useState(false);
@@ -66,12 +56,6 @@ export function SettingsModal({
   const defaultLimit = health?.settings?.maxAutoSpawns;
   const parsedDefault = parseAutoSpawnLimit(defaultDraft ?? undefined);
   useEffect(() => setDefaultDraft(null), [open, defaultLimit]);
-  const [savingLimit, setSavingLimit] = useState(false);
-  const [draftLimit, setDraftLimit] = useState(String(goal?.maxAutoSpawns ?? AUTO_SPAWNS.default));
-  const limitInputRef = useRef<HTMLInputElement | null>(null);
-  const wheelTimerRef = useRef<number | null>(null);
-  const pendingWheelValueRef = useRef<number | null>(null);
-
   const harnesses = HARNESSES.map(kind => ({
     kind, label: getHarnessShortName(kind), info: health?.harnesses.find(h => h.kind === kind),
   }));
@@ -85,71 +69,6 @@ export function SettingsModal({
     return model ? `${label} ${info?.modelLabels?.[model] ?? model}` : [];
   });
   const permissionMode: PermissionMode = health?.settings?.permissionMode ?? 'workspace-write';
-  const goalDisabled = !goal || goal.archived || savingLimit;
-
-  useEffect(() => {
-    if (goal) setDraftLimit(String(goal.maxAutoSpawns));
-  }, [goal?.id, goal?.maxAutoSpawns, open]);
-
-  const commitMaxAutoSpawns = useCallback(
-    async (raw: number) => {
-      if (!goal || goal.archived) return;
-      const next = clampAutoSpawns(raw);
-      setDraftLimit(String(next));
-      if (next === goal.maxAutoSpawns) return;
-      setSavingLimit(true);
-      try {
-        await onUpdateMaxAutoSpawns(goal.id, next);
-      } catch {
-        setDraftLimit(String(goal.maxAutoSpawns));
-      } finally {
-        setSavingLimit(false);
-      }
-    },
-    [goal, onUpdateMaxAutoSpawns],
-  );
-
-  const flushPendingWheel = useCallback(() => {
-    if (wheelTimerRef.current !== null) {
-      window.clearTimeout(wheelTimerRef.current);
-      wheelTimerRef.current = null;
-    }
-    const pending = pendingWheelValueRef.current;
-    pendingWheelValueRef.current = null;
-    if (pending !== null) void commitMaxAutoSpawns(pending);
-  }, [commitMaxAutoSpawns]);
-
-  useEffect(() => {
-    return () => {
-      if (wheelTimerRef.current !== null) {
-        window.clearTimeout(wheelTimerRef.current);
-        wheelTimerRef.current = null;
-      }
-    };
-  }, []);
-
-  useEffect(() => {
-    const el = limitInputRef.current;
-    if (!el || !goal || goal.archived) return;
-    const onWheel = (e: WheelEvent) => {
-      if (e.deltaY === 0) return;
-      e.preventDefault();
-      const base = pendingWheelValueRef.current ?? Number.parseInt(el.value, 10);
-      const current = Number.isFinite(base) ? base : goal.maxAutoSpawns;
-      const next = clampAutoSpawns(current + (e.deltaY < 0 ? 1 : -1));
-      pendingWheelValueRef.current = next;
-      setDraftLimit(String(next));
-      if (wheelTimerRef.current !== null) window.clearTimeout(wheelTimerRef.current);
-      wheelTimerRef.current = window.setTimeout(() => {
-        wheelTimerRef.current = null;
-        const target = pendingWheelValueRef.current;
-        pendingWheelValueRef.current = null;
-        if (target !== null) void commitMaxAutoSpawns(target);
-      }, 220);
-    };
-    el.addEventListener('wheel', onWheel, { passive: false });
-    return () => el.removeEventListener('wheel', onWheel);
-  }, [tab, goal, commitMaxAutoSpawns]);
 
   if (!open) return null;
 
@@ -163,42 +82,6 @@ export function SettingsModal({
     }
   };
 
-  const handleCommitDraft = () => {
-    if (!goal) return;
-    flushPendingWheel();
-    const trimmed = draftLimit.trim();
-    if (!trimmed) {
-      setDraftLimit(String(goal.maxAutoSpawns));
-      return;
-    }
-    const parsed = Number(trimmed);
-    if (!Number.isFinite(parsed)) {
-      setDraftLimit(String(goal.maxAutoSpawns));
-      return;
-    }
-    void commitMaxAutoSpawns(parsed);
-  };
-
-  const handleStep = (delta: number) => {
-    if (!goal || goalDisabled) return;
-    if (wheelTimerRef.current !== null) {
-      window.clearTimeout(wheelTimerRef.current);
-      wheelTimerRef.current = null;
-      pendingWheelValueRef.current = null;
-    }
-    const parsed = Number.parseInt(draftLimit, 10);
-    const base = Number.isFinite(parsed) ? parsed : goal.maxAutoSpawns;
-    void commitMaxAutoSpawns(base + delta);
-  };
-
-  const handleClose = () => {
-    flushPendingWheel();
-    onClose();
-  };
-
-  const parsedDraft = Number.parseInt(draftLimit, 10);
-  const currentNumeric = Number.isFinite(parsedDraft) ? parsedDraft : (goal?.maxAutoSpawns ?? AUTO_SPAWNS.default);
-
   return (
     <div
       className="tf-modal-backdrop"
@@ -206,7 +89,7 @@ export function SettingsModal({
       aria-modal="true"
       aria-label={tr('设置')}
       onClick={(e) => {
-        if (e.target === e.currentTarget) handleClose();
+        if (e.target === e.currentTarget) onClose();
       }}
     >
       <div className="tf-modal" style={{ maxWidth: 540, maxHeight: 'min(100dvh - 40px, 760px)' }}>
@@ -235,7 +118,7 @@ export function SettingsModal({
           <button
             type="button"
             className="tf-icon-btn"
-            onClick={handleClose}
+            onClick={onClose}
             aria-label={tr('关闭窗口')}
           >
             <X size={16} />
@@ -285,13 +168,14 @@ export function SettingsModal({
                   <span className="tf-mono tf-clamp-1" title={info?.version ?? undefined} style={{ marginRight: 'auto' }}>
                     {info?.version}
                   </span>
-                  <span style={{ flexShrink: 0, color: info?.available ? 'var(--color-ink)' : undefined }}>
+                  <span className="tf-ready" style={{ color: info?.available ? 'var(--color-ink)' : undefined }}>
+                    <span className={`tf-dot tf-dot-${info ? info.available ? 'done' : 'failed' : 'pending'}`} />
                     {info ? harnessStatusLabel(info) : refreshingHealth ? tr('检测中') : tr('未知')}
                   </span>
                 </div>
                 {info?.available ? (
                   <div className="tf-mono tf-clamp-1" title={info.binaryPath ?? undefined}>
-                    {info.binaryPath}
+                    {info.binaryPath && shortPath(info.binaryPath)}
                   </div>
                 ) : info?.detail && info.binaryPath ? (
                   <div style={{ overflowWrap: 'anywhere' }}>{info.detail}</div>
@@ -309,27 +193,6 @@ export function SettingsModal({
             style={{ gap: 18 }}
             aria-label={tr('全局默认配置')}
           >
-            <form className="tf-settings-field" onSubmit={e => {
-              e.preventDefault();
-              if (!settingsBusy && parsedDefault !== undefined && parsedDefault !== defaultLimit) {
-                void handleSaveSettings({ maxAutoSpawns: parsedDefault });
-              }
-            }}>
-              <div className="tf-settings-label-row">
-                <label className="tf-settings-label" htmlFor="settings-default-limit">{tr('新目标默认派生上限')}</label>
-                <div className="tf-stepper">
-                  <input id="settings-default-limit" className="tf-input tf-mono tf-stepper-input"
-                    type="number" inputMode="numeric" min={AUTO_SPAWNS.min} max={AUTO_SPAWNS.max} step={1}
-                    disabled={settingsBusy || defaultLimit === undefined}
-                    value={defaultDraft ?? defaultLimit ?? ''} onChange={e => setDefaultDraft(e.target.value)} />
-                  <button type="submit" className="tf-btn tf-btn-sm"
-                    disabled={settingsBusy || parsedDefault === undefined || parsedDefault === defaultLimit}>
-                    {tr('保存')}
-                  </button>
-                </div>
-              </div>
-              <small>{tr('{0}–{1}，仅影响新目标。设为 0 禁止自动派生。', AUTO_SPAWNS.min, AUTO_SPAWNS.max)}</small>
-            </form>
             <label className="tf-settings-label-row">
               <span className="tf-settings-label">{tr('默认执行器')}</span>
               <select
@@ -427,9 +290,30 @@ export function SettingsModal({
 
             <button type="button" className="tf-settings-link" onClick={() => onTabChange('models')}>
               <span className="tf-settings-label">{tr('默认模型')}</span>
-              <span className="tf-clamp-1">{chosenModels.length ? chosenModels.join(tr('，')) : tr('都由各执行器自己决定')}</span>
+              <span className="tf-clamp-1">{chosenModels.length ? chosenModels.join(tr('，')) : tr('使用各执行器的默认模型')}</span>
               <ChevronRight size={16} aria-hidden="true" />
             </button>
+            <form className="tf-settings-field" onSubmit={e => {
+              e.preventDefault();
+              if (!settingsBusy && parsedDefault !== undefined && parsedDefault !== defaultLimit) {
+                void handleSaveSettings({ maxAutoSpawns: parsedDefault });
+              }
+            }}>
+              <div className="tf-settings-label-row">
+                <label className="tf-settings-label" htmlFor="settings-default-limit">{tr('探索点自动新增上限')}</label>
+                <div className="tf-stepper">
+                  <input id="settings-default-limit" className="tf-input tf-mono tf-stepper-input"
+                    type="number" inputMode="numeric" min={AUTO_SPAWNS.min} max={AUTO_SPAWNS.max} step={1}
+                    disabled={settingsBusy || defaultLimit === undefined}
+                    value={defaultDraft ?? defaultLimit ?? ''} onChange={e => setDefaultDraft(e.target.value)} />
+                  <button type="submit" className="tf-btn tf-btn-sm"
+                    disabled={settingsBusy || parsedDefault === undefined || parsedDefault === defaultLimit}>
+                    {tr('保存')}
+                  </button>
+                </div>
+              </div>
+              <small>{tr('新建目标的默认值，范围 {0}–{1}；设为 0 则禁止 AI 自动新增。现有目标请在「目标设置」中单独调整。', AUTO_SPAWNS.min, AUTO_SPAWNS.max)}</small>
+            </form>
           </section>}
 
           {/* Its own page: the list grows with every harness, and one scrollbar is enough. */}
@@ -437,7 +321,10 @@ export function SettingsModal({
             {[harnesses.filter(h => h.info?.available), harnesses.filter(h => !h.info?.available)].map((group, index) => group.length > 0 && (
               <div key={index} className="tf-settings-models">
                 <div className="tf-settings-label-row">
-                  <span className="tf-settings-heading">{index ? tr('未就绪') : tr('就绪')}</span>
+                  <span className="tf-settings-heading tf-ready">
+                    <span className={`tf-dot tf-dot-${index ? 'failed' : 'done'}`} />
+                    {index ? tr('未就绪') : tr('就绪')}
+                  </span>
                   {!index && <span className="tf-settings-heading">{tr('实际强度')}</span>}
                 </div>
                 {group.map(({ kind, label, info }) => {
@@ -476,93 +363,6 @@ export function SettingsModal({
               </div>
             ))}
           </section>}
-
-          {tab === 'run' && goal && (
-            <section
-              className="tf-settings-section"
-              style={{ gap: 10, paddingTop: 16, borderTop: '1px solid var(--color-border)' }}
-              aria-label={tr('当前目标配置')}
-            >
-              <div className="tf-settings-label-row">
-                <span className="tf-settings-heading">{tr('当前目标')}</span>
-                <span
-                  className="tf-clamp-1"
-                  title={goal.title}
-                  style={{ fontSize: 'var(--text-caption)', color: 'var(--color-muted)', maxWidth: 260 }}
-                >
-                  {goal.title}
-                </span>
-              </div>
-
-              <div className="tf-settings-field">
-                <div className="tf-settings-label-row">
-                  <label htmlFor="settings-max-auto-spawns" className="tf-settings-label">
-                    {tr('Agent 自动派生上限')}
-                  </label>
-                  <span
-                    className="tf-mono tf-tabular"
-                    style={{ fontSize: 'var(--text-caption)', color: 'var(--color-muted)' }}
-                  >
-                    {tr('已派生')} {autoSpawnedCount} / {goal.maxAutoSpawns}
-                  </span>
-                </div>
-
-                <div className="tf-stepper">
-                  <button
-                    type="button"
-                    className="tf-btn tf-btn-sm"
-                    disabled={goalDisabled || currentNumeric <= AUTO_SPAWNS.min}
-                    onClick={() => handleStep(-1)}
-                    aria-label={tr('减少自动派生上限')}
-                  >
-                    <Minus size={13} />
-                  </button>
-                  <input
-                    id="settings-max-auto-spawns"
-                    ref={limitInputRef}
-                    type="number"
-                    inputMode="numeric"
-                    min={AUTO_SPAWNS.min}
-                    max={AUTO_SPAWNS.max}
-                    step={1}
-                    disabled={goalDisabled}
-                    className="tf-input tf-mono tf-tabular tf-stepper-input"
-                    aria-label={tr('Agent 自动派生上限')}
-                    value={draftLimit}
-                    onChange={(e) => setDraftLimit(e.target.value)}
-                    onBlur={handleCommitDraft}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') {
-                        e.preventDefault();
-                        handleCommitDraft();
-                      }
-                    }}
-                  />
-                  <button
-                    type="button"
-                    className="tf-btn tf-btn-sm"
-                    disabled={goalDisabled || currentNumeric >= AUTO_SPAWNS.max}
-                    onClick={() => handleStep(1)}
-                    aria-label={tr('增加自动派生上限')}
-                  >
-                    <Plus size={13} />
-                  </button>
-                  <span
-                    className="tf-mono tf-tabular"
-                    style={{ fontSize: 'var(--text-caption)', color: 'var(--color-muted)', marginLeft: 4 }}
-                  >
-                    {AUTO_SPAWNS.min}–{AUTO_SPAWNS.max}
-                  </span>
-                </div>
-
-                <div style={{ fontSize: 'var(--text-caption)', color: 'var(--color-muted)' }}>
-                  {goal.archived
-                    ? tr('已归档目标不可修改，取消归档后可调整。')
-                    : tr('已完成的派生节点也计入额度。可直接输入或滚轮调整，设为 0 则禁止自动派生。')}
-                </div>
-              </div>
-            </section>
-          )}
         </div>
 
         {/* Footer */}
@@ -576,7 +376,7 @@ export function SettingsModal({
             gap: 10,
           }}
         >
-          <button type="button" className="tf-btn tf-btn-sm" onClick={handleClose}>
+          <button type="button" className="tf-btn tf-btn-sm" onClick={onClose}>
             {tr('完成')}
           </button>
         </div>

@@ -1,0 +1,51 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import type { Edge, Point, Task } from '../shared/types.ts';
+import { computeGraphLayout } from '../web/src/lib/layout.ts';
+
+/** Points along a path through its control points. The line itself stays inside them. */
+function* along(path: string) {
+  let last: number[] | undefined;
+  for (const [, x, y] of path.matchAll(/(-?[\d.]+) (-?[\d.]+)/g)) {
+    const next = [Number(x), Number(y)];
+    if (last) for (let t = 0; t <= 1; t += 0.01) yield { x: last[0]! + (next[0]! - last[0]!) * t, y: last[1]! + (next[1]! - last[1]!) * t };
+    last = next;
+  }
+}
+
+test('no line runs behind a card it does not join', () => {
+  const tasks = [0, 1, 2].map(i => ({ id: `t${i}`, title: `T${i}`, position: i }) as unknown as Task);
+  const points = tasks.flatMap(task => [0, 1, 2, 3, 4].map(i => ({ id: `${task.id}-${i}`, taskId: task.id, title: '', status: 'pending', createdAt: String(i) }) as unknown as Point));
+  const link = (from: string, to: string) => ({ id: `${from}>${to}`, fromPointId: from, toPointId: to }) as unknown as Edge;
+  const edges = [
+    ...points.filter(p => !p.id.endsWith('-4')).map(p => link(p.id, p.id.slice(0, 3) + (Number(p.id.slice(3)) + 1))),
+    link('t0-0', 't0-3'), link('t0-0', 't2-4'), link('t0-1', 't1-3'), link('t2-0', 't0-4'), link('t2-1', 't1-4'), link('t0-2', 't2-3'),
+  ];
+  const { edges: drawn, nodes } = computeGraphLayout(tasks, points, edges, [], new Map());
+  assert.equal(drawn.length, edges.length);
+  for (const { edge, path } of drawn) {
+    for (const { x, y } of along(path)) {
+      const hit = nodes.find(n => n.point.id !== edge.fromPointId && n.point.id !== edge.toPointId &&
+        x > n.x && x < n.x + n.width && y > n.y && y < n.y + n.height);
+      assert.equal(hit?.point.id, undefined, `${edge.id} passes behind a card`);
+    }
+  }
+});
+
+test('lines into a card mirror lines out of one', () => {
+  const task = { id: 't', title: 'T', position: 0 } as unknown as Task;
+  const points = ['a', 'b', 'c', 'd'].map((id, i) => ({ id, taskId: 't', title: '', status: 'pending', createdAt: String(i) }) as unknown as Point);
+  const edges = [['a', 'b'], ['a', 'c'], ['b', 'd'], ['c', 'd']].map(([from, to]) =>
+    ({ id: `${from}>${to}`, fromPointId: from, toPointId: to }) as unknown as Edge);
+  const { edges: drawn, nodesById } = computeGraphLayout([task], points, edges, [], new Map());
+  const [a, d] = [nodesById.get('a')!, nodesById.get('d')!];
+  const axis = (a.x + a.width + d.x) / 2;
+  const round = (n: number) => Math.round(n * 10) / 10;
+  const path = (id: string) => [...along(drawn.find(e => e.edge.id === id)!.path)];
+  for (const [out, back] of [['a>b', 'b>d'], ['a>c', 'c>d']]) {
+    const mirrored = new Set(path(out!).map(p => `${round(2 * axis - p.x)} ${round(p.y)}`));
+    for (const p of path(back!).filter((_, i) => i % 25 === 0)) {
+      assert.ok([...mirrored].some(m => { const [x, y] = m.split(' ').map(Number); return Math.hypot(x! - p.x, y! - p.y) < 3; }), `${back} is not the mirror of ${out}`);
+    }
+  }
+});

@@ -138,7 +138,7 @@ export function InboxView({
               <h2 style={{ margin: 0, fontSize: 'var(--text-lead)', fontWeight: 600 }}>
                 {tr('待人工拍板')}
               </h2>
-              <span className="tf-badge tf-badge-needs_human tf-mono tf-tabular">
+              <span className="tf-badge tf-mono tf-tabular">
                 {needsHumanPoints.length}
               </span>
             </div>
@@ -177,7 +177,7 @@ export function InboxView({
                 <h2 style={{ margin: 0, fontSize: 'var(--text-lead)', fontWeight: 600 }}>
                   {tr('已过期 · 需要重算')}
                 </h2>
-                <span className="tf-badge tf-badge-stale tf-mono tf-tabular">
+                <span className="tf-badge tf-mono tf-tabular">
                   {stalePoints.length}
                 </span>
               </div>
@@ -185,7 +185,7 @@ export function InboxView({
               {stalePoints.length > 1 && (
                 <button
                   type="button"
-                  className="tf-btn tf-btn-sm tf-btn-stale"
+                  className="tf-btn tf-btn-sm"
                   disabled={rerunningAllStale}
                   onClick={async () => {
                     setRerunningAllStale(true);
@@ -218,17 +218,7 @@ export function InboxView({
                   <article
                     key={point.id}
                     aria-label={point.title}
-                    style={{
-                      padding: '14px 16px',
-                      borderRadius: 'var(--radius-card)',
-                      border: '1.5px dashed var(--color-stale)',
-                      background: 'var(--color-surface)',
-                      display: 'flex',
-                      alignItems: 'flex-start',
-                      justifyContent: 'space-between',
-                      gap: 16,
-                      flexWrap: 'wrap',
-                    }}
+                    className="tf-inbox-card"
                   >
                     <div
                       style={{
@@ -265,7 +255,6 @@ export function InboxView({
                       <div
                         style={{
                           fontSize: 'var(--text-caption)',
-                          color: 'var(--color-stale)',
                           lineHeight: 1.5,
                         }}
                       >
@@ -298,7 +287,7 @@ export function InboxView({
                       </button>
                       <button
                         type="button"
-                        className={unfinished.length ? 'tf-btn tf-btn-sm' : 'tf-btn tf-btn-sm tf-btn-primary'}
+                        className="tf-btn tf-btn-sm"
                         disabled={busy}
                         onClick={async () => {
                           setRunningId(point.id);
@@ -339,7 +328,7 @@ export function InboxView({
               <h2 style={{ margin: 0, fontSize: 'var(--text-lead)', fontWeight: 600 }}>
                 {tr('执行失败')}
               </h2>
-              <span className="tf-badge tf-badge-failed tf-mono tf-tabular">
+              <span className="tf-badge tf-mono tf-tabular">
                 {failedPoints.length}
               </span>
             </div>
@@ -352,17 +341,7 @@ export function InboxView({
                 return (
                   <div
                     key={point.id}
-                    style={{
-                      padding: '14px 16px',
-                      borderRadius: 'var(--radius-card)',
-                      border: '1px solid var(--color-danger)',
-                      background: 'var(--color-surface)',
-                      display: 'flex',
-                      alignItems: 'flex-start',
-                      justifyContent: 'space-between',
-                      gap: 16,
-                      flexWrap: 'wrap',
-                    }}
+                    className="tf-inbox-card"
                   >
                     <div
                       style={{
@@ -410,10 +389,6 @@ export function InboxView({
                       <div
                         className={latestRun?.status === 'interrupted' ? undefined : 'tf-mono'}
                         style={{
-                          padding: '8px 10px',
-                          borderRadius: 'var(--radius-tight)',
-                          background: 'var(--color-danger-soft)',
-                          color: 'var(--color-danger)',
                           fontSize: 'var(--text-caption)',
                           whiteSpace: 'pre-wrap',
                           wordBreak: 'break-word',
@@ -433,7 +408,7 @@ export function InboxView({
                       </button>
                       <button
                         type="button"
-                        className="tf-btn tf-btn-sm tf-btn-primary"
+                        className="tf-btn tf-btn-sm"
                         disabled={busy}
                         onClick={async () => {
                           setRunningId(point.id);
@@ -512,28 +487,25 @@ export function NeedsHumanCard({
           <span className="tf-badge tf-mono">
             {getHarnessShortName(point.harness)}
           </span>
-          <span className="tf-mono" style={{ fontSize: 'var(--text-caption)', color: 'var(--color-muted)' }}>
-            v{point.version}
-          </span>
         </div>
 
         {!open && (
         <button
           type="button"
-          className="tf-btn tf-btn-sm tf-btn-ghost"
+          className="tf-btn tf-btn-sm"
           onClick={onOpenDetail}
         >
-          {tr('打开详情')}
+          {tr('查看详情')}
         </button>
         )}
       </div>
   );
   if (open) {
     return (
-      <div className="tf-point-decision" data-current="true">
+      <div className="tf-point-decision">
         {heading}
         <div>{point.pendingQuestion?.question || tr('请确认本步骤的决定。')}</div>
-        <span className="tf-status" style={{ color: 'var(--color-accent)' }}>{tr('已在右侧打开，请在那里回答')}<ArrowRight size={14} /></span>
+        <span className="tf-status" style={{ color: 'var(--color-accent)' }}>{tr('已在详情面板中打开，请在面板中回答')}<ArrowRight size={14} /></span>
       </div>
     );
   }
