@@ -7,11 +7,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Changed
-- Redesign the web workspace. The sidebar holds Goals and Tasks, folds away and can be resized, as can the Point panel. The graph, list and review board share one toolbar, and planning has its own bar below them.
+- Redesign the web workspace. The sidebar holds Goals and Tasks, folds away and can be resized, as can the Point panel. Task boxes fit their cards, and lines between Points are all drawn one way. The graph, list and review board share one toolbar, and planning has its own bar below them.
 - Use one name for each thing in the Chinese interface. The glossary changes no API value or CLI output.
 - Create and edit Goals in one dialog. The limit on Points that workers may add now sits with the Goal it belongs to.
 - Ask for confirmation in the app's own dialog instead of the browser's. Show the connection status and data folder in Settings, and warn in the sidebar only while reconnecting.
 - Show each tool's logo beside its name. The logos ship with the package.
+- The sidebar, first Goal form and browser tab share a new folded T logo that adapts to light and dark backgrounds.
 
 ### Fixed
 - With auto-advance on, a normal server restart no longer starts an unfinished DSH or Cursor run over from scratch. The Point stays `failed` until you run it again, as after a crash, and automatic starts in that Goal wait until then.
