@@ -1496,18 +1496,22 @@ function moveFixture(t: TestContext) {
   return { ...api, moving, pending, end, output: c, sourceGraph, path: `points/${b.id}/move` };
 }
 
-test('same-goal move changes only the Task and update time, preserving links, reads and history', async t => {
+test('same-goal move changes only the Task, refresh code and update time, preserving links, reads and history', async t => {
   const { store, goalId, moving, request, path, sourceGraph } = moveFixture(t);
-  const task = store.createTask({ goalId, title: 'Review' });
+  const task = store.createTask({ goalId, title: 'Review', description: 'REVIEW_RULES' });
   const before = sourceGraph();
   const result = await request('POST', path, { targetTaskId: task.id });
-  const expected = { ...moving, taskId: task.id, updatedAt: result.point.updatedAt };
+  const expected = {
+    ...moving, taskId: task.id, staleCodes: ['task_description_changed'], updatedAt: result.point.updatedAt,
+  };
   assert.deepEqual(result, {
     point: expected, sourceGoalId: goalId, targetGoalId: goalId, removedEdgeCount: 0, staledPointIds: [],
   });
   assert.deepEqual(sourceGraph(), {
     ...before, points: before.points.map(p => p.id === moving.id ? expected : p),
   });
+  const resumed = await request('GET', `points/${moving.id}/context?mode=resume`);
+  assert.ok(resumed.compiledPrompt.includes('REVIEW_RULES'));
 });
 
 test('cross-goal move keeps Point identity and Run history, removes incident links and stales descendants', async t => {
@@ -1587,10 +1591,17 @@ test('PATCH task description and goal cwd invalidate completed work and refresh 
   assert.deepEqual(taskPatch.staledPointIds, [a.id, b.id]);
   assert.equal(store.getPoint(a.id)?.staleReason, '任务描述已变更');
   assert.deepEqual(store.getPoint(a.id)?.staleCodes, ['task_description_changed']);
-  assert.deepEqual(store.getPoint(b.id)?.staleCodes, ['upstream_changed']);
+  assert.deepEqual(store.getPoint(b.id)?.staleCodes, []);
   const resumedTask = await request('GET', `points/${a.id}/context?mode=resume`);
   assert.ok(resumedTask.compiledPrompt.includes('TASK_LIMIT_FIVE'));
   assert.ok(!resumedTask.compiledPrompt.includes('Workspace cwd:'));
+
+  // Moving a cross-Task descendant with a native session into the edited Task refreshes the Task block on resume.
+  store.updatePointRuntime(b.id, { nativeSessionId: 'self-b', sessionVersion: b.version });
+  await request('POST', `points/${b.id}/move`, { targetTaskId: task.id });
+  assert.deepEqual(store.getPoint(b.id)?.staleCodes, ['task_description_changed']);
+  const resumedMovedB = await request('GET', `points/${b.id}/context?mode=resume`);
+  assert.ok(resumedMovedB.compiledPrompt.includes('TASK_LIMIT_FIVE'));
 
   const goalCwdPatch = await request('PATCH', 'goals/' + goalId, { cwd: '/workspace/new-root' });
   assert.deepEqual(goalCwdPatch.staledPointIds, []);

@@ -1548,7 +1548,7 @@ finish();
       assert.equal(finalA.conclusion?.source, source);
       assert.equal(finalA.sessionVersion, run.pointVersion);
       assert.match(finalA.staleReason ?? '', scope === 'goal' ? /目标描述已变更/ : /任务描述已变更/);
-      assert.deepEqual(finalA.staleCodes, [scope === 'goal' ? 'goal_description_changed' : 'task_description_changed', 'run_drift']);
+      assert.deepEqual(finalA.staleCodes, [scope === 'goal' ? 'goal_description_changed' : 'task_description_changed']);
       assert.equal(store.getPoint(b)?.status, 'pending');
       assert.deepEqual(store.listRunsForPoint(b), []);
       assert.ok(!getReadyPoints(store.listPoints(goalId), store.listEdges(goalId), true).some(p => p.id === b));
@@ -2124,6 +2124,31 @@ test('ready runs honor slots and stopping restores stale state', async t => {
   assert.deepEqual(stopped?.staleCodes, ['goal_description_changed']);
   assert.equal(store.getRun(startedRuns[0].id)?.status, 'stopped');
   assert.deepEqual(runner.getLiveRunIds(), []);
+});
+
+test('failed resume preserves prior staleCodes so the next retry still refreshes context', async t => {
+  const { goalId, taskId, store, bin, runner, completed } = fixture(t);
+  store.updateGoal(goalId, { description: 'REVISED_AFTER_STALE' });
+  const { point } = store.createPoint({ goalId, taskId, title: 'Retry', prompt: 'work' });
+  store.updatePointRuntime(point.id, {
+    status: 'stale', nativeSessionId: 'sess-fail-1', sessionVersion: point.version,
+    staleReason: '目标描述已变更', staleCodes: ['goal_description_changed'],
+  });
+  writeFileSync(bin, '#!/usr/bin/env node\nconsole.error("429 rate limit"); process.exit(1);\n', { mode: 0o755 });
+
+  await runner.startPointRun({ pointId: point.id, mode: 'resume' });
+  await completed;
+  const failed = store.getPoint(point.id)!;
+  assert.equal(failed.status, 'failed');
+  assert.deepEqual(failed.staleCodes, ['goal_description_changed']);
+  assert.equal(failed.staleReason, '目标描述已变更');
+
+  const nextPlan = planPointContext({
+    goal: store.getGoal(goalId)!, task: store.getTask(taskId)!, point: failed,
+    allPoints: store.listPoints(goalId), edges: store.listEdges(goalId),
+    previousRuns: store.listRunsForPoint(point.id), apiUrl: 'http://localhost', cliPath: 'trifold', mode: 'resume',
+  });
+  assert.ok(nextPlan.compiledPrompt.includes('REVISED_AFTER_STALE'));
 });
 
 test('planner uses read-only ephemeral sandbox, retries without --ephemeral on older Codex, and rejects unsupported ops', async t => {

@@ -61,7 +61,7 @@ Full HTTP API, CLI/MCP, context-compilation, and RSI self-iteration manual: `doc
 - [DSH](docs/agent-playbook.md#deepseek-harness-dsh) uses the headless profile for model and effort. Do not pass per-run overrides. Workers reapply the selected permissions on resume; planners use read-only mode. DSH does not fork.
 - `GoalRemoteConfig`: optional `{ sshTarget, remoteCwd }` on `Goal.remote` (default `null`) for SSH-only remote workspaces (local CLI + non-interactive `ssh -o BatchMode=yes`). Changing `Goal.remote` invalidates completed work and refreshes inherited context via `GOAL_REMOTE_CHANGED`; `startPointRun` runs an SSH pre-flight check before launching a worker.
 - `PointStatus`: `'pending' | 'running' | 'needs_human' | 'done' | 'stale' | 'failed'`.
-- `StaleCode`: `'goal_description_changed' | 'goal_cwd_changed' | 'goal_remote_changed' | 'task_description_changed' | 'point_prompt_changed' | 'upstream_changed' | 'prerequisite_added' | 'run_drift'` (persisted on `Point.staleCodes`; `staleReason` is display-only prose).
+- `StaleCode`: `'goal_description_changed' | 'goal_cwd_changed' | 'goal_remote_changed' | 'task_description_changed'` (persisted on `Point.staleCodes`; `staleReason` is display-only prose).
 - `RunStatus`: `'running' | 'done' | 'failed' | 'stopped' | 'interrupted'`.
 - `tsconfig.json`: `strict: true`, `allowImportingTsExtensions: true`, `verbatimModuleSyntax: true`, `isolatedModules: true`. Use explicit `.ts` extensions in `server/`, `shared/`, and `tests/` imports, and `import type` for type-only imports (required by Node `--experimental-strip-types`).
 

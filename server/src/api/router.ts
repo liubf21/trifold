@@ -22,12 +22,10 @@ import {
   GOAL_CWD_CHANGED,
   GOAL_DESCRIPTION_CHANGED,
   GOAL_REMOTE_CHANGED,
-  mergeStaleCodes,
   propagateGoalStale,
   propagateStale,
   propagateTaskStale,
   gateNotDueReason, questionId, runConclusionPatch, runDriftReason,
-  STALE_CODE_LABELS,
   TASK_DESCRIPTION_CHANGED,
   EdgeConflictError, outdatedPatch,
   isGraphPatchOp,
@@ -1022,7 +1020,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           const updated = store.updatePoint(pointId, {
             ...body,
             lockedByHuman: body.lockedByHuman ?? (promptChanged ? true : undefined),
-            ...(invalidate && outdatedPatch(existing, STALE_CODE_LABELS.point_prompt_changed, ['point_prompt_changed'])),
+            ...(invalidate && outdatedPatch(existing, '节点指令已更新')),
             bumpVersion: semanticChanged,
           })!;
 
@@ -1128,11 +1126,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
               status: body.rerunPoint ? 'pending' : drift ? 'stale' : 'done',
               // A rerun still has to tell the resumed session what changed while it waited.
               staleReason: body.rerunPoint ? existing.staleReason : drift,
-              staleCodes: body.rerunPoint
-                ? existing.staleCodes
-                : drift
-                  ? mergeStaleCodes(existing.staleCodes, ['run_drift'])
-                  : [],
+              staleCodes: body.rerunPoint || drift ? existing.staleCodes : [],
               conclusion: {
                 summary: decide(existing.conclusion?.summary),
                 artifacts: existing.conclusion?.artifacts ?? [],

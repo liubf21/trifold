@@ -912,13 +912,11 @@ export class HarnessRunner implements HarnessRunnerLike {
         const runtime: UpdatePointRuntimeInput = { activeRunId: null, lastRunId: runId, nativeSessionId, nativeSessionPath };
         // An explicit commit or human decision before close already owns the conclusion.
         if (point.status === 'running') {
-          if (interrupted) runtime.status = 'failed';
-          else if (stopped) {
-            runtime.status = initial.status === 'stale' ? 'stale' : 'pending';
+          if (interrupted || stopped || error) {
+            runtime.status = !interrupted && stopped ? (initial.status === 'stale' ? 'stale' : 'pending') : 'failed';
             runtime.staleReason = point.staleReason ? mergeReason(initial.staleReason, point.staleReason) : initial.staleReason;
             runtime.staleCodes = mergeStaleCodes(initial.staleCodes, point.staleCodes);
-          } else if (error) runtime.status = 'failed';
-          else Object.assign(runtime, runConclusionPatch(store, point, current, {
+          } else Object.assign(runtime, runConclusionPatch(store, point, current, {
             summary, artifacts: [], highlights: [], updatedAt: endedAt, source: 'stream_extract',
           }));
         }

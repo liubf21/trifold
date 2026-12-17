@@ -46,10 +46,6 @@ export const STALE_CODES = [
   'goal_cwd_changed',
   'goal_remote_changed',
   'task_description_changed',
-  'point_prompt_changed',
-  'upstream_changed',
-  'prerequisite_added',
-  'run_drift',
 ] as const;
 
 export type StaleCode = (typeof STALE_CODES)[number];

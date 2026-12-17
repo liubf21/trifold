@@ -96,17 +96,12 @@ function markStale(store: StoreLike, points: Point[], reason: string, codes: rea
   return changed.map(point => point.id);
 }
 
-export function propagateStale(
-  store: StoreLike,
-  sourcePointId: string,
-  reason: string,
-  codes: readonly StaleCode[] = ['upstream_changed'],
-): string[] {
+export function propagateStale(store: StoreLike, sourcePointId: string, reason: string): string[] {
   return atomic(store, () => {
     const source = requirePoint(store, sourcePointId);
     const edges = store.listEdges(source.goalId);
     const ids = getDownstreamPointIds(edges, sourcePointId);
-    return markStale(store, ids.map(id => requirePoint(store, id)), reason, codes);
+    return markStale(store, ids.map(id => requirePoint(store, id)), reason);
   });
 }
 
@@ -121,7 +116,7 @@ export function invalidateAddedPrerequisite(
     const to = requirePoint(store, toPointId);
     const reason = `新增前置依赖「${from.title}」`;
     const targets = [to, ...getDownstreamPointIds(edgesBefore, toPointId).map(id => requirePoint(store, id))];
-    return markStale(store, targets, reason, ['prerequisite_added']);
+    return markStale(store, targets, reason);
   });
 }
 
@@ -135,10 +130,6 @@ export const STALE_CODE_LABELS: Record<StaleCode, string> = {
   goal_cwd_changed: '目标工作目录已变更',
   goal_remote_changed: '目标远端 SSH 配置已变更',
   task_description_changed: '任务描述已变更',
-  point_prompt_changed: '节点指令已更新',
-  upstream_changed: '上游节点已变更',
-  prerequisite_added: '新增前置依赖',
-  run_drift: '运行期间输入或指令已变更',
 };
 
 export function formatStaleCodes(codes: readonly StaleCode[]): string {
@@ -230,7 +221,7 @@ export function propagateTaskStale(
     const crossTaskDownstream = points.filter(point => downstreamIds.has(point.id));
     const staled = [
       ...markStale(store, taskPoints, displayReason, list),
-      ...markStale(store, crossTaskDownstream, displayReason, ['upstream_changed']),
+      ...markStale(store, crossTaskDownstream, displayReason),
     ];
     markContextChanged(store, taskPoints, list, displayReason);
     return staled;
@@ -271,7 +262,7 @@ export function runConclusionPatch(
   return {
     status: staleReason ? 'stale' : 'done',
     staleReason,
-    staleCodes: staleReason ? mergeStaleCodes(point.staleCodes, ['run_drift']) : [],
+    staleCodes: staleReason ? point.staleCodes : [],
     pendingQuestion: null,
     conclusion, bumpVersion: true,
     sessionVersion: run?.nativeSessionId && run.id === point.activeRunId
@@ -380,7 +371,7 @@ export function applyGraphPatch(store: TransactionalStore, goalId: string, ops: 
           const invalidate = changed && point.status === 'done';
           store.updatePoint(point.id, {
             title, prompt, harness: op.harness, model: op.model, effort: op.effort,
-            bumpVersion: changed, ...(invalidate && outdatedPatch(point, reason, ['point_prompt_changed'])),
+            bumpVersion: changed, ...(invalidate && outdatedPatch(point, reason)),
           });
           if (invalidate) staled.add(point.id);
           if (changed) {

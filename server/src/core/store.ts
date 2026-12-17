@@ -694,7 +694,8 @@ export class TrifoldStore implements StoreLike {
       'status', 'conclusion', 'pendingQuestion', 'staleReason', 'staleCodes',
     ];
     return this.transaction(() => {
-      const current = input.harness !== undefined || input.effort !== undefined ? this.getPoint(key) : null;
+      const needsCurrent = input.harness !== undefined || input.effort !== undefined || input.taskId !== undefined;
+      const current = needsCurrent ? this.getPoint(key) : null;
       if (current) pointEffort(input.harness ?? current.harness, input.effort);
       if (current && input.harness !== undefined && current.harness !== input.harness) {
         // A live worker can still bind its session after an early commit.
@@ -706,7 +707,13 @@ export class TrifoldStore implements StoreLike {
           nativeSessionId: null, nativeSessionPath: null, sessionVersion: null,
         }, [...fields, 'nativeSessionId', 'nativeSessionPath', 'sessionVersion'], input.bumpVersion);
       }
-      return this.update<Point>('points', key, input, fields, input.bumpVersion);
+      const next = current && input.taskId !== undefined && input.taskId !== current.taskId && current.nativeSessionId
+        ? {
+            ...input,
+            staleCodes: [...new Set([...(input.staleCodes ?? current.staleCodes), 'task_description_changed' as const])],
+          }
+        : input;
+      return this.update<Point>('points', key, next, fields, input.bumpVersion);
     });
   }
 
