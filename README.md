@@ -1,5 +1,7 @@
 **English** | [简体中文](./README-zh-CN.md)
 
+![Trifold — Your agents, one graph.](https://raw.githubusercontent.com/liubf21/trifold/main/docs/assets/trifold-banner-light.webp)
+
 # Trifold
 
 > **A bootloader for silicon life.**
