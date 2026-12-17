@@ -75,7 +75,7 @@ import { GraphCanvas, type ViewportTransform } from './components/GraphCanvas.ts
 import { GlobalInbox, type DecisionScope } from './components/GlobalInbox.tsx';
 import { InboxView } from './components/InboxView.tsx';
 import { ListView } from './components/ListView.tsx';
-import { usageBadge, UsagePanel, useUsageLedger } from './components/UsagePanel.tsx';
+import { UsagePanel, useUsageLedger } from './components/UsagePanel.tsx';
 import { PointDrawer } from './components/PointDrawer.tsx';
 import { RunProgressProvider } from './components/RunProgress.tsx';
 import { ImportSessionModal, type ImportMode, type ImportSelection } from './components/ImportSessionModal.tsx';
@@ -154,6 +154,7 @@ export function App() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const goalEditor = useRef<GoalEditor>(null);
+  const goalInfoRef = useRef<HTMLDivElement>(null);
   const [createPointModal, setCreatePointModal] = useState<{
     open: boolean;
     taskId?: string | null;
@@ -428,7 +429,6 @@ export function App() {
   const liveRunIds = snapshot?.liveRunIds ?? [];
   const runsByPoint = snapshot?.runsByPoint ?? {};
   const { ledger, cancel: cancelUsage } = useUsageLedger(snapshot?.goal.id === selectedGoalId ? snapshot : null);
-  const goalUsage = usageBadge(ledger?.usage);
   const goalRuns = useMemo(() => Object.values(runsByPoint).flat(), [runsByPoint]);
 
   const pointsById = useMemo(
@@ -1107,69 +1107,64 @@ export function App() {
                     <ChevronDown size={14} aria-hidden="true" />
                   </button>
                 </h1>
-                <div id="tf-goal-info" className="tf-goal-info" popover="auto" key={selectedGoal.id}>
+                <div
+                  id="tf-goal-info"
+                  ref={goalInfoRef}
+                  className="tf-goal-info"
+                  popover="auto"
+                  key={selectedGoal.id}
+                >
                   <strong>{goalLabel(selectedGoal)}</strong>
                   {selectedGoal.archived && <p>{tr('已归档')}</p>}
                   {livePointCount > 0 && <p>{livePointCount} {tr('运行中')}</p>}
-                  <p className="tf-mono">{remoteInfo || selectedGoal.cwd}</p>
+                  {selectedGoal.remote ? (
+                    <p>
+                      <button
+                        type="button"
+                        className="tf-btn tf-btn-sm tf-mono tf-goal-info-ssh"
+                        aria-label={tr('查看 SSH 会话')}
+                        title={remoteInfo}
+                        onClick={() => {
+                          goalInfoRef.current?.hidePopover?.();
+                          setImportMode('remote');
+                        }}
+                      >
+                        SSH · {selectedGoal.remote.sshTarget}:{selectedGoal.remote.remoteCwd}
+                      </button>
+                    </p>
+                  ) : selectedGoal.cwd ? (
+                    <p className="tf-mono">{selectedGoal.cwd}</p>
+                  ) : null}
+                  {selectedGoal.description && (
+                    <p className="tf-goal-info-desc">{selectedGoal.description}</p>
+                  )}
+                  <div className="tf-goal-info-actions">
+                    <button
+                      type="button"
+                      className="tf-btn"
+                      aria-label={tr('目标背景')}
+                      title={tr('目标背景')}
+                      onClick={() => {
+                        goalInfoRef.current?.hidePopover?.();
+                        // A previously opened editor can still be mounted in a hidden sidebar.
+                        flushSync(() => {
+                          setSidebarCollapsed(false);
+                          setSidebarOpen(true);
+                        });
+                        goalEditor.current?.focusBackground(selectedGoal);
+                      }}
+                    >
+                      <FileText size={14} aria-hidden="true" />
+                      <span>{tr('背景')}</span>
+                    </button>
+                  </div>
                   <UsagePanel usage={ledger && ledger.usage} runs={goalRuns} />
                 </div>
-                <button
-                  type="button"
-                  className="tf-btn tf-btn-sm tf-background-action"
-                  aria-label={tr('目标背景')}
-                  title={tr('目标背景')}
-                  onClick={() => {
-                    // A previously opened editor can still be mounted in a hidden sidebar.
-                    flushSync(() => {
-                      setSidebarCollapsed(false);
-                      setSidebarOpen(true);
-                    });
-                    goalEditor.current?.focusBackground(selectedGoal);
-                  }}
-                >
-                  <FileText size={14} aria-hidden="true" />
-                  <span>{tr('背景')}</span>
-                </button>
                 {selectedGoal.archived && <span className="tf-badge">{tr('已归档')}</span>}
-                {selectedGoal.remote ? (
-                  <button
-                    type="button"
-                    className="tf-badge tf-mono tf-goal-cwd"
-                    onClick={() => setImportMode('remote')}
-                    aria-label={tr('查看 SSH 会话')}
-                    title={remoteInfo}
-                    style={{ maxWidth: 280, flexShrink: 1, minWidth: 0, cursor: 'pointer' }}
-                  >
-                    <span className="tf-clamp-1">
-                      SSH · {selectedGoal.remote.sshTarget}:{selectedGoal.remote.remoteCwd}
-                    </span>
-                  </button>
-                ) : selectedGoal.cwd ? (
-                  <span
-                    className="tf-mono tf-clamp-1 tf-goal-cwd"
-                    title={selectedGoal.cwd}
-                    style={{
-                      fontSize: 'var(--text-caption)',
-                      color: 'var(--color-muted)',
-                      maxWidth: 220,
-                    }}
-                  >
-                    {selectedGoal.cwd}
-                  </span>
-                ) : null}
                 {livePointCount > 0 && (
                   <span className="tf-badge tf-badge-running tf-tabular">
                     <span className="tf-dot tf-dot-running-live" />
                     <span>{livePointCount} {tr('运行中')}</span>
-                  </span>
-                )}
-                {goalUsage && (
-                  <span
-                    className="tf-badge tf-mono tf-tabular tf-goal-usage"
-                    title={tr('Goal 累计\n{0}', goalUsage.detail)}
-                  >
-                    <span className="tf-clamp-1">{goalUsage.label}</span>
                   </span>
                 )}
               </>
