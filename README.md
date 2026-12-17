@@ -86,7 +86,7 @@ Suppose you switch from “Complete multiple tasks” to “Due date reminders�
 
 ### Auto-advance and the portable Skill
 
-[Auto-advance](./docs/agent-playbook.md#13-operator-execution-pattern-parallel-waves--gates) is **off by default**. Enabling it can immediately start paid work. It fills up to three slots per Goal with ready `pending` Points, without a planner call. A failure in an unarchived Task pauses new automatic starts across the Goal; a human gate blocks only its downstream steps while unrelated branches continue. Running agents continue.
+[Auto-advance](./docs/agent-playbook.md#13-operator-execution-pattern-parallel-waves--gates) is **off by default**. Enabling it or restarting the server while it is on can start paid work. Eligible workers can [resume automatically](./docs/agent-playbook.md#unattended-recovery) up to twice after temporary failures or interruptions. Archived Tasks and manually stopped Points do not restart automatically. It fills up to three slots per Goal with ready `pending` Points, without a planner call. A failure in an unarchived Task pauses new automatic starts across the Goal; a human gate blocks only its downstream steps while unrelated branches continue. Running agents continue.
 
 `trifold archive-task "$task"` removes a Task from planning and ready waves without stopping live work or losing history. Dependencies still count. Use `trifold restore-task "$task"` to bring it back. Set a Point's preferred effort with `trifold edit "$point" --effort medium`; `--effort default` clears it. Cursor and DSH have no separate effort setting.
 

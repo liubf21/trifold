@@ -244,7 +244,7 @@ export function CommandBar({
             disabled={disabled || savingAutoAdvance || goal.archived || (!goal.autoAdvance && noHarness)}
             aria-pressed={goal.autoAdvance}
             onClick={() => void handleToggleAutoAdvance()}
-            title={tr('开启后可立即运行并消耗额度。遇到失败步骤会暂停全目标推进；待拍板仅阻断下游。')}
+            title={tr('开启或重启服务均可触发计费。失败暂停推进，临时失败或中断最多自动续跑两次。待拍板仅阻断下游，归档任务不自动运行。')}
           >
             <Circle size={10} fill={goal.autoAdvance ? 'currentColor' : 'none'} aria-hidden="true" />
             <span>{tr('自动推进')}</span>

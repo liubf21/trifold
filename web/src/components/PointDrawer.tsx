@@ -1,4 +1,3 @@
-import { isActiveHumanGate } from '../../../shared/human-gate.ts';
 import { PointEffort } from './PointEffort.tsx';
 import { DecisionForm, type AnswerPoint } from './DecisionForm.tsx';
 import { diagnostic, EVENT_KIND_LABEL, terminalResumeCommand } from '../lib/diagnostics.ts';
@@ -67,6 +66,7 @@ import {
   defaultModelLabel, getHarnessDisplayName,
   getHarnessShortName,
   getStatusPresentation,
+  isFutureHumanGate,
   isPointLive,
   runningRunId,
 } from '../lib/layout.ts';
@@ -83,6 +83,8 @@ interface PointDrawerProps {
   crossReads: CrossReadRecord[];
   liveRunIds: string[];
   canStop: boolean;
+  /** An automatic resume of this Point is scheduled. */
+  resuming: boolean;
   harnesses: HarnessStatus[];
   defaultEffort?: ReasoningEffort;
   initialTab: 'overview' | 'session';
@@ -152,6 +154,7 @@ export function PointDrawer({
   crossReads,
   liveRunIds,
   canStop,
+  resuming,
   harnesses,
   defaultEffort = 'high',
   initialTab,
@@ -185,7 +188,6 @@ export function PointDrawer({
   const gated = point.status === 'needs_human';
   const moveBlocked = live || point.status === 'running' || !!point.activeRunId;
   const task = tasks.find((t) => t.id === point.taskId);
-  const statusMeta = getStatusPresentation(point.status, live);
   const runs = runsByPoint[point.id] ?? [];
   const latestRun = runs[0];
 
@@ -201,7 +203,9 @@ export function PointDrawer({
     [allPoints],
   );
 
-  const needsDecision = isActiveHumanGate(point, pointsById, edges);
+  const notDue = isFutureHumanGate(point, pointsById, edges);
+  const needsDecision = gated && !notDue;
+  const statusMeta = getStatusPresentation(point.status, live, notDue);
 
   // Downstream stale blast radius
   const blastIds = useMemo(
@@ -688,7 +692,7 @@ export function PointDrawer({
               )}
               <span>{tr('停止')}</span>
             </button>
-          ) : (
+          ) : !notDue && (
             <button
               type="button"
               className={needsDecision ? 'tf-btn tf-btn-sm' : 'tf-btn tf-btn-sm tf-btn-primary'}
@@ -806,6 +810,33 @@ export function PointDrawer({
       )}
 
       {/* Contextual State Banners (Shown ONLY when applicable) */}
+      {notDue && (
+        <div
+          style={{
+            padding: '12px 16px',
+            borderBottom: '1px solid var(--color-border)',
+            background: 'var(--color-surface-soft)',
+            flexShrink: 0,
+          }}
+        >
+          <div style={{ fontWeight: 600, fontSize: 'var(--text-caption)' }}>
+            {tr('尚未轮到拍板')}
+          </div>
+          {point.pendingQuestion?.question && (
+            <div style={{ lineHeight: 'var(--leading-prose)', whiteSpace: 'pre-wrap' }}>
+              {point.pendingQuestion.question}
+            </div>
+          )}
+          <div style={{ fontSize: 'var(--text-caption)', color: 'var(--color-muted)' }}>
+            {tr('等待前置完成：{0}', upstreamEdges
+              .map((e) => pointsById.get(e.fromPointId))
+              .filter((p) => p?.status !== 'done')
+              .map((p) => p?.title)
+              .join(tr('，')))}
+          </div>
+        </div>
+      )}
+
       {needsDecision && (
         <DecisionForm
           key={point.questionId}
@@ -823,7 +854,7 @@ export function PointDrawer({
         >
           <div style={{ fontWeight: 600, fontSize: 'var(--text-caption)', color: 'var(--color-stale)' }}>
             {tr('待人工拍板')}
-            {promptDirty && <div>{tr('请先撤销或保存指令修改再拍板。修改指令后，执行器的问题需要回答并重跑。')}</div>}
+            {promptDirty && <div>{tr('请先撤销或保存指令修改再拍板。保存修改后请重新核对问题。')}</div>}
           </div>
         </DecisionForm>
       )}
@@ -897,6 +928,30 @@ export function PointDrawer({
                 )}
               </div>
             </div>
+            {resuming && !live && (
+              <button
+                type="button"
+                className="tf-btn tf-btn-sm"
+                style={{ flexShrink: 0 }}
+                disabled={actionBusy !== null}
+                title={tr('稍后会自动续跑本点；取消后不会再自动启动')}
+                onClick={async () => {
+                  setActionBusy('stop');
+                  try {
+                    await onStopPoint(point.id);
+                  } finally {
+                    setActionBusy(null);
+                  }
+                }}
+              >
+                {actionBusy === 'stop' ? (
+                  <Loader2 size={12} className="animate-spin" />
+                ) : (
+                  <Square size={12} />
+                )}
+                <span>{tr('取消自动续跑')}</span>
+              </button>
+            )}
             {canResumeInterrupted && !live && !gated && (
               <button
                 type="button"
@@ -1178,7 +1233,9 @@ export function PointDrawer({
                   color: 'var(--color-muted)',
                 }}
               >
-                {needsDecision
+                {notDue
+                  ? tr('前置完成后即可拍板。')
+                  : needsDecision
                   ? tr('请在上方回答问题，确认后会在这里显示你的决定。')
                   : tr('点击上方「运行」，完成后在这里查看结果。')}
               </div>

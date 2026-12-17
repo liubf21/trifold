@@ -120,12 +120,18 @@ test('assessGoal reports each question and failure once per cursor', t => {
   assert.equal(asked.reason, 'needs_human');
   assert.deepEqual(asked.needsHuman, [{
     id: gate, title: 'Gate', questionId: graph().points.find(p => p.id === gate)!.questionId,
-    question: 'Which one?', options: ['A', 'B'], rerunsAfterAnswer: false,
+    question: 'Which one?', options: ['A', 'B'], previousAnswer: null, askedAgain: null, rerunsAfterAnswer: false,
   }]);
   assert.equal(assessGoal(graph(), asked.cursor).reason, null);
 
   ask(gate, '2026-01-02T00:00:00.000Z');
   assert.equal(assessGoal(graph(), asked.cursor).reason, 'needs_human', 'a new question counts as new');
+
+  store.updatePoint(gate, { staleReason: 'Input changed', pendingQuestion: {
+    ...store.getPoint(gate)!.pendingQuestion!, answer: 'A', answeredAt: '2026-01-02T01:00:00.000Z',
+  } });
+  const [{ previousAnswer, askedAgain }] = assessGoal(graph()).needsHuman;
+  assert.deepEqual([previousAnswer, askedAgain], ['A', 'Input changed'], 'a decision asked again says why');
 
   const b = create('B');
   const run = createRun(b);
@@ -305,6 +311,19 @@ test('an interrupted reply to an answer says that it may have been recorded', as
   });
   assert.equal(code, 5);
   assert.match(stderr, /may have been applied/);
+});
+
+test('automatic preview excludes manual stops but not work independent of a decision', async t => {
+  const { cli, goalId, store, create, createRun, ask } = await serve(t);
+  const gate = create('Decision'), stopped = create('Stopped'), free = create('Free');
+  ask(gate, '2026-01-01T00:00:00.000Z');
+  create('After decision', gate);
+  store.updateRun(createRun(stopped).id, { status: 'stopped' });
+  const preview = await cli(['auto', goalId, 'on', '--json']);
+  assert.equal(preview.code, 3);
+  assert.deepEqual(JSON.parse(preview.stdout).points.map((p: { id: string }) => p.id), [free]);
+  assert.match((await cli(['auto', goalId, 'on'])).stdout, /restart can start paid work.*two automatic resumes/);
+  assert.equal(store.getGoal(goalId)?.autoAdvance, false);
 });
 
 test('run commands preview without --yes and start what they showed', async t => {

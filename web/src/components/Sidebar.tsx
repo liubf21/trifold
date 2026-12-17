@@ -22,7 +22,6 @@ import {
   X,
   type LucideIcon,
 } from 'lucide-react';
-import { hasGateWork } from '../../../shared/human-gate.ts';
 import type { UpdateGoalInput } from '../../../shared/interfaces.ts';
 import { archivedTaskIds, HARNESSES, isArchivedConclusion } from '../../../shared/types.ts';
 import type {
@@ -402,17 +401,13 @@ export function Sidebar({
           return;
         }
         if (description !== graph.goal.description) {
-          const byId = new Map(graph.points.map(p => [p.id, p]));
           const archived = archivedTaskIds(graph.tasks);
           const done = graph.points.filter(p => p.status === 'done' && !isArchivedConclusion(p, archived)).length;
-          const questions = graph.points.filter(p =>
-            p.status === 'needs_human' && (p.pendingQuestion?.runId || (hasGateWork(p) &&
-              !graph.edges.some(e => e.toPointId === p.id && byId.get(e.fromPointId)?.status !== 'done'))),
-          ).length;
+          const questions = graph.points.filter(p => p.status === 'needs_human' && p.pendingQuestion?.runId).length;
           const warning = questions > 0
             ? done > 0
-              ? tr('修改目标背景会让 {0} 个已完成步骤过期，{1} 个进行中的人工提问需要回答后重跑。仍要保存吗？', done, questions)
-              : tr('修改目标背景会让 {0} 个进行中的人工提问需要回答后重跑。仍要保存吗？', questions)
+              ? tr('修改目标背景会让 {0} 个已完成步骤过期，{1} 个进行中的人工提问只保存答复后仍需重跑。仍要保存吗？', done, questions)
+              : tr('修改目标背景会让 {0} 个进行中的人工提问只保存答复后仍需重跑。仍要保存吗？', questions)
             : tr('修改目标背景会让 {0} 个已完成的步骤过期，需要重新运行。仍要保存吗？', done);
           if (!window.confirm(warning)) return;
           patch.description = description;

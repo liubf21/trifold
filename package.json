@@ -38,6 +38,7 @@
     "server/src/mcp/stdio-server.js",
     "shared/types.js",
     "shared/human-gate.js",
+    "shared/ready-points.js",
     "shared/starter.js",
     "skills/trifold/SKILL.md",
     "dist/web/index.html",

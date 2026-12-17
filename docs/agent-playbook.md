@@ -142,7 +142,35 @@ trifold auto "$goal" on
 
 Manual workspace warnings do **not** cover waves or auto-advance. They intentionally allow parallel work in a shared checkout. Resolve Git operations and isolate conflicting edits before dispatch.
 
-A wave requires all direct inputs `done` and their processes exited. A failure in an active Task pauses **automatic** starts across the Goal; it does not clear the flag. A gate blocks only its downstream edges. To hold a whole wave, link the gate to each entry Point or keep automation off.
+A wave requires the whole input chain `done` and direct input processes exited. A failure in an active Task pauses **automatic** waves across the Goal; it does not clear the flag. A gate blocks only its downstream edges. To hold a whole wave, link the gate to each entry Point or keep automation off.
+
+#### Unattended recovery
+
+A Goal with `autoAdvance` on gets through temporary failures by itself. Archived Tasks do not dispatch or resume automatically. A pending human decision blocks its downstream work only; other branches can start on restart. Recovery covers Codex, AGY and Claude Code; a failed DSH or Cursor run stays `failed`.
+
+- **What is resumed.** A Run that ended `failed` on a rate limit, an overloaded service or a dropped connection ([`isTransientFailure`](../server/src/harnesses/parsers.ts) reads `Run.error`), or on the run time limit, and a Run the server's exit left `interrupted`. Subscription limits that reset in hours, exhausted quota or credit, authentication, content filters, context overflow and every unrecognised error are not resumed. The classifier matches error text: it was checked against the real Codex and Claude Code CLIs talking to a local server that returned the errors, but not against AGY or a live provider limit, so expect to refine it.
+- **How.** All earlier work must be done before resuming. The Point stays `failed` and the Goal stays paused while it waits. Then the server resumes the Point's own native session (`sessionStrategy: resume_self`); it never replays the original turn. It waits while any work before the Point is unfinished. A Point without a native session of the same harness is not resumed.
+- **Limits.** At most two automatic resumes in a row per Point, 1 minute and then 5 minutes after the Run they follow ended. After a restart only the remaining wait applies. The count comes from Run history: an automatic resume's `compiledPrompt` starts with `[trifold:auto-resume parent=<runId>]`, and a Run started by a person has no such line and starts the count again. A third failure leaves the Point `failed` for a person.
+- **Run time limit.** A worker of a Goal that had `autoAdvance` on at launch is ended after `TRIFOLD_RUN_TIMEOUT_MS` (default `7200000`, 2 hours): `SIGTERM` to its process group, `SIGKILL` after 3s, `Run.error` `Run timed out`. It is then resumed under the same two-resume limit. DSH and Cursor workers are ended too, but stay `failed`.
+- **Restart.** After binding its port and reconciling orphaned runs, the server checks every Goal with `autoAdvance` on: it resumes interrupted Points and dispatches ready ones, **which can start billable work without any request**. A graceful shutdown finalizes such a Goal's live Codex, AGY and Claude Code runs as `interrupted` with the Point `failed`, unless a person was already stopping them. After a crash, an interrupted Point is resumed only once the old worker's whole process group (`Run.pid`) is confirmed gone, or the Run predates the machine's boot. The server never signals that old group; while it cannot confirm, the Point stays `failed`, and the next check of the Goal looks again. A worker that had committed early leaves its Point `done` with an `interrupted` Run: the same check holds back the Points that build directly on it, as it would while that worker was live. Only a Point you run yourself skips the check.
+- **Backend reload.** With `--watch`, a resume that falls due during the drain is not started; it and the waiting ones pass to the replacement, or stay with the retained server.
+- **Cancelling.** While a Point waits, the graph response lists it in `resumingPointIds` and its drawer shows 取消自动续跑 (Cancel auto-resume). Stopping a running Point records `stopped`, which is never resumed. `POST /api/points/:id/stop` on a Point that waits for its resume cancels it and changes that failed or interrupted Run to `stopped`, so no later check or restart schedules it again. This holds while `autoAdvance` is off, while the server is shutting down, and for a Point whose resume was held back because the old worker may still be running. Setting `autoAdvance` to `false`, archiving the Goal, shutting the server down, deleting or moving the Point, switching its harness and running it yourself all cancel a waiting resume. Turning `autoAdvance` back on schedules it again.
+- **Remote Goals.** If the SSH pre-flight fails when the resume is due, the Point stays `failed`; nothing counts against the limit.
+- **Changes while waiting.** A `failed` Point that keeps its native session records a Goal description, `cwd`, remote or Task description change in `staleReason` without changing status, so the resumed session, automatic or started by you, receives the new text.
+- **Windows.** There are no process groups to probe or end. After any restart, a graceful one included, interrupted Points are not resumed and stay `failed` until you run them or the machine reboots; Points that build on an early commit the exit interrupted wait the same way. The run time limit ends only the worker process itself, so tools it started can still be running when the session is resumed. Resumes after a rate limit, an overloaded service or a dropped connection need no such probe.
+
+**Operating sequence:**
+
+1. **Create graph** with the [graph commands](#building-and-changing-a-graph) or over HTTP: Create Goal (`POST /api/goals`) -> Tasks (`POST /api/goals/:id/tasks`) -> Points with `lockedByHuman: true` and explicit `dependsOn` (or one atomic `POST /api/goals/:id/apply-patch`).
+2. **Pre-flight context check**: Query `GET /api/points/:id/context` on join/downstream points to verify expected `sessionStrategy` and `upstreams`.
+3. **Dispatch** with the [run commands](#starting-and-stopping-runs) or over HTTP: Enable automatic dispatch as above or request a single wave via `POST /api/goals/:id/run-ready` with `{ "maxConcurrency": 3, "includeStale": false }`.
+4. **Monitor without busy-spinning**: Run [`trifold wait`](#status-and-wait) in the background. Without the CLI, subscribe to `GET /api/events?goalId=<id>` (wait for `run.completed` / `graph.changed`), or poll `GET /api/goals/:id/graph` checking `liveRunIds` and per-point `status`.
+5. **Resolve gates (`needs_human`)** with [`trifold answer`](#answering-a-gate) or over HTTP:
+   - Decision-only gate (point exists solely to collect a human choice): `POST /api/points/:id/answer` with `{ "answer": "...", "rerunPoint": false }` -> sets `done` and checks automatic dispatch if enabled.
+   - Mid-execution worker question: the inbox and drawer prioritize **Save & run**. Wait for the asking process to exit. If further execution is authorized, choose this action or send `{ "answer": "...", "rerunPoint": true }` to the same endpoint. This resumes the worker with the decision or starts fresh if there is no native session. **Save & finish step** marks the Point done instead, or stale if its inputs changed since the worker asked. The API still defaults to `rerunPoint: false`. Neither action creates downstream Points.
+6. **Recover failures / stale nodes**:
+   - Inspect failure logs via `GET /api/points/:id/session?level=slice&from=0&limit=60` and `runsByPoint[pointId]`.
+   - Finish missing inputs before rerunning a stale Point. Use `POST /api/points/:id/run` (default `mode: "auto"`, optional `extraInstruction`) or request a wave via `POST /api/goals/:id/run-ready` with `{ "includeStale": true }`. For failure recovery, choose `resume` only with a matching session or `fresh` to start over.
 
 #### Monitor and recover
 
@@ -174,7 +202,9 @@ trifold answer <pointId> --question-id <id> --text '...' [--rerun | --no-rerun] 
 
 Pass on only an answer the user gave. `status` and `wait` print the question ID and what happens after the answer. The ID is required, so an answer meant for an older question is refused. `--text -` reads standard input.
 
-By default, a Point that has run before runs again with the answer, and a gate without runs only records it. Answer writes immediately without a preview. Even a finish-only decision can release paid downstream work with auto-advance on. Wait for worker exit before continuing. If the asking Run’s context has drifted, finish-only returns a conflict; get approval for a rerun. Exit code `4` means the Point was already answered or its question changed: check `status` again instead of retrying.
+By default, a Point that has run before runs again with the answer, and a gate without runs only records it. Answer writes immediately without a preview. Even a finish-only decision can release paid downstream work with auto-advance on. Wait for worker exit before continuing. If the asking Run’s inputs have drifted or are unfinished, a finish-only answer with the latest ID records the decision but leaves the Point `stale`. Its dependents stay blocked. An outdated ID still returns 409. Never rerun without approval.
+
+A planned gate opens when all direct inputs are done. A worker question opens immediately. A decision recorded without a worker after the upgrade reopens if the work it was based on changes. Review the previous answer and the reason before keeping or replacing it. A direct `run` cannot take over a human gate. Exit code `4` means the Point was already answered or its question changed: check `status` again instead of retrying.
 
 #### Self-evolving review
 
@@ -256,7 +286,7 @@ Never test against the live store or port. Use an isolated checkout for builds i
 
 `trifold serve --watch` in a trusted development installation drains workers, planners and accepted SSH checks before backend reload. New starts and plans are refused during drain. Only deferred automatic dispatches are reconsidered; they may incur charges. A normal startup does not sweep enabled Goals. Recheck state after reconnecting. Watch mode neither rebuilds the UI nor provides schema rollback.
 
-**A live swap requires separate authorization.** Do not restart a server from a Point it hosts.
+**A live swap requires separate authorization. A normal startup can launch paid work in any Goal with auto-advance enabled.** Do not restart a server from a Point it hosts.
 
 1. Drain all Goals using the [server-wide health check](http-api.md#server-and-event-stream), not a single Goal's `status`.
 2. Run `npm run typecheck && npm test && npm run build:web`, the full browser gate for Web changes and `npm run test:pack` for packaging or launch changes.

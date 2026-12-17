@@ -48,7 +48,11 @@ const features = new Map([
 export function starterPoint(point: Point): Point {
   const title = titles.get(point.title);
   if (!title) return point;
-  const question = point.pendingQuestion;
+  const asked = point.pendingQuestion;
+  const question = asked?.question === starter.question && !point.lastRunId ? {
+    ...asked, question: 'What would you add to your to-do list app?', options: asked.options.map(o => features.get(o) ?? o),
+    answer: asked.answer && (features.get(asked.answer) ?? asked.answer),
+  } : asked;
   const decision = starter.question + ' → 拍板决定：';
   const result = point.conclusion;
   // Saving the initial choice appends the same decision to the brief, result and highlights.
@@ -56,7 +60,7 @@ export function starterPoint(point: Point): Point {
       result.summary.startsWith(decision) && point.prompt === starter.choice.prompt + '\n\n' + result.summary) {
     const summary = 'Decision: ' + result.summary.slice(decision.length);
     return {
-      ...point, title, prompt: summary,
+      ...point, title, prompt: summary, pendingQuestion: question,
       conclusion: { ...result, summary, highlights: result.highlights.filter(h => h !== result.summary) },
     };
   }
@@ -65,8 +69,6 @@ export function starterPoint(point: Point): Point {
   if (!prompt) return point;
   return {
     ...point, title, prompt,
-    pendingQuestion: question?.question === starter.question && !point.lastRunId
-      ? { ...question, question: 'What would you add to your to-do list app?', options: question.options.map(o => features.get(o) ?? o) }
-      : question,
+    pendingQuestion: question,
   };
 }

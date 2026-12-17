@@ -66,7 +66,8 @@ import {
 } from './lib/api.ts';
 import { confirmWorkspace } from './lib/workspace.ts';
 import { TaskArchive } from './components/TaskArchive.tsx';
-import { computeReadyPointIds, projectTasks, getHarnessShortName, harnessStatusLabel, isPointLive, unfinishedInputs } from './lib/layout.ts';
+import { getReadyPoints } from '../../shared/ready-points.ts';
+import { projectTasks, getHarnessShortName, harnessStatusLabel, isPointLive, unfinishedInputs } from './lib/layout.ts';
 import { Sidebar, TrifoldLogo, type GoalEditor } from './components/Sidebar.tsx';
 import { CommandBar } from './components/CommandBar.tsx';
 import type { AnswerPoint } from './components/DecisionForm.tsx';
@@ -479,7 +480,10 @@ export function App() {
       ? [p.activeRunId] : []);
 
   const readyPointIds = useMemo(
-    () => computeReadyPointIds(points, edges, false, activePoints),
+    () => {
+      const active = new Set(activePoints);
+      return getReadyPoints(points, edges).filter(p => active.has(p)).map(p => p.id);
+    },
     [points, edges, activePoints],
   );
 
@@ -775,7 +779,9 @@ export function App() {
       if (!res) return false;
       refreshInbox.current?.(goal.id);
       await refreshGraph(goal.id, { silent: true });
-      if (res.staledPointIds.length > 0) {
+      if (res.point.status === 'stale') {
+        pushToast(tr('决定已记录，但本步的输入已变更，后续步骤不会继续。请检查后重跑本步。'), 'warning');
+      } else if (res.staledPointIds.length > 0) {
         pushToast(
           tr('已确认决定，{0} 个下游探索点标为需重算', res.staledPointIds.length),
           'warning',
@@ -1366,6 +1372,7 @@ export function App() {
                   key={snapshot.goal.id}
                   goalId={snapshot.goal.id}
                   viewports={viewports}
+                  pointsById={pointsById}
                   archivedInputs={archivedInputs}
                   onArchiveTask={handleArchiveTask}
                   runsByPoint={runsByPoint}
@@ -1409,6 +1416,7 @@ export function App() {
               {activeView === 'list' && (
                 <ListView
                   usageByPoint={ledger?.byPoint}
+                  pointsById={pointsById}
                   archivedInputs={archivedInputs}
                   onArchiveTask={handleArchiveTask}
                   tasks={activeTasks}
@@ -1439,6 +1447,7 @@ export function App() {
                   runsByPoint={runsByPoint}
                   crossReads={crossReads}
                   liveRunIds={liveRunIds}
+                  resuming={snapshot?.resumingPointIds?.includes(selectedPoint.id) ?? false}
                   harnesses={health?.harnesses ?? []}
                   defaultEffort={health?.settings?.defaultEffort ?? 'high'}
                   initialTab={drawerInitialTab}

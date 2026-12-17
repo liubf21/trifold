@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from 'react';
 import { Loader2 } from 'lucide-react';
 import type { Point } from '../../../shared/types.ts';
+import { diagnostic } from '../lib/diagnostics.ts';
 import { tr } from '../lib/i18n.ts';
 
 export type AnswerPoint = (
@@ -25,7 +26,7 @@ export function DecisionForm({
   const answer = draft.trim();
   const busy = !point.questionId || disabled || submitting !== null;
 
-  async function submit(run: boolean) {
+  async function submit(run: boolean, answer = draft.trim()) {
     if (!point.questionId || !answer || busy || (run && waitingForExit)) return;
     setSubmitting(run ? 'run' : 'save');
     try {
@@ -62,6 +63,22 @@ export function DecisionForm({
       <div className="tf-decision-question">
         {question?.question || tr('请确认本步骤的决定。')}
       </div>
+      {question?.answeredAt && (
+        <div className="tf-decision-previous">
+          <div>
+            {tr('前面的内容变了，请重新确认。')}
+            {point.staleReason && ' ' + tr('原因：{0}', diagnostic(point.staleReason))}
+          </div>
+          {question.answer && (
+            <>
+              <div>{tr('你上次的决定：{0}', question.answer)}</div>
+              <button type="button" className="tf-btn tf-btn-sm" disabled={busy} onClick={() => void submit(false, question.answer)}>
+                {tr('维持原决定')}
+              </button>
+            </>
+          )}
+        </div>
+      )}
       {!!question?.options.length && (
         <div className="tf-decision-buttons">
           {question.options.map((option, index) => (

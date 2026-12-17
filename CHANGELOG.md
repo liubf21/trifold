@@ -15,6 +15,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Run [focused checks locally](./CONTRIBUTING.md#make-a-change). CI now targets Ubuntu, macOS and Windows on Node 22.18.0 and 24, including offline package installation and three browser sizes. Windows uses portable test and browser subsets. The [tag workflow](./CONTRIBUTING.md#release) checks the version and runs CI before building a draft GitHub Release. Publishing the release submits the same tarball to npm for separate approval with 2FA.
 
 ### Added
+- **A server restart can start paid work** for Goals with auto-advance enabled. Codex, AGY and Claude Code can [resume their session](./docs/agent-playbook.md#unattended-recovery) up to twice after a temporary failure, the two-hour time limit or interruption. Archived Tasks and manually stopped Points are excluded.
 - [Operate Goals from the CLI](./docs/agent-playbook.md#1-operator-workflow): create and edit graphs, preview runs and deletions, control dispatch, inspect settings and answer the current question by ID. `wait` distinguishes idle from done and exits 124 on timeout. Workers keep the same six MCP tools.
 - Archive and restore Tasks in the UI or with `archive-task` and `restore-task`. Archived Tasks leave planning and ready waves without stopping live Runs or losing history. Unfinished inputs still block their consumers.
 - Set a reasoning effort per Point for manual and automatic runs on supported harnesses. A one-run override takes precedence.
@@ -24,6 +25,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 - Reuse native sessions across a continuous chain of completed appends instead of starting fresh just because earlier Points retain the same session ID. Competing branches and unfinished owners still prevent inheritance.
+- Saving a worker decision after inputs changed retains the answer but marks the Point stale, blocking downstream work. An outdated question ID still returns 409. A human-only decision made after upgrade reopens for confirmation if its inputs change. Waves and automatic resumes check the whole upstream chain.
 - Reject premature or replayed decisions and prevent a direct run from bypassing a human gate. Planned gates wait for their inputs before requesting a decision.
 - Save edited Point instructions before running. A failed save keeps the draft and cancels the launch. Completed Points no longer show a stale Stop button.
 - Keep plan previews tied to their original Goal, refresh the Goal list without a page reload, and warn before running with unfinished inputs. The new Goal form requires a working directory.

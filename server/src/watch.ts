@@ -24,7 +24,8 @@ if (isMain) {
       await import(new URL('../../bin/trifold.mjs', import.meta.url).href);
       process.send!({});
     } else if (command.type === 'bind') {
-      app ??= startServer(command.options);
+      // A reload checks only the Goals the old process hands over; a first start checks every unattended one.
+      app ??= startServer({ ...command.options, recover: !command.goals });
       const url = app.server.listening ? app.apiUrl : await bind(app, Number(command.options.port ?? app.port));
       app.runner.resumeAfterReload(command.goals ?? app.runner.getDeferredGoalIds());
       process.send!({ url });

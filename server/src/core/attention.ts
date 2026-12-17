@@ -61,7 +61,9 @@ export function assessGoal(
     progress: { done: doneCount, total: active.length },
     needsHuman: gates.map(p => ({
       ...brief(p), questionId: p.questionId!,
-      question: p.pendingQuestion?.question ?? p.prompt, options: p.pendingQuestion?.options ?? [],
+      question: p.pendingQuestion?.question || p.prompt, options: p.pendingQuestion?.options ?? [],
+      // Set when earlier work changed after the person had decided.
+      previousAnswer: p.pendingQuestion?.answer ?? null, askedAgain: p.pendingQuestion?.answeredAt ? p.staleReason : null,
       // A worker that asked mid-run continues with the answer. A gate without runs only records it.
       rerunsAfterAnswer: runs(p).length > 0,
     })),

@@ -8,6 +8,7 @@ import type {
 } from '../../../shared/types.ts';
 import { assessGoal, isCursor } from '../core/attention.ts';
 import type { GoalAttention } from '../core/attention.ts';
+import { stoppedByPerson } from '../../../shared/ready-points.ts';
 import { getDownstreamPointIds, getReadyPoints } from '../core/graph.ts';
 import { apiBase, CliError, connect, EXIT, id, request } from './client.ts';
 
@@ -30,7 +31,8 @@ function formatGoal(view: GoalAttention) {
     `Workspace: ${goal.cwd}`,
     ...list('Settled since the cursor', view.resolved, p => ` [${p.status}]` + detail(p.outcome)),
     ...list('Needs a decision', view.needsHuman, p => detail(p.question) +
-      p.options.map(o => '\n    - ' + o).join('') + `\n    Question ID: ${p.questionId}` + '\n    After the answer: ' +
+      p.options.map(o => '\n    - ' + o).join('') +
+      detail(p.askedAgain && `Asked again: ${p.askedAgain}`) + detail(p.previousAnswer && `Previous decision: ${p.previousAnswer}`) + `\n    Question ID: ${p.questionId}` + '\n    After the answer: ' +
       (p.rerunsAfterAnswer ? 'this Point runs again and uses quota' : 'the decision is recorded') +
       (goal.autoAdvance ? '; auto-advance may start more Points' : '')),
     ...list('Failed', view.failed, p => detail(p.error)),
@@ -79,7 +81,7 @@ async function waitForAttention(goalId: string, after: string | undefined, deadl
   const check = async () => {
     const view = await assess();
     // Checking a remote workspace leaves a gap between two automatic runs. Look twice before reporting idle.
-    const blocked = view.needsHuman.length || view.failed.length;
+    const blocked = view.failed.length;
     if (view.reason !== 'idle' || !view.goal.remote || !view.goal.autoAdvance || !view.ready.length || blocked) return view;
     await sleep(10000, undefined, { signal: deadline });
     return assess();
@@ -201,6 +203,7 @@ async function answer(argv: string[]) {
   }
   console.log(`Recorded the answer for ${result.point.title} (${pointId}).` +
     (result.run ? ` It is running again (${result.run.id}).` : '') +
+    (result.point.status === 'stale' ? `\nIts inputs changed, so later steps stay blocked until it runs again: ${result.point.staleReason}` : '') +
     staleNote(result.staledPointIds));
 }
 
@@ -301,12 +304,12 @@ async function run(argv: string[]) {
 }
 
 /** The Points one wave would start, as in runReadyPoints. */
-function nextWave(graph: GoalGraphSnapshot, includeStale = false, max = 3): Point[] {
+function nextWave(graph: GoalGraphSnapshot, includeStale = false, max = 3, automatic = false): Point[] {
   const live = new Set(graph.liveRunIds);
   const busy = new Set(graph.points.filter(p => graph.runsByPoint[p.id]?.some(r => live.has(r.id))).map(p => p.id));
   const archived = archivedTaskIds(graph.tasks);
   return getReadyPoints(graph.points, graph.edges, includeStale)
-    .filter(p => !archived.has(p.taskId))
+    .filter(p => !archived.has(p.taskId) && !(automatic && stoppedByPerson(graph.runsByPoint[p.id]?.[0])))
     .filter(p => !graph.edges.some(e => e.toPointId === p.id && busy.has(e.fromPointId)))
     .slice(0, Math.max(0, max - busy.size));
 }
@@ -347,13 +350,15 @@ async function auto(argv: string[]) {
   if (state === 'on' && !values.yes) {
     const graph = await request<GoalGraphSnapshot>(`${path}/graph`);
     if (graph.goal.archived) throw new CliError('This Goal is archived. Restore it first.', EXIT.error);
-    const blocked = assessGoal(graph).failed.length > 0;
-    const plan = await launchPlan(graph.goal, blocked ? [] : nextWave(graph));
+    const view = assessGoal(graph);
+    const blocked = view.failed.length > 0 || view.resuming.length > 0;
+    const plan = await launchPlan(graph.goal, blocked ? [] : nextWave(graph, false, 3, true));
     return showPreview(values.json, { ...plan, blocked }, [
-      blocked ? 'A failure pauses auto-advance, so nothing starts yet.'
+      blocked ? 'A failure pauses new waves, but an eligible worker can resume automatically.'
         : plan.points.length ? 'Would start now:' : 'Nothing is ready to start now.',
       ...launchLines(plan, graph),
-      'While it is on, every Point starts by itself once its inputs are done, up to three at a time.',
+      'Ready waves fill up to three slots. Decisions block only downstream work. Archived Tasks and manually stopped Points are excluded.',
+      'A server restart can start paid work. Temporary failures or interruptions can trigger up to two automatic resumes.',
     ]);
   }
   const { goal } = await request<{ goal: Goal }>(path, { autoAdvance: state === 'on' }, undefined, { method: 'PATCH' });

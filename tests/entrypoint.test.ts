@@ -83,7 +83,6 @@ test('serve --watch drains workers and planners, resumes only deferred Goals and
     const seed = (title: string) => {
       const goalId = db.createGoal({ title, cwd }).id;
       const taskId = db.createTask({ goalId, title }).id;
-      db.updateGoal(goalId, { autoAdvance: true });
       return { goalId, taskId, title, prompt: title };
     };
     const goal = seed('active');
@@ -122,6 +121,8 @@ const timer = setInterval(() => {
     try {
       await until(() => /listening on http:.*\n/.test(log));
       const url = log.match(/listening on (http:\/\/\S+)/)![1];
+      // Only now: a first start checks every unattended Goal, and this test is about what a reload checks.
+      for (const { id } of db.listGoals()) db.updateGoal(id, { autoAdvance: true });
       const post = (path: string, body = {}) => fetch(url + '/api/' + path, { method: 'POST', body: JSON.stringify(body) });
       assert.equal((await post('points/' + a + '/run')).status, 200);
       const plan = post('goals/' + goal.goalId + '/plan', { instruction: 'plan' });
@@ -167,7 +168,7 @@ const timer = setInterval(() => {
       await until(() => existsSync(join(cwd, idle)));
       child.kill();
       assert.equal((await exited)[0], 0, log);
-      assert.equal(db.listRunsForPoint(idle)[0].status, 'stopped');
+      assert.equal(db.listRunsForPoint(idle)[0].status, 'interrupted');
     } finally {
       child.kill();
       await exited;

@@ -1,4 +1,5 @@
 import { tr } from './i18n.ts';
+import { isActiveHumanGate } from '../../../shared/human-gate.ts';
 import { HARNESS_NAMES } from '../../../shared/types.ts';
 import type {
   CrossReadRecord,
@@ -114,6 +115,7 @@ export interface StatusPresentation {
 export function getStatusPresentation(
   status: PointStatus,
   isLive: boolean,
+  notDue = false,
 ): StatusPresentation {
   if (status === 'running') {
     if (isLive) {
@@ -133,6 +135,14 @@ export function getStatusPresentation(
   }
   switch (status) {
     case 'needs_human':
+      if (notDue) {
+        return {
+          label: tr('尚未轮到拍板'),
+          shortLabel: tr('尚未轮到拍板'),
+          dotClass: 'tf-dot-pending',
+          badgeClass: '',
+        };
+      }
       return {
         label: tr('待拍板'),
         shortLabel: tr('待拍板'),
@@ -331,34 +341,8 @@ export function projectTasks(tasks: Task[], points: Point[], edges: Edge[]) {
   };
 }
 
-/**
- * Counts how many points are currently ready to execute
- * (pending, all upstream points are `done`).
- */
-export function computeReadyPointIds(
-  points: Point[],
-  edges: Edge[],
-  includeStale = false,
-  candidates = points,
-): string[] {
-  const byId = new Map(points.map((p) => [p.id, p]));
-  const depsByTarget = new Map<string, string[]>();
-  for (const e of edges) {
-    const list = depsByTarget.get(e.toPointId);
-    if (list) list.push(e.fromPointId);
-    else depsByTarget.set(e.toPointId, [e.fromPointId]);
-  }
-
-  const ready: string[] = [];
-  for (const p of candidates) {
-    const eligible =
-      p.status === 'pending' || (includeStale && p.status === 'stale');
-    if (!eligible) continue;
-    const deps = depsByTarget.get(p.id) ?? [];
-    const allDone = deps.every((depId) => byId.get(depId)?.status === 'done');
-    if (allDone) ready.push(p.id);
-  }
-  return ready;
+export function isFutureHumanGate(point: Point, pointsById: Map<string, Point>, edges: Edge[]): boolean {
+  return point.status === 'needs_human' && !isActiveHumanGate(point, pointsById, edges);
 }
 
 function buildEdgePath(from: LayoutNode, to: LayoutNode): {

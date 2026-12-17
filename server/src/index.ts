@@ -16,7 +16,7 @@ const REPO_ROOT = path.resolve(import.meta.dirname, '../..');
 const STATIC_DIR = path.join(REPO_ROOT, 'dist/web');
 const CLI_PATH = path.join(REPO_ROOT, 'bin/trifold.mjs');
 
-type ServerOptions = { port?: number | string; host?: string; dataDir?: string; seed?: boolean };
+type ServerOptions = { port?: number | string; host?: string; dataDir?: string; seed?: boolean; /** Check unattended Goals on start (default true). */ recover?: boolean };
 
 export function startServer(options: ServerOptions = {}) {
   const rawPort = options.port ?? PORT;
@@ -57,6 +57,8 @@ export function startServer(options: ServerOptions = {}) {
     if (reconciled.length > 0) {
       console.log(`[trifold] reconciled ${reconciled.length} orphaned run(s) from prior crash`);
     }
+    // Unattended Goals carry on by themselves: resume what the last exit cut short, then dispatch what is ready.
+    if (options.recover !== false) for (const goal of store.listGoals()) if (goal.autoAdvance) void runner.maybeAutoAdvance(goal.id);
   });
   installShutdownHandlers({ server, store, runner });
   return app;

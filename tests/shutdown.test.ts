@@ -251,7 +251,9 @@ test('no new run starts once shutdown begins, including auto-advance and planner
   await gone(child);
   assert.equal(store.getPoint(b)!.status, 'pending');
   assert.equal(store.listRunsForPoint(b).length, 0);
-  assert.equal(store.listRunsForPoint(a)[0].status, 'stopped');
+  // This Goal is unattended, so the run is kept for the restart to resume rather than recorded as stopped.
+  assert.equal(store.listRunsForPoint(a)[0].status, 'interrupted');
+  assert.equal(store.getPoint(a)!.status, 'failed');
   assert.equal(runner.shutdown(), shutdown, 'shutdown is idempotent');
 });
 

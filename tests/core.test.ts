@@ -223,7 +223,7 @@ test('insertBefore adds both directions without replacing existing edges and rol
   }
 });
 
-test('editing a future human gate does not mark it active before all direct inputs are done', t => {
+test('a human gate waits for all direct prerequisites unless a worker asked', t => {
   const { store, goalId, point } = fixture(t);
   const a = point('A'), b = point('B');
   const gate = store.updatePoint(point('Approve', a, b).id, { status: 'needs_human' })!;
@@ -265,7 +265,7 @@ test('staleness crosses pending nodes; goal changes cover all branches', t => {
   assert.deepEqual(store.getPoint(d.id), gate);
 });
 
-test('a previously reached gate only goes stale when all its inputs were ready', t => {
+test('invalidation preserves a manual gate even if the Point ran before', t => {
   const { store, point } = fixture(t);
   const a = point('A'), b = point('B'), gate = point('Gate', a, b);
   store.updatePoint(a.id, { status: 'done' });
@@ -273,8 +273,10 @@ test('a previously reached gate only goes stale when all its inputs were ready',
   assert.deepEqual(propagateStale(store, a.id, 'First input'), []);
   assert.deepEqual(store.getPoint(gate.id), waiting);
   store.updatePoint(b.id, { status: 'done' });
-  assert.deepEqual(propagateStale(store, b.id, 'Second input'), [gate.id]);
-  assert.equal(store.getPoint(gate.id)?.staleReason, 'Second input');
+  assert.deepEqual(propagateStale(store, b.id, 'Edited gate'), [], 'an edited gate keeps its question');
+  store.updatePointRuntime(gate.id, { lastRunId: 'previous' });
+  assert.deepEqual(propagateStale(store, b.id, 'Second input'), []);
+  assert.equal(store.getPoint(gate.id)?.status, 'needs_human');
 });
 
 test('readiness requires every dependency done; stale is opt-in', t => {
@@ -293,6 +295,20 @@ test('readiness requires every dependency done; stale is opt-in', t => {
   store.updatePoint(c.id, { status: 'stale' });
   assert.deepEqual(ready(), []);
   assert.deepEqual(ready(true), [c.id]);
+});
+
+test('nothing starts on a decision while earlier work is being redone', t => {
+  const { store, goalId, point } = fixture(t);
+  const code = point('Code'), review = point('Review', code), gate = point('Gate', review);
+  const publish = point('Publish', gate), docs = point('Docs');
+  for (const p of [code, review, gate]) store.updatePoint(p.id, { status: 'done', conclusion });
+  const ready = () => getReadyPoints(store.listPoints(goalId), store.listEdges(goalId)).map(p => p.id);
+  assert.deepEqual(ready(), [publish.id, docs.id]);
+  for (const redone of [review, code]) {
+    store.updatePoint(redone.id, { status: 'running' });
+    assert.deepEqual(ready(), [docs.id], 'only unrelated work may start');
+    store.updatePoint(redone.id, { status: 'done' });
+  }
 });
 
 test('fork copies the locked brief and incoming edges but not descendants or runtime state', t => {
@@ -1980,6 +1996,197 @@ test('API locks prompt edits and decisions, supports explicit unlock and stales 
   await request('POST', 'points/missing/answer', { answer: 'A' }, 404);
 });
 
+test('a gate is answered only when due, but a question from a worker can be answered at once', async t => {
+  const { store, goalId, point, request } = apiFixture(t);
+  const review = point('Review'), gate = point('Gate', review);
+  store.updatePoint(gate.id, { status: 'needs_human' });
+  const before = store.getPoint(gate.id);
+  const answer = (id: string, status?: number) => request('POST', `points/${id}/answer`, { answer: 'Ship' }, status);
+  const { error } = await answer(gate.id, 409);
+  assert.match(error, /not due yet.*Review/);
+  assert.deepEqual(store.getPoint(gate.id), before);
+  await request('PATCH', 'points/' + gate.id, { prompt: 'Check the numbers first' });
+  await request('PATCH', 'points/' + gate.id, { conclusion });
+  const edited = store.getPoint(gate.id);
+  await answer(gate.id, 409);
+  assert.deepEqual(store.getPoint(gate.id), edited, 'preparing a gate does not open it');
+  store.updatePoint(review.id, { status: 'done', conclusion });
+  assert.equal((await answer(gate.id)).point.status, 'done');
+
+  const input = point('Input');
+  const ask = async (title: string) => {
+    const asking = point(title, input);
+    const run = store.createRun({
+      goalId, pointId: asking.id, harness: 'codex', model: 'm', mode: 'fresh',
+      eventsPath: join(store.runsDir, asking.id + '.jsonl'), compiledPrompt: 'p',
+    });
+    store.updatePointRuntime(asking.id, { status: 'running', activeRunId: run.id });
+    await request('POST', `points/${asking.id}/agent/ask-human`, { question: 'Which zone?', runId: run.id });
+    return asking.id;
+  };
+  // Answered at once, but the work still lacks its input, so nothing after it may start.
+  assert.equal((await answer(await ask('Live worker'))).point.status, 'stale');
+  const crashed = await ask('Crashed worker');
+  store.reconcileOrphanedRuns();
+  assert.equal((await answer(crashed)).point.status, 'stale', 'a restart keeps the question open');
+  assert.equal(store.getPoint(input.id)?.status, 'pending');
+});
+
+test('a decision is asked again after earlier work changes, and is never left to a worker', async t => {
+  const { store, goalId, point, request, runner } = apiFixture(t);
+  const review = point('Review'), gate = point('Gate', review), publish = point('Publish', gate);
+  const path = 'points/' + gate.id;
+  const get = () => store.getPoint(gate.id)!;
+  const ready = (includeStale?: boolean) =>
+    getReadyPoints(store.listPoints(goalId), store.listEdges(goalId), includeStale).map(p => p.id);
+  const due = () => isActiveHumanGate(get(), new Map(store.listPoints(goalId).map(p => [p.id, p])), store.listEdges(goalId));
+  const revise = (summary: string) => request('PATCH', 'points/' + review.id, { conclusion: { ...conclusion, summary } });
+  store.updatePoint(review.id, { status: 'done', conclusion });
+  await request('PATCH', path, { status: 'needs_human', pendingQuestion: {
+    question: 'Ship?', options: ['Yes', 'No'], askedAt: '2026-01-01T00:00:00.000Z', answer: 'Yes', answeredAt: 'forged',
+  } });
+  assert.equal(get().pendingQuestion?.answeredAt, undefined, 'only an answer marks a decision');
+  const currentId = () => store.getGoalGraphSnapshot(goalId, [])!.points.find(p => p.id === gate.id)!.questionId;
+  const first = currentId();
+  await request('POST', path + '/answer', { answer: 'Yes', questionId: first });
+  assert.deepEqual([get().status, ready()], ['done', [publish.id]]);
+
+  assert.deepEqual((await revise('Two problems found')).staledPointIds, [gate.id]);
+  const asked = get();
+  const beforeRevision = currentId();
+  assert.equal(asked.status, 'needs_human');
+  assert.match(asked.staleReason!, /Review/);
+  assert.deepEqual([asked.pendingQuestion?.question, asked.pendingQuestion?.options, asked.pendingQuestion?.answer],
+    ['Ship?', ['Yes', 'No'], 'Yes'], 'the question comes back with the previous decision');
+  assert.deepEqual([ready(), ready(true)], [[], []], 'rerunning stale work does not decide');
+  await request('POST', path + '/answer', { answer: 'Yes', questionId: first }, 409);
+  await new Promise(resolve => setTimeout(resolve, 2));
+  await revise('Three problems found');
+  await request('POST', path + '/answer', { answer: 'Yes', questionId: beforeRevision }, 409); // Read before the last change.
+  const latest = currentId();
+
+  store.updatePoint(review.id, { status: 'pending' });
+  assert.deepEqual([due(), ready()], [false, [review.id]], 'earlier work runs before the decision is due');
+  await request('POST', path + '/answer', { answer: 'No' }, 409);
+  store.updatePoint(review.id, { status: 'done' });
+  assert.equal(due(), true);
+
+  const { point: decided } = await request('POST', path + '/answer', { answer: 'No', questionId: latest });
+  assert.deepEqual([decided.status, decided.staleReason, ready()], ['done', null, [publish.id]]);
+  for (const text of [decided.prompt, decided.conclusion.summary]) {
+    assert.match(text, /Ship\? → .*No$/);
+    assert.doesNotMatch(text, /Yes/, 'later steps must not read two opposite decisions');
+  }
+  assert.equal(decided.conclusion.highlights.length, 2, 'the earlier decision stays in the record');
+
+  await request('PATCH', path, { prompt: 'Check the licence too' });
+  assert.equal(get().status, 'needs_human', 'a new brief asks again');
+  await request('POST', path + '/answer', { answer: 'Yes' });
+  await request('PATCH', path, { conclusion: { ...get().conclusion, summary: 'Not before Monday' } });
+  const added = await request('POST', `goals/${goalId}/edges`, { fromPointId: point('Legal').id, toPointId: gate.id }, 201);
+  assert.deepEqual([added.staledPointIds, get().status], [[gate.id], 'needs_human']);
+  assert.equal(get().pendingQuestion?.answer, undefined, 'a decision edited by hand is not offered in its old wording');
+
+  await request('PATCH', path, { pendingQuestion: { ...get().pendingQuestion!, question: 'Ship?', answer: 'x' } });
+  store.updatePoint(store.listPoints(goalId).find(p => p.title === 'Legal')!.id, { status: 'done' });
+  await request('POST', path + '/answer', { answer: 'Yes' });
+  await request('PATCH', path, { prompt: 'Once more' });
+  assert.equal(get().pendingQuestion?.answer, 'Yes');
+  await request('PATCH', path, { pendingQuestion: { ...get().pendingQuestion!, question: 'Cancel the shipment?' } });
+  assert.equal(get().pendingQuestion?.answer, undefined, 'an answer is not offered for a different question');
+
+  const brief = point('No question');
+  store.updatePoint(brief.id, { status: 'needs_human' });
+  await request('POST', `points/${brief.id}/answer`, { answer: 'Fine' });
+  await request('PATCH', 'goals/' + goalId, { description: 'New goal' });
+  const inBrief = store.getGoalGraphSnapshot(goalId, [])!.points.find(p => p.id === brief.id)!;
+  assert.equal(inBrief.status, 'needs_human', 'a gate with its question in the brief is asked again too');
+  await request('PATCH', 'points/' + brief.id, { prompt: 'A different question' });
+  await request('POST', `points/${brief.id}/answer`, { answer: 'Fine', questionId: inBrief.questionId }, 409);
+  assert.equal(runner.getLiveRunIds().length, 0);
+});
+
+test('a past run does not open a manual gate or let a PATCH claim a worker question', async t => {
+  const { store, point, run, request } = apiFixture(t);
+  const gate = point('Gate', point('Input'));
+  const previous = run(gate);
+  store.updateRun(previous.id, { status: 'done' });
+  store.updatePointRuntime(gate.id, { lastRunId: previous.id, status: 'done' });
+  const path = 'points/' + gate.id;
+  await request('PATCH', path, { status: 'needs_human' });
+  await request('POST', path + '/answer', { answer: 'Early' }, 409);
+  await request('PATCH', path, { pendingQuestion: {
+    question: 'Ready?', options: [], askedAt: previous.startedAt, runId: previous.id,
+  } });
+  await request('POST', path + '/answer', { answer: 'Early' }, 409);
+  await request('DELETE', 'edges/' + store.listEdges(gate.goalId)[0].id);
+  assert.equal((await request('POST', path + '/answer', { answer: 'Yes' })).point.status, 'done');
+});
+
+test('an unanswered worker question survives the last input completing after restart', async t => {
+  const { store, point, run, request } = apiFixture(t);
+  const input = point('Input'), gate = point('Worker', input);
+  const asking = run(gate);
+  store.updatePointRuntime(gate.id, { status: 'running', activeRunId: asking.id });
+  await request('POST', `points/${gate.id}/agent/ask-human`, { question: 'Ship?', runId: asking.id });
+  store.reconcileOrphanedRuns();
+  const upstream = run(input);
+  store.updatePointRuntime(input.id, { status: 'running', activeRunId: upstream.id });
+  const result = await request('POST', `points/${input.id}/agent/commit`, { summary: 'OK', runId: upstream.id });
+  assert.deepEqual(result.staledPointIds, []);
+  assert.equal(store.getPoint(gate.id)?.status, 'needs_human');
+  assert.equal((await request('POST', `points/${gate.id}/answer`, { answer: 'Yes' })).point.status, 'stale', 'it was asked without that input');
+});
+
+test('a legacy worker question recovered by an older server is still due', t => {
+  const { store, point, run, goalId } = fixture(t);
+  const gate = point('Worker', point('Input'));
+  const previous = run(gate);
+  store.updateRun(previous.id, { status: 'interrupted', endedAt: new Date().toISOString() });
+  store.updatePoint(gate.id, { status: 'needs_human', pendingQuestion: {
+    question: 'Ready?', options: [], askedAt: previous.startedAt,
+  } });
+  const reopened = new TrifoldStore(store.dataDir);
+  t.after(() => reopened.close());
+  assert.deepEqual(reopened.reconcileOrphanedRuns(), []);
+  const points = new Map(reopened.listPoints(goalId).map(p => [p.id, p]));
+  assert.equal(isActiveHumanGate(points.get(gate.id)!, points, reopened.listEdges(goalId)), true);
+});
+
+test('an answer cannot release later work after the inputs of the question changed', async t => {
+  const { store, goalId, point, request } = apiFixture(t);
+  const a = point('A'), b = point('B', a), c = point('C', b);
+  store.updatePoint(a.id, { status: 'done', conclusion });
+  const ask = async () => {
+    const asking = store.createRun({
+      goalId, pointId: b.id, harness: 'codex', model: 'm', mode: 'fresh', compiledPrompt: 'p',
+      eventsPath: join(store.runsDir, 'ask.jsonl'), upstreamVersions: { [a.id]: store.getPoint(a.id)!.version },
+    });
+    store.updatePointRuntime(b.id, { status: 'running', activeRunId: asking.id });
+    await request('POST', `points/${b.id}/agent/ask-human`, { question: 'Ship?', runId: asking.id });
+    store.updateRun(asking.id, { status: 'done' });
+    store.updatePointRuntime(b.id, { activeRunId: null, lastRunId: asking.id });
+    return store.getGoalGraphSnapshot(goalId, [])!.points.find(p => p.id === b.id)!.questionId!;
+  };
+  const ready = () => getReadyPoints(store.listPoints(goalId), store.listEdges(goalId)).map(p => p.id);
+  const answer = async (id: string) =>
+    (await request('POST', `points/${b.id}/answer`, { answer: 'Yes', questionId: id, rerunPoint: false })).point;
+
+  const old = await ask();
+  await request('PATCH', 'points/' + a.id, { conclusion: { ...conclusion, summary: 'Revised' } });
+  assert.equal(store.getPoint(a.id)?.status, 'done');
+  await request('POST', `points/${b.id}/answer`, { answer: 'Yes', questionId: old }, 409);
+  const latest = store.getGoalGraphSnapshot(goalId, [])!.points.find(p => p.id === b.id)!.questionId!;
+  const outdated = await answer(latest);
+  assert.equal(outdated.status, 'stale');
+  assert.match(outdated.staleReason, /「A」版本已变更/);
+  assert.match(outdated.conclusion.summary, /Ship\? → .*Yes/, 'the decision is kept');
+  assert.deepEqual(ready(), []);
+
+  assert.equal((await answer(await ask())).status, 'done', 'a question about the current inputs completes the step');
+  assert.deepEqual(ready(), [c.id]);
+});
+
 test('a decision stays with the Goal where its question was read', async t => {
   const { store, goalId, task, point, request } = apiFixture(t);
   const other = store.createGoal({ title: 'Other' });
@@ -2032,8 +2239,7 @@ test('a planned gate must be due when its answer is saved, but a worker question
   await request('POST', `points/${worker.id}/agent/ask-human`, { question: 'Which zone?', runId: asking.id });
   await request('PATCH', `points/${gate.id}`, { pendingQuestion: { question: 'Ready?', options: [], askedAt: '', runId: asking.id } });
   await request('POST', path, { answer: 'Ship' }, 409); // An edit cannot pass a planned gate off as a worker question.
-  assert.match((await request('POST', `points/${worker.id}/answer`, { answer: 'UTC' }, 409)).error, /rerun instead/);
-  assert.equal(store.getPoint(worker.id)?.pendingQuestion?.runId, asking.id);
+  assert.equal((await request('POST', `points/${worker.id}/answer`, { answer: 'UTC' })).point.status, 'stale', 'its input is still unfinished');
 });
 
 test('planPointContext distinguishes KV-cache fork/append, inline human decision, and cross-harness read', t => {
@@ -2687,8 +2893,9 @@ test('operator gates reject early, replayed, moved and outdated decisions', asyn
   store.updateRun(r.id, { status: 'done' });
   store.updatePointRuntime(second.id, { lastRunId: r.id, status: 'needs_human',
     pendingQuestion: { askedAt: r.startedAt, question: 'OK?', options: [], runId: r.id } });
+  const beforeEdit = (await status()).questions.find((q: Point) => q.id === second.id).questionId;
   store.updatePoint(input.id, { bumpVersion: true, prompt: 'Changed' });
-  await request('POST', 'points/' + second.id + '/answer', answer, 409);
+  await request('POST', 'points/' + second.id + '/answer', { ...answer, questionId: beforeEdit }, 409);
   await request('PATCH', 'goals/' + goalId, { description: 'Changed again' });
   assert.equal(store.getPoint(second.id)?.status, 'needs_human');
   const planned = point('Plan');
