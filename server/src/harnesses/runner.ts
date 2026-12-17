@@ -15,7 +15,8 @@ import type {
 import { autoResumeCount, planPointContext } from '../core/context-compiler.ts';
 import { newEventsPath, removeRunEvents } from '../core/events.ts';
 import {
-  gateNotDueReason, getReadyPoints, graphPatchFields, isGraphPatchOp, propagateStale, runConclusionPatch, type TransactionalStore,
+  gateNotDueReason, getReadyPoints, graphPatchFields, isGraphPatchOp, mergeReason, mergeStaleCodes, propagateStale,
+  runConclusionPatch, type TransactionalStore,
 } from '../core/graph.ts';
 import { buildDeterministicOrganizePlan, buildOrganizePrompt, validateOrganizePlan } from '../core/session-organizer.ts';
 import { ensureActiveTask, TargetGoalNotFoundError } from '../core/store.ts';
@@ -493,14 +494,14 @@ function stream(args: Invocation, markFirstEvent: () => void) {
 
   return { line, finish() {
     pending.forEach((_, index) => flush(index));
+    const missingFinal = requiresFinal && finalMessage === undefined && seen;
     if (requiresFinal) {
       if (!finalMessage?.trim()) result.message = '';
-      if (finalMessage === undefined && seen) result.error ||= `Missing completed ${HARNESS_NAMES[args.harness]} final`;
       if (args.harness === 'dsh' && result.usage && Object.keys(result.usage).length) {
         emit({ kind: 'usage', title: 'DSH', timestamp: now(), text: JSON.stringify(result.usage) });
       }
     }
-    return { result, lastError, seen };
+    return { result, lastError, seen, missingFinal };
   } };
 }
 
@@ -516,8 +517,9 @@ function runTimeoutMs(): number {
   return value > 0 ? Math.min(value, 2 ** 31 - 1) : 2 * 60 * 60 * 1000;
 }
 
-// DSH keeps failing for good: its sessions are not resumed unattended.
-const canAutoResume = (harness: HarnessKind) => harness !== 'dsh' && harness !== 'cursor';
+// Cursor stays fail-closed: it emits `init` before any server checkpoint, deletes empty chat stores on error,
+// and silently opens a blank chat on `--resume` without a persisted checkpoint (dropping the original brief).
+const canAutoResume = (harness: HarnessKind) => harness !== 'cursor';
 
 /** True only when the whole process group of an earlier server's worker is known to be gone. Never signals it. */
 export function workerExited(run: Pick<Run, 'pid' | 'startedAt'>): boolean {
@@ -629,7 +631,7 @@ async function execute(
   }
 
   const code = await closed;
-  const { result, seen, lastError } = parser.finish();
+  const { result, seen, lastError, missingFinal } = parser.finish();
   // Never replay a turn after a model/transport failure: only retry an argument parser rejection.
   if (code && harness === 'codex' && (args.resumeId || args.forkId) && !plain && !failure && !seen &&
       /(?:unexpected|unknown|unrecognized|unsupported)[^\n]*--json\b|--json\b[^\n]*not supported/i.test(stderr)) {
@@ -646,7 +648,16 @@ async function execute(
   if (harness === 'cursor' && code !== 0 && stderr.includes('Authentication required')) {
     stderr = 'Cursor: Authentication required. Run cursor-agent login (or use the executable set in TRIFOLD_CURSOR_BIN).';
   }
-  if (failure || code !== 0) result.error = failure || result.error || stderr.trim() || lastError || `${harness} exited (${code ?? child.signalCode})`;
+  const missingFinalError = missingFinal ? `Missing completed ${HARNESS_NAMES[harness]} final` : '';
+  const detail = stderr.trim();
+  if (failure || code !== 0) {
+    result.error = failure || result.error
+      || (missingFinal && harness === 'dsh'
+        ? [missingFinalError, detail || lastError].filter(Boolean).join('\n')
+        : detail || lastError || missingFinalError || `${harness} exited (${code ?? child.signalCode})`);
+  } else if (missingFinal) {
+    result.error ||= [missingFinalError, detail || lastError].filter(Boolean).join('\n');
+  }
   if (!result.message && lastError) result.error ||= lastError;
   result.stderr = stderr.trim();
   result.usage = { ...result.usage, durationMs: Math.round(performance.now() - start) };
@@ -846,7 +857,7 @@ export class HarnessRunner implements HarnessRunnerLike {
     if (point.harness !== harness || args.model) store.updatePoint(pointId, { harness, model });
     const running = this.runtime(pointId, {
       status: 'running', activeRunId: run.id, nativeSessionId: initialNativeId, nativeSessionPath: run.nativeSessionPath,
-      pendingQuestion: null, staleReason: null,
+      pendingQuestion: null, staleReason: null, staleCodes: [],
     });
     const ids = { goalId, pointId, runId: run.id };
     let active: Active | undefined;
@@ -964,12 +975,11 @@ export class HarnessRunner implements HarnessRunnerLike {
         const runtime: UpdatePointRuntimeInput = { activeRunId: null, lastRunId: runId, nativeSessionId, nativeSessionPath };
         // An explicit commit or human decision before close already owns the conclusion.
         if (point.status === 'running') {
-          if (interrupted) runtime.status = 'failed';
-          else if (stopped) {
-            runtime.status = initial.status === 'stale' ? 'stale' : 'pending';
-            runtime.staleReason = initial.staleReason;
-          } else if (error) runtime.status = 'failed';
-          else Object.assign(runtime, runConclusionPatch(store, point, current, {
+          if (interrupted || stopped || error) {
+            runtime.status = !interrupted && stopped ? (initial.status === 'stale' ? 'stale' : 'pending') : 'failed';
+            runtime.staleReason = point.staleReason ? mergeReason(initial.staleReason, point.staleReason) : initial.staleReason;
+            runtime.staleCodes = mergeStaleCodes(initial.staleCodes, point.staleCodes);
+          } else Object.assign(runtime, runConclusionPatch(store, point, current, {
             summary, artifacts: [], highlights: [], updatedAt: endedAt, source: 'stream_extract',
           }));
         }

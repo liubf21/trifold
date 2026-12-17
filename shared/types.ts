@@ -41,6 +41,19 @@ export type PointStatus =
   | 'stale'
   | 'failed';
 
+export const STALE_CODES = [
+  'goal_description_changed',
+  'goal_cwd_changed',
+  'goal_remote_changed',
+  'task_description_changed',
+] as const;
+
+export type StaleCode = (typeof STALE_CODES)[number];
+
+export function isStaleCode(value: unknown): value is StaleCode {
+  return (STALE_CODES as readonly unknown[]).includes(value);
+}
+
 export type RunStatus = 'running' | 'done' | 'failed' | 'stopped' | 'interrupted';
 
 export interface GoalRemoteConfig {
@@ -150,6 +163,7 @@ export interface Point {
   /** Derived for gates in graph snapshots, never stored. */
   questionId?: string;
   staleReason: string | null;
+  staleCodes: StaleCode[];
   version: number;
   activeRunId: string | null;
   lastRunId: string | null;
@@ -284,6 +298,7 @@ export interface SessionCard {
   conclusion: PointConclusion | null;
   pendingQuestion: PointQuestion | null;
   staleReason: string | null;
+  staleCodes: StaleCode[];
   nativeSessionId: string | null;
   crossReads: CrossReadRecord[];
 }

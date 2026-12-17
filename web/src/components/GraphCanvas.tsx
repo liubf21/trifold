@@ -23,14 +23,18 @@ import type {
   Task,
 } from '../../../shared/types.ts';
 import {
-  CANVAS_PAD,
+  computeFitViewport,
   computeFocusLineage,
   computeGraphLayout,
   getHarnessShortName,
   getStatusPresentation,
   isFutureHumanGate,
   isPointLive,
+  MAX_VIEWPORT_SCALE,
+  MIN_VIEWPORT_SCALE,
+  READABLE_MIN_SCALE,
   runningRunId,
+  type ViewportTransform,
 } from '../lib/layout.ts';
 import { isActiveHumanGate } from '../../../shared/human-gate.ts';
 import { pointPreview } from './MarkdownView.tsx';
@@ -55,16 +59,15 @@ interface GraphCanvasProps {
   onContinuePoint: (point: Point) => void;
 }
 
-export interface ViewportTransform {
-  x: number;
-  y: number;
-  scale: number;
-}
+export type { ViewportTransform };
 
 const UNFITTED_VIEW: ViewportTransform = { x: 24, y: 24, scale: 1 };
-const MIN_SCALE = 0.35;
-const MAX_SCALE = 1.8;
-const READABLE_MIN_SCALE = 0.85;
+const MIN_SCALE = MIN_VIEWPORT_SCALE;
+const MAX_SCALE = MAX_VIEWPORT_SCALE;
+
+function getDrawerInset(el: HTMLDivElement): number {
+  return el.parentElement?.querySelector(':scope > .tf-drawer')?.getBoundingClientRect().width ?? 0;
+}
 
 export function GraphCanvas({
   goalId,
@@ -136,16 +139,6 @@ export function GraphCanvas({
       const rect = el.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return;
 
-      const pad = rect.width < 640 ? 8 : 16;
-      const availW = Math.max(200, rect.width - pad * 2);
-      const availH = Math.max(200, rect.height - pad * 2);
-      // The world already includes CANVAS_PAD on each side of the lanes.
-      const contentW = Math.max(1, layout.width - 2 * CANVAS_PAD);
-      const contentH = Math.max(1, layout.height - 2 * CANVAS_PAD);
-      const rawFitScale = Math.min(availW / contentW, availH / contentH);
-      const floor = mode === 'overview' ? MIN_SCALE : READABLE_MIN_SCALE;
-      const scale = Math.min(1, Math.max(floor, rawFitScale));
-
       const focusNode =
         mode === 'readable'
           ? (selectedPointId ? layout.nodesById.get(selectedPointId) : undefined) ??
@@ -154,31 +147,15 @@ export function GraphCanvas({
             layout.nodes.find((n) => n.point.status === 'failed' || n.point.status === 'stale')
           : undefined;
 
-      const minX = rect.width - pad - (layout.width - CANVAS_PAD) * scale;
-      const maxX = pad - CANVAS_PAD * scale;
-      let x: number;
-      if (contentW * scale <= availW) {
-        x = Math.round((rect.width - layout.width * scale) / 2);
-      } else if (focusNode) {
-        const centered = rect.width / 2 - (focusNode.x + focusNode.width / 2) * scale;
-        x = Math.round(Math.min(maxX, Math.max(minX, centered)));
-      } else {
-        x = Math.round(maxX);
-      }
-
-      const minY = rect.height - pad - (layout.height - CANVAS_PAD) * scale;
-      const maxY = pad - CANVAS_PAD * scale;
-      let y: number;
-      if (contentH * scale <= availH) {
-        y = Math.round(Math.max(pad, Math.min(48, (rect.height - layout.height * scale) / 2)));
-      } else if (focusNode) {
-        const centered = rect.height * 0.42 - (focusNode.y + focusNode.height / 2) * scale;
-        y = Math.round(Math.min(maxY, Math.max(minY, centered)));
-      } else {
-        y = Math.round(maxY);
-      }
-
-      setTransform({ x, y, scale });
+      setTransform(computeFitViewport({
+        viewportWidth: rect.width,
+        viewportHeight: rect.height,
+        rightInset: getDrawerInset(el),
+        layoutWidth: layout.width,
+        layoutHeight: layout.height,
+        focusNode,
+        mode,
+      }));
     },
     [layout.width, layout.height, layout.nodes, layout.nodesById, selectedPointId, liveRunIds, pointsById, edges],
   );
@@ -190,14 +167,15 @@ export function GraphCanvas({
     const el = containerRef.current;
     if (!el) return;
     const rect = el.getBoundingClientRect();
-    const pad = rect.width < 640 ? 8 : 16;
-    const availW = Math.max(200, rect.width - pad * 2);
-    const availH = Math.max(200, rect.height - pad * 2);
-    const rawFitScale = Math.min(
-      availW / Math.max(1, layout.width - 2 * CANVAS_PAD),
-      availH / Math.max(1, layout.height - 2 * CANVAS_PAD),
-    );
-    const canZoomOutToOverview = rawFitScale < READABLE_MIN_SCALE - 0.02;
+    const overview = computeFitViewport({
+      viewportWidth: rect.width,
+      viewportHeight: rect.height,
+      rightInset: getDrawerInset(el),
+      layoutWidth: layout.width,
+      layoutHeight: layout.height,
+      mode: 'overview',
+    });
+    const canZoomOutToOverview = overview.scale < READABLE_MIN_SCALE - 0.02;
     const atReadableZoom = transform.scale >= READABLE_MIN_SCALE - 0.02;
     fitView(canZoomOutToOverview && atReadableZoom ? 'overview' : 'readable');
   };

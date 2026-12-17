@@ -1548,12 +1548,15 @@ finish();
       assert.equal(finalA.conclusion?.source, source);
       assert.equal(finalA.sessionVersion, run.pointVersion);
       assert.match(finalA.staleReason ?? '', scope === 'goal' ? /目标描述已变更/ : /任务描述已变更/);
+      assert.deepEqual(finalA.staleCodes, [scope === 'goal' ? 'goal_description_changed' : 'task_description_changed']);
       assert.equal(store.getPoint(b)?.status, 'pending');
       assert.deepEqual(store.listRunsForPoint(b), []);
       assert.ok(!getReadyPoints(store.listPoints(goalId), store.listEdges(goalId), true).some(p => p.id === b));
 
+      // Even if display text is replaced/translated, structured staleCodes still trigger refresh.
+      const withEnglishCopy = store.updatePoint(a, { staleReason: 'Changed mid-run (EN)' })!;
       const resumed = planPointContext({
-        goal: store.getGoal(goalId)!, task: store.getTask(taskId)!, point: finalA,
+        goal: store.getGoal(goalId)!, task: store.getTask(taskId)!, point: withEnglishCopy,
         allPoints: store.listPoints(goalId), edges: store.listEdges(goalId),
         previousRuns: store.listRunsForPoint(a), apiUrl, cliPath: 'trifold', mode: 'resume',
       });
@@ -2347,15 +2350,41 @@ test('ready runs honor slots and stopping restores stale state', async t => {
   writeFileSync(bin, '#!/usr/bin/env node\nsetInterval(() => {}, 5000);', { mode: 0o755 });
   const { point } = store.createPoint({ goalId, taskId, title: 'A', prompt: 'test' });
   const other = store.createPoint({ goalId, taskId, title: 'B', prompt: 'other' }).point;
-  store.updatePoint(point.id, { status: 'stale', staleReason: 'changed' });
+  store.updatePoint(point.id, { status: 'stale', staleReason: 'changed', staleCodes: ['goal_description_changed'] });
   const { startedRuns, skippedPointIds } = await runner.runReadyPoints({ goalId, includeStale: true, maxConcurrency: 1 });
   const stopped = await runner.stopPointRun(point.id);
   assert.equal(startedRuns.length, 1);
   assert.deepEqual(skippedPointIds, [other.id]);
   assert.equal(stopped?.status, 'stale');
   assert.equal(stopped?.staleReason, 'changed');
+  assert.deepEqual(stopped?.staleCodes, ['goal_description_changed']);
   assert.equal(store.getRun(startedRuns[0].id)?.status, 'stopped');
   assert.deepEqual(runner.getLiveRunIds(), []);
+});
+
+test('failed resume preserves prior staleCodes so the next retry still refreshes context', async t => {
+  const { goalId, taskId, store, bin, runner, completed } = fixture(t);
+  store.updateGoal(goalId, { description: 'REVISED_AFTER_STALE' });
+  const { point } = store.createPoint({ goalId, taskId, title: 'Retry', prompt: 'work' });
+  store.updatePointRuntime(point.id, {
+    status: 'stale', nativeSessionId: 'sess-fail-1', sessionVersion: point.version,
+    staleReason: '目标描述已变更', staleCodes: ['goal_description_changed'],
+  });
+  writeFileSync(bin, '#!/usr/bin/env node\nconsole.error("429 rate limit"); process.exit(1);\n', { mode: 0o755 });
+
+  await runner.startPointRun({ pointId: point.id, mode: 'resume' });
+  await completed;
+  const failed = store.getPoint(point.id)!;
+  assert.equal(failed.status, 'failed');
+  assert.deepEqual(failed.staleCodes, ['goal_description_changed']);
+  assert.equal(failed.staleReason, '目标描述已变更');
+
+  const nextPlan = planPointContext({
+    goal: store.getGoal(goalId)!, task: store.getTask(taskId)!, point: failed,
+    allPoints: store.listPoints(goalId), edges: store.listEdges(goalId),
+    previousRuns: store.listRunsForPoint(point.id), apiUrl: 'http://localhost', cliPath: 'trifold', mode: 'resume',
+  });
+  assert.ok(nextPlan.compiledPrompt.includes('REVISED_AFTER_STALE'));
 });
 
 test('planner uses read-only ephemeral sandbox, retries without --ephemeral on older Codex, and rejects unsupported ops', async t => {

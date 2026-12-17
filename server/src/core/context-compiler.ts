@@ -10,6 +10,7 @@ import type {
   PointContextPlan,
   Run,
   SessionStrategy,
+  StaleCode,
   Task,
   UpstreamContextItem,
 } from '../../../shared/types.ts';
@@ -18,11 +19,8 @@ import { dshSessionCompacted } from '../harnesses/native-sessions.ts';
 import { nativeSessionCompacted } from './events.ts';
 import { GOAL_CWD_CHANGED, GOAL_DESCRIPTION_CHANGED, GOAL_REMOTE_CHANGED, TASK_DESCRIPTION_CHANGED } from './graph.ts';
 
-function hasContextReason(reason: string | null | undefined, token: string): boolean {
-  return Boolean(reason?.split('；').some((part) => {
-    const normalized = part.replace(/^运行期间/, '');
-    return normalized === token || normalized.startsWith(token + ' ');
-  }));
+function hasStaleCode(point: Pick<Point, 'staleCodes'> | null | undefined, code: StaleCode): boolean {
+  return Boolean(point?.staleCodes?.includes(code));
 }
 
 export function isTrifoldSkillInstalled(
@@ -440,19 +438,11 @@ export function planPointContext(args: {
         ? '\n' + formatSyncDeltaBlock(point, selfSyncDelta.reason, 'self')
         : '';
 
-  const includeGoal =
-    needsTrifoldContext ||
-    hasContextReason(point.staleReason, GOAL_DESCRIPTION_CHANGED) ||
-    hasContextReason(inheritBase?.staleReason, GOAL_DESCRIPTION_CHANGED);
-  const remoteChanged =
-    hasContextReason(point.staleReason, GOAL_REMOTE_CHANGED) ||
-    hasContextReason(inheritBase?.staleReason, GOAL_REMOTE_CHANGED);
-  const includeCwd =
-    needsTrifoldContext ||
-    hasContextReason(point.staleReason, GOAL_CWD_CHANGED) ||
-    hasContextReason(inheritBase?.staleReason, GOAL_CWD_CHANGED) ||
-    remoteChanged;
-  // A resumed thread may still refer to a previous host even after an answer cleared staleReason.
+  const hasCode = (code: StaleCode) => hasStaleCode(point, code) || hasStaleCode(inheritBase, code);
+  const includeGoal = needsTrifoldContext || hasCode(GOAL_DESCRIPTION_CHANGED);
+  const remoteChanged = hasCode(GOAL_REMOTE_CHANGED);
+  const includeCwd = needsTrifoldContext || hasCode(GOAL_CWD_CHANGED) || remoteChanged;
+  // A resumed thread may still refer to a previous host even after an answer cleared staleCodes.
   const workspaceBlock = goal.remote
     ? [
         `Remote SSH target: ${goal.remote.sshTarget}`,
@@ -467,8 +457,7 @@ export function planPointContext(args: {
   const includeTask =
     needsTrifoldContext ||
     Boolean(inheritBase && inheritBase.taskId !== point.taskId) ||
-    hasContextReason(point.staleReason, TASK_DESCRIPTION_CHANGED) ||
-    hasContextReason(inheritBase?.staleReason, TASK_DESCRIPTION_CHANGED);
+    hasCode(TASK_DESCRIPTION_CHANGED);
   const lock = point.lockedByHuman ? ' [Human-locked]' : '';
   const compiledPrompt = [
     autoResumeOf && `[trifold:auto-resume parent=${autoResumeOf.id}]`,
