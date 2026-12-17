@@ -21,7 +21,7 @@ function fixture(t: TestContext) {
   const store = new TrifoldStore(dir);
   t.after(() => {
     store.close();
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
   });
   const goalId = store.createGoal({ title: 'Goal', cwd: dir }).id;
   const taskId = store.createTask({ goalId, title: 'Task' }).id;
@@ -83,10 +83,16 @@ async function serve(t: TestContext) {
     await once(server, 'close');
   };
   t.after(() => stop().catch(() => {}));
+  const winEnv: NodeJS.ProcessEnv = process.platform === 'win32'
+    ? {
+        USERPROFILE: dir, APPDATA: dir, LOCALAPPDATA: dir, TEMP: dir, TMP: dir,
+        SystemRoot: process.env.SystemRoot, ComSpec: process.env.ComSpec, PATHEXT: process.env.PATHEXT,
+      }
+    : {};
   const cli = (args: string[], env: NodeJS.ProcessEnv = {}, input = '') =>
     new Promise<{ code: number; stdout: string; stderr: string }>(resolve => {
       const child = execFile(process.execPath, [cliPath, ...args], {
-        env: { PATH: process.env.PATH, HOME: dir, TRIFOLD_API_URL: `http://127.0.0.1:${port}`, ...env }, timeout: 30000,
+        env: { ...winEnv, PATH: process.env.PATH, HOME: dir, TRIFOLD_API_URL: `http://127.0.0.1:${port}`, ...env }, timeout: 30000,
       }, (error, stdout, stderr) => resolve({ code: error ? Number(error.code) : 0, stdout, stderr }));
       child.stdin!.end(input);
     });
