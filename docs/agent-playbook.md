@@ -30,6 +30,8 @@ trifold serve --host 127.0.0.1 --port 0 --data-dir "$(mktemp -d)"
 
 Port 0 selects a free port. Flags override `TRIFOLD_HOST`, `TRIFOLD_PORT` (then `PORT`) and `TRIFOLD_DATA_DIR`. Use a separate store per server. This does not isolate provider accounts or native histories.
 
+The server also reads `TRIFOLD_DEFAULT_EFFORT` (default `high`), `TRIFOLD_PERMISSION_MODE` (`workspace-write` or `full-access`, default `workspace-write`), `TRIFOLD_RUN_TIMEOUT_MS` (default `7200000`, for unattended `autoAdvance` Goals), and per-harness binary overrides `TRIFOLD_CLAUDE_BIN`, `TRIFOLD_CODEX_BIN`, `TRIFOLD_AGY_BIN`, `TRIFOLD_DSH_BIN`, and `TRIFOLD_CURSOR_BIN`.
+
 ## 1. Operator workflow
 
 ### 1.1 Build and preview a graph
@@ -363,7 +365,7 @@ Omit `--desktop-only` for responsive changes. The full gate is `npm run build:we
 ### 3.4 End-to-End Verification & Public-Safety Pre-Push Checklist
 
 - Before a milestone commit or push, run the full applicable gates above and review the diff. Exclude local paths, private model names, identifiers, credentials and store files. Use only `https://registry.npmjs.org/` for lockfile URLs.
-- Follow the [PR-only policy](../AGENTS.md#4-public-safety--hygiene-rules-hard-constraints). Obtain independent explicit approval for commit, topic push, PR creation, merge, tagging and publication. Never push directly to `main`. Squash only after [CI](../.github/workflows/ci.yml) passes on the current revision and review threads are resolved. See [tag release requirements](../CONTRIBUTING.md#release).
+- Follow the [PR-only policy](../AGENTS.md#2-public-safety--hygiene-rules-hard-constraints). Obtain independent explicit approval for commit, topic push, PR creation, merge, tagging and publication. Never push directly to `main`. Squash only after [CI](../.github/workflows/ci.yml) passes on the current revision and review threads are resolved. See [tag release requirements](../CONTRIBUTING.md#release).
 
 ### 3.5 Review limits
 
