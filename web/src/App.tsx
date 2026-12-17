@@ -955,8 +955,22 @@ export function App() {
     if (!preview || preview.plan !== plan || preview.goalId !== currentGoalId.current || applyingPreview) return false;
     const { goalId } = preview;
     const seq = graphRequestSeqRef.current;
+    // The plan is already paid for: show what it would do to the graph as it is now, at no model cost.
+    const recheck = async () => {
+      await refreshGraph(goalId, { silent: true });
+      const checked = await previewGoalPatch(goalId, plan.ops).catch(error => {
+        // Only the server can say that a plan does not fit. A lost connection says nothing about it.
+        if (!(error instanceof ApiError) || error.status >= 500) throw error;
+        return { staledPointIds: [], previewId: undefined, problem: getErrorMessage(error) };
+      });
+      setPreview(current => current === preview ? { goalId, plan: { ...plan, problem: undefined, ...checked } } : current);
+    };
     setApplyingPreview(true);
     try {
+      if (plan.problem) {
+        await recheck();
+        return false;
+      }
       const res = await applyGoalPatch(goalId, {
         ops: plan.ops,
         reason: plan.summary ? tr('应用规划预览: {0}', plan.summary.slice(0, 60)) : tr('应用图谱改动预览'),
@@ -977,13 +991,9 @@ export function App() {
       );
       return true;
     } catch (err) {
-      if (err instanceof ApiError && err.status === 409) {
-        // The plan is already paid for: show what it would do to the graph as it is now, and ask again.
-        await refreshGraph(goalId, { silent: true });
-        const checked = await previewGoalPatch(goalId, plan.ops)
-          .catch(error => ({ staledPointIds: [], previewId: undefined, problem: getErrorMessage(error) }));
-        setPreview(current => current === preview ? { goalId, plan: { ...plan, problem: undefined, ...checked } } : current);
+      if (err instanceof ApiError && err.status === 409 && !plan.problem) {
         pushToast(tr('图已变化，没有应用。请重新核对预览。'), 'warning');
+        await recheck().catch(error => pushToast(tr('应用预览失败：{0}', getErrorMessage(error)), 'error'));
       } else pushToast(tr('应用预览失败：{0}', getErrorMessage(err)), 'error');
       return false;
     } finally {

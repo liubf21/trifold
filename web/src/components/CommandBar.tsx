@@ -390,7 +390,7 @@ export function CommandBar({
               <button
                 type="button"
                 className="tf-btn tf-btn-sm tf-btn-primary"
-                disabled={applyingPreview || previewPlan.ops.length === 0 || Boolean(previewPlan.problem)}
+                disabled={applyingPreview || previewPlan.ops.length === 0}
                 onClick={async () => {
                   if (await onApplyPreview(previewPlan)) setInstruction('');
                 }}
@@ -400,7 +400,7 @@ export function CommandBar({
                 ) : (
                   <Check size={13} />
                 )}
-                <span>{tr('应用改动')}</span>
+                <span>{previewPlan.problem ? tr('重新检查') : tr('应用改动')}</span>
               </button>
             </div>
           </div>

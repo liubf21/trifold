@@ -151,6 +151,7 @@ export const english = {
   '+ 探索点': '+ Point',
   '+ 任务': '+ Task',
   '应用后有 {0} 个已完成的步骤会过期或需要重新拍板。': 'Finished points that will become stale or ask again: {0}',
+  '重新检查': 'Check again',
   '这份计划不能应用：{0}': 'This plan cannot be applied: {0}',
   '图已变化，没有应用。请重新核对预览。': 'The graph changed, so nothing was applied. Review the preview again.',
   '计划没有变化。试试说得更具体，例如「写完初稿后，增加一步检查错别字」。': 'No changes. Try a specific request like “Add a proofreading step after the first draft.”',

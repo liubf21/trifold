@@ -28,7 +28,7 @@ import {
   gateNotDueReason, questionId, runConclusionPatch, runDriftReason,
   TASK_DESCRIPTION_CHANGED,
   EdgeConflictError, outdatedPatch,
-  graphPatchProblem, PreviewChangedError, previewGraphPatch,
+  graphPatchProblem, InvalidPatchError, PreviewChangedError, previewGraphPatch,
   type TransactionalStore,
 } from '../core/graph.ts';
 import {
@@ -1381,7 +1381,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       if (err instanceof TargetGoalNotFoundError) return sendError(res, 404, message);
-      if (err instanceof InvalidRequestError || err instanceof InvalidPointEffortError || err instanceof InvalidEdgeEndpointError ||
+      if (err instanceof InvalidRequestError || err instanceof InvalidPatchError || err instanceof InvalidPointEffortError || err instanceof InvalidEdgeEndpointError ||
           err instanceof InvalidTargetTaskError || err instanceof InvalidNativeSessionError ||
           err instanceof InvalidRemoteConfigError) return sendError(res, 400, message);
       if (err instanceof RemoteSessionChangedError) return sendError(res, 409, message);

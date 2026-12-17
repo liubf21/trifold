@@ -1895,11 +1895,16 @@ function createPageChecks(fixture, width, height) {
       await click(preview + ' button', '应用改动');
       await audit('preview checked again', () => !!find(preview, '应用后有 1 个已完成的步骤') && !!find('.tf-toast', '图已变化'));
       check($('.tf-command-form input').value === 'Split', 'a refused plan lost its instruction');
+      recheck = { error: 'Operation 1 (add_edge): Duplicate edge' };
       await click(preview + ' button', '应用改动');
-      await wait(() => applied.length === 2 && $(preview + ' .tf-btn-primary:enabled'), 'second check');
+      await audit('plan no longer fits', () => !!find(preview, 'Duplicate edge') && !!find(preview + ' button:enabled', '重新检查'));
+      // Fixing the graph makes the paid plan usable again. No second planner call.
+      recheck = { staledPointIds: [], previewId: 'v_3' };
+      await click(preview + ' button', '重新检查');
+      await wait(() => !find(preview, 'Duplicate edge') && find(preview + ' button:enabled', '应用改动'), 'plan fits again');
       await click(preview + ' button', '应用改动');
       await wait(() => !$(preview), 'preview applied');
-      check(JSON.stringify(applied) === JSON.stringify(['v_1', 'v_2', 'v_2'].map(id => ['/api/goals/' + fixture.session.goalId + '/apply-patch', id])),
+      check(JSON.stringify(applied) === JSON.stringify(['v_1', 'v_2', 'v_3'].map(id => ['/api/goals/' + fixture.session.goalId + '/apply-patch', id])),
         'wrong preview destination or ID: ' + applied);
       check($('.tf-command-form input').value === '', 'an applied plan kept its instruction');
     } finally { window.fetch = fetch; }

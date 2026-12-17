@@ -1755,11 +1755,23 @@ test('a patch preview changes nothing, predicts the result and binds the apply t
   await refused(() => store.updatePoint(a.id, { harness: 'claude' }), () => store.updatePoint(a.id, { harness: a.harness }));
   await refused(() => store.updatePoint(a.id, { lockedByHuman: true }), () => store.updatePoint(a.id, { lockedByHuman: false }));
   await refused(() => store.updatePoint(b.id, { status: 'stale' }), () => finish(b));
+  await refused(() => store.updateSettings({ defaultHarness: 'claude' }), () => store.updateSettings({ defaultHarness: 'codex' }));
+  const elsewhere = store.createGoal({ title: 'Other', cwd: store.dataDir }), create = [{ op: 'create_task', title: 'Release' }];
+  const here = await request('POST', path + 'preview-patch', { ops: create });
+  await request('POST', `goals/${elsewhere.id}/apply-patch`, { ops: create, previewId: here.previewId }, 409);
+  // A run that started after the preview would be outdated without being in the stale list.
+  for (const started of [[{ op: 'update_point', pointId: other.id, prompt: 'X' }], [{ op: 'add_edge', fromPointId: a.id, toPointId: other.id }]]) {
+    const { previewId } = await request('POST', path + 'preview-patch', { ops: started });
+    store.updatePoint(other.id, { status: 'running' });
+    await request('POST', path + 'apply-patch', { ops: started, previewId }, 409);
+    store.updatePoint(other.id, { status: 'pending' });
+  }
   const missing = [{ op: 'update_point', pointId: other.id, title: 'X' }];
   const { previewId } = await request('POST', path + 'preview-patch', { ops: missing });
   await request('POST', path + 'apply-patch', { ops, previewId }, 409);
   store.deletePoint(other.id);
   assert.match((await request('POST', path + 'apply-patch', { ops: missing, previewId }, 409)).error, /changed after this preview.*Operation 1/);
+  await request('POST', path + 'preview-patch', { ops: missing }, 400);
 
   // Work elsewhere in the Goal does not get in the way.
   point('Unrelated');

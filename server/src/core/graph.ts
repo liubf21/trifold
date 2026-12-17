@@ -274,23 +274,30 @@ export function graphPatchProblem(ops: unknown): string | null {
 }
 
 export class PreviewChangedError extends Error {}
+/** The patch refers to something that is not in this Goal. */
+export class InvalidPatchError extends Error {}
 const PREVIEW_CHANGED = 'The graph changed after this preview. Preview the change again before applying it';
 class Rollback extends Error {}
 
-/** What a person approves: the operations, the existing Tasks and Points they name, and what they would outdate. */
-function previewId(ops: GraphPatchOp[], named: unknown[], staledPointIds: string[]): string {
-  return 'v_' + createHash('sha256').update(JSON.stringify([ops, named, [...staledPointIds].sort()])).digest('base64url');
+function previewId(ops: GraphPatchOp[], basis: unknown[], staledPointIds: string[]): string {
+  return 'v_' + createHash('sha256').update(JSON.stringify([ops, basis, [...staledPointIds].sort()])).digest('base64url');
 }
 
-function namedByPatch(store: StoreLike, ops: GraphPatchOp[]): unknown[] {
+/** What the effect of a patch depends on, besides the finished Points it would outdate. */
+function patchBasis(store: StoreLike, goalId: string, ops: GraphPatchOp[]): unknown[] {
   const ids = new Set(ops.flatMap(op => op.op === 'create_point' ? [op.taskId, ...op.dependsOn ?? []]
     : op.op === 'update_point' ? [op.pointId] : op.op === 'add_edge' ? [op.fromPointId, op.toPointId] : []));
-  return [...ids].sort().map(id => {
+  // Changing a Point while it runs outdates that run, which is not finished and so not in the stale list.
+  const changed = new Set(ops.map(op => op.op === 'update_point' ? op.pointId : op.op === 'add_edge' ? op.toPointId : null));
+  const named = [...ids].sort().map(id => {
     const point = store.getPoint(id);
-    if (point) return [id, point.taskId, point.title, point.prompt, point.harness, point.model, point.effort, point.lockedByHuman];
+    if (point) return [id, point.taskId, point.title, point.prompt, point.harness, point.model, point.effort, point.lockedByHuman,
+      changed.has(id) && Boolean(point.activeRunId || point.status === 'running')];
     const task = store.getTask(id);
     return [id, task?.title, task?.archived];
   });
+  const usesDefault = ops.some(op => op.op === 'create_point' && !op.harness);
+  return [goalId, named, usesDefault && store.getSettings().defaultHarness];
 }
 
 /** Applies the patch and rolls it back, so the preview follows exactly the rules of the real change. */
@@ -300,9 +307,9 @@ export function previewGraphPatch(store: TransactionalStore, goalId: string, ops
   let preview: ReturnType<typeof previewGraphPatch> | undefined;
   try {
     store.transaction(() => {
-      const named = namedByPatch(store, ops);
+      const basis = patchBasis(store, goalId, ops);
       const { staledPointIds } = applyGraphPatch(store, goalId, ops);
-      preview = { staledPointIds, previewId: previewId(ops, named, staledPointIds) };
+      preview = { staledPointIds, previewId: previewId(ops, basis, staledPointIds) };
       throw new Rollback();
     });
   } catch (error) {
@@ -315,7 +322,7 @@ export function applyGraphPatch(
   store: TransactionalStore, goalId: string, ops: GraphPatchOp[], reason = 'Graph updated', expectedPreviewId?: string,
 ): { createdTaskIds: string[]; createdPointIds: string[]; staledPointIds: string[] } {
   return store.transaction(() => {
-    const named = expectedPreviewId === undefined ? [] : namedByPatch(store, ops);
+    const basis = expectedPreviewId === undefined ? [] : patchBasis(store, goalId, ops);
     if (!store.getGoal(goalId)) throw new Error(`Goal not found: ${goalId}`);
     const createdTaskIds: string[] = [];
     const createdPointIds: string[] = [];
@@ -324,7 +331,7 @@ export function applyGraphPatch(
     const resolve = (id: string) => tempIds.get(id) ?? id;
     function register(tempId: string | undefined, id: string) {
       if (!tempId) return;
-      if (tempIds.has(tempId)) throw new Error(`Duplicate tempId: ${tempId}`);
+      if (tempIds.has(tempId)) throw new InvalidPatchError(`Duplicate tempId: ${tempId}`);
       tempIds.set(tempId, id);
     }
 
@@ -354,8 +361,8 @@ export function applyGraphPatch(
           break;
         }
         case 'update_point': {
-          const point = requirePoint(store, resolve(op.pointId));
-          if (point.goalId !== goalId) throw new Error('Point does not belong to this goal');
+          const point = store.getPoint(resolve(op.pointId));
+          if (point?.goalId !== goalId) throw new InvalidPatchError(`Point not found in this goal: ${op.pointId}`);
           const title = point.lockedByHuman ? undefined : op.title;
           const prompt = point.lockedByHuman ? undefined : op.prompt;
           const changed = (prompt !== undefined && prompt !== point.prompt) ||
@@ -391,7 +398,7 @@ export function applyGraphPatch(
       }
     }
     const staledPointIds = [...staled];
-    if (expectedPreviewId !== undefined && expectedPreviewId !== previewId(ops, named, staledPointIds)) {
+    if (expectedPreviewId !== undefined && expectedPreviewId !== previewId(ops, basis, staledPointIds)) {
       throw new PreviewChangedError(PREVIEW_CHANGED);
     }
     return { createdTaskIds, createdPointIds, staledPointIds };
