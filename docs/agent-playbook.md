@@ -363,7 +363,7 @@ Omit `--desktop-only` for responsive changes. The full gate is `npm run build:we
 ### 3.4 End-to-End Verification & Public-Safety Pre-Push Checklist
 
 - Before a milestone commit or push, run the full applicable gates above and review the diff. Exclude local paths, private model names, identifiers, credentials and store files. Use only `https://registry.npmjs.org/` for lockfile URLs.
-- Follow the [PR-only policy](../AGENTS.md#4-public-safety--hygiene-rules-hard-constraints). Obtain independent explicit approval for commit, topic push, PR creation, merge, tagging and publication. Never push directly to `main`. Squash only after [CI](../.github/workflows/ci.yml) passes on the current revision and review threads are resolved. See [tag release requirements](../CONTRIBUTING.md#release).
+- Follow the [PR-only policy](../AGENTS.md#2-public-safety--hygiene-rules-hard-constraints). Obtain independent explicit approval for commit, topic push, PR creation, merge, tagging and publication. Never push directly to `main`. Squash only after [CI](../.github/workflows/ci.yml) passes on the current revision and review threads are resolved. See [tag release requirements](../CONTRIBUTING.md#release).
 
 ### 3.5 Review limits
 
