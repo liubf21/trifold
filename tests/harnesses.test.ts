@@ -4167,6 +4167,29 @@ test('Workers can archive and restore tasks only within their active Goal with g
   assert.equal(store.getTask(target.id)?.title, 'Merged PR #11');
   assert.equal(store.getTask(target.id)?.archived, true);
 
+  // Under autoAdvance, workers cannot archive an active Task with a failed Point that pauses the Goal (409 -> exit code 4).
+  const failedTask = store.createTask({ goalId, title: 'Failed Lane' });
+  const failedPoint = store.createPoint({ goalId, taskId: failedTask.id, title: 'Broken', prompt: 'Broken' }).point.id;
+  store.updatePoint(failedPoint, { status: 'failed' });
+  const gatedTask = store.createTask({ goalId, title: 'Gated Lane' });
+  const gatedPoint = store.createPoint({ goalId, taskId: gatedTask.id, title: 'Old Gate', prompt: 'Old Gate' }).point.id;
+  store.updatePoint(gatedPoint, { status: 'needs_human' });
+
+  store.updateGoal(goalId, { autoAdvance: true });
+  const opsBeforeFailureGuard = bus.readSessionEvents(run.eventsPath).filter(e => e.kind === 'graph_op').length;
+  await assert.rejects(cli(['archive-task', failedTask.id]), { code: 4 });
+  assert.equal(store.getTask(failedTask.id)?.archived, false);
+  assert.equal(bus.readSessionEvents(run.eventsPath).filter(e => e.kind === 'graph_op').length, opsBeforeFailureGuard);
+
+  // Even under autoAdvance, workers can still archive a Task with a superseded gate, and operators can archive the failed Task.
+  assert.equal(JSON.parse((await cli(['archive-task', gatedTask.id, '--json'])).stdout).task.archived, true);
+  assert.equal(JSON.parse((await cli(['archive-task', failedTask.id, '--json'], { TRIFOLD_API_URL: apiUrl })).stdout).task.archived, true);
+  assert.equal(JSON.parse((await cli(['restore-task', failedTask.id, '--json'])).stdout).task.archived, false);
+
+  // With autoAdvance off, workers can archive a failed Task too.
+  store.updateGoal(goalId, { autoAdvance: false });
+  assert.equal(JSON.parse((await cli(['archive-task', failedTask.id, '--json'])).stdout).task.archived, true);
+
   // Ended run is rejected (409 -> exit code 4).
   store.updateRun(run.id, { status: 'done' });
   await assert.rejects(cli(['restore-task', target.id]), { code: 4 });

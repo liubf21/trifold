@@ -934,6 +934,10 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             if (run && (body.title !== undefined || body.description !== undefined)) {
               throw new InvalidRequestError('Workers may only archive or restore a task');
             }
+            if (run && patch.archived && !current.archived && store.getGoal(current.goalId)?.autoAdvance &&
+                store.listPoints(current.goalId).some(p => p.taskId === taskId && p.status === 'failed')) {
+              throw new WorkerConflictError('This Task has a failed Point that pauses the Goal. A person must archive it');
+            }
             const task = store.updateTask(taskId, patch)!;
             const staledPointIds = task.description !== current.description
               ? propagateTaskStale(store, current.goalId, taskId, TASK_DESCRIPTION_CHANGED)
