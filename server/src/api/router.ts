@@ -909,7 +909,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
         const existing = store.getTask(taskId);
         if (!existing) return sendError(res, 404, 'Task not found');
         if (method === 'PATCH') {
-          const body = await readJsonBody<{ title?: unknown; description?: unknown; archived?: unknown }>(req);
+          const body = await readJsonBody<{ title?: unknown; description?: unknown; archived?: unknown } & GraphCaller>(req);
           const patch: UpdateTaskInput = {};
           if (body.archived !== undefined) {
             if (typeof body.archived !== 'boolean') return sendError(res, 400, 'archived must be a boolean');
@@ -930,15 +930,29 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           const result = store.transaction(() => {
             const current = store.getTask(taskId);
             if (!current) return null;
+            const run = graphWorkerRun(store, current.goalId, req, body);
+            if (run && (body.title !== undefined || body.description !== undefined)) {
+              throw new InvalidRequestError('Workers may only archive or restore a task');
+            }
+            if (run && patch.archived && !current.archived && store.getGoal(current.goalId)?.autoAdvance &&
+                store.listPoints(current.goalId).some(p => p.taskId === taskId && p.status === 'failed')) {
+              throw new WorkerConflictError('This Task has a failed Point that pauses the Goal. A person must archive it');
+            }
             const task = store.updateTask(taskId, patch)!;
             const staledPointIds = task.description !== current.description
               ? propagateTaskStale(store, current.goalId, taskId, TASK_DESCRIPTION_CHANGED)
               : [];
-            return { task, staledPointIds };
+            return { task, staledPointIds, run, archivedChanged: patch.archived !== undefined && task.archived !== current.archived };
           });
           if (!result) return sendError(res, 404, 'Task not found');
+          if (result.run && result.archivedChanged) {
+            publishGraphOp(result.run, {
+              title: result.task.archived ? 'Agent 归档任务泳道 (archive-task)' : 'Agent 恢复任务泳道 (restore-task)',
+              text: `${result.task.title} (${result.task.id})`,
+            });
+          }
           eventBus.publish({ type: 'graph.changed', goalId: existing.goalId });
-          sendJson(res, 200, result);
+          sendJson(res, 200, { task: result.task, staledPointIds: result.staledPointIds });
           return;
         }
         if (method === 'DELETE') {

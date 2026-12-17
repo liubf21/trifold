@@ -116,7 +116,7 @@ Use trusted configurations. Workers load local settings and can use the network.
 
 - **Claude Code:** limited workers require macOS, a verified CLI version of at least 2.1.314 and compatible merged settings. Outside-write grants or unverified limits block launch. The sandbox covers shell and built-in file tools, not hooks or MCP servers. See [platform setup](../CONTRIBUTING.md#claude-code-on-linux-and-windows).
 - **Codex:** limited workers use workspace write with network access, no extra writable roots and no approval prompts. Fork and resume reuse native history.
-- **AGY:** a model with a tier suffix keeps its effort unless explicitly overridden for one Run. In limited mode use the six worker commands individually with `BypassSandbox` as instructed; the sandbox blocks loopback. Do not enable blanket permission bypass.
+- **AGY:** a model with a tier suffix keeps its effort unless explicitly overridden for one Run. In limited mode use the allowed worker commands individually with `BypassSandbox` as instructed; the sandbox blocks loopback. Do not enable blanket permission bypass.
 
 On Windows, prefer a native executable or a standard npm shim. Custom batch launchers cannot safely forward some arguments (including multiline prompts) or start in UNC directories. For AGY, use the native binary or a standard npm shim.
 
@@ -250,8 +250,9 @@ The [compiler](../server/src/core/context-compiler.ts) checks `skills/trifold/SK
 
 ### 2.2 `$TRIFOLD_CLI` Command Contract
 
-- Inspect with `node "$TRIFOLD_CLI" graph`. For needed evidence use the bounded commands below. Do not run operator mutations, including answering a gate yourself.
+- Inspect with `node "$TRIFOLD_CLI" graph` or `status`. For needed evidence use the bounded commands below. Do not run other operator mutations (such as `answer`, `run`, `auto`, `edit`, `delete`, or `settings`).
 - Only if authorized, `spawn-point` and `link` extend the graph using the current caller and Run IDs. `--depends-on` and `--insert-before` add edges atomically with the new Point, never removing old ones. Current worker-created Points count against `goal.maxAutoSpawns` even when complete. Links do not. On quota conflict ask a human and stop; on a superseded Run stop without retrying.
+- Only if authorized, `archive-task <taskId>` and `restore-task <taskId>` hide or restore a Task within the current Goal using the active Run ID (no spawn quota consumed, audited via `graph_op`; workers cannot edit Task titles or descriptions). While `autoAdvance` is on, the server refuses (`409`) worker requests to archive an active Task containing a `failed` Point so a worker cannot lift the Goal's failure pause. Restoring an unfinished Task can still start billable work when `autoAdvance` is on, and archiving hides unstarted gates; use them only when authorized and do not restore an unfinished Task archived by a person unless explicitly asked.
 - For a blocking decision use `node "$TRIFOLD_CLI" ask-human --question "$question" --options 'A|B'` and stop. Never commit while waiting.
 
 ### 2.3 Progressive L0 / L1 / L2 Session Zoom
@@ -268,7 +269,7 @@ The card reports the conclusion and event count. Index searches signals (220-cha
 
 ### 2.4 MCP Stdio Server Contract
 
-`trifold mcp` speaks newline-delimited JSON-RPC 2.0 on stdio. Configure the same server and worker environment. The [registry](../bin/trifold.mjs) exposes only `trifold_graph`, `trifold_read_session`, `trifold_spawn_point`, `trifold_link_points`, `trifold_ask_human` and `trifold_commit`. Discover arguments with `tools/list`. Use native arrays and camelCase keys such as `effort`, not delimited CLI strings. Operator commands are not MCP tools.
+`trifold mcp` speaks newline-delimited JSON-RPC 2.0 on stdio. Configure the same server and worker environment. The [registry](../bin/trifold.mjs) exposes only `trifold_graph`, `trifold_read_session`, `trifold_spawn_point`, `trifold_link_points`, `trifold_archive_task`, `trifold_restore_task`, `trifold_ask_human` and `trifold_commit`. Discover arguments with `tools/list`. Use native arrays and camelCase keys such as `effort`, not delimited CLI strings. Other operator commands are not MCP tools.
 
 ### 2.5 Worker Completion & Lock Rules
 
