@@ -1594,6 +1594,12 @@ function createPageChecks(fixture, width, height) {
         !find('.tf-node-card', fixture.gate.title) && !!find('button', badge));
       await click('button', badge);
       await audit('archived input', () => drawerShows(fixture.gate));
+      await click('[title="移动到其他目标或任务"]');
+      await wait(() => !!$('[aria-label="移入任务"]'), 'move panel');
+      const moveTasks = all('[aria-label="移入任务"] option').map(o => o.textContent);
+      check(moveTasks.includes('Risk analysis') && !moveTasks.includes('Release checks') &&
+        !find('.tf-point-panel button', '确认移动')?.disabled,
+        'move panel showed archived task or blocked moving out: ' + JSON.stringify(moveTasks));
       await closeDrawer();
       await view('列表');
       await audit('archived task in list', () => !find('tbody tr', fixture.gate.title) &&
@@ -2083,19 +2089,35 @@ function createPageChecks(fixture, width, height) {
       panel.scrollWidth <= panel.clientWidth + 1 && panel.offsetHeight <= 56,
       `${bar} height=${panel.offsetHeight}, scrollWidth=${panel.scrollWidth}, clientWidth=${panel.clientWidth}`);
 
-    await click('[title="移动到其他目标或任务"]');
-    const goals = '[aria-label="移入目标"]';
-    const tasks = '[aria-label="移入任务"]';
-    await audit('move', () => visible($(goals)) && visible($(tasks)));
-    checkToolbar();
-    check(!$(bar), `${bar} still present after opening Move`);
-    choose(goals, fixture.target.id);
-    await wait(() => !!$(`${tasks} option[value="${fixture.destination.id}"]`), 'remote tasks');
-    choose(tasks, fixture.destination.id);
-    await audit('cross-goal destination', () => $(tasks).value === fixture.destination.id);
-    checkToolbar();
-    await click('.tf-point-panel button', '确认移动');
-    await audit('moved', () => !$('.tf-drawer') && cards() === fixture.count - 1);
+    const targetGraph = await (await fetch('/api/goals/' + fixture.target.id + '/graph')).json();
+    const backlog = targetGraph.tasks.find(t => t.title === 'Backlog');
+    check(!!backlog, 'missing Backlog task on target goal');
+    await fetch('/api/tasks/' + backlog.id, {
+      method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ archived: true }),
+    });
+    try {
+      await click('[title="移动到其他目标或任务"]');
+      const goals = '[aria-label="移入目标"]';
+      const tasks = '[aria-label="移入任务"]';
+      await audit('move', () => visible($(goals)) && visible($(tasks)));
+      checkToolbar();
+      check(!$(bar), `${bar} still present after opening Move`);
+      choose(goals, fixture.target.id);
+      await wait(() => !!$(`${tasks} option[value="${fixture.destination.id}"]`), 'remote tasks');
+      check(!$(`${tasks} option[value="${backlog.id}"]`),
+        'cross-goal move showed archived task: ' + all(tasks + ' option').map(o => o.textContent).join(', '));
+      choose(tasks, fixture.destination.id);
+      await audit('cross-goal destination', () => $(tasks).value === fixture.destination.id);
+      checkToolbar();
+      await click('.tf-point-panel button', '确认移动');
+      await audit('moved', () => !$('.tf-drawer') && cards() === fixture.count - 1);
+    } finally {
+      await fetch('/api/tasks/' + backlog.id, {
+        method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ archived: false }),
+      });
+    }
     await drawer(fixture.spawned, 'parent moved away');
     check(!!find('.tf-spawn-lineage', '由 Agent 运行自动派生') && !$('.tf-spawn-lineage button'),
       '.tf-spawn-lineage: missing fallback or broken link to parent in another Goal');

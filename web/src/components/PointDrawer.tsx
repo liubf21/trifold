@@ -1540,7 +1540,8 @@ function MovePointBar({
   const crossGoal = goalId !== point.goalId;
   const destinations = goals.filter((g) => !g.archived || g.id === point.goalId);
   const goal = destinations.find((g) => g.id === goalId);
-  const options = crossGoal ? goal && remoteTasks && displayTasks(goal, remoteTasks) : tasks;
+  const options = (crossGoal ? goal && remoteTasks && displayTasks(goal, remoteTasks) : tasks)
+    ?.filter((t) => !t.archived);
   const task = options?.find((t) => t.id === taskId) ?? options?.[0];
 
   useEffect(() => {
