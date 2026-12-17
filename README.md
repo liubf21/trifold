@@ -35,7 +35,21 @@ The interface follows your browser language. Click the language icon beside **Tr
 
 [**Illustrated guide: finish the example, start your own project and troubleshoot setup**](./docs/getting-started.md) · [Run a checkout](./CONTRIBUTING.md#run-a-local-checkout)
 
-To plan or run work with AI, configure one local CLI: Claude Code, Codex, Antigravity (AGY), DeepSeek Harness (DSH) or [Cursor Agent](docs/agent-playbook.md#cursor-agent). Previews and runs may use paid credits. Choose a trusted folder: agents can run commands and edit files.
+To plan or run work with AI, configure one local CLI: Claude Code, Codex, Antigravity (AGY), DeepSeek Harness (DSH) or [Cursor Agent](docs/agent-playbook.md#cursor-agent). AI planning and worker runs may use paid credits. Choose a trusted folder: agents can run commands and edit files.
+
+### Operate from the CLI
+
+Keep the server running. In a second terminal use the matching CLI. Substitute `npx trifold` for `trifold` below if using the npm release, or `node bin/trifold.mjs` in the same checkout. Check `trifold --help` for these commands. If the server uses a custom port, set `TRIFOLD_API_URL` to its printed URL. Set `goal` to the Goal ID from `trifold create-goal` or the Goal you verified in `trifold graph`.
+
+```bash
+trifold status --goal "$goal"
+trifold run-ready --goal "$goal"
+trifold wait --goal "$goal" --timeout 300
+```
+
+`status` shows live work, questions, failures and reported token, cache and cost totals. `run-ready` **only previews** the next wave (exit code 3). To launch it, review the workspace and Points, then run `trifold run-ready --goal "$goal" --yes`. `wait` watches existing work; `idle` does not mean finished, and a timeout exits 124.
+
+[Build a graph without spending credits](./docs/agent-playbook.md#11-build-and-preview-a-graph) · [Answer a gate or resume a worker](./docs/agent-playbook.md#answer-a-human-gate) · [Read the usage ledger](./docs/agent-playbook.md#read-the-ledger)
 
 ### Setup and options
 
@@ -72,7 +86,9 @@ Suppose you switch from “Complete multiple tasks” to “Due date reminders�
 
 ### Auto-advance and the portable Skill
 
-[Auto-advance](./docs/agent-playbook.md#13-operator-execution-pattern-parallel-waves--gates) is **off by default**. Enabling it can immediately start paid work. It fills up to three slots per Goal with ready `pending` Points, without a planner call. A failure or an active human gate pauses new automatic starts across the Goal. Running agents continue.
+[Auto-advance](./docs/agent-playbook.md#13-operator-execution-pattern-parallel-waves--gates) is **off by default**. Enabling it or restarting the server while it is on can start paid work. Eligible workers can [resume automatically](./docs/agent-playbook.md#unattended-recovery) up to twice after temporary failures or interruptions. Archived Tasks and manually stopped Points do not restart automatically. It fills up to three slots per Goal with ready `pending` Points, without a planner call. A failure in an unarchived Task pauses new automatic starts across the Goal; a human gate blocks only its downstream steps while unrelated branches continue. Running agents continue.
+
+`trifold archive-task "$task"` removes a Task from planning and ready waves without stopping live work or losing history. Dependencies still count. Use `trifold restore-task "$task"` to bring it back. Set a Point's preferred effort with `trifold edit "$point" --effort medium`; `--effort default` clears it. Cursor and DSH have no separate effort setting.
 
 The [portable Skill](./skills/trifold/SKILL.md) teaches workers how to read evidence, ask a human and report results. See [per-harness paths](./docs/agent-playbook.md#21-worker-skill-and-injected-environment-variables).
 
@@ -102,7 +118,7 @@ Trifold is both a usable local tool and an open testbed for graph-native agent o
 
 ## For AI Agents
 
-Start with [AGENTS.md](./AGENTS.md) for repository invariants and the [Agent Playbook](./docs/agent-playbook.md) for the HTTP API, CLI, MCP, and RSI (self-bootstrapping) workflow.
+Use the [CLI playbook](./docs/agent-playbook.md) to operate a Goal. Inside a Point, follow the [worker Skill](./skills/trifold/SKILL.md) with the injected CLI and IDs. See [AGENTS.md](./AGENTS.md) for repository rules and the [HTTP and SSE appendix](./docs/http-api.md) for integrations.
 
 ## License
 

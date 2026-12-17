@@ -32,10 +32,12 @@ interface CommandBarProps {
   goal: Goal;
   onToggleAutoAdvance: (autoAdvance: boolean) => Promise<void>;
   harnesses?: HarnessStatus[];
+  defaultHarness?: HarnessKind;
   readyPointIds: string[];
   onOpenPoint: (pointId: string) => void;
   onOpenHarnesses: () => void;
   staleCount: number;
+  activePoints: Point[];
   pointsById: Map<string, Point>;
   edges: Edge[];
   previewPlan: PlanResult | null;
@@ -55,10 +57,12 @@ export function CommandBar({
   goal,
   onToggleAutoAdvance,
   harnesses,
+  defaultHarness,
   readyPointIds,
   onOpenPoint,
   onOpenHarnesses,
   staleCount,
+  activePoints: points,
   pointsById,
   edges,
   previewPlan,
@@ -79,27 +83,23 @@ export function CommandBar({
   const [savingAutoAdvance, setSavingAutoAdvance] = useState(false);
   const available = harnesses?.filter(h => h.available);
   const planners = harnesses?.filter(h => h.plannerAvailable ?? h.available);
-  const harness = planners?.find(h => h.kind === chosenHarness)?.kind ?? planners?.[0]?.kind ?? chosenHarness ?? HARNESSES[0];
+  const harness = planners?.find(h => h.kind === (chosenHarness ?? defaultHarness))?.kind;
   const readyCount = readyPointIds.length;
   const offline = available && readyPointIds.find(id =>
     !available.some(h => h.kind === pointsById.get(id)?.harness),
   );
 
-  // Mirrors maybeAutoAdvance on the server: these points pause new automatic starts.
-  const points = [...pointsById.values()];
   const gates = points.filter((p) => isActiveHumanGate(p, pointsById, edges));
+  // Mirrors maybeAutoAdvance on the server: only failures pause new automatic starts Goal-wide.
   const failures = points.filter((p) => p.status === 'failed').length;
-  const pausedBy = goal.autoAdvance && [
-    gates.length && tr('{0} 个点待拍板', gates.length),
-    failures && tr('{0} 个点执行失败', failures),
-  ]
-    .filter(Boolean)
-    .join(tr('，'));
+  const pausedBy = goal.autoAdvance && failures
+    ? tr('{0} 个点执行失败', failures)
+    : '';
 
   const gettingStarted = !goal.autoAdvance && !points.some(p => p.lastRunId || p.activeRunId);
   const noHarness = !available?.length;
   const noPlanner = !planners?.length;
-  const canSubmit = !disabled && !planning && !noPlanner && instruction.trim().length > 0;
+  const canSubmit = !disabled && !planning && !!harness && instruction.trim().length > 0;
 
   const handleToggleAutoAdvance = async () => {
     setSavingAutoAdvance(true);
@@ -114,7 +114,7 @@ export function CommandBar({
 
   const handlePlan = async () => {
     const text = instruction.trim();
-    if (!canSubmit) return;
+    if (!canSubmit || !harness) return;
     await onPlan(text, harness);
   };
 
@@ -171,11 +171,13 @@ export function CommandBar({
           <select
             className="tf-select tf-mono"
             style={{ width: 92, flexShrink: 0, fontSize: 'var(--text-caption)' }}
-            value={harness}
+            value={harness ?? ''}
+            title={!harness ? tr('执行器不可用，请重新选择') : undefined}
             onChange={(e) => setHarness(e.target.value as HarnessKind)}
             disabled={disabled || planning || noPlanner}
             aria-label={tr('规划执行器')}
           >
+            {!harness && <option value="" disabled>{noPlanner ? tr('无可用执行器') : tr('请选择')}</option>}
             {HARNESSES.map((kind) => (
               <option key={kind} value={kind} disabled={Boolean(planners && !planners.some(h => h.kind === kind))}>
                 {getHarnessShortName(kind)}
@@ -242,7 +244,7 @@ export function CommandBar({
             disabled={disabled || savingAutoAdvance || goal.archived || (!goal.autoAdvance && noHarness)}
             aria-pressed={goal.autoAdvance}
             onClick={() => void handleToggleAutoAdvance()}
-            title={tr('开启后可立即运行并消耗额度。遇到待拍板或失败的步骤会暂停。')}
+            title={tr('开启或重启服务均可触发计费。失败暂停推进，临时失败或中断最多自动续跑两次。待拍板仅阻断下游，归档任务不自动运行。')}
           >
             <Circle size={10} fill={goal.autoAdvance ? 'currentColor' : 'none'} aria-hidden="true" />
             <span>{tr('自动推进')}</span>

@@ -1,7 +1,10 @@
-import { hasGateWork } from '../../../shared/human-gate.ts';
+import { createHash } from 'node:crypto';
+import { isActiveHumanGate } from '../../../shared/human-gate.ts';
 import type { StoreLike, UpdatePointRuntimeInput } from '../../../shared/interfaces.ts';
-import { isHarness } from '../../../shared/types.ts';
-import type { Edge, GraphPatchOp, HarnessKind, Point, PointConclusion, Run } from '../../../shared/types.ts';
+import { archivedTaskIds, isArchivedConclusion, isHarness, isReasoningEffort } from '../../../shared/types.ts';
+import type { Edge, Goal, GraphPatchOp, Point, PointConclusion, Run } from '../../../shared/types.ts';
+
+export { getReadyPoints } from '../../../shared/ready-points.ts';
 
 export class EdgeConflictError extends Error {}
 
@@ -51,15 +54,39 @@ function requirePoint(store: StoreLike, id: string): Point {
   return point;
 }
 
-function markStale(store: StoreLike, points: Point[], edges: Edge[], reason: string): string[] {
-  // Check readiness before any writes so gate invalidation does not depend on traversal order.
-  const changed = points.filter(point => {
-    if (point.status !== 'needs_human') return point.status === 'done';
-    if (!hasGateWork(point)) return false;
-    return !edges.some(e => e.toPointId === point.id && store.getPoint(e.fromPointId)?.status !== 'done');
-  });
+/** Says why a planned gate cannot be answered yet, or returns null. */
+export function gateNotDueReason(store: StoreLike, point: Point): string | null {
+  if (point.status !== 'needs_human') return null;
+  const points = new Map(store.listPoints(point.goalId).map(p => [p.id, p]));
+  const edges = store.listEdges(point.goalId);
+  if (isActiveHumanGate(point, points, edges)) return null;
+  const unfinished = edges.filter(e => e.toPointId === point.id).map(e => points.get(e.fromPointId))
+    .filter(p => p?.status !== 'done').map(p => p?.title);
+  return `This decision is not due yet. Unfinished inputs: ${unfinished.join(', ')}`;
+}
+
+// Bind the decision to the brief, placement and direct inputs the operator saw.
+export function questionId(p: Point, goal: Goal, taskDescription: string, edges: Edge[], byId: ReadonlyMap<string, Point>): string {
+  const inputs = edges.filter(e => e.toPointId === p.id).map(e => [e.fromPointId, byId.get(e.fromPointId)?.version]);
+  const context = [goal.id, goal.description, goal.cwd, goal.remote, p.taskId, taskDescription, p.id, p.version,
+    p.title, p.prompt, p.pendingQuestion, inputs];
+  return 'q_' + createHash('sha256').update(JSON.stringify(context)).digest('base64url');
+}
+
+/** What a finished Point becomes when its inputs or brief change: a person's decision is asked again, other work goes stale. */
+export function outdatedPatch({ pendingQuestion: asked }: Point, staleReason: string) {
+  return asked?.answeredAt
+    ? { status: 'needs_human' as const, staleReason, pendingQuestion: { ...asked, askedAt: new Date().toISOString() } }
+    : { status: 'stale' as const, staleReason };
+}
+
+function markStale(store: StoreLike, points: Point[], reason: string): string[] {
+  // An unanswered question is not a completed result to invalidate.
+  // One that is being asked again gets a new ID, so an answer meant for the previous change is refused.
+  const changed = points.filter(point => point.status === 'done' ||
+    (point.status === 'needs_human' && point.pendingQuestion?.answeredAt));
   for (const point of changed) {
-    store.updatePoint(point.id, { status: 'stale', staleReason: reason });
+    store.updatePoint(point.id, outdatedPatch(point, reason));
   }
   return changed.map(point => point.id);
 }
@@ -69,7 +96,7 @@ export function propagateStale(store: StoreLike, sourcePointId: string, reason: 
     const source = requirePoint(store, sourcePointId);
     const edges = store.listEdges(source.goalId);
     const ids = getDownstreamPointIds(edges, sourcePointId);
-    return markStale(store, ids.map(id => requirePoint(store, id)), edges, reason);
+    return markStale(store, ids.map(id => requirePoint(store, id)), reason);
   });
 }
 
@@ -84,7 +111,7 @@ export function invalidateAddedPrerequisite(
     const to = requirePoint(store, toPointId);
     const reason = `新增前置依赖「${from.title}」`;
     const targets = [to, ...getDownstreamPointIds(edgesBefore, toPointId).map(id => requirePoint(store, id))];
-    return markStale(store, targets, edgesBefore, reason);
+    return markStale(store, targets, reason);
   });
 }
 
@@ -106,9 +133,11 @@ function markContextChanged(store: StoreLike, points: Point[], reason: string): 
   for (const point of points) {
     const current = store.getPoint(point.id);
     if (!current) continue;
-    if (current.status === 'running' || current.activeRunId) {
+    if (current.status === 'running' || current.activeRunId ||
+        (current.status === 'needs_human' && current.pendingQuestion?.runId)) {
       store.updatePoint(current.id, { staleReason: mergeReason(current.staleReason, reason), bumpVersion: true });
-    } else if (current.status === 'stale' && current.nativeSessionId) {
+    } else if (current.nativeSessionId && (['stale', 'failed', 'needs_human'].includes(current.status) ||
+        (current.status === 'done' && reason === GOAL_DESCRIPTION_CHANGED))) {
       const merged = mergeReason(current.staleReason, reason);
       if (merged !== current.staleReason) store.updatePoint(current.id, { staleReason: merged });
     }
@@ -118,7 +147,12 @@ function markContextChanged(store: StoreLike, points: Point[], reason: string): 
 export function propagateGoalStale(store: StoreLike, goalId: string, reason: string): string[] {
   return atomic(store, () => {
     const points = store.listPoints(goalId);
-    const staled = markStale(store, points, store.listEdges(goalId), reason);
+    // A new brief alone preserves archived conclusions. Workspace changes still invalidate them.
+    const archived = reason === GOAL_DESCRIPTION_CHANGED ? archivedTaskIds(store.listTasks(goalId)) : null;
+    const targets = archived
+      ? points.filter(p => !isArchivedConclusion(p, archived))
+      : points;
+    const staled = markStale(store, targets, reason);
     markContextChanged(store, points, reason);
     return staled;
   });
@@ -135,13 +169,14 @@ export function propagateTaskStale(store: StoreLike, goalId: string, taskId: str
       for (const id of getDownstreamPointIds(edges, point.id)) affectedIds.add(id);
     }
     const affected = points.filter(point => affectedIds.has(point.id));
-    const staled = markStale(store, affected, edges, reason);
+    const staled = markStale(store, affected, reason);
     markContextChanged(store, taskPoints, reason);
     return staled;
   });
 }
 
-function runDriftReason(store: StoreLike, point: Point, run: Run | null): string | null {
+/** Says what changed since the Run read its inputs, or returns null. Without a Run, checks only that inputs are done. */
+export function runDriftReason(store: StoreLike, point: Point, run: Run | null): string | null {
   if (run && point.version !== run.pointVersion) {
     return point.staleReason
       ? `运行期间${point.staleReason} (v${run.pointVersion} → v${point.version})`
@@ -180,38 +215,31 @@ export function runConclusionPatch(
   };
 }
 
-export function getReadyPoints(points: Point[], edges: Edge[], includeStale = false): Point[] {
-  const done = new Set(points.filter(p => p.status === 'done').map(p => p.id));
-  const blocked = new Set<string>();
-  for (const edge of edges) {
-    if (!done.has(edge.fromPointId)) blocked.add(edge.toPointId);
-  }
-  return points.filter(p => !blocked.has(p.id) &&
-    (p.status === 'pending' || (includeStale && p.status === 'stale')));
-}
-
 export function forkPoint(
   store: StoreLike,
   sourcePointId: string,
-  overrides: { title?: string; prompt?: string; harness?: HarnessKind; model?: string | null } = {},
+  overrides: Partial<Pick<Point, 'title' | 'prompt' | 'harness' | 'model' | 'effort'>> = {},
 ): { point: Point; edges: Edge[] } {
   return atomic(store, () => {
     const source = requirePoint(store, sourcePointId);
     const { goalId, taskId } = source;
+    const harness = overrides.harness ?? source.harness;
     const dependsOn = store.listEdges(goalId).filter(e => e.toPointId === sourcePointId).map(e => e.fromPointId);
     return store.createPoint({
       goalId, taskId, dependsOn, lockedByHuman: source.lockedByHuman,
       title: overrides.title ?? `${source.title} (alternative)`,
-      prompt: overrides.prompt ?? source.prompt, harness: overrides.harness ?? source.harness,
-      model: overrides.model === undefined ? source.model : overrides.model,
+      prompt: overrides.prompt ?? source.prompt, harness,
+      model: overrides.model === undefined && harness === source.harness ? source.model : overrides.model,
+      effort: overrides.effort === undefined && harness === source.harness
+        ? source.effort : overrides.effort,
     });
   });
 }
 
 export const graphPatchFields: Record<GraphPatchOp['op'], { required: string[]; optional: string[] }> = {
   create_task: { required: ['title'], optional: ['tempId', 'description'] },
-  create_point: { required: ['taskId', 'title', 'prompt'], optional: ['tempId', 'harness', 'model', 'dependsOn'] },
-  update_point: { required: ['pointId'], optional: ['title', 'prompt', 'harness', 'model'] },
+  create_point: { required: ['taskId', 'title', 'prompt'], optional: ['tempId', 'harness', 'model', 'effort', 'dependsOn'] },
+  update_point: { required: ['pointId'], optional: ['title', 'prompt', 'harness', 'model', 'effort'] },
   add_edge: { required: ['fromPointId', 'toPointId'], optional: [] },
 };
 
@@ -226,6 +254,7 @@ export function isGraphPatchOp(value: unknown): value is GraphPatchOp {
     if (key === 'dependsOn') {
       return Array.isArray(field) && field.every(v => typeof v === 'string' && v.trim());
     }
+    if (key === 'effort') return field === null || isReasoningEffort(field);
     if (typeof field !== 'string') return false;
     if (key === 'harness') return isHarness(field);
     return Boolean(field.trim()) || key === 'description';
@@ -259,7 +288,7 @@ export function applyGraphPatch(store: TransactionalStore, goalId: string, ops: 
         case 'create_point': {
           const { point } = store.createPoint({
             goalId, taskId: resolve(op.taskId), title: op.title, prompt: op.prompt,
-            harness: op.harness, model: op.model, dependsOn: op.dependsOn?.map(resolve),
+            harness: op.harness, model: op.model, effort: op.effort, dependsOn: op.dependsOn?.map(resolve),
           });
           createdPointIds.push(point.id);
           register(op.tempId, point.id);
@@ -269,7 +298,7 @@ export function applyGraphPatch(store: TransactionalStore, goalId: string, ops: 
           const prevStatus = new Map(store.listPoints(goalId).map(p => [p.id, p.status]));
           store.createEdge({ goalId, fromPointId: resolve(op.fromPointId), toPointId: resolve(op.toPointId) });
           for (const p of store.listPoints(goalId)) {
-            if (p.status === 'stale' && prevStatus.get(p.id) !== 'stale') staled.add(p.id);
+            if (p.status !== 'done' && prevStatus.get(p.id) === 'done') staled.add(p.id);
           }
           break;
         }
@@ -281,11 +310,12 @@ export function applyGraphPatch(store: TransactionalStore, goalId: string, ops: 
           const changed = (prompt !== undefined && prompt !== point.prompt) ||
             (op.harness !== undefined && op.harness !== point.harness) ||
             (op.model !== undefined && op.model !== point.model);
-          if (!changed && (title === undefined || title === point.title)) break;
+          const effortChanged = op.effort !== undefined && op.effort !== point.effort;
+          if (!changed && !effortChanged && (title === undefined || title === point.title)) break;
           const invalidate = changed && point.status === 'done';
           store.updatePoint(point.id, {
-            title, prompt, harness: op.harness, model: op.model,
-            bumpVersion: changed, ...(invalidate && { status: 'stale', staleReason: reason }),
+            title, prompt, harness: op.harness, model: op.model, effort: op.effort,
+            bumpVersion: changed, ...(invalidate && outdatedPatch(point, reason)),
           });
           if (invalidate) staled.add(point.id);
           if (changed) {

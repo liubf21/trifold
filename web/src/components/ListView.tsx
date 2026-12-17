@@ -1,6 +1,9 @@
+import { usageBadge } from './UsagePanel.tsx';
+import { ArchiveTaskButton, ArchivedInputBadge } from './TaskArchive.tsx';
 import { pointPreview } from './MarkdownView.tsx';
+import { RunProgress } from './RunProgress.tsx';
 import { language, tr, type Message } from '../lib/i18n.ts';
-import { useMemo, useRef, useState } from 'react';
+import { useCallback, useMemo, useRef, useState } from 'react';
 import {
   BookOpen,
   Lock,
@@ -14,19 +17,25 @@ import type {
   GoalGraphSnapshot,
   Point,
   PointStatus,
-  Run,
+  GoalUsageLedger,
   Task,
 } from '../../../shared/types.ts';
 import {
   getHarnessShortName,
   getStatusPresentation,
+  isFutureHumanGate,
   isPointLive,
+  runningRunId,
 } from '../lib/layout.ts';
 
 interface ListViewProps {
+  pointsById: Map<string, Point>;
+  archivedInputs: Map<string, Point[]>;
+  onArchiveTask: (id: string) => void;
   tasks: Task[];
   points: Point[];
   edges: Edge[];
+  usageByPoint?: GoalUsageLedger['byPoint'];
   runsByPoint: GoalGraphSnapshot['runsByPoint'];
   crossReads: CrossReadRecord[];
   liveRunIds: string[];
@@ -35,71 +44,6 @@ interface ListViewProps {
   onSelectPoint: (pointId: string, tab?: 'overview' | 'session') => void;
   onRunPoint: (pointId: string) => Promise<void>;
   onStopPoint: (pointId: string) => Promise<void>;
-}
-
-const compactTokens = new Intl.NumberFormat('en', {
-  notation: 'compact',
-  maximumFractionDigits: 1,
-});
-
-export const COST_NOTE = '执行器按 API 标价估算，订阅账号不按此扣费';
-export const formatCost = (usd: number) => `≈$${usd < 1 ? usd.toFixed(4) : usd.toFixed(2)}`;
-
-export function summarizeTokens(runs: Run[]) {
-  let cost = 0;
-  let costRuns = 0;
-  let unpriced = false;
-  let input: number | undefined;
-  let output: number | undefined;
-  let reads: number | undefined;
-  let comparableInput = 0;
-  let hits = 0;
-  for (const { usage } of runs) {
-    if (!usage) continue;
-    if (usage.costUsd !== undefined) {
-      cost += usage.costUsd;
-      costRuns++;
-    } else if (usage.inputTokens) unpriced = true;
-    const { inputTokens, outputTokens, cachedInputTokens } = usage;
-    if (inputTokens !== undefined) input = (input ?? 0) + inputTokens;
-    if (outputTokens !== undefined) output = (output ?? 0) + outputTokens;
-    if (cachedInputTokens === undefined) continue;
-    reads = (reads ?? 0) + cachedInputTokens;
-    // Some harnesses count cache reads across turns, not as a subset of input.
-    if (
-      inputTokens !== undefined && inputTokens > 0 &&
-      cachedInputTokens >= 0 && cachedInputTokens <= inputTokens
-    ) {
-      comparableInput += inputTokens;
-      hits += cachedInputTokens;
-    }
-  }
-  if (!input && !output && !reads) return null;
-
-  const parts: string[] = [];
-  const details: string[] = [];
-  const compact = (n: number) => compactTokens.format(n).replace('K', 'k');
-  if (input !== undefined) {
-    parts.push(`in ${compact(input)}`);
-    details.push(tr('输入 {0} Token', input.toLocaleString()));
-  }
-  if (output !== undefined) {
-    parts.push(`out ${compact(output)}`);
-    details.push(tr('输出 {0} Token', output.toLocaleString()));
-  }
-  if (reads !== undefined) details.push(tr('缓存读取 {0} Token', reads.toLocaleString()));
-  if (comparableInput > 0) {
-    const rate = `${((hits / comparableInput) * 100).toFixed(1)}%`;
-    parts.push(`cache ${rate}`);
-    details.push(tr('有效命中率 {0}（可比运行：{1} / {2}）', rate, hits.toLocaleString(), comparableInput.toLocaleString()));
-  } else if (reads) {
-    parts.push(tr('缓存读取 {0}', compact(reads)));
-  }
-  if (costRuns) {
-    parts.push(unpriced ? tr('部分费用 {0}', formatCost(cost)) : formatCost(cost));
-    details.push(tr('费用 {0}（仅含报告了费用的 {1} 次运行；{2}）', formatCost(cost), costRuns, tr(COST_NOTE)));
-  }
-  return { label: parts.join(' · '), detail: details.join('\n') };
 }
 
 const STATUS_FILTERS: { key: 'all' | PointStatus; label: Message }[] = [
@@ -113,10 +57,14 @@ const STATUS_FILTERS: { key: 'all' | PointStatus; label: Message }[] = [
 ];
 
 export function ListView({
+  pointsById,
+  archivedInputs,
+  onArchiveTask,
   tasks,
   points,
   edges,
   runsByPoint,
+  usageByPoint,
   crossReads,
   liveRunIds,
   selectedPointId,
@@ -153,19 +101,22 @@ export function ListView({
     return map;
   }, [crossReads]);
 
+  const filterStatus = useCallback((p: Point) =>
+    isFutureHumanGate(p, pointsById, edges) ? 'pending' : p.status, [pointsById, edges]);
   const statusCounts = useMemo(() => {
     const counts: Record<string, number> = { all: points.length };
     for (const p of points) {
-      counts[p.status] = (counts[p.status] ?? 0) + 1;
+      const status = filterStatus(p);
+      counts[status] = (counts[status] ?? 0) + 1;
     }
     return counts;
-  }, [points]);
+  }, [points, filterStatus]);
 
   const filteredPoints = useMemo(() => {
     const q = search.trim().toLowerCase();
     return points.filter((p) => {
       if (focusedTaskId && p.taskId !== focusedTaskId) return false;
-      if (statusFilter !== 'all' && p.status !== statusFilter) return false;
+      if (statusFilter !== 'all' && filterStatus(p) !== statusFilter) return false;
       if (!q) return true;
       return (
         p.title.toLowerCase().includes(q) ||
@@ -173,7 +124,7 @@ export function ListView({
         (p.conclusion?.summary ?? '').toLowerCase().includes(q)
       );
     });
-  }, [points, focusedTaskId, statusFilter, search]);
+  }, [points, focusedTaskId, statusFilter, search, filterStatus]);
 
   const grouped = useMemo(() => {
     const sortedTasks = [...tasks].sort((a, b) => {
@@ -332,6 +283,9 @@ export function ListView({
                 <span style={{ fontWeight: 600, fontSize: 'var(--text-body)' }}>
                   {group.title}
                 </span>
+                {group.taskId !== '__unassigned__' && (
+                  <ArchiveTaskButton taskId={group.taskId} title={group.title} onArchive={onArchiveTask} />
+                )}
                 <span
                   className="tf-mono tf-tabular"
                   style={{
@@ -389,14 +343,16 @@ export function ListView({
                   <tbody>
                     {group.items.map((point) => {
                       const live = isPointLive(point, liveRunIds);
-                      const statusMeta = getStatusPresentation(point.status, live);
+                      const runningId = runningRunId(point, liveRunIds);
+                      const notDue = isFutureHumanGate(point, pointsById, edges);
+                      const statusMeta = getStatusPresentation(point.status, live, notDue);
                       const selected = selectedPointId === point.id;
                       const inCount = depCounts.incoming.get(point.id) ?? 0;
                       const outCount = depCounts.outgoing.get(point.id) ?? 0;
                       const xCount = xReadCounts.get(point.id)?.size ?? 0;
                       const isBusy = busyId === point.id;
                       const runs = runsByPoint[point.id] ?? [];
-                      const usage = summarizeTokens(runs);
+                      const usage = usageBadge(usageByPoint?.[point.id]);
 
                       return (
                         <tr
@@ -407,7 +363,7 @@ export function ListView({
                           }}
                           tabIndex={0}
                           onClick={() => onSelectPoint(point.id)}
-                          onKeyDown={(e) => handleRowKeyDown(e, point.id)}
+                          onKeyDown={e => { if (e.target === e.currentTarget) handleRowKeyDown(e, point.id); }}
                           style={{
                             borderBottom: '1px solid var(--color-border)',
                             cursor: 'pointer',
@@ -431,6 +387,7 @@ export function ListView({
                           </td>
 
                           <td className="tf-list-summary">
+                            <ArchivedInputBadge inputs={archivedInputs.get(point.id)} onSelect={onSelectPoint} />
                             <div className="tf-list-title">
                               <span
                                 className="tf-clamp-1"
@@ -458,14 +415,16 @@ export function ListView({
                               style={{
                                 fontSize: 'var(--text-caption)',
                                 color:
-                                  point.status === 'needs_human' ||
+                                  (point.status === 'needs_human' && !notDue) ||
                                   point.status === 'stale'
                                     ? 'var(--color-stale)'
                                     : 'var(--color-muted)',
                                 marginTop: 2,
                               }}
                             >
-                              {pointPreview(point, runs[0])}
+                              {runningId
+                                ? <RunProgress runId={runningId} />
+                                : pointPreview(point, runs[0])}
                             </div>
                           </td>
 
@@ -536,11 +495,11 @@ export function ListView({
                                 <Square size={11} />
                                 <span>{tr('停止')}</span>
                               </button>
-                            ) : (
+                            ) : !notDue && (
                               <button
                                 type="button"
                                 className="tf-btn tf-btn-sm"
-                                disabled={isBusy}
+                                disabled={isBusy || point.status === 'needs_human'}
                                 onClick={async () => {
                                   setBusyId(point.id);
                                   try {

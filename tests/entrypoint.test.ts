@@ -83,7 +83,6 @@ test('serve --watch drains workers and planners, resumes only deferred Goals and
     const seed = (title: string) => {
       const goalId = db.createGoal({ title, cwd }).id;
       const taskId = db.createTask({ goalId, title }).id;
-      db.updateGoal(goalId, { autoAdvance: true });
       return { goalId, taskId, title, prompt: title };
     };
     const goal = seed('active');
@@ -122,6 +121,8 @@ const timer = setInterval(() => {
     try {
       await until(() => /listening on http:.*\n/.test(log));
       const url = log.match(/listening on (http:\/\/\S+)/)![1];
+      // Only now: a first start checks every unattended Goal, and this test is about what a reload checks.
+      for (const { id } of db.listGoals()) db.updateGoal(id, { autoAdvance: true });
       const post = (path: string, body = {}) => fetch(url + '/api/' + path, { method: 'POST', body: JSON.stringify(body) });
       assert.equal((await post('points/' + a + '/run')).status, 200);
       const plan = post('goals/' + goal.goalId + '/plan', { instruction: 'plan' });
@@ -167,7 +168,7 @@ const timer = setInterval(() => {
       await until(() => existsSync(join(cwd, idle)));
       child.kill();
       assert.equal((await exited)[0], 0, log);
-      assert.equal(db.listRunsForPoint(idle)[0].status, 'stopped');
+      assert.equal(db.listRunsForPoint(idle)[0].status, 'interrupted');
     } finally {
       child.kill();
       await exited;
@@ -185,10 +186,11 @@ test('serve --watch handles missing import.meta.main and recovers when a replace
     const originalIndex = readFileSync(indexFile, 'utf8');
     const stub = join(cwd, 'agent.cjs');
     writeFileSync(stub, '#!/usr/bin/env node\nprocess.exit(0);\n', { mode: 0o755 });
+    // The same deadline also covers cold fork and module loading under parallel CI load.
     const runnerScript = join(cwd, 'run-watch.mjs');
     writeFileSync(runnerScript, `
       import { listen } from './server/src/watch.ts';
-      await listen({ host: '127.0.0.1', port: 0, dataDir: process.env.TRIFOLD_DATA_DIR, reloadTimeoutMs: 1200 });
+      await listen({ host: '127.0.0.1', port: 0, dataDir: process.env.TRIFOLD_DATA_DIR, reloadTimeoutMs: 4000 });
     `);
     const child = spawn(process.execPath, ['--experimental-strip-types', runnerScript], {
       cwd,
@@ -218,6 +220,7 @@ test('serve --watch handles missing import.meta.main and recovers when a replace
         'export async function bind(app: ReturnType<typeof startServer>, port = app.port) {\n  await new Promise(() => {});',
       ));
       await until(() => log.includes('reload failed; retaining previous server') && log.split('listening on ' + url).length === 3);
+      assert.match(log, /bind timed out/);
       assert.equal((await fetch(url + '/api/health')).status, 200);
 
       // Reverting the hang must trigger a fresh reload (proving busy was cleared).

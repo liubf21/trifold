@@ -1,5 +1,18 @@
-import type { Run } from '../../../shared/types.ts';
-import { language, tr } from './i18n.ts';
+import type { Run, SessionEventKind } from '../../../shared/types.ts';
+import { language, tr, type Message } from './i18n.ts';
+
+export const EVENT_KIND_LABEL: Record<SessionEventKind, Message> = {
+  system: '系统',
+  user: '指令',
+  thinking: '思考',
+  message: '回复',
+  tool_call: '调用工具',
+  tool_result: '工具结果',
+  cross_read: '跨读',
+  graph_op: '图谱操作',
+  error: '错误',
+  usage: '用量',
+};
 
 export function terminalResumeCommand(run?: Run): string | null {
   const id = run?.nativeSessionId;
@@ -28,6 +41,7 @@ const explanations = new Map([
   ['Agent 添加依赖边 (link)', 'Agent added a dependency (link)'],
   ['Agent 提交节点结论 (commit)', 'Agent submitted a result (commit)'],
   ['发起人类拍板请求 (ask-human)', 'Decision requested (ask-human)'],
+  ['节点指令已更新', 'Brief changed'],
   ['节点指令已更新，建议重跑本节点', 'Brief changed. Rerun this point.'],
   ['目标描述已变更', 'Goal description changed'],
   ['目标工作目录已变更', 'Working directory changed'],

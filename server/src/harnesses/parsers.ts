@@ -914,3 +914,31 @@ export function extractJsonFromText(input: string): unknown {
   }
   throw new Error('No valid JSON object in planner response');
 }
+
+export const RUN_TIMED_OUT = 'Run timed out';
+
+// Limits that reset in hours, and failures the same request would hit again. Checked first: a quota message can carry a 429.
+const PERMANENT_FAILURE = new RegExp([
+  'hit your .{0,24}limit', 'usage[ _]limit', 'spend[ _]limit', 'cost limit', 'quota', 'budget', 'credit', 'billing',
+  'content_filter', 'context[ _](?:window|length)', 'prompt is too long',
+  'authenticat', 'unauthori[sz]ed', 'oauth', 'api key', 'permission', 'ineligible', 'invalid_request', 'certificate',
+  '(?:error|status)\\W{0,4}40[0134]\\b',
+].join('|'), 'i');
+// Rate limits, overload and dropped connections. A bare number is not enough: stderr can hold any text.
+const TRANSIENT_FAILURE = new RegExp([
+  '(?:error|status|rejected|repeated)\\W{0,4}(?:429|50[0234]|529)\\b', 'too many requests', 'rate.?limit',
+  'internal server error', 'bad gateway', 'service unavailable', 'gateway time-?out',
+  'overload', 'at capacity', 'capacity_unavailable', 'high demand',
+  'stream (?:disconnected|closed|ended)', 'stream failed', 'connection (?:lost|error|failed|reset|closed)', 'went to sleep',
+  'unable to connect', 'no response from', 'request timed out', 'request_timeout', 'error sending request',
+  'reading the server response', 'unexpected eof', 'i/o timeout', 'socket hang up', 'fetch failed', 'network error',
+  '\\bE(?:CONNRESET|CONNREFUSED|TIMEDOUT|AI_AGAIN|NOTFOUND)\\b',
+].join('|'), 'i');
+const TRANSIENT_GRPC = /\b(?:UNAVAILABLE|RESOURCE_EXHAUSTED|DEADLINE_EXCEEDED)\b/;
+
+/** Whether a failed run ended on something that is likely to pass by itself. Unknown errors are not transient. */
+export function isTransientFailure(error: string | null | undefined): boolean {
+  if (!error) return false;
+  if (error === RUN_TIMED_OUT) return true;
+  return !PERMANENT_FAILURE.test(error) && (TRANSIENT_FAILURE.test(error) || TRANSIENT_GRPC.test(error));
+}

@@ -23,7 +23,8 @@ if (isMain && !node.ok) {
 }
 // Node refuses to strip TypeScript inside node_modules. A checkout uses source even after packing.
 const ext = existsSync(new URL('../shared/types.ts', import.meta.url)) ? 'ts' : 'js';
-const { HARNESSES } = await import(`../shared/types.${ext}`);
+const { HARNESSES, REASONING_EFFORTS } = await import(`../shared/types.${ext}`);
+const { id, request } = await import(`../server/src/cli/client.${ext}`);
 const { version } = createRequire(import.meta.url)('../package.json');
 
 const usage = `Usage: trifold [--host <host>] [--port <port>] [--data-dir <dir>] [--no-open]
@@ -32,11 +33,34 @@ const usage = `Usage: trifold [--host <host>] [--port <port>] [--data-dir <dir>]
   --watch  Reload backend changes after workers and planners finish
   --help | --version
   doctor [--json] [--ssh <target> [--remote-cwd <dir>]]  Check local setup; SSH is opt-in
+  status [--goal <id>] [--json]  Show what is running and what needs you
+  wait --goal <id> [--after <cursor>] [--timeout <seconds>] [--json]
+       Block until a decision, a failure, or a finished or idle Goal needs you
+  answer <pointId> --question-id <id> --text '...' [--rerun | --no-rerun] [--force] [--json]
+       Pass on a decision the user made
+  run <pointId> [--mode auto|fresh|resume] [--harness <kind>] [--model <id>] [--effort <level>]
+                [--extra '...'] [--force] [--yes]  Start or rerun one Point
+  run-ready --goal <id> [--include-stale] [--max 3] [--yes]  Start the Points whose inputs are done
+  auto <goalId> on|off [--yes]  Start every later Point automatically, or stop doing so
+  stop <pointId>  Stop a live run
+       run, run-ready and auto on use quota. Without --yes they only show what would start.
+  create-goal --title '...' --cwd <dir> [--ssh <target> --remote-cwd <dir>] [--description '...'] [--max-auto-spawns N]
+  apply --goal <id> --file <ops.json | ->  Create Tasks, Points and links in one step
+  edit <goalId> [--title] [--description] [--max-auto-spawns N] [--archive | --no-archive] [--pin | --no-pin] [--cwd <dir>]
+  archive-task <taskId> | restore-task <taskId>
+  edit <taskId> [--title] [--description]
+  edit <pointId> [--title] [--prompt] [--harness] [--model] [--effort <level|default>] [--lock | --no-lock]
+                 [--gate --question '...' [--options 'A|B']]
+  unlink <fromPointId> <toPointId>
+  move <pointId> [--task <id>] [--goal <id>]
+  fork <pointId> [--title] [--prompt] [--harness] [--model] [--effort <level|default>]  Copy a Point with its dependencies
+  delete <goalId | taskId | pointId> [--yes]  Show what would be lost, or delete it with --yes
+  settings [--model <harness>=<model>]... [--effort <level>] [--default-harness <kind>] [--max-auto-spawns N]
   graph [--goal <id>]
   read-session <pointId> [--level card|index|slice] [--from 0] [--limit 30] [--query '...']
                          [--max-chars N] [--event-index N] [--include-raw]
   spawn-point --task <id> --title '...' --prompt '...' [--harness ${HARNESSES.join('|')}] [--depends-on id1,id2]
-              [--insert-before id1,id2]
+              [--effort <level>] [--insert-before id1,id2]
   link <fromPointId> <toPointId>
   ask-human --question '...' [--options 'A|B|C']
   commit --summary '...' [--artifacts 'a,b'] [--highlights 'h1|h2']
@@ -62,7 +86,7 @@ export const tools = [
   }, ['pointId']),
   tool('spawn_point', 'Create a point after dependsOn and before insertBefore, preserving existing edges.', {
     goalId: string, taskId: string, title: string, prompt: string, harness: { ...string, enum: HARNESSES },
-    dependsOn: strings, insertBefore: strings,
+    effort: { ...string, enum: REASONING_EFFORTS }, dependsOn: strings, insertBefore: strings,
   }, ['taskId', 'title', 'prompt']),
   tool('link_points', 'Link points: toPoint builds on fromPoint.', {
     goalId: string, fromPointId: string, toPointId: string,
@@ -72,24 +96,6 @@ export const tools = [
     summary: string, artifacts: strings, highlights: strings,
   }, ['summary']),
 ];
-
-async function request(path, body) {
-  const base = (process.env.TRIFOLD_API_URL || 'http://127.0.0.1:4319').replace(/\/+$/, '');
-  const response = await fetch(base + '/api/' + path, {
-    method: body ? 'POST' : 'GET',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(30000),
-  });
-  const data = await response.json();
-  if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
-  return data;
-}
-
-function id(value) {
-  if (!value || value === '.' || value === '..') throw new Error('Invalid identifier');
-  return encodeURIComponent(value);
-}
 
 async function resolveGoal(args, caller) {
   const explicit = args.goalId || process.env.TRIFOLD_GOAL_ID;
@@ -264,6 +270,8 @@ async function main([command, ...argv]) {
     return;
   }
   if (command === 'doctor') return doctor(argv);
+  const { runOperatorCommand } = await import(`../server/src/cli/operator.${ext}`);
+  if (await runOperatorCommand(command, argv)) return;
   if (command === 'install-skill') {
     const { values: { dir } } = parseArgs({ args: argv, options: { dir: string } });
     if (dir !== undefined && !dir.trim()) throw new Error('--dir requires a directory');

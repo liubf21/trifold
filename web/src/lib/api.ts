@@ -1,11 +1,12 @@
 import { tr } from './i18n.ts';
 import { useEffect, useRef, useState } from 'react';
-import type { MovePointInput, MovePointResult, UpdateGoalInput, UpdateSettingsInput } from '../../../shared/interfaces.ts';
+import type { MovePointInput, MovePointResult, UpdateGoalInput, UpdateSettingsInput, UpdateTaskInput } from '../../../shared/interfaces.ts';
 import type {
   CommitOrganizedGoalsResult,
   Edge,
   Goal,
   GoalGraphSnapshot,
+  GoalUsageLedger,
   GoalRemoteConfig,
   GraphPatchOp,
   HarnessKind,
@@ -95,7 +96,9 @@ export function fetchHealth(opts?: { refresh?: boolean }): Promise<HealthRespons
   return requestJson<HealthResponse>(opts?.refresh ? '/api/health?refresh=true' : '/api/health');
 }
 
-export function updateSettings(body: UpdateSettingsInput): Promise<{ settings: TrifoldSettings; harnesses: HarnessStatus[] }> {
+export type SettingsPatch = UpdateSettingsInput & { maxAutoSpawns?: number };
+
+export function updateSettings(body: SettingsPatch): Promise<{ settings: TrifoldSettings; harnesses: HarnessStatus[] }> {
   return requestJson<{ settings: TrifoldSettings; harnesses: HarnessStatus[] }>(
     '/api/settings',
     {
@@ -170,10 +173,14 @@ export function deleteGoal(goalId: string): Promise<{ ok: true }> {
   });
 }
 
-export function fetchGoalGraph(goalId: string): Promise<GoalGraphSnapshot> {
+export function fetchGoalGraph(goalId: string, signal?: AbortSignal): Promise<GoalGraphSnapshot> {
   return requestJson<GoalGraphSnapshot>(
-    `/api/goals/${encodeURIComponent(goalId)}/graph`,
+    `/api/goals/${encodeURIComponent(goalId)}/graph`, { signal },
   );
+}
+
+export function fetchGoalUsage(goalId: string, signal: AbortSignal): Promise<GoalUsageLedger> {
+  return requestJson(`/api/goals/${encodeURIComponent(goalId)}/usage`, { signal });
 }
 
 export function createTask(
@@ -191,7 +198,7 @@ export function createTask(
 
 export function updateTask(
   taskId: string,
-  body: { title?: string; description?: string },
+  body: UpdateTaskInput,
 ): Promise<{ task: Task; staledPointIds: string[] }> {
   return requestJson<{ task: Task; staledPointIds: string[] }>(
     `/api/tasks/${encodeURIComponent(taskId)}`,
@@ -217,6 +224,7 @@ export function createPoint(
     lockedByHuman?: boolean;
     harness?: HarnessKind;
     model?: string | null;
+    effort?: ReasoningEffort | null;
     dependsOn?: string[];
     insertBefore?: string[];
   },
@@ -238,6 +246,7 @@ export function updatePoint(
     lockedByHuman?: boolean;
     harness?: HarnessKind;
     model?: string | null;
+    effort?: ReasoningEffort | null;
     status?: PointStatus;
     conclusion?: PointConclusion | null;
     taskId?: string;
@@ -272,7 +281,9 @@ export function answerPoint(
   pointId: string,
   body: {
     answer: string;
+    questionId: string;
     rerunPoint?: boolean;
+    force?: boolean;
   },
 ): Promise<{ point: Point; staledPointIds: string[]; run?: Run }> {
   return requestJson<{ point: Point; staledPointIds: string[]; run?: Run }>(
@@ -291,6 +302,7 @@ export function forkPoint(
     prompt?: string;
     harness?: HarnessKind;
     model?: string | null;
+    effort?: ReasoningEffort | null;
   },
 ): Promise<{ point: Point; edges: Edge[] }> {
   return requestJson<{ point: Point; edges: Edge[] }>(
@@ -327,6 +339,7 @@ export function deleteEdge(edgeId: string): Promise<{ ok: true }> {
 export function runPoint(
   pointId: string,
   body?: {
+    force?: boolean;
     mode?: 'auto' | 'fresh' | 'resume';
     harness?: HarnessKind;
     model?: string;
@@ -528,6 +541,7 @@ export interface SseConnectionState {
 }
 
 const NAMED_SSE_EVENTS: TrifoldSseEvent['type'][] = [
+  'goals.changed',
   'graph.changed',
   'run.started',
   'run.event',

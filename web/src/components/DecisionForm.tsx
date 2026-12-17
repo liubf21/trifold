@@ -1,12 +1,19 @@
 import { useState, type ReactNode } from 'react';
 import { Loader2 } from 'lucide-react';
 import type { Point } from '../../../shared/types.ts';
+import { diagnostic } from '../lib/diagnostics.ts';
 import { tr } from '../lib/i18n.ts';
 
 export type AnswerPoint = (
   pointId: string,
-  body: { answer: string; rerunPoint: boolean },
+  body: { answer: string; rerunPoint: boolean; questionId: string },
 ) => Promise<boolean>;
+
+// Context edits require a fresh confirmation, not a new draft. Replacing the question resets both.
+export function decisionKey(point: Point) {
+  const q = point.pendingQuestion;
+  return JSON.stringify([point.id, q?.runId, q?.askedAt]);
+}
 
 export function DecisionForm({
   point, downstreamCount, onAnswer, disabled = false, children,
@@ -17,19 +24,25 @@ export function DecisionForm({
   disabled?: boolean;
   children: ReactNode;
 }) {
-  const [draft, setDraft] = useState('');
+  const [draft, updateDraft] = useState('');
+  const [reviewedId, setReviewedId] = useState(point.questionId);
+  const changed = Boolean(draft) && reviewedId !== point.questionId;
+  function setDraft(value: string) {
+    if (!draft) setReviewedId(point.questionId);
+    updateDraft(value);
+  }
   const [submitting, setSubmitting] = useState<'save' | 'run' | null>(null);
   const question = point.pendingQuestion;
-  const workerQuestion = Boolean(question && (point.activeRunId || point.lastRunId));
+  const workerQuestion = Boolean(question?.runId);
   const waitingForExit = Boolean(point.activeRunId);
   const answer = draft.trim();
-  const busy = disabled || submitting !== null;
+  const busy = changed || !point.questionId || disabled || submitting !== null;
 
-  async function submit(run: boolean) {
-    if (!answer || busy || (run && waitingForExit)) return;
+  async function submit(run: boolean, answer = draft.trim()) {
+    if (!point.questionId || !answer || busy || (run && waitingForExit)) return;
     setSubmitting(run ? 'run' : 'save');
     try {
-      if (await onAnswer(point.id, { answer, rerunPoint: run })) setDraft('');
+      if (await onAnswer(point.id, { answer, rerunPoint: run, questionId: point.questionId })) setDraft('');
     } finally {
       setSubmitting(null);
     }
@@ -62,6 +75,29 @@ export function DecisionForm({
       <div className="tf-decision-question">
         {question?.question || tr('请确认本步骤的决定。')}
       </div>
+      {changed && (
+        <div role="alert">
+          {tr('拍板依据已变化，草稿已保留。请核对最新内容再提交。')}
+          <button type="button" className="tf-btn tf-btn-sm" disabled={disabled || submitting !== null}
+            onClick={() => setReviewedId(point.questionId)}>{tr('已重新核对')}</button>
+        </div>
+      )}
+      {question?.answeredAt && (
+        <div className="tf-decision-previous">
+          <div>
+            {tr('前面的内容变了，请重新确认。')}
+            {point.staleReason && ' ' + tr('原因：{0}', diagnostic(point.staleReason))}
+          </div>
+          {question.answer && (
+            <>
+              <div>{tr('你上次的决定：{0}', question.answer)}</div>
+              <button type="button" className="tf-btn tf-btn-sm" disabled={busy} onClick={() => void submit(false, question.answer)}>
+                {tr('维持原决定')}
+              </button>
+            </>
+          )}
+        </div>
+      )}
       {!!question?.options.length && (
         <div className="tf-decision-buttons">
           {question.options.map((option, index) => (

@@ -22,12 +22,12 @@ import {
   X,
   type LucideIcon,
 } from 'lucide-react';
-import { hasGateWork } from '../../../shared/human-gate.ts';
 import type { UpdateGoalInput } from '../../../shared/interfaces.ts';
-import { HARNESSES } from '../../../shared/types.ts';
+import { archivedTaskIds, HARNESSES, isArchivedConclusion } from '../../../shared/types.ts';
 import type {
   Goal,
   GoalRemoteConfig,
+  HarnessKind,
   Point,
   SshHostEntry,
   SshTestResult,
@@ -401,16 +401,13 @@ export function Sidebar({
           return;
         }
         if (description !== graph.goal.description) {
-          const byId = new Map(graph.points.map(p => [p.id, p]));
-          const done = graph.points.filter(p => p.status === 'done').length;
-          const questions = graph.points.filter(p =>
-            p.status === 'needs_human' && hasGateWork(p) &&
-            !graph.edges.some(e => e.toPointId === p.id && byId.get(e.fromPointId)?.status !== 'done'),
-          ).length;
+          const archived = archivedTaskIds(graph.tasks);
+          const done = graph.points.filter(p => p.status === 'done' && !isArchivedConclusion(p, archived)).length;
+          const questions = graph.points.filter(p => p.status === 'needs_human' && p.pendingQuestion?.runId).length;
           const warning = questions > 0
             ? done > 0
-              ? tr('修改目标背景会让 {0} 个已完成步骤和 {1} 个进行中的人工提问过期，需要重新运行。仍要保存吗？', done, questions)
-              : tr('修改目标背景会让 {0} 个进行中的人工提问过期（需重新运行）。仍要保存吗？', questions)
+              ? tr('修改目标背景会让 {0} 个已完成步骤过期，{1} 个进行中的人工提问只保存答复后仍需重跑。仍要保存吗？', done, questions)
+              : tr('修改目标背景会让 {0} 个进行中的人工提问只保存答复后仍需重跑。仍要保存吗？', questions)
             : tr('修改目标背景会让 {0} 个已完成的步骤过期，需要重新运行。仍要保存吗？', done);
           if (!window.confirm(warning)) return;
           patch.description = description;
@@ -539,6 +536,7 @@ export function Sidebar({
         <div className="tf-harness-strip">
           <HarnessSummaryBar
             harnesses={harnesses}
+            defaultHarness={health?.settings?.defaultHarness}
             loaded={Boolean(health)}
             hasError={Boolean(healthError)}
             onOpenSettings={() => onOpenSettings('harnesses')}
@@ -1497,16 +1495,19 @@ export function Sidebar({
 
 function HarnessSummaryBar({
   harnesses,
+  defaultHarness,
   loaded,
   hasError,
   onOpenSettings,
 }: {
   harnesses: HealthResponse['harnesses'];
+  defaultHarness?: HarnessKind;
   loaded: boolean;
   hasError: boolean;
   onOpenSettings: () => void;
 }) {
-  const ready = harnesses.filter((h) => h.available);
+  const ready = harnesses.filter(h => h.available)
+    .sort((a, b) => Number(b.kind === defaultHarness) - Number(a.kind === defaultHarness));
   const total = HARNESSES.length;
   const readyNames = ready.map((h) => getHarnessShortName(h.kind));
 

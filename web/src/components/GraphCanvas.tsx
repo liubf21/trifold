@@ -1,3 +1,4 @@
+import { ArchiveTaskButton, ArchivedInputBadge } from './TaskArchive.tsx';
 import { language, tr } from '../lib/i18n.ts';
 import {
   useCallback,
@@ -27,13 +28,20 @@ import {
   computeGraphLayout,
   getHarnessShortName,
   getStatusPresentation,
+  isFutureHumanGate,
   isPointLive,
+  runningRunId,
 } from '../lib/layout.ts';
+import { isActiveHumanGate } from '../../../shared/human-gate.ts';
 import { pointPreview } from './MarkdownView.tsx';
+import { RunProgress } from './RunProgress.tsx';
 
 interface GraphCanvasProps {
   goalId: string;
   viewports: React.RefObject<Map<string, ViewportTransform>>;
+  pointsById: Map<string, Point>;
+  archivedInputs: Map<string, Point[]>;
+  onArchiveTask: (id: string) => void;
   tasks: Task[];
   points: Point[];
   edges: Edge[];
@@ -61,6 +69,9 @@ const READABLE_MIN_SCALE = 0.85;
 export function GraphCanvas({
   goalId,
   viewports,
+  pointsById,
+  archivedInputs,
+  onArchiveTask,
   tasks,
   points,
   edges,
@@ -87,8 +98,8 @@ export function GraphCanvas({
   const lastFocusedTaskRef = useRef<string | null>(null);
 
   const layout = useMemo(
-    () => computeGraphLayout(tasks, points, edges, crossReads),
-    [tasks, points, edges, crossReads, language()],
+    () => computeGraphLayout(tasks, points, edges, crossReads, archivedInputs),
+    [tasks, points, edges, crossReads, archivedInputs, language()],
   );
 
   // Map callerPointId -> count of distinct target points read
@@ -139,7 +150,7 @@ export function GraphCanvas({
         mode === 'readable'
           ? (selectedPointId ? layout.nodesById.get(selectedPointId) : undefined) ??
             layout.nodes.find((n) => isPointLive(n.point, liveRunIds)) ??
-            layout.nodes.find((n) => n.point.status === 'needs_human') ??
+            layout.nodes.find((n) => isActiveHumanGate(n.point, pointsById, edges)) ??
             layout.nodes.find((n) => n.point.status === 'failed' || n.point.status === 'stale')
           : undefined;
 
@@ -169,7 +180,7 @@ export function GraphCanvas({
 
       setTransform({ x, y, scale });
     },
-    [layout.width, layout.height, layout.nodes, layout.nodesById, selectedPointId, liveRunIds],
+    [layout.width, layout.height, layout.nodes, layout.nodesById, selectedPointId, liveRunIds, pointsById, edges],
   );
 
   const lanesRef = useRef(layout.lanes);
@@ -221,6 +232,8 @@ export function GraphCanvas({
     }));
   }, [focusedTaskId]);
 
+  const empty = points.length === 0 && tasks.length === 0;
+
   // Non-passive native wheel listener so pinch/Ctrl+wheel zooms canvas without zooming the browser page
   useEffect(() => {
     const el = containerRef.current;
@@ -251,7 +264,7 @@ export function GraphCanvas({
     };
     el.addEventListener('wheel', onWheel, { passive: false });
     return () => el.removeEventListener('wheel', onWheel);
-  }, []);
+  }, [empty]);
 
   const zoomBy = (factor: number) => {
     const el = containerRef.current;
@@ -308,7 +321,7 @@ export function GraphCanvas({
     }
   };
 
-  if (points.length === 0 && tasks.length === 0) {
+  if (empty) {
     return (
       <div
         style={{
@@ -522,6 +535,9 @@ export function GraphCanvas({
                   )}
                 </div>
 
+                {!lane.isVirtual && (
+                  <ArchiveTaskButton taskId={lane.taskId} title={lane.title} onArchive={onArchiveTask} />
+                )}
                 {!lane.isVirtual && lane.pointCount > 0 && (
                   <button
                     type="button"
@@ -658,7 +674,9 @@ export function GraphCanvas({
         {layout.nodes.map((node) => {
           const { point } = node;
           const live = isPointLive(point, liveRunIds);
-          const statusMeta = getStatusPresentation(point.status, live);
+          const runningId = runningRunId(point, liveRunIds);
+          const notDue = isFutureHumanGate(point, pointsById, edges);
+          const statusMeta = getStatusPresentation(point.status, live, notDue);
           const selected = selectedPointId === point.id;
           const xReadCount = crossReadsByCaller.get(point.id)?.size ?? 0;
 
@@ -691,7 +709,7 @@ export function GraphCanvas({
               <button
                 type="button"
                 className="tf-node-card"
-                data-status={point.status}
+                data-status={notDue ? 'pending' : point.status}
                 data-live={live ? 'true' : 'false'}
                 data-selected={selected ? 'true' : 'false'}
                 data-dimmed={isDimmed ? 'true' : 'false'}
@@ -743,7 +761,7 @@ export function GraphCanvas({
                           color:
                             point.status === 'failed'
                               ? 'var(--color-danger)'
-                              : point.status === 'needs_human' ||
+                              : (point.status === 'needs_human' && !notDue) ||
                                   point.status === 'stale'
                                 ? 'var(--color-stale)'
                                 : live
@@ -833,9 +851,17 @@ export function GraphCanvas({
                           : 'var(--color-muted)',
                   }}
                 >
-                  {pointPreview(point, runsByPoint[point.id]?.[0])}
+                  {runningId
+                    ? <RunProgress runId={runningId} />
+                    : pointPreview(point, runsByPoint[point.id]?.[0])}
                 </div>
               </button>
+
+              {archivedInputs.has(point.id) && (
+                <div style={{ position: 'absolute', left: node.x - 8, top: node.y + 6, transform: 'translateX(-100%)', zIndex: 4 }}>
+                  <ArchivedInputBadge inputs={archivedInputs.get(point.id)} onSelect={onSelectPoint} />
+                </div>
+              )}
 
               <button
                 type="button"

@@ -256,6 +256,72 @@ pre,
   color: var(--color-body);
 }
 
+.tf-ledger {
+  min-width: 0;
+  color: var(--color-body);
+  font-size: var(--text-caption);
+  overflow-wrap: anywhere;
+}
+
+.tf-goal-info .tf-ledger {
+  margin-top: 14px;
+}
+
+.tf-ledger summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--color-ink);
+  padding-block: 6px;
+}
+
+.tf-ledger-body {
+  display: grid;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.tf-hit-rate {
+  height: 5px;
+  background: var(--color-border);
+  border-radius: 4px;
+  overflow: hidden;
+}
+
+.tf-hit-rate > div {
+  height: 100%;
+  background: var(--color-done);
+}
+
+.tf-ledger dl {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  padding: 10px;
+  gap: 10px;
+  background: var(--color-surface-soft);
+  border-radius: var(--radius-tight);
+}
+
+.tf-ledger small, .tf-ledger-note, .tf-global-row small {
+  color: var(--color-muted);
+  font-size: var(--text-caption);
+}
+
+.tf-ledger dd {
+  color: var(--color-ink);
+  font-weight: 600;
+  font-size: var(--text-body);
+}
+
+.tf-strategies {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+}
+
+.tf-zero-output {
+  color: var(--color-stale);
+}
+
 .tf-topbar .tf-goal-usage {
   max-width: 36%;
   flex-shrink: 0;
@@ -313,6 +379,61 @@ pre,
   overflow-wrap: anywhere;
   padding: 20px 12px 48px;
   container-type: inline-size;
+}
+
+.tf-main:has(.tf-workspace-body[data-view="global"]) .tf-commandbar-wrap {
+  display: none;
+}
+
+.tf-global-inbox {
+  max-width: 840px;
+  margin-inline: auto;
+}
+
+.tf-global-inbox h2 {
+  font-size: var(--text-lead);
+  font-weight: 600;
+}
+
+.tf-global-counts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.tf-global-inbox section {
+  display: grid;
+  gap: 10px;
+  margin-top: 24px;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.tf-global-inbox h3 {
+  font-weight: 600;
+}
+
+.tf-global-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  text-align: left;
+  padding: 12px 16px;
+  border: 1px solid var(--color-border);
+  background: var(--color-surface);
+  border-radius: var(--radius-card);
+  cursor: pointer;
+}
+
+.tf-global-row:hover {
+  border-color: var(--color-border-strong);
+  background: var(--color-surface-hover);
+}
+
+.tf-global-row .tf-clamp-2 {
+  color: var(--color-muted);
+  font-size: var(--text-caption);
 }
 
 .tf-list-view td {
@@ -765,6 +886,34 @@ pre,
   background: var(--color-surface);
 }
 
+.tf-run-progress {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 0 10px;
+  font-size: var(--text-caption);
+  line-height: var(--leading-caption);
+  color: var(--color-body);
+}
+
+.tf-run-progress > :first-child {
+  flex: 1 1 110px;
+  color: var(--color-running);
+}
+
+.tf-run-progress > :last-child {
+  white-space: nowrap;
+}
+
+.tf-run-quiet {
+  color: var(--color-stale);
+}
+
+.tf-node-card .tf-run-progress {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+
 .tf-node-card {
   position: absolute;
   z-index: 3;
@@ -918,6 +1067,11 @@ pre,
   gap: 6px;
 }
 
+.tf-point-config:has(.tf-point-effort) .tf-point-model {
+  grid-row: 2;
+  grid-column: 1 / -1;
+}
+
 .tf-point-actions,
 .tf-point-panel-row {
   display: flex;
@@ -986,6 +1140,24 @@ pre,
 .tf-decision-question {
   white-space: pre-wrap;
   line-height: var(--leading-prose);
+}
+
+.tf-drawer .tf-decision-question {
+  min-height: 1lh;
+  overflow-y: auto;
+}
+
+.tf-drawer .tf-point-decision .tf-textarea {
+  flex-shrink: 0;
+}
+
+.tf-decision-previous {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: var(--text-caption);
+  white-space: pre-wrap;
 }
 
 .tf-inbox-view .tf-decision-question {
@@ -2045,9 +2217,10 @@ pre,
 
   .tf-topbar .tf-segmented-item {
     height: 32px;
-    padding: 0 8px;
+    padding: 0 5px;
   }
 
+  .tf-topbar .tf-segmented-item .tf-tabular,
   .tf-topbar-heading > .tf-badge,
   .tf-background-action span {
     display: none;
@@ -2225,6 +2398,7 @@ ol.tf-md-list {
   *::after {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
+    transition-duration: 0s !important;
+    transition-delay: 0s !important;
   }
 }

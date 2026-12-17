@@ -1,4 +1,5 @@
 import { tr } from './i18n.ts';
+import { isActiveHumanGate } from '../../../shared/human-gate.ts';
 import { HARNESS_NAMES } from '../../../shared/types.ts';
 import type {
   CrossReadRecord,
@@ -93,6 +94,17 @@ export function isPointLive(point: Point, liveRunIds: string[]): boolean {
   return Boolean(point.activeRunId && liveRunIds.includes(point.activeRunId));
 }
 
+// An early commit settles the Point before its process exits.
+export function runningRunId(point: Point, liveRunIds: string[]): string | null {
+  return point.status === 'running' && isPointLive(point, liveRunIds) ? point.activeRunId : null;
+}
+
+export function unfinishedInputs(pointId: string, edges: Edge[], points: Map<string, Point>) {
+  return edges.filter(e => e.toPointId === pointId)
+    .map(e => points.get(e.fromPointId))
+    .flatMap(p => p && p.status !== 'done' ? [p.title] : []);
+}
+
 export interface StatusPresentation {
   label: string;
   shortLabel: string;
@@ -103,6 +115,7 @@ export interface StatusPresentation {
 export function getStatusPresentation(
   status: PointStatus,
   isLive: boolean,
+  notDue = false,
 ): StatusPresentation {
   if (status === 'running') {
     if (isLive) {
@@ -122,6 +135,14 @@ export function getStatusPresentation(
   }
   switch (status) {
     case 'needs_human':
+      if (notDue) {
+        return {
+          label: tr('尚未轮到拍板'),
+          shortLabel: tr('尚未轮到拍板'),
+          dotClass: 'tf-dot-pending',
+          badgeClass: '',
+        };
+      }
       return {
         label: tr('待拍板'),
         shortLabel: tr('待拍板'),
@@ -172,11 +193,14 @@ export function getHarnessDisplayName(harness: HarnessKind): string {
   return harness === 'agy' ? 'AGY' : HARNESS_NAMES[harness];
 }
 
-export function defaultModelLabel(kind: HarnessKind, info: HarnessStatus | undefined, effort: ReasoningEffort) {
+export function defaultModelLabel(
+  kind: HarnessKind, info: HarnessStatus | undefined, effort: ReasoningEffort, preference: ReasoningEffort | null = null,
+) {
   if (kind === 'dsh') return tr('由 dsh 配置');
   const model = info?.defaultModel;
   if (kind === 'cursor') return model || tr('自动（CLI 默认）');
   const label = model && (info.modelLabels?.[model] ?? model);
+  if (preference) return label || tr('默认模型');
   return tr('默认 ({0}{1})', info?.defaultEffort ?? effort, label ? ' · ' + label : '');
 }
 
@@ -291,33 +315,34 @@ export function computeFocusLineage(
   };
 }
 
-/**
- * Counts how many points are currently ready to execute
- * (pending, all upstream points are `done`).
- */
-export function computeReadyPointIds(
-  points: Point[],
-  edges: Edge[],
-  includeStale = false,
-): string[] {
-  const byId = new Map(points.map((p) => [p.id, p]));
-  const depsByTarget = new Map<string, string[]>();
-  for (const e of edges) {
-    const list = depsByTarget.get(e.toPointId);
-    if (list) list.push(e.fromPointId);
-    else depsByTarget.set(e.toPointId, [e.fromPointId]);
-  }
-
-  const ready: string[] = [];
+// The archive only changes visibility. Keep the complete graph for input checks and inspection.
+export function projectTasks(tasks: Task[], points: Point[], edges: Edge[]) {
+  const groups = new Map(tasks.filter(t => t.archived).map(task => [task.id, { task, points: [] as Point[] }]));
+  const hidden = new Map<string, Point>();
+  const activePoints: Point[] = [];
   for (const p of points) {
-    const eligible =
-      p.status === 'pending' || (includeStale && p.status === 'stale');
-    if (!eligible) continue;
-    const deps = depsByTarget.get(p.id) ?? [];
-    const allDone = deps.every((depId) => byId.get(depId)?.status === 'done');
-    if (allDone) ready.push(p.id);
+    const group = groups.get(p.taskId);
+    if (group) {
+      group.points.push(p);
+      hidden.set(p.id, p);
+    } else activePoints.push(p);
   }
-  return ready;
+  const archivedInputs = new Map<string, Point[]>();
+  for (const edge of edges) {
+    const source = hidden.get(edge.fromPointId);
+    if (!source || hidden.has(edge.toPointId)) continue;
+    const inputs = archivedInputs.get(edge.toPointId);
+    if (inputs) inputs.push(source);
+    else archivedInputs.set(edge.toPointId, [source]);
+  }
+  return {
+    activeTasks: tasks.filter(t => !t.archived), activePoints,
+    archivedTasks: [...groups.values()], archivedInputs,
+  };
+}
+
+export function isFutureHumanGate(point: Point, pointsById: Map<string, Point>, edges: Edge[]): boolean {
+  return point.status === 'needs_human' && !isActiveHumanGate(point, pointsById, edges);
 }
 
 function buildEdgePath(from: LayoutNode, to: LayoutNode): {
@@ -429,6 +454,7 @@ export function computeGraphLayout(
   points: Point[],
   edges: Edge[],
   crossReads: CrossReadRecord[],
+  archivedInputs: ReadonlyMap<string, Point[]>,
 ): GraphLayout {
   const sortedTasks = [...tasks].sort((a, b) => {
     if (a.position !== b.position) return a.position - b.position;
@@ -557,11 +583,22 @@ export function computeGraphLayout(
     });
   }
 
-  const colSpanCount = Math.max(1, maxCol + 1);
-  const laneWidth =
-    LANE_PADDING_X * 2 +
-    colSpanCount * NODE_WIDTH +
-    Math.max(0, colSpanCount - 1) * COL_GAP;
+  // Widen only the gutters with archived inputs, keeping columns aligned across lanes.
+  const gutters = Array<number>(maxCol + 1).fill(COL_GAP);
+  gutters[0] = LANE_PADDING_X;
+  for (const [id, inputs] of archivedInputs) {
+    const col = depth.get(id);
+    if (col === undefined) continue;
+    const badgeWidth = inputs.length > 1 ? 220 : 128;
+    gutters[col] = Math.max(gutters[col], badgeWidth + LANE_PADDING_X);
+  }
+  let laneWidth = 0;
+  const columnX = gutters.map(gap => {
+    const x = CANVAS_PAD + laneWidth + gap;
+    laneWidth += gap + NODE_WIDTH;
+    return x;
+  });
+  laneWidth += LANE_PADDING_X;
 
   const nodes: LayoutNode[] = [];
   const nodesById = new Map<string, LayoutNode>();
@@ -606,7 +643,7 @@ export function computeGraphLayout(
 
     for (const [col, list] of cols.entries()) {
       list.forEach((point, rowIdx) => {
-        const x = CANVAS_PAD + LANE_PADDING_X + col * (NODE_WIDTH + COL_GAP);
+        const x = columnX[col];
         const y =
           cursorY + LANE_PADDING_TOP + rowIdx * (NODE_HEIGHT + ROW_GAP);
         const node: LayoutNode = {

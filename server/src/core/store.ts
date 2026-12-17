@@ -9,19 +9,29 @@ import type {
   UpdateGoalInput, UpdatePointInput, UpdatePointRuntimeInput, UpdateRunInput, UpdateSettingsInput,
 } from '../../../shared/interfaces.ts';
 import {
-  AUTO_SPAWNS, HARNESSES, PERMISSION_MODES, REASONING_EFFORTS,
-  type CrossReadRecord, type Edge, type Goal, type GoalGraphSnapshot, type HarnessKind,
-  type PermissionMode, type Point, type ReasoningEffort, type Run, type Task, type TrifoldSettings,
+  AUTO_SPAWNS, HARNESSES, isAutoSpawnLimit, isHarness, isReasoningEffort, parseAutoSpawnLimit, PERMISSION_MODES, supportsSeparateEffort,
+  type CrossReadRecord, type Edge, type Goal, type GoalGraphSnapshot, type GoalUsageLedger, type GoalUsageSummary,
+  type HarnessKind, type PermissionMode, type Point, type ReasoningEffort, type Run, type Task, type TrifoldSettings, type UsageSummary,
 } from '../../../shared/types.ts';
 import { InvalidRemoteConfigError, normalizeGoalRemote } from '../harnesses/ssh.ts';
 import { hasCompactionEvent, removeRunEvents } from './events.ts';
-import { EdgeConflictError, invalidateAddedPrerequisite, propagateStale, wouldCreateCycle } from './graph.ts';
+import { EdgeConflictError, invalidateAddedPrerequisite, propagateStale, questionId, wouldCreateCycle } from './graph.ts';
 
 export { InvalidRemoteConfigError };
 
 export class TargetGoalNotFoundError extends Error {}
 export class InvalidTargetTaskError extends Error {}
 export class InvalidEdgeEndpointError extends Error {}
+export class InvalidPointEffortError extends Error {}
+
+function pointEffort(harness: HarnessKind, effort?: ReasoningEffort | null) {
+  if (effort == null) return null;
+  if (!isReasoningEffort(effort) || !supportsSeparateEffort(harness)) {
+    throw new InvalidPointEffortError('Invalid effort for ' + harness);
+  }
+  return effort;
+}
+
 export class PointRunConflictError extends Error {}
 
 const id = (prefix: string) => prefix + '_' + randomBytes(4).toString('hex');
@@ -31,11 +41,10 @@ const goalFlags = ['autoAdvance', 'pinned', 'archived'] as const;
 const harnessCheck = `CHECK(harness IN (${HARNESSES.map(kind => `'${kind}'`).join(',')}))`;
 const spawnLimitColumn = `maxAutoSpawns INTEGER NOT NULL DEFAULT ${AUTO_SPAWNS.default}
   CHECK(maxAutoSpawns BETWEEN ${AUTO_SPAWNS.min} AND ${AUTO_SPAWNS.max})`;
-const effortSet = new Set<string>(REASONING_EFFORTS);
 const permissionModeSet = new Set<string>(PERMISSION_MODES);
 
 function parseEffort(value: unknown): ReasoningEffort | null {
-  return typeof value === 'string' && effortSet.has(value) ? (value as ReasoningEffort) : null;
+  return isReasoningEffort(value) ? value : null;
 }
 
 function defaultEnvEffort(): ReasoningEffort {
@@ -68,6 +77,56 @@ const crossReadQuery = `
   SELECT cr.*, target.title AS targetTitle FROM cross_reads cr
   JOIN points target ON target.id = cr.targetPointId
 `;
+
+export function ensureActiveTask(store: StoreLike, goalId: string, title = '主线任务'): Task {
+  return store.listTasks(goalId).find(task => !task.archived) ?? store.createTask({ goalId, title });
+}
+
+function isUsageValue(value: number | undefined): value is number {
+  return value !== undefined && Number.isFinite(value) && value >= 0;
+}
+
+class UsageTotals {
+  readonly summary: UsageSummary = {
+    runCount: 0, inputTokens: null, cachedInputTokens: null, uncachedInputTokens: null,
+    outputTokens: null, reasoningTokens: null, costUsd: null, hitRate: null, compactionFallbacks: null,
+    observed: { inputTokens: 0, cachedInputTokens: 0, uncachedInputTokens: 0, outputTokens: 0,
+      reasoningTokens: 0, costUsd: 0, hitRate: 0, compactionFallbacks: 0 },
+    strategies: { fresh: 0, append_upstream: 0, fork_upstream: 0, resume_self: 0, unknown: 0 },
+  };
+  private comparableInput = 0;
+  private hits = 0;
+
+  private add(key: keyof UsageSummary['observed'], value: number) {
+    this.summary[key] = (this.summary[key] ?? 0) + value;
+    this.summary.observed[key]++;
+  }
+
+  record({ usage, sessionStrategy }: Pick<Run, 'usage' | 'sessionStrategy'>) {
+    const { strategies, observed } = this.summary;
+    this.summary.runCount++;
+    const strategy = sessionStrategy && Object.hasOwn(strategies, sessionStrategy) ? sessionStrategy : 'unknown';
+    strategies[strategy]++;
+    if (!usage) return;
+    for (const key of ['inputTokens', 'cachedInputTokens', 'outputTokens', 'reasoningTokens', 'costUsd'] as const) {
+      const value = usage[key];
+      if (isUsageValue(value)) this.add(key, value);
+    }
+    if (sessionStrategy === 'fresh' && (usage.compactionFallbacks === 0 || usage.compactionFallbacks === 1)) {
+      this.add('compactionFallbacks', usage.compactionFallbacks);
+    }
+    // Cache reads can span turns. Never subtract unmatched counters or average per-Run ratios.
+    const { inputTokens: input, cachedInputTokens: cached } = usage;
+    if (!isUsageValue(input) || !isUsageValue(cached) || cached > input) return;
+    this.add('uncachedInputTokens', input - cached);
+    if (input > 0) {
+      this.comparableInput += input;
+      this.hits += cached;
+      this.summary.hitRate = this.hits / this.comparableInput;
+      observed.hitRate++;
+    }
+  }
+}
 
 export class TrifoldStore implements StoreLike {
   readonly dataDir: string;
@@ -119,7 +178,7 @@ export class TrifoldStore implements StoreLike {
       ) STRICT;
       CREATE TABLE IF NOT EXISTS tasks (
         id TEXT PRIMARY KEY, goalId TEXT NOT NULL REFERENCES goals ON DELETE CASCADE,
-        title TEXT NOT NULL, description TEXT NOT NULL, position INTEGER NOT NULL,
+        title TEXT NOT NULL, description TEXT NOT NULL, position INTEGER NOT NULL, archived INTEGER NOT NULL DEFAULT 0,
         createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL, UNIQUE(goalId, id)
       ) STRICT;
       CREATE TABLE IF NOT EXISTS points (
@@ -161,6 +220,9 @@ export class TrifoldStore implements StoreLike {
       ) STRICT;
     `);
 
+    if (!this.columns('tasks').has('archived')) {
+      this.db.exec('ALTER TABLE tasks ADD COLUMN archived INTEGER NOT NULL DEFAULT 0');
+    }
     const goalColumns = this.columns('goals');
     for (const key of goalFlags) {
       if (!goalColumns.has(key)) this.db.exec(`ALTER TABLE goals ADD COLUMN ${key} INTEGER NOT NULL DEFAULT 0`);
@@ -181,6 +243,7 @@ export class TrifoldStore implements StoreLike {
     if (!goalColumns.has('remote')) this.db.exec('ALTER TABLE goals ADD COLUMN remote TEXT');
     if (goalColumns.has('version')) this.db.exec('ALTER TABLE goals DROP COLUMN version');
     const pointColumns = this.columns('points');
+    if (!pointColumns.has('effort')) this.db.exec('ALTER TABLE points ADD COLUMN effort TEXT');
     if (!pointColumns.has('spawnedByRunId')) this.db.exec('ALTER TABLE points ADD COLUMN spawnedByRunId TEXT');
     if (!pointColumns.has('locked_by_human')) {
       this.db.exec('ALTER TABLE points ADD COLUMN locked_by_human INTEGER NOT NULL DEFAULT 0');
@@ -202,6 +265,13 @@ export class TrifoldStore implements StoreLike {
     }
     this.updateHarnessCheck('points');
     this.updateHarnessCheck('runs');
+    // Older ask-human questions predate runId, including runs already recovered after a crash.
+    this.db.exec(`
+      UPDATE points AS p SET pendingQuestion = json_set(p.pendingQuestion, '$.runId', r.id)
+      FROM runs AS r WHERE p.id = r.pointId AND p.status = 'needs_human'
+        AND json_type(p.pendingQuestion, '$.runId') IS NULL
+        AND p.pendingQuestion ->> '$.askedAt' BETWEEN r.startedAt AND coalesce(r.endedAt, p.updatedAt)
+    `);
     // A failed resume can echo the requested ID. Prefer the last successful owner of this session.
     this.db.exec(`
       UPDATE points SET nativeSessionId = NULL, nativeSessionPath = NULL, sessionVersion = NULL
@@ -374,8 +444,11 @@ export class TrifoldStore implements StoreLike {
   getSettings(): TrifoldSettings {
     const rows = this.db.prepare('SELECT key, value FROM settings').all() as { key: string; value: string }[];
     const map = new Map(rows.map(row => [row.key, row.value]));
+    const harness = map.get('defaultHarness');
+    const defaultHarness = isHarness(harness) ? harness : 'codex';
     const defaultEffort = parseEffort(map.get('defaultEffort')) ?? defaultEnvEffort();
     const permissionMode = parsePermissionMode(map.get('permissionMode')) ?? defaultEnvPermissionMode();
+    const maxAutoSpawns = parseAutoSpawnLimit(map.get('maxAutoSpawns')) ?? AUTO_SPAWNS.default;
     const defaultModels: Partial<Record<HarnessKind, string>> = {};
     const rawModels = map.get('defaultModels');
     if (rawModels) {
@@ -387,10 +460,10 @@ export class TrifoldStore implements StoreLike {
         }
       } catch { /* Ignore corrupted setting JSON and fall back cleanly. */ }
     }
-    return { defaultEffort, defaultModels, permissionMode };
+    return { defaultHarness, defaultEffort, defaultModels, permissionMode, maxAutoSpawns };
   }
 
-  updateSettings(input: UpdateSettingsInput): TrifoldSettings {
+  updateSettings(input: UpdateSettingsInput & { maxAutoSpawns?: number }): TrifoldSettings {
     return this.transaction(() => {
       const current = this.getSettings();
       const timestamp = now();
@@ -398,6 +471,10 @@ export class TrifoldStore implements StoreLike {
         INSERT INTO settings (key, value, updatedAt) VALUES (?, ?, ?)
         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updatedAt = excluded.updatedAt
       `);
+      if (input.defaultHarness !== undefined) {
+        if (!isHarness(input.defaultHarness)) throw new Error('Invalid defaultHarness');
+        upsert.run('defaultHarness', input.defaultHarness, timestamp);
+      }
       if (input.defaultEffort !== undefined) {
         const effort = parseEffort(input.defaultEffort);
         if (!effort) throw new Error('Invalid defaultEffort');
@@ -407,6 +484,10 @@ export class TrifoldStore implements StoreLike {
         const mode = parsePermissionMode(input.permissionMode);
         if (!mode) throw new Error('Invalid permissionMode');
         upsert.run('permissionMode', mode, timestamp);
+      }
+      if (input.maxAutoSpawns !== undefined) {
+        if (!isAutoSpawnLimit(input.maxAutoSpawns)) throw new Error('Invalid maxAutoSpawns');
+        upsert.run('maxAutoSpawns', String(input.maxAutoSpawns), timestamp);
       }
       if (input.defaultModels !== undefined) {
         const next: Partial<Record<HarnessKind, string>> = { ...current.defaultModels };
@@ -460,7 +541,7 @@ export class TrifoldStore implements StoreLike {
     return this.one<Goal>(`
       INSERT INTO goals (id, title, description, cwd, remote, createdAt, updatedAt, maxAutoSpawns)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`, goalId, input.title, input.description ?? '',
-      cwd, remote ? JSON.stringify(remote) : null, timestamp, timestamp, input.maxAutoSpawns ?? AUTO_SPAWNS.default)!;
+      cwd, remote ? JSON.stringify(remote) : null, timestamp, timestamp, input.maxAutoSpawns ?? this.getSettings().maxAutoSpawns)!;
   }
 
   updateGoal(key: string, input: UpdateGoalInput): Goal | null {
@@ -511,7 +592,7 @@ export class TrifoldStore implements StoreLike {
   }
 
   updateTask(key: string, input: Parameters<StoreLike['updateTask']>[1]): Task | null {
-    return this.update<Task>('tasks', key, input, ['title', 'description']);
+    return this.update<Task>('tasks', key, input, ['title', 'description', 'archived']);
   }
 
   deleteTask(key: string): boolean {
@@ -549,10 +630,11 @@ export class TrifoldStore implements StoreLike {
         throw new InvalidTargetTaskError(`Task not found in target goal: ${input.taskId}`);
       }
       const timestamp = now();
+      const harness = input.harness ?? this.getSettings().defaultHarness;
       const point = this.one<Point>(`
-        INSERT INTO points (id, goalId, taskId, title, prompt, harness, model, locked_by_human, createdAt, updatedAt, spawnedByRunId)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`, id('p'), input.goalId, input.taskId,
-        input.title, input.prompt, input.harness ?? 'codex', input.model ?? null,
+        INSERT INTO points (id, goalId, taskId, title, prompt, harness, model, effort, locked_by_human, createdAt, updatedAt, spawnedByRunId)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`, id('p'), input.goalId, input.taskId,
+        input.title, input.prompt, harness, input.model ?? null, pointEffort(harness, input.effort),
         Number(input.lockedByHuman ?? false), timestamp, timestamp, input.spawnedByRunId ?? null)!;
       const edges: Edge[] = [];
       for (const fromPointId of input.dependsOn ?? []) {
@@ -567,18 +649,20 @@ export class TrifoldStore implements StoreLike {
 
   updatePoint(key: string, input: UpdatePointInput): Point | null {
     const fields: (keyof Point)[] = [
-      'title', 'prompt', 'harness', 'model', 'lockedByHuman', 'taskId',
+      'title', 'prompt', 'harness', 'model', 'effort', 'lockedByHuman', 'taskId',
       'status', 'conclusion', 'pendingQuestion', 'staleReason',
     ];
     return this.transaction(() => {
-      const current = input.harness !== undefined ? this.getPoint(key) : null;
-      if (current && current.harness !== input.harness) {
+      const current = input.harness !== undefined || input.effort !== undefined ? this.getPoint(key) : null;
+      if (current) pointEffort(input.harness ?? current.harness, input.effort);
+      if (current && input.harness !== undefined && current.harness !== input.harness) {
         // A live worker can still bind its session after an early commit.
         if (current.activeRunId || current.status === 'running') {
           throw new PointRunConflictError('Cannot change harness while a run is active');
         }
         return this.update<Point>('points', key, {
-          ...input, model: input.model ?? null, nativeSessionId: null, nativeSessionPath: null, sessionVersion: null,
+          ...input, model: input.model ?? null, effort: input.effort ?? null,
+          nativeSessionId: null, nativeSessionPath: null, sessionVersion: null,
         }, [...fields, 'nativeSessionId', 'nativeSessionPath', 'sessionVersion'], input.bumpVersion);
       }
       return this.update<Point>('points', key, input, fields, input.bumpVersion);
@@ -596,7 +680,7 @@ export class TrifoldStore implements StoreLike {
       }
       let taskId = input.targetTaskId;
       if (taskId === undefined) {
-        taskId = this.listTasks(targetGoalId)[0]?.id ?? this.createTask({ goalId: targetGoalId, title: '主线任务' }).id;
+        taskId = ensureActiveTask(this, targetGoalId).id;
       } else if (this.getTask(taskId)?.goalId !== targetGoalId) {
         throw new InvalidTargetTaskError(`Task not found in target goal: ${taskId}`);
       }
@@ -717,11 +801,55 @@ export class TrifoldStore implements StoreLike {
     return this.all(crossReadQuery + ' WHERE cr.callerPointId = ? ORDER BY cr.rowid DESC', pointId);
   }
 
+  getGoalUsage(goalId: string, summaryOnly = false): GoalUsageLedger | GoalUsageSummary | null {
+    return this.transaction(() => {
+      const goal = this.getGoal(goalId);
+      if (!goal) return null;
+      const total = new UsageTotals();
+      const tasks = new Map<string, UsageTotals>();
+      const points = new Map<string, { point: UsageTotals; task: UsageTotals }>();
+      if (!summaryOnly) {
+        for (const { id } of this.all<Pick<Task, 'id'>>('SELECT id FROM tasks WHERE goalId = ?', goalId)) {
+          tasks.set(id, new UsageTotals());
+        }
+        const members = this.all<Pick<Point, 'id' | 'taskId'>>('SELECT id, taskId FROM points WHERE goalId = ?', goalId);
+        for (const { id, taskId } of members) {
+          points.set(id, { point: new UsageTotals(), task: tasks.get(taskId)! });
+        }
+      }
+      // Stream only accounting fields, not prompts, raw events or cumulative native transcripts.
+      const rows = this.db.prepare('SELECT pointId, sessionStrategy, usage FROM runs WHERE goalId = ?');
+      for (const row of rows.iterate(goalId)) {
+        const run = hydrate<Pick<Run, 'pointId' | 'sessionStrategy' | 'usage'>>(row);
+        total.record(run);
+        const group = points.get(run.pointId);
+        if (group) {
+          group.task.record(run);
+          group.point.record(run);
+        }
+      }
+      const summary = { goalId, title: goal.title, usage: total.summary };
+      if (summaryOnly) return summary;
+      return {
+        ...summary,
+        byTask: Object.fromEntries(Array.from(tasks, ([id, task]) => [id, task.summary])),
+        byPoint: Object.fromEntries(Array.from(points, ([id, group]) => [id, group.point.summary])),
+      };
+    }, 'read');
+  }
+
   getGoalGraphSnapshot(goalId: string, liveRunIds: string[]): GoalGraphSnapshot | null {
     return this.transaction(() => {
       const goal = this.getGoal(goalId);
       if (!goal) return null;
       const points = this.listPoints(goalId);
+      const edges = this.listEdges(goalId);
+      const byId = new Map(points.map(p => [p.id, p]));
+      const tasks = this.listTasks(goalId);
+      const descriptions = new Map(tasks.map(t => [t.id, t.description]));
+      for (const p of points) {
+        if (p.status === 'needs_human') p.questionId = questionId(p, goal, descriptions.get(p.taskId)!, edges, byId);
+      }
       const runsByPoint: Record<string, Run[]> = {};
       for (const point of points) runsByPoint[point.id] = [];
       const live = new Set(liveRunIds);
@@ -731,7 +859,7 @@ export class TrifoldStore implements StoreLike {
         if (live.has(run.id)) active.push(run.id);
       }
       return {
-        goal, tasks: this.listTasks(goalId), points, edges: this.listEdges(goalId),
+        goal, tasks, points, edges,
         runsByPoint, crossReads: this.listCrossReadsForGoal(goalId), liveRunIds: active,
       };
     }, 'read');

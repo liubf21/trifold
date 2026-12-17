@@ -1,3 +1,4 @@
+import { PointEffort } from './PointEffort.tsx';
 import { tr } from '../lib/i18n.ts';
 import { useMemo, useState } from 'react';
 import { Loader2, Play, X } from 'lucide-react';
@@ -17,6 +18,7 @@ interface CreatePointModalProps {
   tasks: Task[];
   points: Point[];
   harnesses: HarnessStatus[];
+  defaultHarness?: HarnessKind;
   defaultEffort?: ReasoningEffort;
   defaultTaskId?: string | null;
   continueFromPoint?: Point | null;
@@ -26,8 +28,9 @@ interface CreatePointModalProps {
     newTaskTitle?: string;
     title: string;
     prompt: string;
-    harness: HarnessKind;
+    harness?: HarnessKind;
     model?: string | null;
+    effort?: ReasoningEffort | null;
     dependsOn: string[];
     insertBefore: string[];
     autoRun?: boolean;
@@ -52,6 +55,7 @@ export function CreatePointModal({
   tasks,
   points,
   harnesses,
+  defaultHarness,
   defaultEffort = 'high',
   defaultTaskId,
   continueFromPoint = null,
@@ -66,10 +70,11 @@ export function CreatePointModal({
   const [newTaskTitle, setNewTaskTitle] = useState(tasks.length ? '' : tr('默认任务'));
   const [title, setTitle] = useState('');
   const [prompt, setPrompt] = useState('');
-  const [{ harness, model }, setChoice] = useState({
-    harness: continueFromPoint?.harness ?? ready[0]?.kind,
+  const [{ harness = defaultHarness, model }, setChoice] = useState({
+    harness: continueFromPoint?.harness,
     model: continueFromPoint?.model || 'default',
   });
+  const [effort, setEffort] = useState(continueFromPoint?.effort ?? null);
   const [dependsOn, setDependsOn] = useState<string[]>(continueFromPoint ? [continueFromPoint.id] : []);
   const [insertBefore, setInsertBefore] = useState<string[]>([]);
   const [linkTab, setLinkTab] = useState<'dependsOn' | 'insertBefore'>('dependsOn');
@@ -85,7 +90,7 @@ export function CreatePointModal({
   const submitting = submittingMode !== null;
   const creatingNewTask = tasks.length === 0 || taskId === NEW_TASK_OPTION;
   // Never silently redirect a continuation or a paid shortcut after a health refresh.
-  const harnessInfo = harness ? ready.find(h => h.kind === harness) : ready[0];
+  const harnessInfo = ready.find(h => h.kind === harness);
   const availableModels = harnessInfo?.models.filter(m => m !== 'default') ?? [];
   const useDefault = model === 'default';
   const defaultId = harnessInfo?.defaultModel;
@@ -128,8 +133,9 @@ export function CreatePointModal({
         newTaskTitle: creatingNewTask ? newTaskTitle.trim() : undefined,
         title: finalTitle,
         prompt: finalPrompt,
-        harness: harnessInfo?.kind ?? 'codex',
+        harness,
         model: manualOnly || useDefault ? null : model,
+        effort,
         dependsOn,
         insertBefore,
         autoRun,
@@ -266,7 +272,8 @@ export function CreatePointModal({
               {manualOnly ? (
                 <div role="status" style={{ color: 'var(--color-muted)' }}>
                   {checking ? tr('正在检测本地执行器') : checkFailed ? tr('执行器未连接') : tr('无可用执行器')}
-                  {tr('。仅创建，不立即运行。默认绑定 Codex，可稍后更改。')}
+                  {tr('。仅创建，不立即运行。')}
+                  {harness && tr('绑定 {0}，可稍后更改。', getHarnessDisplayName(harness))}
                 </div>
               ) : (
                 <div style={{ display: 'flex', gap: 6 }}>
@@ -276,7 +283,10 @@ export function CreatePointModal({
                     aria-label={tr('执行器')}
                     style={{ width: harnessInfo ? 126 : '100%' }}
                     value={harnessInfo?.kind ?? ''}
-                    onChange={(e) => setChoice({ harness: e.target.value as HarnessKind, model: 'default' })}
+                    onChange={(e) => {
+                      setChoice({ harness: e.target.value as HarnessKind, model: 'default' });
+                      setEffort(null);
+                    }}
                   >
                     {!harnessInfo && <option value="" disabled>{tr('执行器不可用，请重新选择')}</option>}
                     {ready.map(({ kind }) => (
@@ -294,7 +304,7 @@ export function CreatePointModal({
                     >
                       {!validModel && <option value="" disabled>{tr('请重新选择模型')}</option>}
                       {validDefault && (
-                        <option value="default">{defaultModelLabel(harnessInfo.kind, harnessInfo, defaultEffort)}</option>
+                        <option value="default">{defaultModelLabel(harnessInfo.kind, harnessInfo, defaultEffort, effort)}</option>
                       )}
                       {availableModels.map((m) => (
                         <option key={m} value={m}>{harnessInfo.modelLabels?.[m] ?? m}</option>
@@ -303,6 +313,7 @@ export function CreatePointModal({
                   )}
                 </div>
               )}
+              {harnessInfo && <PointEffort harness={harnessInfo.kind} value={effort} onChange={setEffort} />}
             </div>
           </div>
 

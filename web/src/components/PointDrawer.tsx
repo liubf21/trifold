@@ -1,7 +1,8 @@
-import { DecisionForm, type AnswerPoint } from './DecisionForm.tsx';
-import { diagnostic, terminalResumeCommand } from '../lib/diagnostics.ts';
+import { PointEffort } from './PointEffort.tsx';
+import { decisionKey, DecisionForm, type AnswerPoint } from './DecisionForm.tsx';
+import { diagnostic, EVENT_KIND_LABEL, terminalResumeCommand } from '../lib/diagnostics.ts';
 import { displayTasks, goalLabel } from '../lib/starter.ts';
-import { tr, type Message } from '../lib/i18n.ts';
+import { language, tr, type Message } from '../lib/i18n.ts';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
@@ -36,6 +37,7 @@ import type {
   Edge,
   Goal,
   GoalGraphSnapshot,
+  UsageSummary,
   HarnessKind,
   HarnessStatus,
   Point,
@@ -56,17 +58,21 @@ import {
   formatRelativeTime,
   getErrorMessage,
 } from '../lib/api.ts';
-import { COST_NOTE, formatCost } from './ListView.tsx';
+import { COST_NOTE, formatCost, SESSION_STRATEGY_LABEL, UsagePanel, zeroOutput } from './UsagePanel.tsx';
 import { markdownPreview, MarkdownView } from './MarkdownView.tsx';
+import { RunProgress } from './RunProgress.tsx';
 import {
   computeStaleBlastRadius,
   defaultModelLabel, getHarnessDisplayName,
   getHarnessShortName,
   getStatusPresentation,
+  isFutureHumanGate,
   isPointLive,
+  runningRunId,
 } from '../lib/layout.ts';
 
 interface PointDrawerProps {
+  usage?: UsageSummary | null;
   original?: Point;
   point: Point;
   goals: Goal[];
@@ -76,6 +82,9 @@ interface PointDrawerProps {
   runsByPoint: GoalGraphSnapshot['runsByPoint'];
   crossReads: CrossReadRecord[];
   liveRunIds: string[];
+  canStop: boolean;
+  /** An automatic resume of this Point is scheduled. */
+  resuming: boolean;
   harnesses: HarnessStatus[];
   defaultEffort?: ReasoningEffort;
   initialTab: 'overview' | 'session';
@@ -98,6 +107,7 @@ interface PointDrawerProps {
       lockedByHuman?: boolean;
       harness?: HarnessKind;
       model?: string | null;
+      effort?: ReasoningEffort | null;
       conclusion?: PointConclusion | null;
     },
   ) => Promise<void>;
@@ -111,6 +121,7 @@ interface PointDrawerProps {
       model?: string;
       inheritFromPointId?: string | null;
     },
+    savePrompt?: () => Promise<boolean>,
   ) => Promise<void>;
   onStopPoint: (pointId: string) => Promise<void>;
   onContinuePoint: (point: Point) => void;
@@ -131,21 +142,10 @@ const TIMELINE_SCOPES: ReadonlyArray<{ id: TimelineScope; label: Message }> = [
   { id: 'index', label: '关键步骤' },
   { id: 'slice', label: '全部轨迹' },
 ];
-const SESSION_STRATEGY_LABEL: Record<PointContextPlan['sessionStrategy'], Message> = {
-  fork_upstream: '分叉继承',
-  append_upstream: '同线程续接',
-  resume_self: '续跑本点',
-  fresh: '洁净新会话',
-};
-
-function runStrategyLabel(run: Run) {
-  if (run.sessionStrategy) return tr(SESSION_STRATEGY_LABEL[run.sessionStrategy]);
-  return run.mode === 'fresh' ? tr(SESSION_STRATEGY_LABEL.fresh) : tr('会话继承/续跑');
-}
-
 export function PointDrawer({
   point,
   original = point,
+  usage,
   goals,
   tasks,
   allPoints,
@@ -153,6 +153,8 @@ export function PointDrawer({
   runsByPoint,
   crossReads,
   liveRunIds,
+  canStop,
+  resuming,
   harnesses,
   defaultEffort = 'high',
   initialTab,
@@ -182,10 +184,10 @@ export function PointDrawer({
   }, [point.id, initialTab]);
 
   const live = isPointLive(point, liveRunIds);
-  const needsDecision = point.status === 'needs_human';
+  const runningId = runningRunId(point, liveRunIds);
+  const gated = point.status === 'needs_human';
   const moveBlocked = live || point.status === 'running' || !!point.activeRunId;
   const task = tasks.find((t) => t.id === point.taskId);
-  const statusMeta = getStatusPresentation(point.status, live);
   const runs = runsByPoint[point.id] ?? [];
   const latestRun = runs[0];
 
@@ -200,6 +202,10 @@ export function PointDrawer({
     () => new Map(allPoints.map((p) => [p.id, p])),
     [allPoints],
   );
+
+  const notDue = isFutureHumanGate(point, pointsById, edges);
+  const needsDecision = gated && !notDue;
+  const statusMeta = getStatusPresentation(point.status, live, notDue);
 
   // Downstream stale blast radius
   const blastIds = useMemo(
@@ -240,6 +246,10 @@ export function PointDrawer({
     setPromptDraft(original.prompt);
   }, [point.id, original.prompt]);
   const promptDirty = promptDraft !== original.prompt;
+  const runLabel = latestRun ? tr('重跑') : tr('运行');
+  const savingLabel = language() === 'en' ? tr('保存…') : '保存中…';
+  const actionLabel = savingPrompt ? savingLabel : !promptDirty ? runLabel
+    : language() === 'en' ? `Save & ${runLabel.toLowerCase()}` : `保存并${runLabel}`;
   const promptEditor = (
     <textarea
       id="drawer-prompt"
@@ -247,6 +257,7 @@ export function PointDrawer({
       rows={5}
       placeholder={tr('描述这个探索点的目标、边界要求与期望产出…')}
       value={promptDraft}
+      disabled={savingPrompt}
       onChange={(e) => setPromptDraft(e.target.value)}
     />
   );
@@ -363,7 +374,7 @@ export function PointDrawer({
 
   const harnessInfo = harnesses.find((h) => h.kind === point.harness);
   const modelOptions = harnessInfo?.models ?? [];
-  const defaultModel = defaultModelLabel(point.harness, harnessInfo, defaultEffort);
+  const defaultModel = defaultModelLabel(point.harness, harnessInfo, defaultEffort, point.effort);
   const modelLabel = (id: string) => harnessInfo?.modelLabels?.[id] ?? id;
 
   const handleToggleLock = async () => {
@@ -377,15 +388,30 @@ export function PointDrawer({
   };
 
   const handleSavePrompt = async () => {
-    if (!promptDirty || savingPrompt) return;
+    if (savingPrompt) return false;
+    if (!promptDirty) return true;
     setSavingPrompt(true);
     try {
       await onUpdatePoint(point.id, {
         prompt: promptDraft,
         lockedByHuman: true,
       });
+      return true;
+    } catch {
+      // App reports the save error. Keep the draft and cancel any dependent run.
+      return false;
     } finally {
       setSavingPrompt(false);
+    }
+  };
+
+  const handleRun = async (mode: PointContextPlan['requestedMode']) => {
+    if (gated || actionBusy || savingPrompt || live) return;
+    setActionBusy('run');
+    try {
+      await onRunPoint(point.id, { mode }, promptDirty ? handleSavePrompt : undefined);
+    } finally {
+      setActionBusy(null);
     }
   };
 
@@ -575,6 +601,8 @@ export function PointDrawer({
           </button>
         </div>
 
+        {runningId && <RunProgress runId={runningId} />}
+
         <div className="tf-point-config">
           <select
             className="tf-select tf-mono"
@@ -616,13 +644,20 @@ export function PointDrawer({
             )}
           </select>
 
+          <PointEffort
+            harness={point.harness}
+            value={point.effort}
+            disabled={live}
+            onChange={effort => void onUpdatePoint(point.id, { effort })}
+          />
+
           {!live && (
             <select
               className="tf-select"
               aria-label={tr('下次运行模式')}
               title={tr('仅影响下次手动运行')}
               value={runContextMode}
-              disabled={actionBusy !== null}
+              disabled={gated || actionBusy !== null || savingPrompt}
               onChange={(e) => {
                 setNextMode(e.target.value as PointContextPlan['requestedMode']);
                 setPromptSource('next');
@@ -636,7 +671,7 @@ export function PointDrawer({
         </div>
 
         <div className="tf-point-actions">
-          {live ? (
+          {canStop ? (
             <button
               type="button"
               className="tf-btn tf-btn-sm tf-btn-danger"
@@ -657,28 +692,21 @@ export function PointDrawer({
               )}
               <span>{tr('停止')}</span>
             </button>
-          ) : (
+          ) : !notDue && (
             <button
               type="button"
               className={needsDecision ? 'tf-btn tf-btn-sm' : 'tf-btn tf-btn-sm tf-btn-primary'}
-              disabled={actionBusy !== null}
-              onClick={async () => {
-                setActionBusy('run');
-                try {
-                  await onRunPoint(point.id, { mode: runContextMode });
-                } finally {
-                  setActionBusy(null);
-                }
-              }}
-              aria-label={latestRun ? tr('重跑') : tr('运行')}
-              title={contextPlan ? diagnostic(contextPlan.strategySummary) : undefined}
+              disabled={gated || live || actionBusy !== null || savingPrompt}
+              onClick={() => void handleRun(runContextMode)}
+              aria-label={actionLabel}
+              title={live ? tr('请等当前运行结束后再继续执行。') : contextPlan ? diagnostic(contextPlan.strategySummary) : undefined}
             >
-              {actionBusy === 'run' ? (
+              {actionBusy === 'run' || savingPrompt ? (
                 <Loader2 size={12} className="animate-spin" />
               ) : (
                 <Play size={12} />
               )}
-              <span>{latestRun ? tr('重跑') : tr('运行')}</span>
+              <span>{actionLabel}</span>
             </button>
           )}
 
@@ -782,12 +810,39 @@ export function PointDrawer({
       )}
 
       {/* Contextual State Banners (Shown ONLY when applicable) */}
+      {notDue && (
+        <div
+          style={{
+            padding: '12px 16px',
+            borderBottom: '1px solid var(--color-border)',
+            background: 'var(--color-surface-soft)',
+            flexShrink: 0,
+          }}
+        >
+          <div style={{ fontWeight: 600, fontSize: 'var(--text-caption)' }}>
+            {tr('尚未轮到拍板')}
+          </div>
+          {point.pendingQuestion?.question && (
+            <div style={{ lineHeight: 'var(--leading-prose)', whiteSpace: 'pre-wrap' }}>
+              {point.pendingQuestion.question}
+            </div>
+          )}
+          <div style={{ fontSize: 'var(--text-caption)', color: 'var(--color-muted)' }}>
+            {tr('等待前置完成：{0}', upstreamEdges
+              .map((e) => pointsById.get(e.fromPointId))
+              .filter((p) => p?.status !== 'done')
+              .map((p) => p?.title)
+              .join(tr('，')))}
+          </div>
+        </div>
+      )}
+
       {needsDecision && (
         <DecisionForm
-          key={point.id + point.pendingQuestion?.askedAt}
+          key={decisionKey(point)}
           point={point}
           downstreamCount={blastPoints.length}
-          disabled={actionBusy !== null}
+          disabled={promptDirty || actionBusy !== null || savingPrompt}
           onAnswer={async (id, body) => {
             setActionBusy('answer');
             try {
@@ -799,6 +854,7 @@ export function PointDrawer({
         >
           <div style={{ fontWeight: 600, fontSize: 'var(--text-caption)', color: 'var(--color-stale)' }}>
             {tr('待人工拍板')}
+            {promptDirty && <div>{tr('请先撤销或保存指令修改再拍板。保存修改后请重新核对问题。')}</div>}
           </div>
         </DecisionForm>
       )}
@@ -872,20 +928,37 @@ export function PointDrawer({
                 )}
               </div>
             </div>
-            {canResumeInterrupted && !live && (
+            {resuming && !live && (
               <button
                 type="button"
-                className="tf-btn tf-btn-sm tf-btn-primary"
+                className="tf-btn tf-btn-sm"
                 style={{ flexShrink: 0 }}
                 disabled={actionBusy !== null}
+                title={tr('稍后会自动续跑本点；取消后不会再自动启动')}
                 onClick={async () => {
-                  setActionBusy('run');
+                  setActionBusy('stop');
                   try {
-                    await onRunPoint(point.id, { mode: 'resume' });
+                    await onStopPoint(point.id);
                   } finally {
                     setActionBusy(null);
                   }
                 }}
+              >
+                {actionBusy === 'stop' ? (
+                  <Loader2 size={12} className="animate-spin" />
+                ) : (
+                  <Square size={12} />
+                )}
+                <span>{tr('取消自动续跑')}</span>
+              </button>
+            )}
+            {canResumeInterrupted && !live && !gated && (
+              <button
+                type="button"
+                className="tf-btn tf-btn-sm tf-btn-primary"
+                style={{ flexShrink: 0 }}
+                disabled={actionBusy !== null || savingPrompt}
+                onClick={() => void handleRun('resume')}
               >
                 {actionBusy === 'run' ? (
                   <Loader2 size={12} className="animate-spin" />
@@ -923,7 +996,7 @@ export function PointDrawer({
         >
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
             <span>Session</span>
-            {live && <span className="tf-dot tf-dot-running-live" />}
+            {runningId && <span className="tf-dot tf-dot-running-live" />}
           </span>
         </DrawerTabButton>
       </div>
@@ -960,6 +1033,7 @@ export function PointDrawer({
               ) : tr('由 Agent 运行自动派生')}
             </div>
           )}
+          {latestRun && <UsagePanel key={point.id} usage={usage} runs={runs} point />}
           {latestRun?.usage && <RunTelemetry run={latestRun} latest />}
           {/* Unified Intent & Requirements + Quiet Human Lock */}
           <section style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
@@ -986,7 +1060,7 @@ export function PointDrawer({
                   type="button"
                   className={`tf-badge ${point.lockedByHuman ? 'tf-badge-lock' : 'tf-badge-draft'}`}
                   style={{ height: 22, padding: '0 7px' }}
-                  disabled={togglingLock}
+                  disabled={togglingLock || savingPrompt}
                   onClick={() => void handleToggleLock()}
                   title={
                     point.lockedByHuman
@@ -1013,6 +1087,7 @@ export function PointDrawer({
                   <button
                     type="button"
                     className="tf-btn tf-btn-sm tf-btn-ghost"
+                    disabled={savingPrompt}
                     onClick={() => setPromptDraft(original.prompt)}
                   >
                     {tr('撤销')}
@@ -1023,7 +1098,7 @@ export function PointDrawer({
                     disabled={savingPrompt}
                     onClick={() => void handleSavePrompt()}
                   >
-                    {savingPrompt ? tr('保存…') : tr('保存')}
+                    {savingPrompt ? savingLabel : tr('保存')}
                   </button>
                 </div>
               )}
@@ -1158,7 +1233,9 @@ export function PointDrawer({
                   color: 'var(--color-muted)',
                 }}
               >
-                {needsDecision
+                {notDue
+                  ? tr('前置完成后即可拍板。')
+                  : needsDecision
                   ? tr('请在上方回答问题，确认后会在这里显示你的决定。')
                   : tr('点击上方「运行」，完成后在这里查看结果。')}
               </div>
@@ -1180,7 +1257,7 @@ export function PointDrawer({
                   {tr('上下文构成')}
                 </span>
                 {showHistory && (
-                  <span className="tf-badge">{tr('当前策略：')}{runStrategyLabel(latestRun)}</span>
+                  <span className="tf-badge">{tr('当前策略：')}{tr(SESSION_STRATEGY_LABEL[latestRun.sessionStrategy ?? 'unknown'])}</span>
                 )}
                 {contextPlan && (!showHistory || pendingRerun) && (
                   <span className="tf-badge" title={diagnostic(contextPlan.strategySummary)}>
@@ -1429,7 +1506,7 @@ export function PointDrawer({
           key={point.id}
           point={point}
           runs={runs}
-          liveRunIds={liveRunIds}
+          runningId={runningId}
           liveEventTick={liveEventTick}
           liveText={liveText}
           crossReads={crossReads}
@@ -1673,6 +1750,8 @@ function RunTelemetry({ run, latest, sessionEvents }: {
           {tr('新增未命中')} <b>{(inputTokens - cachedInputTokens).toLocaleString()}</b> Token
         </span>
       )}
+      {run.usage?.reasoningTokens !== undefined && <span>{tr('推理')} <b>{run.usage.reasoningTokens.toLocaleString()}</b> Token</span>}
+      {zeroOutput(run) && <strong className="tf-zero-output">{tr('有输入但输出为零')}</strong>}
       {calls > 0 && (
         <span title={tr('仅统计当前已加载的时间线事件')}>{tr('工具')} <b>{calls}</b> {tr('次')}</span>
       )}
@@ -1690,9 +1769,10 @@ function RunTelemetry({ run, latest, sessionEvents }: {
 }
 
 function SessionPanel({
-  point, runs, liveRunIds, liveEventTick, liveText, crossReads, pointsById, scope, onScopeChange, onNavigatePoint,
-}: Pick<PointDrawerProps, 'point' | 'liveRunIds' | 'liveEventTick' | 'liveText' | 'crossReads' | 'onNavigatePoint'> & {
+  point, runs, runningId, liveEventTick, liveText, crossReads, pointsById, scope, onScopeChange, onNavigatePoint,
+}: Pick<PointDrawerProps, 'point' | 'liveEventTick' | 'liveText' | 'crossReads' | 'onNavigatePoint'> & {
   runs: Run[];
+  runningId: string | null;
   pointsById: Map<string, Point>;
   scope: TimelineScope;
   onScopeChange: (scope: TimelineScope) => void;
@@ -1714,7 +1794,7 @@ function SessionPanel({
   const [refresh, setRefresh] = useState(0);
   const [follow, setFollow] = useState(true);
   const viewport = useRef<HTMLDivElement>(null);
-  const live = !!run && liveRunIds.includes(run.id);
+  const live = run?.id === runningId;
   const timeline = useSessionTimeline(
     point.id, run?.id, scope, query, refresh + (run?.id === runs[0]?.id ? liveEventTick : 0),
   );
@@ -2015,19 +2095,6 @@ function SessionPanel({
     </div>
   );
 }
-
-const EVENT_KIND_LABEL: Record<SessionEvent['kind'], Message> = {
-  system: '系统',
-  user: '指令',
-  thinking: '思考',
-  message: '回复',
-  tool_call: '调用工具',
-  tool_result: '工具结果',
-  cross_read: '跨读',
-  graph_op: '图谱操作',
-  error: '错误',
-  usage: '用量',
-};
 
 function eventHeading(event: SessionEvent) {
   const key = event.contextCompacted ? '压缩' : EVENT_KIND_LABEL[event.kind];

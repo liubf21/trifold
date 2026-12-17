@@ -1,6 +1,6 @@
 {
   "name": "trifold",
-  "version": "0.9.1",
+  "version": "0.10.0",
   "license": "MIT",
   "type": "module",
   "description": "Plan and run local task graphs with Codex, Antigravity (AGY), Claude Code, DeepSeek Harness (dsh) and Cursor Agent.",
@@ -32,11 +32,13 @@
     "server/src/index.js",
     "server/src/watch.js",
     "server/src/api/{router,seed}.js",
-    "server/src/core/{context-compiler,events,graph,session-organizer,store}.js",
+    "server/src/cli/{client,operator}.js",
+    "server/src/core/{attention,context-compiler,events,graph,session-organizer,store}.js",
     "server/src/harnesses/{detect,native-sessions,parsers,remote-sessions,runner,ssh}.js",
     "server/src/mcp/stdio-server.js",
     "shared/types.js",
     "shared/human-gate.js",
+    "shared/ready-points.js",
     "shared/starter.js",
     "skills/trifold/SKILL.md",
     "dist/web/index.html",
@@ -51,7 +53,8 @@
     "verify:ui": "node scripts/verify-ui.mjs",
     "start": "node bin/trifold.mjs serve",
     "typecheck": "tsc --noEmit",
-    "test": "node --experimental-strip-types --test tests/*.test.ts",
+    "test": "node --experimental-strip-types --test \"tests/!(package).test.ts\"",
+    "test:pack": "node --experimental-strip-types --test tests/package.test.ts",
     "prepack": "tsc -p tsconfig.pack.json && npm run --silent build:web -- --logLevel warn"
   },
   "devDependencies": {

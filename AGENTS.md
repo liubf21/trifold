@@ -20,10 +20,11 @@ Full HTTP API, CLI/MCP, context-compilation, and RSI self-iteration manual: `doc
 - **Human lock sovereignty**: When `Point.lockedByHuman === true`, `applyGraphPatch` (`server/src/core/graph.ts`) silently ignores `title`/`prompt` changes and `planGraph` instructs planners not to alter them. Human `PATCH /api/points/:id` changing `prompt` auto-sets `lockedByHuman: true`; `POST /api/points/:id/answer` always sets `lockedByHuman: true`.
 - **Transactional storage & crash safety**: SQLite (`server/src/core/store.ts`) runs `PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;` with `STRICT` tables and `BEGIN IMMEDIATE` transactions. Cross-process JSONL session appends (`server/src/core/events.ts`) serialize index allocation via `.events-lock.sqlite` and recover from torn trailing lines.
 - **Causal consistency** (V0.4):
-  - Changing `Goal.description` invalidates completed work goal-wide. Semantic point changes bump `Point.version` and invalidate completed descendants transitively, including across pending nodes. Preserve `needs_human` gates with unfinished inputs or no work history (no conclusion, active Run or last Run).
+  - Changing `Goal.description` invalidates completed work except inactive archived conclusions. Their native sessions still need the new brief. Semantic point changes bump `Point.version` and invalidate completed descendants transitively, including across pending nodes. Preserve all unanswered `needs_human` gates, including worker questions. A decision a person already made on a Point that no worker ran (`pendingQuestion.answeredAt`) returns to `needs_human` with its question and previous answer instead of going `stale`, so bulk reruns never hand it to a worker.
   - Capture `Run.pointVersion` and direct `upstreamVersions` from the compiled context. Both stream completion and agent commit validate the same snapshot in a SQLite write transaction. Changed point version, dependency set, upstream version or non-`done` input means `stale` with a reason and an auditable conclusion, **not** `done`. Check Point status, not just Run success.
 - **Session fidelity**: `Point.sessionVersion` tracks the native session, not later human edits. A harness switch detaches the native binding but preserves Run history. Read actual launch strategy from `Run.sessionStrategy`, never a new preview. Legacy runs and native imports have no recorded strategy. `kvCacheAttempted` is intent, not a hit. Use measured `Run.usage`; missing counters are not zeros.
-- **Goal auto-advance (V0.8)**: `Goal.autoAdvance` defaults to `false`. Enabling it can immediately launch billable work. Enabling and successful completions fill up to three slots with ready `pending` Points, without a planner. A failure or [active human gate](docs/agent-playbook.md#13-operator-execution-pattern-parallel-waves--gates) pauses new starts Goal-wide without clearing the flag or stopping live runs. A gate with no active Run, last Run or conclusion waits until all direct inputs are `done` (immediately if none), regardless of prompt edits. Gates with work history pause immediately.
+- **Goal auto-advance (V0.8, narrowed in V0.10)**: `Goal.autoAdvance` defaults to `false`. Enabling it can immediately launch billable work. Enabling, startup, successful completions and exits with an open worker question fill up to three slots with ready `pending` Points, without a planner. All ancestors must be done. Any active-Task `failed` Point pauses new waves Goal-wide without clearing the flag or stopping live runs. `needs_human` gates block only their own downstream edges while unrelated branches continue; to gate an entire next wave, wire edges from the gate to its entry Points or disable `autoAdvance`. See [parallel waves & gates](docs/agent-playbook.md#13-operator-execution-pattern-parallel-waves--gates).
+- **Unattended recovery**: Only unarchived Tasks in Goals with `autoAdvance` on, and only Codex, AGY and Claude Code; a failed DSH or Cursor run stays `failed`. A Run that ends on a temporary failure (`isTransientFailure` in `parsers.ts`) or the run time limit (`TRIFOLD_RUN_TIMEOUT_MS`, default 2 hours, whole process group) leaves the Point `failed` and the Goal paused, then resumes its own native session after 1 and 5 minutes, at most twice. Never replay the turn. Derive the count from Run history (`autoResumeCount`: the first `compiledPrompt` line names the parent Run); add no state for it. Graceful shutdown records such a Goal's live runs as `interrupted`, and startup resumes them and dispatches ready Points, **which can start billable work**. Resume an interrupted Point only after its old process group is confirmed gone. Never start a Point a person stopped. A backend reload hands waiting resumes to the new process. A stop, closing `autoAdvance`, archiving and shutdown cancel a waiting resume. See [unattended recovery](docs/agent-playbook.md#unattended-recovery).
 - **Bounded worker changes (V0.8)**: Preserve the injected Point and Run IDs for `spawn-point` and `link`. Check the active Run and mutate in one transaction. `--insert-before` only adds edges. Count current Points with `spawnedByRunId` against `Goal.maxAutoSpawns` (0–200, default 20 for new Goals). Completed Points still count. Preserve existing limits on upgrade. On a quota conflict, use `ask-human` and stop. See [self-evolving review](docs/agent-playbook.md#self-evolving-review).
 - **Goal organization (V0.6)**: `Goal.pinned` and `Goal.archived` default to `false`. Use `PATCH /api/goals/:goalId` with boolean flags. Archiving clears both pinning and auto-advance without stopping live runs. Pinning restores an archived Goal. Never request both flags as `true`; restore an archived Goal before enabling auto-advance in a separate request.
 - **Point moves (V0.6)**: Use `POST /api/points/:pointId/move` with `targetGoalId`, `targetTaskId` or both. Wait for the active run to exit, even after an early commit. A same-Goal move preserves dependencies. A cross-Goal move keeps Point identity and Run history but invalidates completed source descendants and removes incident edges and cross-reads atomically. See [destination and response rules](docs/agent-playbook.md#goals-tasks-points--edges).
@@ -52,7 +53,7 @@ Full HTTP API, CLI/MCP, context-compilation, and RSI self-iteration manual: `doc
 - Reply directly for ordinary conclusions (`stream_extract`). Use Trifold `commit` for structured artifacts/highlights, not as a mandatory final turn; `ask-human` pauses for a genuine decision. Neither command is a Git operation.
 
 ### Canonical Enums & TypeScript Rules
-- `HarnessKind`: `'claude' | 'codex' | 'agy' | 'dsh' | 'cursor'` (default `'codex'`). `HARNESSES` in `shared/types.ts` is the single list; changing it makes the store rebuild the `points` and `runs` CHECK constraints on next start.
+- `HarnessKind`: `'claude' | 'codex' | 'agy' | 'dsh' | 'cursor'` (initial default `'codex'`). New Points and AI planners use `settings.defaultHarness` unless explicitly selected. Continuations inherit the source; never substitute the first available tool. `HARNESSES` in `shared/types.ts` is the single list; changing it makes the store rebuild the `points` and `runs` CHECK constraints on next start.
 - `ReasoningEffort`: `'low' | 'medium' | 'high' | 'xhigh' | 'max'` (default `'high'`, configurable via `PATCH /api/settings` or `TRIFOLD_DEFAULT_EFFORT`). A default the model does not support falls back to the nearest level it does (`resolveEffort` in `detect.ts`).
 - `PermissionMode`: `'workspace-write' | 'full-access'` (default `'workspace-write'`, configurable via `PATCH /api/settings` or `TRIFOLD_PERMISSION_MODE`; planner calls always remain read-only and sandboxed).
 - Claude Code workers follow `permissionMode` too. `workspace-write` covers shell commands and built-in file tools, not hooks or MCP servers. It requires macOS and a verified Claude Code version ≥ 2.1.314, and is refused when the user's own Claude Code settings allow writes outside `goal.cwd`. Like the other harnesses, they load the user's own configuration. See [worker commands](docs/agent-playbook.md#12-context-compilation--kv-cache-reuse-get-apipointsidcontext).
@@ -68,36 +69,48 @@ Full HTTP API, CLI/MCP, context-compilation, and RSI self-iteration manual: `doc
 | Path | Ownership & Responsibility |
 | --- | --- |
 | `shared/types.ts` | Canonical domain types (`Goal`, `Task`, `Point`, `Edge`, `Run`, `SessionEvent`, `CrossReadRecord`, `SessionView`, `GoalGraphSnapshot`, `GraphPatchOp`, `PointContextPlan`, `TrifoldSseEvent`). |
-| `shared/human-gate.ts` | Shared human gate activation and work history checks for scheduling, invalidation and the UI. |
+| `shared/ready-points.ts` | `getReadyPoints`: which Points may start, shared by scheduling, the CLI and the UI. |
+| `shared/human-gate.ts` | The rules for when a human gate is due and how to identify the worker that asked, shared by scheduling, the API, the CLI and the UI. |
 | `shared/interfaces.ts` | Internal contracts (`StoreLike`, `EventBusLike`, `HarnessRunnerLike`, CRUD input types). |
 | `server/src/index.ts` | Server bootstrap (`startServer`), env bindings (`TRIFOLD_HOST`, `TRIFOLD_PORT`/`PORT`), orphan reconciliation, starter seeding, static `dist/web` mount. |
 | `server/src/api/router.ts` | HTTP REST + SSE (`/api/events`) handler, static SPA fallback, stale triggers, human-answer and agent `commit`/`ask-human` endpoints. |
 | `server/src/api/seed.ts` | `ensureStarterGoal`: seeds one runnable starter goal only when DB has zero goals. |
 | `server/src/core/store.ts` | `TrifoldStore` over `node:sqlite` (`DatabaseSync`), idempotent legacy and V0.4 snapshot migrations, transactions, snapshots. |
-| `server/src/core/graph.ts` | DAG cycle detection, downstream BFS, `propagateStale`, `propagateGoalStale`, `getReadyPoints`, `forkPoint`, `isGraphPatchOp`, transactional `applyGraphPatch`. |
+| `server/src/core/graph.ts` | DAG cycle detection, downstream BFS, `propagateStale`, `propagateGoalStale`, `outdatedPatch`, `forkPoint`, `isGraphPatchOp`, transactional `applyGraphPatch`. |
+| `server/src/core/attention.ts` | `assessGoal`: what needs the operator since a given cursor. Used by `trifold status` and `trifold wait`. |
 | `server/src/core/context-compiler.ts` | `planPointContext` / `compilePointPrompt`: session strategy (`fresh`, `fork_upstream`, `append_upstream`, `resume_self`) and upstream delivery (`inherited_prefix`, `inline_text`, `card_and_read`). |
 | `server/src/core/events.ts` | `TrifoldEventBus`: SSE fan-out + 15s heartbeat, locked JSONL event append, progressive L0/L1/L2 `buildSessionView`. |
 | `server/src/core/session-organizer.ts` | Deterministic directory grouping, L0 planner prompt, session coverage and dependency validation. |
-| `server/src/harnesses/runner.ts` | `HarnessRunner`: spawns `claude` / `codex` / `agy` / `dsh` / `cursor-agent`, streams events, `startPointRun`, `stopPointRun`, `runReadyPoints`, `maybeAutoAdvance`, `planGraph`, `importNativeSession`, `organizeNativeSessions`, `commitOrganizedGoals`. |
+| `server/src/harnesses/runner.ts` | `HarnessRunner`: spawns `claude` / `codex` / `agy` / `dsh` / `cursor-agent`, streams events, `startPointRun`, `stopPointRun`, `runReadyPoints`, `maybeAutoAdvance` (dispatch and automatic resume), `planGraph`, `importNativeSession`, `organizeNativeSessions`, `commitOrganizedGoals`. |
 | `server/src/harnesses/detect.ts` | Resolves `claude`/`codex`/`agy`/`dsh`/`cursor-agent` binaries (`TRIFOLD_CLAUDE_BIN`, `TRIFOLD_CODEX_BIN`, `TRIFOLD_AGY_BIN`, `TRIFOLD_DSH_BIN`, `TRIFOLD_CURSOR_BIN`, `PATH`) and dynamically discovers local models (`CODEX_HOME/config.toml`, `agy models`). |
 | `server/src/harnesses/native-sessions.ts` | Safe local session scanner (`~/.claude/projects`, `~/.codex/sessions`, `~/.cursor/projects`, `~/.gemini/antigravity/brain`, `~/.gemini/antigravity-cli/conversations`, `~/.dsh/sessions`) with `realpathSync` containment and bounded head/tail digest extraction. |
 | `server/src/harnesses/parsers.ts` | Claude Code/Codex/AGY/DSH/Cursor stream-JSON line parsers, native rollout/transcript parsers, `extractJsonFromText`. |
+| `server/src/cli/client.ts`, `server/src/cli/operator.ts` | HTTP client shared by the CLI and MCP; commands for whoever operates Trifold (`status`, `wait`, `answer`, `run`, `run-ready`, `auto`, `stop`, `create-goal`, `apply`, `edit`, `unlink`, `move`, `fork`, `archive-task`, `restore-task`, `delete`, `settings`) and their exit codes. |
 | `server/src/mcp/stdio-server.ts` | Zero-dep JSON-RPC 2.0 MCP stdio server wrapping `bin/trifold.mjs` `tools`/`callTool`. |
-| `bin/trifold.mjs` | Unified CLI (`doctor`, `graph`, `read-session`, `spawn-point`, `link`, `ask-human`, `commit`, `install-skill`, `mcp`, `serve`) and canonical MCP tool schemas (`trifold_*`). |
+| `bin/trifold.mjs` | Unified CLI (`doctor`, `status`, `wait`, `answer`, `run`, `run-ready`, `auto`, `stop`, `create-goal`, `apply`, `edit`, `unlink`, `move`, `fork`, `archive-task`, `restore-task`, `delete`, `settings`, `graph`, `read-session`, `spawn-point`, `link`, `ask-human`, `commit`, `install-skill`, `mcp`, `serve`) and canonical MCP tool schemas (`trifold_*`). |
 | `web/src/**`, `web/vite.config.ts` | React 19 + Tailwind v4 SPA (`App.tsx`, `lib/api.ts`, `lib/layout.ts`, `components/*`, `styles/trifold.css`). Dev server `:5179` proxies `/api` to `:4319`. |
+| `tests/operator.test.ts` | Operator commands against a temporary server: cursors, reconnection, stale answers and exit codes. |
 | `tests/core.test.ts`, `tests/harnesses.test.ts` | `node:test` suites covering store, DAG, stale propagation, context compiler, events, router, parsers, runner, CLI, and MCP. |
 
 ## 3. Verification & Runtime Commands
 
-Run all three verification gates after code changes (requires Node 24+):
+**Workers verify the affected scope locally on Node 24.** Run `npm run typecheck` and the tests that cover the change. For example:
 
 ```bash
-npm run typecheck   # tsc --noEmit (strict, shared + server + web + tests)
-npm test            # node --experimental-strip-types --test tests/*.test.ts
-npm run build:web   # vite build --config web/vite.config.ts -> dist/web/
+npm run typecheck
+node --experimental-strip-types --test tests/core.test.ts
 ```
 
-For **any `web/**` change**, also run `npm run verify:ui` immediately after the build. This mandatory headless Chrome gate checks browser rendering, interaction, geometry and runtime errors against the built app. Install Chrome or Chromium on the host or set `CHROME_PATH` to the executable. A blocked browser is not a pass. See the [browser gate](docs/agent-playbook.md#browser-gate).
+For changes under `web/**`, build first and run the affected browser scenarios. Use `--desktop-only` (1440×900) for desktop iteration; omit it for responsive or mobile changes. Repeat `--scenario` with exact names to combine checks. Required setup runs automatically.
+
+```bash
+npm run verify:ui -- --list-scenarios
+npm run build:web && npm run verify:ui -- --desktop-only --scenario canvas --scenario "human gate"
+```
+
+Install Chrome or Chromium or set `CHROME_PATH` to the executable. A blocked browser is not a pass. Report the scope actually verified. See the [browser gate](docs/agent-playbook.md#browser-gate).
+
+**[GitHub CI](.github/workflows/ci.yml) runs the full regression suite.** See [the six-job matrix and portable Windows subsets](CONTRIBUTING.md#open-a-pull-request). Workers need not repeat the full suite locally. Run `npm run test:pack` locally when packaging or launch behavior is affected.
 
 The test suite verifies the benchmark with isolated stub executables. For an **authorized, billable** run, see [KV-cache comparison](docs/agent-playbook.md#14-kv-cache-comparison). Keep Claude Code and Codex in fresh → fork → append order and AGY in fresh → append order so a fork never copies an appended seed. Never use stub metrics as evidence.
 
@@ -105,7 +118,9 @@ Runtime & dev:
 - `npm start` or `node bin/trifold.mjs serve` — serve API + `dist/web/` on `http://127.0.0.1:4319`.
 - `npm run dev:server` — watch-mode backend (`--experimental-strip-types --watch`).
 - `npm run dev:web` — Vite dev server on `:5179` proxying `/api` to `:4319`.
-- Key env vars: `TRIFOLD_DATA_DIR` (default `~/.trifold`), `TRIFOLD_HOST` (default `127.0.0.1`), `TRIFOLD_PORT` / `PORT` (default `4319`), `TRIFOLD_API_URL` (default `http://127.0.0.1:4319`), `TRIFOLD_DEFAULT_EFFORT` (default `high`), `TRIFOLD_CLAUDE_BIN`, `TRIFOLD_CODEX_BIN`, `TRIFOLD_AGY_BIN`, `TRIFOLD_DSH_BIN`, `TRIFOLD_CURSOR_BIN`.
+- Key env vars: `TRIFOLD_DATA_DIR` (default `~/.trifold`), `TRIFOLD_HOST` (default `127.0.0.1`), `TRIFOLD_PORT` / `PORT` (default `4319`), `TRIFOLD_API_URL` (default `http://127.0.0.1:4319`), `TRIFOLD_DEFAULT_EFFORT` (default `high`), `TRIFOLD_RUN_TIMEOUT_MS` (default `7200000`, unattended Goals only), `TRIFOLD_CLAUDE_BIN`, `TRIFOLD_CODEX_BIN`, `TRIFOLD_AGY_BIN`, `TRIFOLD_DSH_BIN`, `TRIFOLD_CURSOR_BIN`.
+
+Contribution, review and release rules for humans and agents are in [CONTRIBUTING.md](CONTRIBUTING.md). Sign off every commit with `git commit -s`.
 
 ### 1+1 Convergent Review & Occam's Razor Adjudication
 

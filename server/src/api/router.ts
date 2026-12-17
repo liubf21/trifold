@@ -7,13 +7,14 @@ import { promisify } from 'node:util';
 import { URL } from 'node:url';
 import type {
   CreateGoalInput, CreatePointInput, EventBusLike, HarnessRunnerLike, InheritStrategy, MovePointInput,
-  UpdateGoalInput, UpdatePointInput, UpdateSettingsInput,
+  UpdateGoalInput, UpdatePointInput, UpdateTaskInput,
 } from '../../../shared/interfaces.ts';
 import {
-  AUTO_SPAWNS, isHarness, PERMISSION_MODES, REASONING_EFFORTS, SESSION_EVENT_KINDS,
-  type Edge, type GoalRemoteConfig, type HarnessKind, type OrganizedGoalDraft, type ReasoningEffort,
+  AUTO_SPAWNS, isAutoSpawnLimit, isHarness, isReasoningEffort, PERMISSION_MODES, REASONING_EFFORTS, SESSION_EVENT_KINDS,
+  type Edge, type Point, type GoalRemoteConfig, type HarnessKind, type OrganizedGoalDraft, type ReasoningEffort,
   type Run, type SessionEvent, type SessionEventKind, type SshHostEntry, type SshTestResult,
 } from '../../../shared/types.ts';
+import { isActiveHumanGate } from '../../../shared/human-gate.ts';
 import { planPointContext } from '../core/context-compiler.ts';
 import {
   applyGraphPatch,
@@ -24,17 +25,19 @@ import {
   propagateGoalStale,
   propagateStale,
   propagateTaskStale,
-  runConclusionPatch,
+  gateNotDueReason, questionId, runConclusionPatch, runDriftReason,
   TASK_DESCRIPTION_CHANGED,
-  EdgeConflictError,
+  EdgeConflictError, outdatedPatch,
   isGraphPatchOp,
   type TransactionalStore,
 } from '../core/graph.ts';
 import {
-  InvalidEdgeEndpointError, InvalidRemoteConfigError, InvalidTargetTaskError, PointRunConflictError, TargetGoalNotFoundError,
+  ensureActiveTask, InvalidPointEffortError, InvalidEdgeEndpointError, InvalidRemoteConfigError, InvalidTargetTaskError, PointRunConflictError, TargetGoalNotFoundError,
+  type TrifoldStore,
 } from '../core/store.ts';
 import {
   type HarnessRunner, InvalidNativeSessionError, nativeSessionPoints, SessionPlannerError, SshPrecheckError, WorkerConflictError,
+  WorkspaceConflictError,
 } from '../harnesses/runner.ts';
 import {
   listRemoteSessions, readRemoteSession, RemoteSessionChangedError, RemoteSessionTooLargeError,
@@ -148,11 +151,11 @@ async function defaultPickDirectory(initialPath?: string): Promise<PickDirectory
 }
 
 interface RouterDeps {
-  store: TransactionalStore;
+  store: TransactionalStore & Pick<TrifoldStore, 'getGoalUsage'>;
   eventBus: EventBusLike & {
     subscribe(goalId: string | null, res: http.ServerResponse): () => void;
   };
-  runner: Pick<HarnessRunner, keyof HarnessRunnerLike>;
+  runner: Pick<HarnessRunner, keyof HarnessRunnerLike | 'selectWave' | 'isLaunching'>;
   staticDir: string;
   apiUrl?: string;
   cliPath?: string;
@@ -194,7 +197,7 @@ function validInheritStrategy(value: unknown): value is InheritStrategy | undefi
 
 function validateAutoSpawnLimit(value: number | undefined): void {
   const { min, max } = AUTO_SPAWNS;
-  if (value !== undefined && (!Number.isSafeInteger(value) || value < min || value > max)) {
+  if (value !== undefined && !isAutoSpawnLimit(value)) {
     throw new InvalidRequestError(`maxAutoSpawns must be an integer from ${min} to ${max}`);
   }
 }
@@ -307,6 +310,10 @@ function isTrustedRequest(headers: http.IncomingHttpHeaders, configuredHostname?
   return headers.origin === undefined || headers.origin === host?.origin;
 }
 
+function pointSummary({ id, taskId, title, status, harness, model, effort }: Point) {
+  return { id, taskId, title, status, harness, model, effort };
+}
+
 export function createRequestHandler(deps: RouterDeps): http.RequestListener {
   const { store, eventBus, runner, staticDir } = deps;
   const configuredHostname = parseUrl(deps.apiUrl ?? '')?.hostname;
@@ -324,6 +331,17 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
     }
   }
 
+  function deleteIdle<T>(affected: () => Point[], remove: () => T) {
+    return store.transaction(() => {
+      const live = new Set(runner.getLiveRunIds());
+      if (affected().some(p => p.activeRunId || p.status === 'running' || runner.isLaunching(p.id) ||
+          (live.size && store.listRunsForPoint(p.id).some(run => live.has(run.id))))) {
+        throw new WorkerConflictError('A run is still live or launching. Stop it before deleting');
+      }
+      return remove();
+    });
+  }
+
   function publishGraphOp(run: Run, event: Pick<SessionEvent, 'title' | 'text' | 'targetPointId'>, timestamp = new Date().toISOString()) {
     const payload = eventBus.appendSessionEvent(run.eventsPath, { timestamp, kind: 'graph_op', status: 'ok', ...event });
     eventBus.publish({ type: 'run.event', goalId: run.goalId, pointId: run.pointId, runId: run.id, payload });
@@ -333,6 +351,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
     const method = req.method || 'GET';
     const url = new URL(req.url || '/', 'http://127.0.0.1');
     const pathname = url.pathname;
+    const idleOnly = url.searchParams.get('refuseLive') === 'true';
 
     if (!pathname.startsWith('/api')) {
       serveStatic(res, staticDir, pathname);
@@ -385,10 +404,14 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
 
       // PATCH /api/settings
       if (method === 'PATCH' && pathname === '/api/settings') {
-        const body = await readJsonBody<UpdateSettingsInput>(req);
+        const body = await readJsonBody<Parameters<TrifoldStore['updateSettings']>[0]>(req);
+        validateAutoSpawnLimit(body.maxAutoSpawns);
+        if (body.defaultHarness !== undefined && !isHarness(body.defaultHarness)) {
+          return sendError(res, 400, 'Invalid defaultHarness');
+        }
         if (
           body.defaultEffort !== undefined &&
-          !(REASONING_EFFORTS as readonly string[]).includes(body.defaultEffort)
+          !isReasoningEffort(body.defaultEffort)
         ) {
           return sendError(res, 400, `defaultEffort must be one of: ${REASONING_EFFORTS.join(', ')}`);
         }
@@ -530,6 +553,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
         // Create one default task so users can add points immediately without ceremony.
         store.createTask({ goalId: goal.id, title: '主线任务', description: '' });
         eventBus.publish({ type: 'graph.changed', goalId: goal.id });
+        eventBus.publish({ type: 'goals.changed' });
         sendJson(res, 201, { goal });
         return;
       }
@@ -605,26 +629,67 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           if (!result) return sendError(res, 404, 'Goal not found');
           if (result === 'archived') return sendError(res, 400, 'Cannot enable autoAdvance on an archived goal');
           eventBus.publish({ type: 'graph.changed', goalId });
+          eventBus.publish({ type: 'goals.changed' });
           if (body.autoAdvance === true) void runner.maybeAutoAdvance(goalId);
           sendJson(res, 200, result);
           return;
         }
 
         if (!sub && method === 'DELETE') {
-          const ok = await withoutAutoAdvance(goalId, async () => {
-            await stopForCascade(goalId);
-            return store.deleteGoal(goalId);
-          });
+          const ok = idleOnly
+            ? deleteIdle(() => store.listPoints(goalId), () => store.deleteGoal(goalId))
+            : await withoutAutoAdvance(goalId, async () => {
+                await stopForCascade(goalId);
+                return store.deleteGoal(goalId);
+              });
           if (!ok) return sendError(res, 404, 'Goal not found');
-          eventBus.publish({ type: 'graph.changed', goalId });
+          eventBus.publish({ type: 'goals.changed' });
           sendJson(res, 200, { ok: true });
           return;
+        }
+
+        if (sub === 'status' && method === 'GET') {
+          const goal = store.getGoal(goalId);
+          if (!goal) return sendError(res, 404, 'Goal not found');
+          const { candidates, points, edges, archived, failed, tasks } = runner.selectWave({
+            goalId, includeStale: url.searchParams.get('includeStale') === 'true',
+          });
+          const byId = new Map(points.map(p => [p.id, p]));
+          const active = points.filter(p => !archived.has(p.taskId));
+          const live = new Set(runner.getLiveRunIds());
+          const running = points.filter(p => p.activeRunId && live.has(p.activeRunId));
+          const launching = points.filter(p => runner.isLaunching(p.id));
+          const descriptions = new Map(tasks.map(t => [t.id, t.description]));
+          const questions = points.filter(p => isActiveHumanGate(p, byId, edges, archived)).map(p => ({
+            ...pointSummary(p), questionId: questionId(p, goal, descriptions.get(p.taskId)!, edges, byId), question: p.pendingQuestion?.question || p.prompt,
+            options: p.pendingQuestion?.options ?? [], previousAnswer: p.pendingQuestion?.answer ?? null,
+          }));
+          const state = questions.length ? 'needs_human' : failed.length ? 'failed'
+            : running.length || launching.length ? 'running'
+            : active.length && active.every(p => p.status === 'done') ? 'done' : 'idle';
+          return sendJson(res, 200, {
+            goalId, title: goal.title, cwd: goal.cwd, remote: goal.remote, autoAdvance: goal.autoAdvance,
+            archived: goal.archived, state, questions, failed: failed.map(pointSummary),
+            running: running.map(p => ({ ...pointSummary(p), runId: p.activeRunId })),
+            launching: launching.map(pointSummary), candidates: candidates.map(pointSummary),
+            ...(url.searchParams.get('inventory') === 'true' && {
+              tasks: tasks.map(({ id, title, archived }) => ({ id, title, archived })),
+              points: points.map(pointSummary),
+            }),
+            ...(url.searchParams.get('usage') === 'true' && { usage: store.getGoalUsage(goalId, true)?.usage }),
+          });
+        }
+
+        if (sub === 'usage' && method === 'GET') {
+          const ledger = store.getGoalUsage(goalId, url.searchParams.get('summary') === 'true');
+          if (!ledger) return sendError(res, 404, 'Goal not found');
+          return sendJson(res, 200, ledger);
         }
 
         if (sub === 'graph' && method === 'GET') {
           const snapshot = store.getGoalGraphSnapshot(goalId, runner.getLiveRunIds());
           if (!snapshot) return sendError(res, 404, 'Goal not found');
-          sendJson(res, 200, snapshot);
+          sendJson(res, 200, { ...snapshot, resumingPointIds: runner.getResumingPointIds(goalId) });
           return;
         }
 
@@ -644,6 +709,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
 
         if (sub === 'points' && method === 'POST') {
           const body = await readJsonBody<Partial<CreatePointInput> & GraphCaller>(req);
+          if (body.harness !== undefined && !isHarness(body.harness)) return sendError(res, 400, 'Invalid harness');
           if (body.lockedByHuman !== undefined && typeof body.lockedByHuman !== 'boolean') {
             return sendError(res, 400, 'lockedByHuman must be a boolean');
           }
@@ -674,11 +740,11 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
                 throw new WorkerConflictError(`Auto-spawn limit reached (${count}/${goal.maxAutoSpawns}); call ask-human for human decision`);
               }
             }
-            const taskId = body.taskId || store.listTasks(goalId)[0]?.id || store.createTask({ goalId, title: '主线任务' }).id;
+            const taskId = body.taskId || ensureActiveTask(store, goalId).id;
             const created = store.createPoint({
               goalId, taskId, title, prompt,
-              harness: isHarness(body.harness) ? body.harness : 'codex',
-              model: body.model ?? null, lockedByHuman: body.lockedByHuman,
+              harness: body.harness,
+              model: body.model ?? null, effort: body.effort, lockedByHuman: body.lockedByHuman,
               dependsOn: body.dependsOn, insertBefore: body.insertBefore, spawnedByRunId: run?.id,
             });
             return { created, run };
@@ -703,7 +769,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             const prevStatus = new Map(store.listPoints(goalId).map(p => [p.id, p.status]));
             const edge = store.createEdge({ goalId, fromPointId, toPointId });
             const staledPointIds = store.listPoints(goalId)
-              .filter(p => p.status === 'stale' && prevStatus.get(p.id) !== 'stale')
+              .filter(p => p.status !== 'done' && prevStatus.get(p.id) === 'done')
               .map(p => p.id);
             return { edge, run, staledPointIds };
           });
@@ -788,11 +854,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           if (!body.harness || !body.sessionId || !body.path) {
             return sendError(res, 400, 'harness, sessionId, and path are required');
           }
-          let taskId = body.taskId;
-          if (!taskId) {
-            const tasks = store.listTasks(goalId);
-            taskId = tasks[0]?.id || store.createTask({ goalId, title: '导入会话' }).id;
-          }
+          const taskId = body.taskId || ensureActiveTask(store, goalId, '导入会话').id;
           const imported = await runner.importNativeSession({
             goalId,
             taskId,
@@ -814,8 +876,12 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
         const existing = store.getTask(taskId);
         if (!existing) return sendError(res, 404, 'Task not found');
         if (method === 'PATCH') {
-          const body = await readJsonBody<{ title?: unknown; description?: unknown }>(req);
-          const patch: { title?: string; description?: string } = {};
+          const body = await readJsonBody<{ title?: unknown; description?: unknown; archived?: unknown }>(req);
+          const patch: UpdateTaskInput = {};
+          if (body.archived !== undefined) {
+            if (typeof body.archived !== 'boolean') return sendError(res, 400, 'archived must be a boolean');
+            patch.archived = body.archived;
+          }
           if (body.title !== undefined) {
             if (typeof body.title !== 'string' || !body.title.trim()) {
               return sendError(res, 400, 'title must be a non-empty string');
@@ -843,7 +909,9 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           return;
         }
         if (method === 'DELETE') {
-          await withoutAutoAdvance(existing.goalId, async () => {
+          if (idleOnly) {
+            deleteIdle(() => store.listPoints(existing.goalId).filter(p => p.taskId === taskId), () => store.deleteTask(taskId));
+          } else await withoutAutoAdvance(existing.goalId, async () => {
             await stopForCascade(existing.goalId, taskId);
             store.deleteTask(taskId);
           });
@@ -887,10 +955,22 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             JSON.stringify(body.conclusion) !== JSON.stringify(existing.conclusion);
           const semanticChanged = promptChanged || conclusionChanged;
           const invalidate = promptChanged && !conclusionChanged && !body.status && existing.status === 'done';
+          // Editing a question cannot manufacture a worker request or an answer.
+          const asked = existing.pendingQuestion;
+          if (body.pendingQuestion) {
+            const { question, options, askedAt } = body.pendingQuestion;
+            body.pendingQuestion = {
+              question, options, askedAt, runId: asked?.runId ?? null, answeredAt: asked?.answeredAt,
+              answer: question === asked?.question ? asked?.answer : undefined,
+            };
+          } else if (body.pendingQuestion === undefined && asked?.answeredAt && conclusionChanged) {
+            // The recorded answer no longer says what was decided.
+            body.pendingQuestion = { ...asked, answer: undefined };
+          }
           const updated = store.updatePoint(pointId, {
             ...body,
             lockedByHuman: body.lockedByHuman ?? (promptChanged ? true : undefined),
-            ...(invalidate && { status: 'stale', staleReason: '节点指令已更新，建议重跑本节点' }),
+            ...(invalidate && outdatedPatch(existing, '节点指令已更新')),
             bumpVersion: semanticChanged,
           })!;
 
@@ -935,27 +1015,73 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
         if (sub === 'answer' && method === 'POST') {
           const body = await readJsonBody<{
             answer?: string;
+            questionId?: string;
+            allowAutoAdvance?: boolean;
             rerunPoint?: boolean;
+            force?: boolean;
           }>(req);
-          if (!body.answer?.trim()) return sendError(res, 400, 'answer is required');
-          const existing = store.getPoint(pointId);
-          if (!existing) return sendError(res, 404, 'Point not found');
+          if (typeof body.answer !== 'string' || !body.answer.trim()) return sendError(res, 400, 'answer is required');
+          if (body.rerunPoint !== undefined && typeof body.rerunPoint !== 'boolean') {
+            return sendError(res, 400, 'rerunPoint must be a boolean');
+          }
+          if (body.questionId !== undefined && typeof body.questionId !== 'string') {
+            return sendError(res, 400, 'questionId must be a string');
+          }
+          const openGate = () => {
+            const point = store.getPoint(pointId);
+            if (!point) throw new TargetGoalNotFoundError('Point not found');
+            if (point.status !== 'needs_human') {
+              throw new WorkerConflictError('This Point is not waiting for a decision. It may already have been answered');
+            }
+            const notDue = gateNotDueReason(store, point);
+            if (notDue) throw new WorkerConflictError(notDue);
+            if (body.questionId !== undefined) {
+              const goal = store.getGoal(point.goalId)!;
+              const byId = new Map(store.listPoints(goal.id).map(p => [p.id, p]));
+              if (body.questionId !== questionId(point, goal, store.getTask(point.taskId)!.description, store.listEdges(goal.id), byId)) {
+                throw new WorkerConflictError('The question has changed. Read it again before answering');
+              }
+            }
+            return point;
+          };
+          const selected = openGate();
           const answer = body.answer.trim();
           let staledPointIds: string[] = [];
           const applyAnswer = () => store.transaction(() => {
+            // A decision can change during SSH preflight.
+            const existing = openGate();
+            if (!body.rerunPoint && body.allowAutoAdvance === false && store.getGoal(existing.goalId)?.autoAdvance) {
+              throw new WorkerConflictError('Answer may start automatic work; check the Goal settings');
+            }
+            const now = new Date().toISOString();
             const question = existing.pendingQuestion?.question;
-            const decision = `${question ? question + ' → ' : ''}拍板决定：${answer}`;
+            const askedBy = existing.pendingQuestion?.runId;
+            // A decision about old inputs is kept but must not release later work.
+            const drift = body.rerunPoint ? null : runDriftReason(store, existing, askedBy ? store.getRun(askedBy) : null);
+            const decisionText = (text: string) => `${question ? question + ' → ' : ''}拍板决定：${text}`;
+            const decision = decisionText(answer);
+            const { answeredAt, answer: previous } = existing.pendingQuestion ?? {};
+            // A new decision replaces the one it corrects, so later steps never read both. Highlights keep the record.
+            const replaced = answeredAt && previous ? decisionText(previous) : null;
+            const decide = (text = '') => [replaced && text.endsWith(replaced) ? text.slice(0, -replaced.length).trimEnd() : text, decision]
+              .filter(Boolean).join('\n\n');
+            // Only a person decides a Point that no worker ran, so keep its question to ask again if its inputs change.
+            const kept = !body.rerunPoint && !askedBy && !existing.activeRunId && !existing.lastRunId;
             const updated = store.updatePoint(pointId, {
-              prompt: [existing.prompt, decision].filter(Boolean).join('\n\n'),
+              prompt: decide(existing.prompt),
               lockedByHuman: true,
-              pendingQuestion: null,
-              status: body.rerunPoint ? 'pending' : 'done',
-              staleReason: null,
+              pendingQuestion: kept ? {
+                question: question ?? '', options: existing.pendingQuestion?.options ?? [],
+                askedAt: existing.pendingQuestion?.askedAt ?? now, answeredAt: now, answer,
+              } : null,
+              status: body.rerunPoint ? 'pending' : drift ? 'stale' : 'done',
+              // A rerun still has to tell the resumed session what changed while it waited.
+              staleReason: body.rerunPoint ? existing.staleReason : drift,
               conclusion: {
-                summary: [existing.conclusion?.summary, decision].filter(Boolean).join('\n\n'),
+                summary: decide(existing.conclusion?.summary),
                 artifacts: existing.conclusion?.artifacts ?? [],
                 highlights: [...(existing.conclusion?.highlights ?? []), decision],
-                updatedAt: new Date().toISOString(),
+                updatedAt: now,
                 source: 'human_edit',
               },
               bumpVersion: true,
@@ -968,15 +1094,16 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           if (body.rerunPoint) {
             const started = await runner.startPointRun({
               pointId,
-              mode: existing.nativeSessionId ? 'resume' : 'fresh',
+              force: body.force,
+              mode: selected.nativeSessionId ? 'resume' : 'fresh',
             }, applyAnswer);
             run = started.run;
           } else {
             applyAnswer();
-            void runner.maybeAutoAdvance(existing.goalId);
+            void runner.maybeAutoAdvance(selected.goalId);
           }
 
-          eventBus.publish({ type: 'graph.changed', goalId: existing.goalId, pointId });
+          eventBus.publish({ type: 'graph.changed', goalId: selected.goalId, pointId });
           sendJson(res, 200, { point: store.getPoint(pointId), staledPointIds, run });
           return;
         }
@@ -985,7 +1112,9 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
         if (!existing) return sendError(res, 404, 'Point not found');
 
         if (!sub && method === 'DELETE') {
-          await withoutAutoAdvance(existing.goalId, async () => {
+          if (idleOnly) {
+            deleteIdle(() => [store.getPoint(pointId)!], () => store.deletePoint(pointId));
+          } else await withoutAutoAdvance(existing.goalId, async () => {
             await runner.stopPointRun(pointId);
             store.deletePoint(pointId);
           });
@@ -995,12 +1124,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
         }
 
         if (sub === 'fork' && method === 'POST') {
-          const body = await readJsonBody<{
-            title?: string;
-            prompt?: string;
-            harness?: HarnessKind;
-            model?: string | null;
-          }>(req);
+          const body = await readJsonBody<Parameters<typeof forkPoint>[2]>(req);
           const forked = forkPoint(store, pointId, body);
           eventBus.publish({ type: 'graph.changed', goalId: existing.goalId, pointId: forked.point.id });
           sendJson(res, 201, forked);
@@ -1042,6 +1166,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
 
         if (sub === 'run' && method === 'POST') {
           const body = await readJsonBody<{
+            force?: boolean;
             mode?: 'auto' | 'fresh' | 'resume';
             harness?: HarnessKind;
             model?: string;
@@ -1055,12 +1180,13 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           }
           if (
             body.effort !== undefined &&
-            !(REASONING_EFFORTS as readonly string[]).includes(body.effort)
+            !isReasoningEffort(body.effort)
           ) {
             return sendError(res, 400, `effort must be one of: ${REASONING_EFFORTS.join(', ')}`);
           }
           const started = await runner.startPointRun({
             pointId,
+            force: body.force,
             mode: body.mode || 'auto',
             harness: body.harness,
             model: body.model,
@@ -1221,6 +1347,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             const updated = store.updatePoint(pointId, {
               status: 'needs_human',
               pendingQuestion: {
+                runId: run.id,
                 question: body.question!.trim(),
                 options: Array.isArray(body.options) ? body.options.filter(Boolean) : [],
                 askedAt: now,
@@ -1240,8 +1367,11 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
       sendError(res, 404, `Route not found: ${method} ${pathname}`);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
+      if (err instanceof WorkspaceConflictError) {
+        return sendJson(res, 409, { error: message, code: err.code, cwd: err.cwd, conflicts: err.conflicts });
+      }
       if (err instanceof TargetGoalNotFoundError) return sendError(res, 404, message);
-      if (err instanceof InvalidRequestError || err instanceof InvalidEdgeEndpointError ||
+      if (err instanceof InvalidRequestError || err instanceof InvalidPointEffortError || err instanceof InvalidEdgeEndpointError ||
           err instanceof InvalidTargetTaskError || err instanceof InvalidNativeSessionError ||
           err instanceof InvalidRemoteConfigError) return sendError(res, 400, message);
       if (err instanceof RemoteSessionChangedError) return sendError(res, 409, message);

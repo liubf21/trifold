@@ -1,17 +1,18 @@
 import { tr, type Message } from '../lib/i18n.ts';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Minus, Plus, RefreshCw, X } from 'lucide-react';
-import type { UpdateSettingsInput } from '../../../shared/interfaces.ts';
 import {
   AUTO_SPAWNS,
   HARNESSES,
+  parseAutoSpawnLimit,
   PERMISSION_MODES,
   REASONING_EFFORTS,
   type Goal,
+  type HarnessKind,
   type PermissionMode,
   type ReasoningEffort,
 } from '../../../shared/types.ts';
-import type { HealthResponse } from '../lib/api.ts';
+import type { HealthResponse, SettingsPatch } from '../lib/api.ts';
 import { getHarnessShortName, harnessStatusLabel } from '../lib/layout.ts';
 
 const PERMISSION_MODE_META: Record<PermissionMode, { label: Message; title: Message }> = {
@@ -38,7 +39,7 @@ interface SettingsModalProps {
   onRefreshHealth: () => Promise<void>;
   goal: Goal | null;
   autoSpawnedCount: number;
-  onUpdateSettings: (body: UpdateSettingsInput) => Promise<void>;
+  onUpdateSettings: (body: SettingsPatch) => Promise<void>;
   onUpdateMaxAutoSpawns: (goalId: string, maxAutoSpawns: number) => Promise<void>;
 }
 
@@ -61,6 +62,10 @@ export function SettingsModal({
 }: SettingsModalProps) {
   const open = tab !== null;
   const [savingSettings, setSavingSettings] = useState(false);
+  const [defaultDraft, setDefaultDraft] = useState<string | null>(null);
+  const defaultLimit = health?.settings?.maxAutoSpawns;
+  const parsedDefault = parseAutoSpawnLimit(defaultDraft ?? undefined);
+  useEffect(() => setDefaultDraft(null), [open, defaultLimit]);
   const [savingLimit, setSavingLimit] = useState(false);
   const [draftLimit, setDraftLimit] = useState(String(goal?.maxAutoSpawns ?? AUTO_SPAWNS.default));
   const limitInputRef = useRef<HTMLInputElement | null>(null);
@@ -144,7 +149,7 @@ export function SettingsModal({
 
   if (!open) return null;
 
-  const handleSaveSettings = async (body: UpdateSettingsInput) => {
+  const handleSaveSettings = async (body: SettingsPatch) => {
     if (savingSettings) return;
     setSavingSettings(true);
     try {
@@ -200,11 +205,12 @@ export function SettingsModal({
         if (e.target === e.currentTarget) handleClose();
       }}
     >
-      <div className="tf-modal" style={{ maxWidth: 540, maxHeight: 'min(90dvh, 760px)' }}>
+      <div className="tf-modal" style={{ maxWidth: 540, maxHeight: 'min(100dvh - 40px, 760px)' }}>
         {/* Header */}
         <div
           style={{
-            padding: '14px 18px',
+            padding: '10px 14px',
+            flexWrap: 'wrap',
             borderBottom: '1px solid var(--color-border)',
             display: 'flex',
             alignItems: 'center',
@@ -214,6 +220,14 @@ export function SettingsModal({
           <h2 style={{ margin: 0, fontSize: 'var(--text-lead)', fontWeight: 600 }}>
             {tr('设置')}
           </h2>
+          <div className="tf-segmented" role="tablist" aria-label={tr('设置分类')}>
+            {([['run', tr('运行设置')], ['harnesses', tr('本地执行器 {0}/{1}', harnesses.filter(h => h.info?.available).length, harnesses.length)]] as const).map(([key, label]) => (
+              <button key={key} type="button" role="tab" className="tf-segmented-item"
+                data-active={tab === key} aria-selected={tab === key} onClick={() => onTabChange(key)}>
+                {label}
+              </button>
+            ))}
+          </div>
           <button
             type="button"
             className="tf-icon-btn"
@@ -234,15 +248,6 @@ export function SettingsModal({
             overflowY: 'auto',
           }}
         >
-          <div className="tf-segmented" role="tablist" aria-label={tr('设置分类')} style={{ alignSelf: 'flex-start', flexShrink: 0 }}>
-            {([['run', tr('运行设置')], ['harnesses', tr('本地执行器 {0}/{1}', harnesses.filter(h => h.info?.available).length, harnesses.length)]] as const).map(([key, label]) => (
-              <button key={key} type="button" role="tab" className="tf-segmented-item"
-                data-active={tab === key} aria-selected={tab === key} onClick={() => onTabChange(key)}>
-                {label}
-              </button>
-            ))}
-          </div>
-
           {tab === 'harnesses' && <section className="tf-settings-section" aria-label={tr('本地执行器')} style={{ gap: 8 }}>
             <div className="tf-settings-label-row">
               <span className="tf-settings-heading">{tr('本地执行器')}</span>
@@ -297,9 +302,48 @@ export function SettingsModal({
 
           {tab === 'run' && <section
             className="tf-settings-section"
-            style={{ gap: 10 }}
+            style={{ gap: 8 }}
             aria-label={tr('全局默认配置')}
           >
+            <form className="tf-settings-field" onSubmit={e => {
+              e.preventDefault();
+              if (!settingsBusy && parsedDefault !== undefined && parsedDefault !== defaultLimit) {
+                void handleSaveSettings({ maxAutoSpawns: parsedDefault });
+              }
+            }}>
+              <div className="tf-settings-label-row">
+                <label className="tf-settings-label" htmlFor="settings-default-limit">{tr('新目标默认派生上限')}</label>
+                <div className="tf-stepper">
+                  <input id="settings-default-limit" className="tf-input tf-mono tf-stepper-input"
+                    type="number" inputMode="numeric" min={AUTO_SPAWNS.min} max={AUTO_SPAWNS.max} step={1}
+                    disabled={settingsBusy || defaultLimit === undefined}
+                    value={defaultDraft ?? defaultLimit ?? ''} onChange={e => setDefaultDraft(e.target.value)} />
+                  <button type="submit" className="tf-btn tf-btn-sm"
+                    disabled={settingsBusy || parsedDefault === undefined || parsedDefault === defaultLimit}>
+                    {tr('保存')}
+                  </button>
+                </div>
+              </div>
+              <small>{tr('{0}–{1}，仅影响新目标。设为 0 禁止自动派生。', AUTO_SPAWNS.min, AUTO_SPAWNS.max)}</small>
+            </form>
+            <label className="tf-settings-label-row">
+              <span className="tf-settings-label">{tr('默认执行器')}</span>
+              <select
+                className="tf-select"
+                style={{ width: 'auto' }}
+                aria-label={tr('默认执行器')}
+                disabled={settingsBusy || !health?.settings}
+                value={health?.settings?.defaultHarness ?? ''}
+                onChange={e => void handleSaveSettings({ defaultHarness: e.target.value as HarnessKind })}
+              >
+                {!health?.settings?.defaultHarness && <option value="" disabled>—</option>}
+                {harnesses.map(({ kind, label, info }) => (
+                  <option key={kind} value={kind}>
+                    {label}{info && !info.available ? ' · ' + harnessStatusLabel(info) : ''}
+                  </option>
+                ))}
+              </select>
+            </label>
             <div className="tf-settings-field">
               <div className="tf-settings-label-row">
                 <span className="tf-settings-label">{tr('默认思考强度')}</span>
