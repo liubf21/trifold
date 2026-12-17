@@ -182,7 +182,7 @@ export interface StoreLike {
   deletePoint(id: string): boolean;
 
   listEdges(goalId: string): Edge[];
-  getEdge?(id: string): Edge | null;
+  getEdge(id: string): Edge | null;
   createEdge(input: {
     goalId: string;
     fromPointId: string;

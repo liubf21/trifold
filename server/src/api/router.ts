@@ -11,7 +11,7 @@ import type {
 } from '../../../shared/interfaces.ts';
 import {
   AUTO_SPAWNS, isAutoSpawnLimit, isHarness, isReasoningEffort, PERMISSION_MODES, POINT_STATUSES, REASONING_EFFORTS, SESSION_EVENT_KINDS,
-  type Edge, type Point, type GoalRemoteConfig, type HarnessKind, type OrganizedGoalDraft, type PointStatus, type ReasoningEffort,
+  type Edge, type Point, type PointConclusion, type PointQuestion, type GoalRemoteConfig, type HarnessKind, type OrganizedGoalDraft, type PointStatus, type ReasoningEffort,
   type Run, type SessionEvent, type SessionEventKind, type SshHostEntry, type SshTestResult,
 } from '../../../shared/types.ts';
 import { isActiveHumanGate } from '../../../shared/human-gate.ts';
@@ -193,6 +193,78 @@ function sendJson(res: http.ServerResponse, status: number, data: unknown): void
 
 function sendError(res: http.ServerResponse, status: number, error: string): void {
   sendJson(res, status, { error });
+}
+
+const CONCLUSION_SOURCES = ['agent_commit', 'stream_extract', 'human_edit', 'native_import'] as const;
+
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every(item => typeof item === 'string');
+}
+
+interface ParsedPointConclusion {
+  summary: string;
+  artifacts: string[];
+  highlights: string[];
+  updatedAt?: string;
+  source: PointConclusion['source'];
+}
+
+interface ParsedPointQuestion {
+  question: string;
+  options: string[];
+  askedAt?: string;
+}
+
+function parsePointConclusion(value: unknown): ParsedPointConclusion | null {
+  if (value === null) return null;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new InvalidRequestError('conclusion must be an object or null');
+  }
+  const c = value as Record<string, unknown>;
+  if (typeof c.summary !== 'string') {
+    throw new InvalidRequestError('conclusion.summary must be a string');
+  }
+  if (!isStringArray(c.artifacts)) {
+    throw new InvalidRequestError('conclusion.artifacts must be a string array');
+  }
+  if (!isStringArray(c.highlights)) {
+    throw new InvalidRequestError('conclusion.highlights must be a string array');
+  }
+  if (c.updatedAt !== undefined && typeof c.updatedAt !== 'string') {
+    throw new InvalidRequestError('conclusion.updatedAt must be a string');
+  }
+  if (c.source !== undefined && (typeof c.source !== 'string' || !(CONCLUSION_SOURCES as readonly string[]).includes(c.source))) {
+    throw new InvalidRequestError(`conclusion.source must be one of: ${CONCLUSION_SOURCES.join(', ')}`);
+  }
+  return {
+    summary: c.summary,
+    artifacts: [...c.artifacts],
+    highlights: [...c.highlights],
+    ...(typeof c.updatedAt === 'string' && { updatedAt: c.updatedAt }),
+    source: (c.source as PointConclusion['source'] | undefined) ?? 'human_edit',
+  };
+}
+
+function parsePointQuestion(value: unknown): ParsedPointQuestion | null {
+  if (value === null) return null;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new InvalidRequestError('pendingQuestion must be an object or null');
+  }
+  const q = value as Record<string, unknown>;
+  if (typeof q.question !== 'string') {
+    throw new InvalidRequestError('pendingQuestion.question must be a string');
+  }
+  if (q.options !== undefined && !isStringArray(q.options)) {
+    throw new InvalidRequestError('pendingQuestion.options must be a string array');
+  }
+  if (q.askedAt !== undefined && typeof q.askedAt !== 'string') {
+    throw new InvalidRequestError('pendingQuestion.askedAt must be a string');
+  }
+  return {
+    question: q.question,
+    options: q.options ? [...q.options] : [],
+    ...(typeof q.askedAt === 'string' && { askedAt: q.askedAt }),
+  };
 }
 
 function validInheritStrategy(value: unknown): value is InheritStrategy | undefined {
@@ -1022,13 +1094,13 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
       const edgeMatch = pathname.match(/^\/api\/edges\/([^/]+)$/);
       if (edgeMatch && method === 'DELETE') {
         const edgeId = decodeURIComponent(edgeMatch[1]);
-        const deleted = store.transaction(() => {
-          const edge = store.getEdge?.(edgeId) ?? null;
-          if (!store.deleteEdge(edgeId)) return null;
-          return { goalId: edge?.goalId };
+        const edge = store.transaction(() => {
+          const existing = store.getEdge(edgeId);
+          if (!existing || !store.deleteEdge(edgeId)) return null;
+          return existing;
         });
-        if (!deleted) return sendError(res, 404, 'Edge not found');
-        eventBus.publish({ type: 'graph.changed', ...(deleted.goalId && { goalId: deleted.goalId }) });
+        if (!edge) return sendError(res, 404, 'Edge not found');
+        eventBus.publish({ type: 'graph.changed', goalId: edge.goalId });
         sendJson(res, 200, { ok: true });
         return;
       }
@@ -1093,18 +1165,8 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             }
             patch.taskId = body.taskId.trim();
           }
-          if (body.conclusion !== undefined) {
-            if (body.conclusion !== null && (typeof body.conclusion !== 'object' || Array.isArray(body.conclusion))) {
-              return sendError(res, 400, 'conclusion must be an object or null');
-            }
-            patch.conclusion = body.conclusion as UpdatePointInput['conclusion'];
-          }
-          if (body.pendingQuestion !== undefined) {
-            if (body.pendingQuestion !== null && (typeof body.pendingQuestion !== 'object' || Array.isArray(body.pendingQuestion))) {
-              return sendError(res, 400, 'pendingQuestion must be an object or null');
-            }
-            patch.pendingQuestion = body.pendingQuestion as UpdatePointInput['pendingQuestion'];
-          }
+          const conclusionInput = body.conclusion !== undefined ? parsePointConclusion(body.conclusion) : undefined;
+          const questionInput = body.pendingQuestion !== undefined ? parsePointQuestion(body.pendingQuestion) : undefined;
 
           const result = store.transaction(() => {
             const existing = store.getPoint(pointId);
@@ -1116,27 +1178,53 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
                 throw new InvalidTargetTaskError(`Task not found in target goal: ${patch.taskId}`);
               }
             }
+            let nextConclusion: PointConclusion | null | undefined;
+            if (conclusionInput === null) {
+              nextConclusion = null;
+            } else if (conclusionInput) {
+              const prev = existing.conclusion;
+              const sameContent = prev !== null &&
+                prev.summary === conclusionInput.summary &&
+                prev.source === conclusionInput.source &&
+                JSON.stringify(prev.artifacts) === JSON.stringify(conclusionInput.artifacts) &&
+                JSON.stringify(prev.highlights) === JSON.stringify(conclusionInput.highlights);
+              nextConclusion = {
+                summary: conclusionInput.summary,
+                artifacts: conclusionInput.artifacts,
+                highlights: conclusionInput.highlights,
+                updatedAt: conclusionInput.updatedAt ?? (sameContent ? prev.updatedAt : new Date().toISOString()),
+                source: conclusionInput.source,
+              };
+            }
             const promptChanged = typeof patch.prompt === 'string' && patch.prompt !== existing.prompt;
             const conclusionChanged =
-              patch.conclusion !== undefined &&
-              JSON.stringify(patch.conclusion) !== JSON.stringify(existing.conclusion);
+              nextConclusion !== undefined &&
+              JSON.stringify(nextConclusion) !== JSON.stringify(existing.conclusion);
             const semanticChanged = promptChanged || conclusionChanged;
             const invalidate = promptChanged && !conclusionChanged && !patch.status && existing.status === 'done';
             // Editing a question cannot manufacture a worker request or an answer.
             const asked = existing.pendingQuestion;
-            let pendingQuestion = patch.pendingQuestion;
-            if (pendingQuestion) {
-              const { question, options, askedAt } = pendingQuestion;
+            let pendingQuestion: PointQuestion | null | undefined;
+            if (questionInput === null) {
+              pendingQuestion = null;
+            } else if (questionInput) {
+              const { question, options } = questionInput;
+              const sameQuestion = asked !== null &&
+                asked.question === question &&
+                JSON.stringify(asked.options) === JSON.stringify(options);
               pendingQuestion = {
-                question, options, askedAt, runId: asked?.runId ?? null, answeredAt: asked?.answeredAt,
+                question, options,
+                askedAt: questionInput.askedAt ?? (sameQuestion ? asked.askedAt : new Date().toISOString()),
+                runId: asked?.runId ?? null, answeredAt: asked?.answeredAt,
                 answer: question === asked?.question ? asked?.answer : undefined,
               };
-            } else if (pendingQuestion === undefined && asked?.answeredAt && conclusionChanged) {
+            } else if (asked?.answeredAt && conclusionChanged) {
               // The recorded answer no longer says what was decided.
               pendingQuestion = { ...asked, answer: undefined };
             }
             const updated = store.updatePoint(pointId, {
               ...patch,
+              ...(nextConclusion !== undefined && { conclusion: nextConclusion }),
               ...(pendingQuestion !== undefined && { pendingQuestion }),
               lockedByHuman: patch.lockedByHuman ?? (promptChanged ? true : undefined),
               ...(invalidate && outdatedPatch(existing, '节点指令已更新')),

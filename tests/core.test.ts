@@ -3103,12 +3103,63 @@ test('PATCH point validates inputs without partial writes and commits update + s
     { taskId: otherTask.id },
     { conclusion: 'not-an-object' },
     { conclusion: [] },
+    { conclusion: {} },
+    { conclusion: { summary: 123, artifacts: [], highlights: [] } },
+    { conclusion: { summary: 's', artifacts: [], highlights: [1] } },
+    { conclusion: { summary: 's', artifacts: [1], highlights: [] } },
+    { conclusion: { summary: 's', artifacts: [] } },
+    { conclusion: { summary: 's', highlights: [] } },
+    { conclusion: { summary: 's', artifacts: [], highlights: [], updatedAt: 123 } },
+    { conclusion: { summary: 's', artifacts: [], highlights: [], source: 'bogus' } },
+    { pendingQuestion: 'not-an-object' },
     { pendingQuestion: [] },
+    { pendingQuestion: {} },
+    { pendingQuestion: { question: 123 } },
+    { pendingQuestion: { question: 'Choose?', options: 'yes' } },
+    { pendingQuestion: { question: 'Choose?', options: [1] } },
+    { pendingQuestion: { question: 'Choose?', askedAt: 123 } },
   ]) {
     await request('PATCH', 'points/' + a.id, invalid as object, 400);
   }
   assert.deepEqual(store.getPoint(a.id), beforeA);
   assert.deepEqual(store.getPoint(b.id), beforeB);
+
+  // Minimal valid conclusion and pendingQuestion normalize optional fields for downstream readers.
+  const normalizedQuestion = await request('PATCH', 'points/' + b.id, {
+    pendingQuestion: { question: 'Proceed?' },
+  });
+  assert.equal(normalizedQuestion.point.pendingQuestion.question, 'Proceed?');
+  assert.deepEqual(normalizedQuestion.point.pendingQuestion.options, []);
+  assert.equal(typeof normalizedQuestion.point.pendingQuestion.askedAt, 'string');
+  const repeatedQuestion = await request('PATCH', 'points/' + b.id, {
+    pendingQuestion: { question: 'Proceed?' },
+  });
+  assert.equal(repeatedQuestion.point.pendingQuestion.askedAt, normalizedQuestion.point.pendingQuestion.askedAt);
+  await request('PATCH', 'points/' + b.id, { pendingQuestion: null });
+
+  const minimalConclusion = { summary: 'Revised summary', artifacts: ['out.txt'], highlights: ['Key result'] };
+  const normalizedConclusion = await request('PATCH', 'points/' + a.id, { conclusion: minimalConclusion });
+  assert.equal(normalizedConclusion.point.conclusion.summary, 'Revised summary');
+  assert.deepEqual(normalizedConclusion.point.conclusion.artifacts, ['out.txt']);
+  assert.deepEqual(normalizedConclusion.point.conclusion.highlights, ['Key result']);
+  assert.equal(normalizedConclusion.point.conclusion.source, 'human_edit');
+  assert.equal(typeof normalizedConclusion.point.conclusion.updatedAt, 'string');
+  const ctx = await request('GET', 'points/' + b.id + '/context');
+  assert.match(ctx.compiledPrompt, /Key result/);
+
+  // Repeating the same minimal conclusion without updatedAt must not bump version or stale descendants.
+  store.updatePoint(b.id, { status: 'done', conclusion });
+  await new Promise(resolve => setTimeout(resolve, 2));
+  const repeatedConclusion = await request('PATCH', 'points/' + a.id, { conclusion: minimalConclusion });
+  assert.equal(repeatedConclusion.point.version, normalizedConclusion.point.version);
+  assert.equal(repeatedConclusion.point.conclusion.updatedAt, normalizedConclusion.point.conclusion.updatedAt);
+  assert.deepEqual(repeatedConclusion.staledPointIds, []);
+  assert.equal(store.getPoint(b.id)?.status, 'done');
+
+  // Reset versions/status before testing rename and rollback.
+  store.updatePoint(a.id, { status: 'done', conclusion });
+  store.updatePoint(b.id, { status: 'done', conclusion });
+  const beforeRenameA = store.getPoint(a.id)!;
 
   // Title-only rename trims whitespace, ignores client-supplied bumpVersion, and allows same-goal task moves.
   const renamed = await request('PATCH', 'points/' + a.id, {
@@ -3118,7 +3169,7 @@ test('PATCH point validates inputs without partial writes and commits update + s
   });
   assert.equal(renamed.point.title, 'Renamed Source');
   assert.equal(renamed.point.taskId, sameGoalTask.id);
-  assert.equal(renamed.point.version, beforeA.version);
+  assert.equal(renamed.point.version, beforeRenameA.version);
   assert.deepEqual(renamed.staledPointIds, []);
 
   // A failure during downstream stale propagation rolls back the point update in the same transaction.
