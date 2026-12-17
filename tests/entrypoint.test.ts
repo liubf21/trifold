@@ -186,10 +186,11 @@ test('serve --watch handles missing import.meta.main and recovers when a replace
     const originalIndex = readFileSync(indexFile, 'utf8');
     const stub = join(cwd, 'agent.cjs');
     writeFileSync(stub, '#!/usr/bin/env node\nprocess.exit(0);\n', { mode: 0o755 });
+    // The same deadline also covers cold fork and module loading under parallel CI load.
     const runnerScript = join(cwd, 'run-watch.mjs');
     writeFileSync(runnerScript, `
       import { listen } from './server/src/watch.ts';
-      await listen({ host: '127.0.0.1', port: 0, dataDir: process.env.TRIFOLD_DATA_DIR, reloadTimeoutMs: 1200 });
+      await listen({ host: '127.0.0.1', port: 0, dataDir: process.env.TRIFOLD_DATA_DIR, reloadTimeoutMs: 4000 });
     `);
     const child = spawn(process.execPath, ['--experimental-strip-types', runnerScript], {
       cwd,
@@ -219,6 +220,7 @@ test('serve --watch handles missing import.meta.main and recovers when a replace
         'export async function bind(app: ReturnType<typeof startServer>, port = app.port) {\n  await new Promise(() => {});',
       ));
       await until(() => log.includes('reload failed; retaining previous server') && log.split('listening on ' + url).length === 3);
+      assert.match(log, /bind timed out/);
       assert.equal((await fetch(url + '/api/health')).status, 200);
 
       // Reverting the hang must trigger a fresh reload (proving busy was cleared).

@@ -254,14 +254,18 @@ async function connect(browser, profile, report) {
     if (browser.exitCode !== null || browser.signalCode) {
       throw new Error(`Chrome exited before CDP startup (${browser.signalCode ?? browser.exitCode}). Check CHROME_PATH and host permissions.`);
     }
-    if (existsSync(file)) {
-      const port = Number(readFileSync(file, 'utf8').split('\n')[0]);
-      if (port) {
-        try {
-          const response = await fetch(`http://${host}:${port}/json/list`, { signal: AbortSignal.timeout(3000) });
-          url = (await response.json()).find(page => page.type === 'page')?.webSocketDebuggerUrl;
-        } catch { /* Chrome can open its port before it answers. Try again. */ }
-      }
+    let port;
+    try {
+      port = Number(readFileSync(file, 'utf8').split('\n')[0]);
+    } catch (error) {
+      // On Windows the file can already exist but still be locked by Chrome.
+      if (error.code !== 'ENOENT' && error.code !== 'EBUSY') throw error;
+    }
+    if (port) {
+      try {
+        const response = await fetch(`http://${host}:${port}/json/list`, { signal: AbortSignal.timeout(3000) });
+        url = (await response.json()).find(page => page.type === 'page')?.webSocketDebuggerUrl;
+      } catch { /* Chrome can open its port before it answers. Try again. */ }
     }
     if (!url) await sleep(100);
   }
