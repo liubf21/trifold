@@ -88,6 +88,8 @@ interface PointDrawerProps {
   canStop: boolean;
   /** An automatic resume of this Point is scheduled. */
   resuming: boolean;
+  /** The Point, its Task, or its Goal is being deleted. */
+  deleting?: boolean;
   harnesses: HarnessStatus[];
   defaultEffort?: ReasoningEffort;
   initialTab: 'overview' | 'session';
@@ -158,6 +160,7 @@ export function PointDrawer({
   liveRunIds,
   canStop,
   resuming,
+  deleting = false,
   harnesses,
   defaultEffort = 'high',
   initialTab,
@@ -281,17 +284,9 @@ export function PointDrawer({
     setNextMode(null);
   }, [point.id, latestRun?.id]);
 
-  const contextAbortRef = useRef<AbortController | null>(null);
-  const deletingPointIdRef = useRef<string | null>(null);
-
   useEffect(() => {
-    if (deletingPointIdRef.current === point.id) {
-      contextAbortRef.current?.abort();
-      contextAbortRef.current = null;
-      return;
-    }
+    if (deleting) return;
     const controller = new AbortController();
-    contextAbortRef.current = controller;
     void fetchPointContext(point.id, {
       mode: runContextMode,
       harness: point.harness,
@@ -305,9 +300,8 @@ export function PointDrawer({
       });
     return () => {
       controller.abort();
-      if (contextAbortRef.current === controller) contextAbortRef.current = null;
     };
-  }, [point.id, point.harness, allPoints, edges, runs.length, runContextMode]);
+  }, [point.id, point.harness, allPoints, edges, runs.length, runContextMode, deleting]);
 
   // Conclusion editing
   const [editingConclusion, setEditingConclusion] = useState(false);
@@ -583,14 +577,10 @@ export function PointDrawer({
             className="tf-btn tf-btn-sm tf-btn-danger"
             disabled={actionBusy !== null}
             onClick={async () => {
-              deletingPointIdRef.current = point.id;
-              contextAbortRef.current?.abort();
-              contextAbortRef.current = null;
               setActionBusy('delete');
               try {
                 await onDeletePoint(point.id);
               } finally {
-                if (deletingPointIdRef.current === point.id) deletingPointIdRef.current = null;
                 setActionBusy(null);
               }
             }}
@@ -1181,6 +1171,7 @@ export function PointDrawer({
         <SessionPanel
           key={point.id}
           point={point}
+          deleting={deleting}
           runs={runs}
           runningId={runningId}
           liveEventTick={liveEventTick}
@@ -1430,8 +1421,9 @@ function RunTelemetry({ run, sessionEvents }: {
 }
 
 function SessionPanel({
-  point, runs, runningId, liveEventTick, liveText, crossReads, pointsById, scope, onScopeChange, onNavigatePoint,
+  point, deleting, runs, runningId, liveEventTick, liveText, crossReads, pointsById, scope, onScopeChange, onNavigatePoint,
 }: Pick<PointDrawerProps, 'point' | 'liveEventTick' | 'liveText' | 'crossReads' | 'onNavigatePoint'> & {
+  deleting: boolean;
   runs: Run[];
   runningId: string | null;
   pointsById: Map<string, Point>;
@@ -1457,7 +1449,7 @@ function SessionPanel({
   const viewport = useRef<HTMLDivElement>(null);
   const live = run?.id === runningId;
   const timeline = useSessionTimeline(
-    point.id, run?.id, scope, query, refresh + (run?.id === runs[0]?.id ? liveEventTick : 0),
+    point.id, run?.id, scope, query, refresh + (run?.id === runs[0]?.id ? liveEventTick : 0), deleting,
   );
 
   useEffect(() => {
@@ -1726,7 +1718,7 @@ function eventHeading(event: SessionEvent) {
 }
 
 function useSessionTimeline(
-  pointId: string, runId: string | undefined, scope: TimelineScope, query: string, refresh: number,
+  pointId: string, runId: string | undefined, scope: TimelineScope, query: string, refresh: number, deleting = false,
 ) {
   const key = JSON.stringify([pointId, runId, scope, query]);
   const [view, setView] = useState<SessionView | null>(null);
@@ -1742,6 +1734,7 @@ function useSessionTimeline(
   }
 
   useEffect(() => {
+    if (deleting) return;
     const controller = new AbortController();
     const { from } = pageStart;
     setLoading(true);
@@ -1764,7 +1757,7 @@ function useSessionTimeline(
       if (!controller.signal.aborted) setLoading(false);
     });
     return () => { controller.abort(); };
-  }, [pointId, runId, scope, query, pageStart, refresh]);
+  }, [pointId, runId, scope, query, pageStart, refresh, deleting]);
 
   return { view, loading, error, loadMore: () => setPageStart({ key, from: view?.events.length ?? 0 }) };
 }

@@ -159,6 +159,7 @@ test('large DAG with archived Tasks keeps scheduling, stale propagation, layout 
   const activeLayout = computeGraphLayout(activeTasks, activePoints, snapshot.edges, [], archivedInputs);
   assert.equal(activeLayout.lanes.length, taskCount - archivedCount);
   assert.equal(activeLayout.nodes.length, activePoints.length);
+  assert.equal(activeLayout.edges.length, (taskCount - archivedCount) * (pointsPerTask - 1 + 4));
   for (const layoutEdge of activeLayout.edges) {
     const from = activeLayout.nodesById.get(layoutEdge.edge.fromPointId)!;
     const to = activeLayout.nodesById.get(layoutEdge.edge.toPointId)!;
@@ -171,6 +172,7 @@ test('large DAG with archived Tasks keeps scheduling, stale propagation, layout 
   const fullLayout = computeGraphLayout(snapshot.tasks, snapshot.points, snapshot.edges, [], new Map());
   assert.equal(fullLayout.lanes.length, taskCount);
   assert.equal(fullLayout.nodes.length, totalPoints);
+  assert.equal(fullLayout.edges.length, snapshot.edges.length);
   assert.ok(fullLayout.height > activeLayout.height);
 
   // Changing Goal.description preserves all archived conclusions, invalidates active done points,

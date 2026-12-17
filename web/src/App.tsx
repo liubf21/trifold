@@ -238,6 +238,8 @@ export function App() {
   // Coalesced SSE refresh so bursty updates never jitter or drop scroll state
   const refreshTimerRef = useRef<number | null>(null);
   const deletingGoalIdRef = useRef<string | null>(null);
+  const deletingPointIdsRef = useRef<Set<string>>(new Set());
+  const [deletingTarget, setDeletingTarget] = useState<{ goalId?: string; taskId?: string; pointId?: string } | null>(null);
   const clearScheduledRefresh = useCallback(() => {
     if (refreshTimerRef.current !== null) {
       window.clearTimeout(refreshTimerRef.current);
@@ -346,17 +348,24 @@ export function App() {
       if (!selectedGoalId) return;
       if (ev.goalId && ev.goalId !== selectedGoalId) return;
 
+      const pointDeleting = Boolean(
+        ev.pointId && (
+          deletingGoalIdRef.current === selectedGoalId ||
+          deletingPointIdsRef.current.has(ev.pointId)
+        ),
+      );
+
       recordProgress.current?.(ev);
       if (ev.type === 'run.delta') {
         const { runId } = ev;
-        if (runId && ev.pointId === selectedPointId) {
+        if (runId && ev.pointId === selectedPointId && !pointDeleting) {
           setStream(prev => ({ runId, text: (prev?.runId === runId ? prev.text : '') + String(ev.payload) }));
         }
         return;
       }
 
       if (ev.type === 'run.event') {
-        if (ev.pointId && ev.pointId === selectedPointId) {
+        if (ev.pointId && ev.pointId === selectedPointId && !pointDeleting) {
           setStream(prev => prev?.runId === ev.runId ? null : prev);
           setLiveEventTick((n) => n + 1);
         }
@@ -380,7 +389,7 @@ export function App() {
         ev.type === 'session.cross_read'
       ) {
         scheduleSilentRefresh(selectedGoalId);
-        if (ev.pointId && ev.pointId === selectedPointId) {
+        if (ev.pointId && ev.pointId === selectedPointId && !pointDeleting) {
           setLiveEventTick((n) => n + 1);
         }
       }
@@ -586,6 +595,7 @@ export function App() {
 
   const handleDeleteGoal = async (goalId: string) => {
     deletingGoalIdRef.current = goalId;
+    setDeletingTarget({ goalId });
     if (currentGoalId.current === goalId) {
       clearScheduledRefresh();
       // A late graph response would start a fresh ledger request during deletion.
@@ -598,6 +608,10 @@ export function App() {
       if (currentGoalId.current === goalId) {
         clearScheduledRefresh();
         currentGoalId.current = null;
+      }
+      if (selectedGoalId === goalId) {
+        setSelectedPointId(null);
+        setJumpBackStack([]);
       }
       setGoals((prev) => {
         const next = prev.filter((g) => g.id !== goalId);
@@ -612,6 +626,7 @@ export function App() {
       pushToast(tr('删除目标失败：{0}', getErrorMessage(err)), 'error');
     } finally {
       if (deletingGoalIdRef.current === goalId) deletingGoalIdRef.current = null;
+      setDeletingTarget((cur) => (cur?.goalId === goalId ? null : cur));
     }
   };
 
@@ -659,6 +674,9 @@ export function App() {
 
   const handleDeleteTask = async (taskId: string) => {
     if (!selectedGoalId) return;
+    const taskPointIds = points.filter((p) => p.taskId === taskId).map((p) => p.id);
+    for (const id of taskPointIds) deletingPointIdsRef.current.add(id);
+    setDeletingTarget({ taskId });
     clearScheduledRefresh();
     ++graphRequestSeqRef.current;
     try {
@@ -673,6 +691,9 @@ export function App() {
     } catch (err) {
       void refreshGraph(selectedGoalId, { silent: true });
       pushToast(tr('删除任务失败：{0}', getErrorMessage(err)), 'error');
+    } finally {
+      for (const id of taskPointIds) deletingPointIdsRef.current.delete(id);
+      setDeletingTarget((cur) => (cur?.taskId === taskId ? null : cur));
     }
   };
 
@@ -768,12 +789,14 @@ export function App() {
 
   const handleDeletePoint = async (pointId: string) => {
     if (!selectedGoalId) return;
+    deletingPointIdsRef.current.add(pointId);
+    setDeletingTarget({ pointId });
     clearScheduledRefresh();
     ++graphRequestSeqRef.current;
     try {
       await deletePoint(pointId);
+      setSelectedPointId((cur) => (cur === pointId ? null : cur));
       if (selectedPointId === pointId) {
-        setSelectedPointId(null);
         setJumpBackStack([]);
       }
       await refreshGraph(selectedGoalId, { silent: true });
@@ -781,6 +804,9 @@ export function App() {
     } catch (err) {
       void refreshGraph(selectedGoalId, { silent: true });
       pushToast(tr('删除探索点失败：{0}', getErrorMessage(err)), 'error');
+    } finally {
+      deletingPointIdsRef.current.delete(pointId);
+      setDeletingTarget((cur) => (cur?.pointId === pointId ? null : cur));
     }
   };
 
@@ -1420,6 +1446,13 @@ export function App() {
                 <PointDrawer
                   usage={ledger && ledger.byPoint[selectedPoint.id]}
                   point={selectedPoint}
+                  deleting={Boolean(
+                    deletingTarget && (
+                      deletingTarget.pointId === selectedPoint.id ||
+                      deletingTarget.taskId === selectedPoint.taskId ||
+                      deletingTarget.goalId === selectedPoint.goalId
+                    ),
+                  )}
                   canStop={isPointLive(selectedPoint, stoppableRunIds)}
                   original={starter ? snapshot?.points.find(p => p.id === selectedPoint.id) : undefined}
                   goals={goals}

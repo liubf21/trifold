@@ -680,6 +680,42 @@ test('a clean shutdown interrupts unattended runs for the restart to resume; oth
   assert.equal(runs(watched).length, 1);
 });
 
+test('a clean shutdown leaves an unattended DSH or Cursor run for a person instead of starting it over', { timeout: 20000 }, async t => {
+  for (const harness of ['dsh', 'cursor'] as const) await t.test(harness, async t => {
+    const { store, dir, goalId, create, runs, status, newRunner } = fixture(t);
+    const bin = join(dir, harness), started = join(dir, 'started');
+    writeFileSync(bin, `#!/usr/bin/env node
+if (process.argv.includes('--version')) console.log('0.2.2');
+else if (process.argv.includes('--help')) console.log('Cursor Agent stream-json --print --output-format --sandbox --mode --resume');
+else {
+  require('node:fs').writeFileSync(${JSON.stringify(started)}, '');
+  setInterval(() => {}, 1000);
+}
+`, { mode: 0o755 });
+    const key = harness === 'dsh' ? 'TRIFOLD_DSH_BIN' : 'TRIFOLD_CURSOR_BIN';
+    const previous = process.env[key];
+    process.env[key] = bin;
+    t.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
+    const a = create('A');
+    store.updatePoint(a, { harness });
+
+    const runner = newRunner();
+    await runner.maybeAutoAdvance(goalId);
+    await until(() => existsSync(started), 'the worker to start');
+    await runner.shutdown();
+    assert.deepEqual([runs(a)[0].status, status(a)], ['interrupted', 'failed']);
+
+    const restarted = newRunner();
+    assert.deepEqual(await restarted.maybeAutoAdvance(goalId), { startedRuns: [], pausedReason: 'failed' });
+    assert.deepEqual(restarted.getResumingPointIds(goalId), []);
+    assert.equal(runs(a).length, 1);
+
+    // A person can still start it again.
+    await restarted.startPointRun({ pointId: a });
+    assert.equal(runs(a).length, 2);
+  });
+});
+
 test('after a crash, what builds on an early commit waits until that old worker is gone', { timeout: 20000 }, async t => {
   const { goalId, create, calls, runs, status, newRunner, sleeper, orphan } = fixture(t);
   const a = create('A'), b = create('B', a);

@@ -6,18 +6,34 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-### Removed
-- Removed the local workspace-conflict guard (`WORKSPACE_CONFLICT` 409 checks for same-directory live runs and Git merge/rebase/index-lock markers, the confirmation modal, and `force` / `--force` option on `run` and `answer`). Parallel runs in the same directory now start directly, while hard guards for duplicate Point runs and concurrent writes to an active native session remain enforced.
-
-### Added
-- Discover Codex bundled with VS Code or VS Code Server and AGY in its local install directory. Windows workers can use npm shims and compatible batch launchers.
+### Changed
+- Redesign the web workspace. The sidebar holds Goals and Tasks, folds away and can be resized, as can the Point panel. The graph, list and review board share one toolbar, and planning has its own bar below them.
+- Use one name for each thing in the Chinese interface. The glossary changes no API value or CLI output.
+- Create and edit Goals in one dialog. The limit on Points that workers may add now sits with the Goal it belongs to.
+- Ask for confirmation in the app's own dialog instead of the browser's. Show the connection status and data folder in Settings, and warn in the sidebar only while reconnecting.
+- Show each tool's logo beside its name. The logos ship with the package.
 
 ### Fixed
-- Cancel in-flight Point context/session previews and pending graph refreshes before deleting a Point or Task, preventing transient 404 errors during rapid deletion.
-- Compute blocked-Point readiness and topological graph layout in linear time for large DAGs.
+- With auto-advance on, a normal server restart no longer starts an unfinished DSH or Cursor run over from scratch. The Point stays `failed` until you run it again, as after a crash, and automatic starts in that Goal wait until then.
+
+## [0.11.0] - 2026-12-17
+
+### Removed
+- **Breaking:** `trifold run` and `trifold answer` no longer accept `--force`. Remove it from scripts. The HTTP API no longer uses `force` or returns `WORKSPACE_CONFLICT`. Manual starts no longer prompt for confirmation when another worker is in the same directory or a Git operation is in progress. Use separate files or worktrees for parallel edits.
+
+### Added
+- Check `activePlannerCount` and `launchingCount` alongside `activeRunCount` in `GET /api/health` before a [server restart](./docs/agent-playbook.md#restarting-the-host-server-from-a-hosted-point).
+- Discover Codex bundled with VS Code or VS Code Server and AGY in its local install directory. On Windows, use native executables, standard npm shims or [compatible batch launchers](./docs/agent-playbook.md#harness-limits).
 
 ### Changed
-- Open the Goal title menu to view the background, workspace paths and usage together, or edit the background and browse SSH sessions.
+- Open the Goal title menu to view the background, workspace paths and usage together, edit the background or browse SSH sessions.
+
+### Fixed
+- Keep SSH target and directory settings out of local workers when the server inherits them.
+- Prevent two workers from writing to the same native session, including while a downstream append is starting. If an answer would resume a busy session, the question stays open.
+- On Windows, Stop and timeouts now attempt to terminate the worker's process tree, not just its launcher.
+- Cancel pending previews and graph refreshes before deleting a Point or Task to avoid transient 404s.
+- Compute blocked-Point readiness and topological graph layout in linear time for large graphs.
 
 ## [0.10.0] - 2026-12-17
 
