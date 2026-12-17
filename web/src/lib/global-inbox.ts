@@ -29,6 +29,21 @@ export function pointDoneAt(point: Point, runs: readonly Run[] = []): string | n
   return point.conclusion?.updatedAt ?? runs.find(r => r.status === 'done')?.endedAt ?? point.updatedAt;
 }
 
+export function isRecentDone(
+  doneAt: string | null,
+  now = Date.now(),
+  windowMs = RECENT_DONE_WINDOW_MS,
+): boolean {
+  const ms = doneAt ? Date.parse(doneAt) : Number.NaN;
+  return !Number.isNaN(ms) && now - ms <= windowMs;
+}
+
+function isUnrerunNativeImport(point: Point, runs: readonly Run[] = []): boolean {
+  if (point.conclusion?.source === 'native_import') return true;
+  const latestDone = runs.find(r => r.status === 'done');
+  return Boolean(latestDone && latestDone.model === 'native' && latestDone.sessionStrategy === null);
+}
+
 function isSupersedingChild(
   child: Point | undefined,
   byId: ReadonlyMap<string, Point>,
@@ -71,12 +86,12 @@ export function selectGlobalInboxPoints(
       continue;
     }
     if (point.status !== 'done' || archived.has(point.taskId)) continue;
-    if (point.conclusion?.source === 'native_import') continue;
+    const runs = runsByPoint[point.id];
+    if (isUnrerunNativeImport(point, runs)) continue;
     const children = childrenByFrom.get(point.id);
     if (children?.some(child => isSupersedingChild(child, byId, edges, archived))) continue;
-    const doneAt = pointDoneAt(point, runsByPoint[point.id]);
-    const ms = doneAt ? Date.parse(doneAt) : Number.NaN;
-    if (Number.isNaN(ms) || now - ms > windowMs) continue;
+    const doneAt = pointDoneAt(point, runs);
+    if (!isRecentDone(doneAt, now, windowMs)) continue;
     entries.push({ point, doneAt });
   }
 

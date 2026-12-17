@@ -3,7 +3,7 @@ import { useEffect, useMemo, useState, type RefObject } from 'react';
 import type { Goal, GoalGraphSnapshot, Point } from '../../../shared/types.ts';
 import { fetchGoalGraph, formatRelativeTime, getErrorMessage } from '../lib/api.ts';
 import { failureMessage } from '../lib/diagnostics.ts';
-import { selectGlobalInboxPoints, sortGlobalInboxSections } from '../lib/global-inbox.ts';
+import { isRecentDone, selectGlobalInboxPoints, sortGlobalInboxSections } from '../lib/global-inbox.ts';
 import { language, tr } from '../lib/i18n.ts';
 import { computeStaleBlastRadius, getStatusPresentation, isPointLive, unfinishedInputs } from '../lib/layout.ts';
 import { displayTasks, goalLabel, showEnglishStarter, starterPoint } from '../lib/starter.ts';
@@ -52,8 +52,14 @@ export function GlobalInbox({ goals, current, refreshRef, onOpen, onAnswer }: {
   const active = goals.filter(g => !g.archived);
   const ids = active.map(g => g.id).filter(id => id !== current?.goal.id).sort().join(',');
   const [groups, setGroups] = useState(new Map<string, Group>());
+  const [now, setNow] = useState(() => Date.now());
   const locale = language();
   const selected = useMemo(() => current && projectInbox(current), [current, locale]);
+
+  useEffect(() => {
+    const id = window.setInterval(() => setNow(Date.now()), 60_000);
+    return () => window.clearInterval(id);
+  }, []);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -96,8 +102,11 @@ export function GlobalInbox({ goals, current, refreshRef, onOpen, onAnswer }: {
     };
   }, [ids, locale, refreshRef]);
 
+  const prune = (rows: Group | null | undefined): Group | null | undefined =>
+    Array.isArray(rows) ? rows.filter(r => r.point.status !== 'done' || isRecentDone(r.doneAt, now)) : rows;
+
   const sections = active.map(goal => ({
-    goal, rows: goal.id === current?.goal.id ? selected : groups.get(goal.id),
+    goal, rows: prune(goal.id === current?.goal.id ? selected : groups.get(goal.id)),
   }));
   const loading = sections.some(s => !s.rows);
   const nonempty = sortGlobalInboxSections(

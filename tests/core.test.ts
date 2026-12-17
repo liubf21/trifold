@@ -30,7 +30,7 @@ import { TrifoldEventBus } from '../server/src/core/events.ts';
 import { buildDeterministicOrganizePlan, validateOrganizePlan } from '../server/src/core/session-organizer.ts';
 import { computeGraphLayout, projectTasks } from '../web/src/lib/layout.ts';
 import {
-  RECENT_DONE_WINDOW_MS, selectGlobalInboxPoints, sortGlobalInboxSections,
+  isRecentDone, RECENT_DONE_WINDOW_MS, selectGlobalInboxPoints, sortGlobalInboxSections,
 } from '../web/src/lib/global-inbox.ts';
 
 const conclusion: PointConclusion = {
@@ -3133,11 +3133,34 @@ test('selectGlobalInboxPoints keeps recent unarchived completion frontiers and o
   store.updatePoint(beforeFailed.id, { status: 'done', conclusion: doneConclusion(18) });
   store.updatePoint(failedChild.id, { status: 'failed' });
 
-  // Excluded done points: archived task, native import, older than 24h.
+  // Excluded done points: archived task, native import (including edited conclusion), older than 24h.
   const archivedDone = add('Archived done', [], archivedTask.id);
   store.updatePoint(archivedDone.id, { status: 'done', conclusion: doneConclusion(1) });
   const importedDone = add('Imported done');
   store.updatePoint(importedDone.id, { status: 'done', conclusion: doneConclusion(1, 'native_import') });
+  const editedImport = add('Edited native import');
+  const importRun = store.createRun({
+    goalId: goal.id, pointId: editedImport.id, harness: editedImport.harness,
+    mode: 'fresh', model: 'native', sessionStrategy: null,
+    nativeSessionId: 'imported-1', compiledPrompt: editedImport.prompt, eventsPath: join(store.runsDir, 'imp.jsonl'),
+  });
+  store.updateRun(importRun.id, { status: 'done', endedAt: iso(3 * 24 * 60) });
+  store.updatePoint(editedImport.id, { status: 'done', conclusion: doneConclusion(1, 'human_edit') });
+  // A native import that was later re-run by a real worker counts as a recent completion.
+  const rerunImport = add('Rerun native import');
+  const impRun2 = store.createRun({
+    goalId: goal.id, pointId: rerunImport.id, harness: rerunImport.harness,
+    mode: 'fresh', model: 'native', sessionStrategy: null,
+    nativeSessionId: 'imported-2', compiledPrompt: rerunImport.prompt, eventsPath: join(store.runsDir, 'imp2.jsonl'),
+  });
+  store.updateRun(impRun2.id, { status: 'done', endedAt: iso(3 * 24 * 60) });
+  const workerRun = store.createRun({
+    goalId: goal.id, pointId: rerunImport.id, harness: rerunImport.harness,
+    mode: 'resume', model: 'default', sessionStrategy: 'resume_self',
+    nativeSessionId: 'imported-2', compiledPrompt: 'follow up', eventsPath: join(store.runsDir, 'imp2-run.jsonl'),
+  });
+  store.updateRun(workerRun.id, { status: 'done', endedAt: iso(3) });
+  store.updatePoint(rerunImport.id, { status: 'done', conclusion: doneConclusion(3, 'agent_commit') });
   const oldDone = add('Old done');
   store.updatePoint(oldDone.id, { status: 'done', conclusion: doneConclusion(24 * 60 + 5) });
 
@@ -3156,6 +3179,7 @@ test('selectGlobalInboxPoints keeps recent unarchived completion frontiers and o
       'failed:Failed child',
       'running:Running child',
       'done:Before future gate',
+      'done:Rerun native import',
       'done:Rerun source',
       'done:Active before archived',
       'done:Step 2',
@@ -3175,4 +3199,6 @@ test('selectGlobalInboxPoints keeps recent unarchived completion frontiers and o
     { goal: gError, rows: { error: 'Network error' } },
   ]);
   assert.deepEqual(sorted.map(s => s.goal.title), ['Active goal', 'Error goal', 'Done newer', 'Done older']);
+  assert.equal(isRecentDone(iso(24 * 60 - 1), now, RECENT_DONE_WINDOW_MS), true);
+  assert.equal(isRecentDone(iso(24 * 60 + 1), now, RECENT_DONE_WINDOW_MS), false);
 });
