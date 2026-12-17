@@ -292,7 +292,7 @@ function patchBasis(store: StoreLike, goalId: string, ops: GraphPatchOp[]): unkn
   const named = [...ids].sort().map(id => {
     const point = store.getPoint(id);
     if (point) return [id, point.taskId, point.title, point.prompt, point.harness, point.model, point.effort, point.lockedByHuman,
-      changed.has(id) && Boolean(point.activeRunId || point.status === 'running')];
+      changed.has(id) && (point.activeRunId ?? point.status === 'running')];
     const task = store.getTask(id);
     return [id, task?.title, task?.archived];
   });

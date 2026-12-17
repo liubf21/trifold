@@ -959,8 +959,8 @@ export function App() {
     const recheck = async () => {
       await refreshGraph(goalId, { silent: true });
       const checked = await previewGoalPatch(goalId, plan.ops).catch(error => {
-        // Only the server can say that a plan does not fit. A lost connection says nothing about it.
-        if (!(error instanceof ApiError) || error.status >= 500) throw error;
+        // Any other failure says nothing about the plan.
+        if (!(error instanceof ApiError) || ![400, 409].includes(error.status)) throw error;
         return { staledPointIds: [], previewId: undefined, problem: getErrorMessage(error) };
       });
       setPreview(current => current === preview ? { goalId, plan: { ...plan, problem: undefined, ...checked } } : current);

@@ -1766,6 +1766,11 @@ test('a patch preview changes nothing, predicts the result and binds the apply t
     await request('POST', path + 'apply-patch', { ops: started, previewId }, 409);
     store.updatePoint(other.id, { status: 'pending' });
   }
+  store.updatePointRuntime(other.id, { activeRunId: 'r_1' });
+  const rewrite = [{ op: 'update_point', pointId: other.id, prompt: 'X' }], during = await request('POST', path + 'preview-patch', { ops: rewrite });
+  store.updatePointRuntime(other.id, { activeRunId: 'r_2' });
+  await request('POST', path + 'apply-patch', { ops: rewrite, previewId: during.previewId }, 409);
+  store.updatePointRuntime(other.id, { activeRunId: null });
   const missing = [{ op: 'update_point', pointId: other.id, title: 'X' }];
   const { previewId } = await request('POST', path + 'preview-patch', { ops: missing });
   await request('POST', path + 'apply-patch', { ops, previewId }, 409);
