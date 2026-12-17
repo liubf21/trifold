@@ -37,7 +37,6 @@ import {
 } from '../core/store.ts';
 import {
   type HarnessRunner, InvalidNativeSessionError, nativeSessionPoints, SessionPlannerError, SshPrecheckError, WorkerConflictError,
-  WorkspaceConflictError,
 } from '../harnesses/runner.ts';
 import {
   listRemoteSessions, readRemoteSession, RemoteSessionChangedError, RemoteSessionTooLargeError,
@@ -1020,7 +1019,6 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             questionId?: string;
             allowAutoAdvance?: boolean;
             rerunPoint?: boolean;
-            force?: boolean;
           }>(req);
           if (typeof body.answer !== 'string' || !body.answer.trim()) return sendError(res, 400, 'answer is required');
           if (body.rerunPoint !== undefined && typeof body.rerunPoint !== 'boolean') {
@@ -1096,7 +1094,6 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           if (body.rerunPoint) {
             const started = await runner.startPointRun({
               pointId,
-              force: body.force,
               mode: selected.nativeSessionId ? 'resume' : 'fresh',
             }, applyAnswer);
             run = started.run;
@@ -1168,7 +1165,6 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
 
         if (sub === 'run' && method === 'POST') {
           const body = await readJsonBody<{
-            force?: boolean;
             mode?: 'auto' | 'fresh' | 'resume';
             harness?: HarnessKind;
             model?: string;
@@ -1188,7 +1184,6 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           }
           const started = await runner.startPointRun({
             pointId,
-            force: body.force,
             mode: body.mode || 'auto',
             harness: body.harness,
             model: body.model,
@@ -1369,9 +1364,6 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
       sendError(res, 404, `Route not found: ${method} ${pathname}`);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      if (err instanceof WorkspaceConflictError) {
-        return sendJson(res, 409, { error: message, code: err.code, cwd: err.cwd, conflicts: err.conflicts });
-      }
       if (err instanceof TargetGoalNotFoundError) return sendError(res, 404, message);
       if (err instanceof InvalidRequestError || err instanceof InvalidPointEffortError || err instanceof InvalidEdgeEndpointError ||
           err instanceof InvalidTargetTaskError || err instanceof InvalidNativeSessionError ||

@@ -104,9 +104,9 @@ async function realServer(t: TestContext, mode: string, entry: string[], points 
   });
   await until(() => log().includes('listening on'), 'server to listen\n' + log());
   const apiUrl = `http://127.0.0.1:${port}`;
-  const run = async (pointId: string, body: { force?: boolean } = {}) => {
+  const run = async (pointId: string) => {
     const response = await fetch(`${apiUrl}/api/points/${pointId}/run`, {
-      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
     });
     assert.equal(response.status, 200, await response.text());
   };
@@ -203,7 +203,7 @@ test('a replacement server that fails to bind leaves the live server\'s runs unt
 test('repeated signals do not cut the graceful stop short (one Ctrl-C under npm start delivers two)', { timeout: 30000 }, async t => {
   const s = await realServer(t, 'own-group', ['server/src/index.ts'], 2);
   await s.run(s.pointIds[0]);
-  await s.run(s.pointIds[1], { force: true });
+  await s.run(s.pointIds[1]);
   await until(() => s.pointIds.every(id => s.started(id)), 'stub workers');
   const workers = s.pointIds.map(id => s.pids(id));
   s.server.kill('SIGINT');

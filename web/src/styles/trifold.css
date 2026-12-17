@@ -256,6 +256,22 @@ pre,
   color: var(--color-body);
 }
 
+.tf-goal-info-desc {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  font-size: var(--text-caption);
+  color: var(--color-muted);
+}
+
+.tf-goal-info-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+
 .tf-ledger {
   min-width: 0;
   color: var(--color-body);
@@ -320,23 +336,6 @@ pre,
 
 .tf-zero-output {
   color: var(--color-stale);
-}
-
-.tf-topbar .tf-goal-usage {
-  max-width: 36%;
-  flex-shrink: 0;
-}
-
-@container (max-width: 940px) {
-  .tf-topbar-heading .tf-goal-usage,
-  .tf-topbar-heading span.tf-goal-cwd {
-    display: none;
-  }
-}
-
-.tf-topbar .tf-background-action {
-  flex-shrink: 0;
-  height: 32px;
 }
 
 .tf-commandbar-wrap {
@@ -2029,10 +2028,6 @@ pre,
   .tf-workspace-body:has(> .tf-drawer) > :is(.tf-list-view, .tf-inbox-view) {
     visibility: hidden;
   }
-
-  .tf-goal-cwd {
-    display: none;
-  }
 }
 
 .tf-segmented {
@@ -2210,19 +2205,13 @@ pre,
     gap: 5px;
   }
 
-  .tf-topbar .tf-background-action {
-    width: 32px;
-    padding: 0;
-  }
-
   .tf-topbar .tf-segmented-item {
     height: 32px;
     padding: 0 5px;
   }
 
   .tf-topbar .tf-segmented-item .tf-tabular,
-  .tf-topbar-heading > .tf-badge,
-  .tf-background-action span {
+  .tf-topbar-heading > .tf-badge {
     display: none;
   }
 

@@ -364,6 +364,11 @@ async function inspectLanguage(browserDefault) {
   await choose('en', 'en');
   if (!$('[aria-label="New goal"]') || !$('.tf-next-step').innerText.includes('Make a choice') ||
       /\p{Script=Han}/u.test($('.tf-main').innerText)) throw new Error('Starter not in English');
+  const details = $('.tf-topbar [popovertarget]');
+  details.click();
+  const background = $('.tf-goal-info:popover-open .tf-goal-info-desc')?.innerText;
+  if (!background || /\p{Script=Han}/u.test(background)) throw new Error('Starter background not in English');
+  details.click();
   $('.tf-next-step button').click();
   await wait(() => $('.tf-drawer')?.innerText.includes('Complete multiple tasks'));
   if (/\p{Script=Han}/u.test($('.tf-drawer').innerText) || $('#drawer-prompt').checkVisibility()) {
@@ -857,7 +862,7 @@ function createPageChecks(fixture, width, height) {
     await click(newGoalForm + ' button[type="submit"]', '创建');
     await audit('remote ssh goal created', () => !$(newGoalForm) &&
       !!$(nav + ' [aria-label="远端 SSH 目标"]') &&
-      (mobile || !!find('.tf-topbar', 'SSH · devbox:/srv/repo')));
+      (mobile || !!find('.tf-topbar', 'devbox:/srv/repo')));
     await openSidebar();
     await click(action('新建目标'));
     await click(newGoalForm + ' [role="tab"]', '远端 SSH');
@@ -880,7 +885,13 @@ function createPageChecks(fixture, width, height) {
       await closeSidebar();
       await click('.tf-import-header button[role="tab"]', 'SSH 会话');
     } else {
-      await click('.tf-topbar [aria-label="查看 SSH 会话"]');
+      await click('.tf-topbar [popovertarget]');
+      await frame();
+      const detail = $('.tf-goal-info:popover-open');
+      check(detail?.innerText.includes('devbox:/srv/repo') && detail.innerText.includes('本地暂存目录：') &&
+        detail.scrollWidth <= detail.clientWidth + 1, 'SSH popover missing remote/local paths or overflows');
+      checkTarget($('.tf-goal-info:popover-open [aria-label="查看 SSH 会话"]'));
+      await click('.tf-goal-info:popover-open [aria-label="查看 SSH 会话"]');
     }
     await audit('SSH list', () => !!find('.tf-import-row', 'Inspect remote changes'));
     check(!find('.tf-import-row', 'Design the alpha pipeline'), 'local results leaked into SSH tab');
@@ -1942,8 +1953,10 @@ function createPageChecks(fixture, width, height) {
           const tabs = all('.tf-topbar [role="tab"]');
           for (const tab of tabs) await reachable(tab);
           const title = $('.tf-goal-title span').offsetWidth;
-          if (mobile) check(title >= 140 && !visible($('.tf-goal-usage')),
-            `phone title ${title}px or squeezed token badge`);
+          check(!$('.tf-topbar-heading .tf-goal-usage') && !$('.tf-topbar-heading .tf-goal-cwd') &&
+            !$('.tf-topbar-heading > button[aria-label="目标背景"]'),
+            'topbar should keep background, directory and token details inside the goal popover');
+          if (mobile) check(title >= 140, `phone title ${title}px`);
           const info = $('.tf-topbar [popovertarget]');
           if (info) {
             await reachable(info);
@@ -1952,7 +1965,8 @@ function createPageChecks(fixture, width, height) {
             const detail = $(':popover-open');
             check(detail?.innerText.includes('Portfolio risk review') && detail.innerText.includes('/workspace/risk') &&
               detail.innerText.includes((1234567).toLocaleString()) && detail.innerText.includes((555555).toLocaleString()) &&
-              detail.scrollWidth <= detail.clientWidth + 1, 'missing full goal, directory or token details');
+              visible(detail?.querySelector('button[aria-label="目标背景"], button[aria-label="Goal background"]')) &&
+              detail.scrollWidth <= detail.clientWidth + 1, 'missing full goal, directory, background or token details');
             info.click();
           } else check(false, 'missing goal details');
           const results = [theme, lang, 'title=' + title, 'planner=' + expanded + '→' + collapsed];
@@ -2083,13 +2097,18 @@ function createPageChecks(fixture, width, height) {
     };
     try {
       const form = nav + ' form:has(textarea[aria-label="目标背景"])';
-      const entry = $('.tf-topbar button[aria-label="目标背景"]');
-      check(visible(entry), 'missing topbar goal background action');
-      if (!entry) return;
       if (!mobile) await click('.tf-sidebar-toggle');
+      const info = $('.tf-topbar [popovertarget]');
+      check(visible(info), 'missing goal info popover trigger');
+      if (!info) return;
+      info.click();
+      await frame();
+      const entry = $('.tf-goal-info:popover-open button[aria-label="目标背景"]');
+      check(visible(entry), 'missing goal background action inside goal popover');
+      if (!entry) return;
       checkTarget(entry);
       entry.click();
-      await audit('topbar background editor', () => !!$(form) && Math.abs($(nav).getBoundingClientRect().left) < 1);
+      await audit('topbar background editor', () => !$('.tf-goal-info:popover-open') && !!$(form) && Math.abs($(nav).getBoundingClientRect().left) < 1);
       const input = $(form + ' textarea');
       check(input.value === before.goal.description && document.activeElement === input, 'did not focus original background');
       setVal(input, 'Changed notes');
@@ -2207,7 +2226,11 @@ function createPageChecks(fixture, width, height) {
     await click(nav + ' form button[type="submit"]', 'Save');
     await wait(() => !!$(action('Edit task Main task')), 'saved task');
     await closeSidebar();
-    checkTarget($('.tf-topbar button[aria-label="Goal background"]'));
+    await click('.tf-topbar [popovertarget]');
+    await frame();
+    checkTarget($('.tf-goal-info:popover-open button[aria-label="Goal background"]'));
+    await click('.tf-topbar [popovertarget]');
+    await frame();
     checkTarget(find('.tf-lane button', 'Write the first step'));
     await click('.tf-lane button', 'Write the first step');
     await audit('first step form', () => !!$('#cp-task'));

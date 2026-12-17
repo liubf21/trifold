@@ -3927,93 +3927,7 @@ setInterval(() => {}, 1000);
   assert.deepEqual(runner.getLiveRunIds(), []);
 });
 
-test('workspace conflicts use live launch directories across Goals and require explicit force', async t => {
-  const { store, runner, apiUrl, bin, goalId, create } = await httpFixture(t);
-  writeFileSync(bin, '#!/usr/bin/env node\nsetTimeout(() => {}, 10000);', { mode: 0o755 });
-  const first = create('First'), second = create('Second');
-  const alias = join(store.dataDir, 'alias');
-  symlinkSync(store.dataDir, alias, 'dir');
-  const other = store.createGoal({ title: 'Other', cwd: alias });
-  const taskId = store.createTask({ goalId: other.id, title: 'Other' }).id;
-  const target = store.createPoint({ taskId, goalId: other.id, title: 'Next', prompt: 'Next' }).point.id;
-  const launch = (id: string, force?: unknown) => fetch(apiUrl + '/api/points/' + id + '/run', {
-    method: 'POST', body: JSON.stringify({ force }),
-  });
-  try {
-    const { run } = await runner.startPointRun({ pointId: first });
-    await assert.rejects(runner.startPointRun({ pointId: second }), { code: 'WORKSPACE_CONFLICT' });
-    const moved = join(store.dataDir, 'moved');
-    mkdirSync(moved);
-    store.updateGoal(goalId, { cwd: moved });
-    const blocked = await launch(target);
-    assert.equal(blocked.status, 409);
-    const body = await blocked.json();
-    assert.equal(body.code, 'WORKSPACE_CONFLICT');
-    assert.equal(body.cwd, alias);
-    assert.deepEqual(body.conflicts, [{ kind: 'live_run', goalId, pointId: first, runId: run.id }]);
-    assert.equal((await launch(target, 'true')).status, 409);
-    assert.deepEqual(store.listRunsForPoint(target), []);
-    assert.equal((await launch(second)).status, 200, 'a different cwd is independent');
-    assert.equal((await launch(target, true)).status, 200);
-    assert.equal((await launch(target, true)).status, 409, 'force cannot duplicate a Point');
-    await runner.stopPointRun(target);
-    await runner.stopPointRun(first);
-    assert.equal((await launch(target)).status, 200, 'finished workers no longer conflict');
-  } finally {
-    await runner.shutdown();
-  }
-});
-
-test('workspace conflicts report every Git operation before creating a Run; force leaves markers alone', async t => {
-  const { store, apiUrl, bin, create, completed } = await httpFixture(t);
-  stubSuccessfulWorker(bin);
-  const pointId = create('Check Git');
-  const git = join(store.dataDir, '.git');
-  mkdirSync(git);
-  const markers = ['rebase-merge', 'rebase-apply', 'MERGE_HEAD', 'index.lock'];
-  for (const marker of markers) {
-    if (marker.startsWith('rebase-')) mkdirSync(join(git, marker));
-    else writeFileSync(join(git, marker), '');
-  }
-  const launch = (force?: boolean) => fetch(apiUrl + '/api/points/' + pointId + '/run', {
-    method: 'POST', body: JSON.stringify({ force }),
-  });
-  const res = await launch();
-  assert.equal(res.status, 409);
-  const body = await res.json();
-  assert.equal(body.code, 'WORKSPACE_CONFLICT');
-  assert.match(body.error, /index.lock/);
-  assert.deepEqual(body.conflicts, markers.map(marker => ({ kind: 'git', marker })));
-  assert.equal(store.getPoint(pointId)?.status, 'pending');
-  assert.deepEqual(store.listRunsForPoint(pointId), []);
-  assert.equal((await launch(true)).status, 200);
-  await completed;
-  assert.equal(store.getPoint(pointId)?.status, 'done');
-  assert.deepEqual(readdirSync(git).sort(), markers.sort());
-});
-
-test('workspace conflicts in a linked worktree subdirectory leave a rerun answer unapplied', async t => {
-  const { store, apiUrl, bin, create, goalId, completed } = await httpFixture(t);
-  stubSuccessfulWorker(bin);
-  const cwd = join(store.dataDir, 'src');
-  mkdirSync(cwd);
-  mkdirSync(join(store.dataDir, 'metadata'));
-  writeFileSync(join(store.dataDir, '.git'), 'gitdir: metadata\n');
-  writeFileSync(join(store.dataDir, 'metadata', 'index.lock'), '');
-  store.updateGoal(goalId, { cwd });
-  const id = create('Gate');
-  const gate = store.updatePoint(id, { status: 'needs_human', pendingQuestion: { question: 'Zone?', options: [], askedAt: now } });
-  const answer = (force?: boolean) => fetch(apiUrl + '/api/points/' + id + '/answer', {
-    method: 'POST', body: JSON.stringify({ answer: 'UTC', rerunPoint: true, force }),
-  });
-  assert.equal((await answer()).status, 409);
-  assert.deepEqual(store.getPoint(id), gate);
-  assert.equal((await answer(true)).status, 200);
-  await completed;
-  assert.equal(store.listRunsForPoint(id)[0].compiledPrompt.match(/UTC/g)?.length, 1);
-});
-
-test('workspace force cannot override the live upstream session guard, but allows fresh mode', async t => {
+test('live upstream session guard blocks auto inheritance while allowing fresh mode in the same workspace', async t => {
   const { store, runner, apiUrl, bin, goalId, taskId, create } = await httpFixture(t);
   isolateHome(t, store.dataDir);
   const releaseFile = join(store.dataDir, 'release');
@@ -4051,22 +3965,17 @@ if (!isResume && process.env.HOLD_AFTER_COMMIT === pointId) {
   assert.equal(store.getPoint(a)?.status, 'done');
   assert.equal(runner.getLiveRunIds().length, 1);
 
-  // Even an explicit workspace override cannot share A's live native session.
+  // B cannot inherit A's live native session while A is still running.
   const autoRes = await fetch(`${apiUrl}/api/points/${b}/run`, {
-    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ mode: 'auto', force: true }),
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ mode: 'auto' }),
   });
   assert.equal(autoRes.status, 409);
   assert.match(await autoRes.text(), /Upstream session is still active/);
   assert.equal(store.listRunsForPoint(b).length, 0);
 
-  // A is done but still live. Fresh mode needs explicit workspace confirmation.
-  const conflict = await fetch(`${apiUrl}/api/points/${b}/run`, {
-    method: 'POST', body: JSON.stringify({ mode: 'fresh' }),
-  });
-  assert.equal(conflict.status, 409);
-  assert.equal((await conflict.json()).code, 'WORKSPACE_CONFLICT');
+  // Fresh mode starts immediately in the same workspace without sharing A's live session.
   const freshRes = await fetch(`${apiUrl}/api/points/${b}/run`, {
-    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ mode: 'fresh', force: true }),
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ mode: 'fresh' }),
   });
   assert.equal(freshRes.status, 200, await freshRes.text());
   await waitFor(() => store.getPoint(b)?.status === 'done', 'B fresh done');
@@ -4081,6 +3990,96 @@ if (!isResume && process.env.HOLD_AFTER_COMMIT === pointId) {
   assert.equal(autoAfter.status, 200, await autoAfter.text());
   await waitFor(() => store.listRunsForPoint(b)[0]?.status === 'done' && store.listRunsForPoint(b).length === 2, 'B auto done');
   assert.equal(store.listRunsForPoint(b)[0].sessionStrategy, 'append_upstream');
+});
+
+test('active native session guard blocks resuming a Point while a downstream append is live, before applying answers', async t => {
+  const { store, runner, apiUrl, bin, goalId, taskId, create } = await httpFixture(t);
+  isolateHome(t, store.dataDir);
+  const releaseFile = join(store.dataDir, 'release-append');
+  writeFileSync(bin, `#!/usr/bin/env node
+const fs = require('node:fs');
+if (process.argv[2] !== 'exec') process.exit(0);
+const pointId = process.env.TRIFOLD_POINT_ID;
+if (process.env.HOLD_BEFORE_SESSION === pointId) {
+  fs.writeFileSync(${JSON.stringify(store.dataDir)} + '/' + pointId + '.started', 'ok');
+  const timer = setInterval(() => {
+    if (fs.existsSync(${JSON.stringify(releaseFile)})) {
+      clearInterval(timer);
+      console.log(JSON.stringify({ type: 'thread.started', thread_id: 'thread-shared' }));
+      console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'done ' + pointId } }));
+      process.exit(0);
+    }
+  }, 20);
+} else {
+  console.log(JSON.stringify({ type: 'thread.started', thread_id: pointId === process.env.SHARED_OWNER ? 'thread-shared' : 'thread-' + pointId }));
+  console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'done ' + pointId } }));
+}
+`, { mode: 0o755 });
+
+  const waitFor = async (check: () => boolean, label: string) => {
+    for (let i = 0; i < 200; i++) {
+      if (check()) return;
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    assert.fail('Timed out waiting for ' + label);
+  };
+
+  const a = create('Upstream A');
+  const b = store.createPoint({ goalId, taskId, title: 'Downstream B', prompt: 'B', dependsOn: [a] }).point.id;
+  const c = create('Parallel C');
+  setEnv(t, 'SHARED_OWNER', a);
+  setEnv(t, 'HOLD_BEFORE_SESSION', b);
+
+  try {
+    await runner.startPointRun({ pointId: a });
+    await waitFor(() => store.getPoint(a)?.status === 'done', 'A done');
+    assert.equal(store.getPoint(a)?.nativeSessionId, 'thread-shared');
+
+    // B appends to A's session and pauses before emitting thread.started, so B.nativeSessionId is still null.
+    await runner.startPointRun({ pointId: b });
+    await waitFor(() => existsSync(join(store.dataDir, b + '.started')), 'B started');
+    assert.equal(store.getPoint(b)?.nativeSessionId, null);
+
+    const resumeA = await fetch(`${apiUrl}/api/points/${a}/run`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ mode: 'resume' }),
+    });
+    assert.equal(resumeA.status, 409);
+    assert.match(await resumeA.text(), /Native session is still active/);
+    assert.equal(store.listRunsForPoint(a).length, 1);
+
+    // An answer-and-rerun targeting the active native session leaves the decision unapplied.
+    const gatedA = store.updatePoint(a, {
+      status: 'needs_human',
+      pendingQuestion: { question: 'Proceed?', options: [], askedAt: now },
+    });
+    const answerBlocked = await fetch(`${apiUrl}/api/points/${a}/answer`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ answer: 'Yes', rerunPoint: true }),
+    });
+    assert.equal(answerBlocked.status, 409);
+    assert.deepEqual(store.getPoint(a), gatedA);
+    assert.equal(store.listRunsForPoint(a).length, 1);
+
+    // Parallel work in the same workspace remains unrestricted.
+    const parallelC = await fetch(`${apiUrl}/api/points/${c}/run`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ mode: 'auto' }),
+    });
+    assert.equal(parallelC.status, 200, await parallelC.text());
+    await waitFor(() => store.getPoint(c)?.status === 'done', 'C done');
+
+    // Once B exits (marked stale because upstream A switched to needs_human), answering and resuming A succeeds cleanly.
+    writeFileSync(releaseFile, 'go');
+    await waitFor(() => runner.getLiveRunIds().length === 0, 'B exit');
+    assert.equal(store.getPoint(b)?.status, 'stale');
+    const answerAfter = await fetch(`${apiUrl}/api/points/${a}/answer`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ answer: 'Yes', rerunPoint: true }),
+    });
+    assert.equal(answerAfter.status, 200, await answerAfter.text());
+    await waitFor(() => store.getPoint(a)?.status === 'done' && store.listRunsForPoint(a).length === 2, 'A resumed done');
+    assert.equal(store.listRunsForPoint(a)[0].sessionStrategy, 'resume_self');
+  } finally {
+    writeFileSync(releaseFile, 'go');
+    await runner.shutdown();
+  }
 });
 
 test('Task archive CLI sets and restores only the named task without a Goal or worker context', async t => {

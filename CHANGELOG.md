@@ -6,12 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Removed
+- Removed the local workspace-conflict guard (`WORKSPACE_CONFLICT` 409 checks for same-directory live runs and Git merge/rebase/index-lock markers, the confirmation modal, and `force` / `--force` option on `run` and `answer`). Parallel runs in the same directory now start directly, while hard guards for duplicate Point runs and concurrent writes to an active native session remain enforced.
+
 ### Added
 - Discover Codex bundled with VS Code or VS Code Server and AGY in its local install directory. Windows workers can use npm shims and compatible batch launchers.
 
 ### Fixed
 - Cancel in-flight Point context/session previews and pending graph refreshes before deleting a Point or Task, preventing transient 404 errors during rapid deletion.
 - Compute blocked-Point readiness and topological graph layout in linear time for large DAGs.
+
+### Changed
+- Open the Goal title menu to view the background, workspace paths and usage together, or edit the background and browse SSH sessions.
 
 ## [0.10.0] - 2026-12-17
 

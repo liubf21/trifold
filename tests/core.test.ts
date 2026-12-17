@@ -2906,7 +2906,7 @@ test('operator gates reject early, replayed, moved and outdated decisions', asyn
   await request('POST', path + '/answer', answer, 409);
   store.updatePoint(gate.id, { status: 'needs_human' });
   await request('POST', path + '/answer', answer, 409);
-  await request('POST', path + '/run', { force: true, refuseNeedsHuman: false }, 409);
+  await request('POST', path + '/run', { refuseNeedsHuman: false }, 409);
   assert.deepEqual((await status()).questions, []);
   store.updatePoint(input.id, { status: 'done' });
   const questionId = (await status()).questions[0].questionId;

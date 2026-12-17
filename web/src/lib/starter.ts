@@ -12,6 +12,12 @@ export function goalLabel(goal: Goal) {
   return showEnglishStarter(goal) ? 'Starter · Add a to-do feature' : goal.title;
 }
 
+export function goalDescription(goal: Goal) {
+  return showEnglishStarter(goal)
+    ? 'Write a development ticket for a new to-do list feature using only the given details.'
+    : goal.description;
+}
+
 export function displayTasks(goal: Goal, tasks: Task[]): Task[] {
   if (language() !== 'en') return tasks;
   const example = showEnglishStarter(goal);
