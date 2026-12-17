@@ -313,11 +313,30 @@ test('an interrupted reply to an answer says that it may have been recorded', as
   assert.match(stderr, /may have been applied/);
 });
 
+test('status and wait surface a worker question even after Task archive', async t => {
+  const { cli, goalId, store, create, createRun } = await serve(t);
+  const worker = create('Worker');
+  store.updatePoint(create('Later'), { status: 'needs_human' });
+  const run = createRun(worker);
+  store.updateRun(run.id, { status: 'done' });
+  store.updateTask(store.getPoint(worker)!.taskId, { archived: true });
+  store.updatePointRuntime(worker, { status: 'needs_human', lastRunId: run.id,
+    pendingQuestion: { question: 'Continue?', runId: run.id, options: [], askedAt: run.startedAt } });
+  for (const command of ['status', 'wait']) {
+    const result = await cli([command, '--goal', goalId, '--json']);
+    assert.equal(result.code, 0);
+    const view = JSON.parse(result.stdout);
+    assert.deepEqual([view.reason, view.needsHuman.map((p: { id: string }) => p.id)], ['needs_human', [worker]]);
+  }
+});
+
 test('automatic preview excludes manual stops but not work independent of a decision', async t => {
   const { cli, goalId, store, create, createRun, ask } = await serve(t);
   const gate = create('Decision'), stopped = create('Stopped'), free = create('Free');
   ask(gate, '2026-01-01T00:00:00.000Z');
-  create('After decision', gate);
+  const intermediate = create('Previous result', gate);
+  store.updatePoint(intermediate, { status: 'done' });
+  create('After decision', intermediate);
   store.updateRun(createRun(stopped).id, { status: 'stopped' });
   const preview = await cli(['auto', goalId, 'on', '--json']);
   assert.equal(preview.code, 3);

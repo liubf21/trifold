@@ -845,8 +845,10 @@ export class TrifoldStore implements StoreLike {
       const points = this.listPoints(goalId);
       const edges = this.listEdges(goalId);
       const byId = new Map(points.map(p => [p.id, p]));
+      const tasks = this.listTasks(goalId);
+      const descriptions = new Map(tasks.map(t => [t.id, t.description]));
       for (const p of points) {
-        if (p.status === 'needs_human') p.questionId = questionId(p, goal, edges, byId);
+        if (p.status === 'needs_human') p.questionId = questionId(p, goal, descriptions.get(p.taskId)!, edges, byId);
       }
       const runsByPoint: Record<string, Run[]> = {};
       for (const point of points) runsByPoint[point.id] = [];
@@ -857,7 +859,7 @@ export class TrifoldStore implements StoreLike {
         if (live.has(run.id)) active.push(run.id);
       }
       return {
-        goal, tasks: this.listTasks(goalId), points, edges,
+        goal, tasks, points, edges,
         runsByPoint, crossReads: this.listCrossReadsForGoal(goalId), liveRunIds: active,
       };
     }, 'read');

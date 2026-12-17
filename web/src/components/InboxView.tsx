@@ -1,5 +1,5 @@
 import { isActiveHumanGate } from '../../../shared/human-gate.ts';
-import { DecisionForm, type AnswerPoint } from './DecisionForm.tsx';
+import { decisionKey, DecisionForm, type AnswerPoint } from './DecisionForm.tsx';
 import { diagnostic, failureMessage } from '../lib/diagnostics.ts';
 import { tr } from '../lib/i18n.ts';
 import { useMemo, useState } from 'react';
@@ -483,7 +483,7 @@ export function NeedsHumanCard({
 }) {
   return (
     <DecisionForm
-      key={point.questionId}
+      key={decisionKey(point)}
       point={point}
       downstreamCount={downstreamCount}
       onAnswer={onAnswer}

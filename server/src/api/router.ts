@@ -659,8 +659,9 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           const live = new Set(runner.getLiveRunIds());
           const running = points.filter(p => p.activeRunId && live.has(p.activeRunId));
           const launching = points.filter(p => runner.isLaunching(p.id));
-          const questions = active.filter(p => isActiveHumanGate(p, byId, edges)).map(p => ({
-            ...pointSummary(p), questionId: questionId(p, goal, edges, byId), question: p.pendingQuestion?.question || p.prompt,
+          const descriptions = new Map(tasks.map(t => [t.id, t.description]));
+          const questions = points.filter(p => isActiveHumanGate(p, byId, edges, archived)).map(p => ({
+            ...pointSummary(p), questionId: questionId(p, goal, descriptions.get(p.taskId)!, edges, byId), question: p.pendingQuestion?.question || p.prompt,
             options: p.pendingQuestion?.options ?? [], previousAnswer: p.pendingQuestion?.answer ?? null,
           }));
           const state = questions.length ? 'needs_human' : failed.length ? 'failed'
@@ -1037,7 +1038,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             if (body.questionId !== undefined) {
               const goal = store.getGoal(point.goalId)!;
               const byId = new Map(store.listPoints(goal.id).map(p => [p.id, p]));
-              if (body.questionId !== questionId(point, goal, store.listEdges(goal.id), byId)) {
+              if (body.questionId !== questionId(point, goal, store.getTask(point.taskId)!.description, store.listEdges(goal.id), byId)) {
                 throw new WorkerConflictError('The question has changed. Read it again before answering');
               }
             }

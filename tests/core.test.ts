@@ -2147,10 +2147,13 @@ test('a legacy worker question recovered by an older server is still due', t => 
     question: 'Ready?', options: [], askedAt: previous.startedAt,
   } });
   const reopened = new TrifoldStore(store.dataDir);
-  t.after(() => reopened.close());
-  assert.deepEqual(reopened.reconcileOrphanedRuns(), []);
-  const points = new Map(reopened.listPoints(goalId).map(p => [p.id, p]));
-  assert.equal(isActiveHumanGate(points.get(gate.id)!, points, reopened.listEdges(goalId)), true);
+  try {
+    assert.deepEqual(reopened.reconcileOrphanedRuns(), []);
+    const points = new Map(reopened.listPoints(goalId).map(p => [p.id, p]));
+    assert.equal(isActiveHumanGate(points.get(gate.id)!, points, reopened.listEdges(goalId)), true);
+  } finally {
+    reopened.close();
+  }
 });
 
 test('an answer cannot release later work after the inputs of the question changed', async t => {
@@ -2816,6 +2819,34 @@ test('Task archive leaves space left of each consumer for archived inputs withou
   assert.ok(left.x - layout.lanes[0].x >= 120, 'single input badge fits inside the lane');
   assert.ok(right.x - (left.x + left.width) >= 220, 'input selector clears the preceding card');
   assert.ok(right.x + right.width <= layout.lanes[0].x + layout.lanes[0].width);
+});
+
+test('an archived Task still surfaces worker questions but not planned gates in status', async t => {
+  const { store, goalId, task, point, run, request } = apiFixture(t);
+  const worker = point('Working');
+  store.updatePoint(point('Planned').id, { status: 'needs_human' });
+  const current = run(worker);
+  store.updatePointRuntime(worker.id, { activeRunId: current.id, status: 'running' });
+  await request('PATCH', 'tasks/' + task.id, { archived: true });
+  await request('POST', 'points/' + worker.id + '/agent/ask-human', { question: 'Deploy?', runId: current.id });
+  const { questions, state } = await request('GET', 'goals/' + goalId + '/status');
+  assert.equal(state, 'needs_human');
+  assert.deepEqual(questions.map((p: Point) => p.id), [worker.id]);
+});
+
+test('a new Task description invalidates the question ID of a planned gate', async t => {
+  const { store, goalId, task, point, request } = apiFixture(t);
+  const gate = point('Deploy?');
+  store.updatePoint(gate.id, { status: 'needs_human' });
+  const status = () => request('GET', 'goals/' + goalId + '/status');
+  const old = (await status()).questions[0].questionId;
+  await request('PATCH', 'tasks/' + task.id, { description: 'Production instead of staging' });
+  const answer = (questionId: string, code: number) =>
+    request('POST', 'points/' + gate.id + '/answer', { answer: 'Proceed', questionId }, code);
+  await answer(old, 409);
+  const latest = (await status()).questions[0].questionId;
+  assert.equal(store.getGoalGraphSnapshot(goalId, [])!.points[0].questionId, latest);
+  await answer(latest, 200);
 });
 
 test('Task archive never stops an active Run or changes its snapshot', async t => {

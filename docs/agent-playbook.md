@@ -138,7 +138,7 @@ trifold auto "$goal" on
 
 - **One Point:** `run` targets a Point directly, not just ready work. Check inputs yourself. A human gate requires `answer` instead. If a local Run or Git operation conflicts, wait or isolate the work. Only after explicit confirmation of that conflict may you retry with `--force --yes`. This does not override gate or session conflicts.
 - **One wave:** `run-ready` fills up to three slots with ready `pending` Points. Add `--include-stale` to include ready stale work. Manual waves do not observe the automatic failure pause. Check `started` in the JSON result.
-- **Persistent automation:** `auto on` can start paid work immediately and after successful completions or exits at a human gate, without a planner. It uses up to three live slots per Goal, not a lifetime budget. A setting change does not prove a launch. Graph edits alone do not trigger dispatch. `trifold auto "$goal" off` disables future starts immediately. It does not stop workers. Use `trifold stop "$point"` only when authorized to interrupt that Point.
+- **Persistent automation:** `auto on` can start paid work immediately and after successful completions or exits at a human gate, without a planner. It uses up to three live slots per Goal, not a lifetime budget. A setting change does not prove a launch. Graph edits alone do not trigger dispatch. `trifold auto "$goal" off` disables future starts immediately. It does not stop workers. Use `trifold stop "$point"` only when authorized to interrupt that Point. If a worker hangs after committing, the UI hides Stop on the completed Point. Check the Running list in `trifold status --goal "$goal"` and use the same stop command for the still-live worker.
 
 Manual workspace warnings do **not** cover waves or auto-advance. They intentionally allow parallel work in a shared checkout. Resolve Git operations and isolate conflicting edits before dispatch.
 
@@ -204,7 +204,7 @@ Pass on only an answer the user gave. `status` and `wait` print the question ID 
 
 By default, a Point that has run before runs again with the answer, and a gate without runs only records it. Answer writes immediately without a preview. Even a finish-only decision can release paid downstream work with auto-advance on. Wait for worker exit before continuing. If the asking Run’s inputs have drifted or are unfinished, a finish-only answer with the latest ID records the decision but leaves the Point `stale`. Its dependents stay blocked. An outdated ID still returns 409. Never rerun without approval.
 
-A planned gate opens when all direct inputs are done. A worker question opens immediately. A decision recorded without a worker after the upgrade reopens if the work it was based on changes. Review the previous answer and the reason before keeping or replacing it. A direct `run` cannot take over a human gate. Exit code `4` means the Point was already answered or its question changed: check `status` again instead of retrying.
+A planned gate opens when all direct inputs are done. A worker question opens immediately, even if its Task has since been archived. Both `status` and `wait` report it. A decision recorded without a worker after the upgrade reopens if the work it was based on changes. Review the previous answer and the reason before keeping or replacing it. A direct `run` cannot take over a human gate. Exit code `4` means the Point was already answered or its question changed: check `status` again instead of retrying.
 
 #### Self-evolving review
 

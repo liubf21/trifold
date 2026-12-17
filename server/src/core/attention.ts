@@ -31,7 +31,7 @@ export function assessGoal(
 
   const archived = archivedTaskIds(graph.tasks);
   const active = points.filter(p => !archived.has(p.taskId));
-  const gates = active.filter(p => isActiveHumanGate(p, byId, edges));
+  const gates = points.filter(p => isActiveHumanGate(p, byId, edges, archived));
   const failed = active.filter(p => p.status === 'failed' && !resumingIds.has(p.id));
   // A Point can be done while its process is still exiting.
   const running = points.filter(p => p.status === 'running' || runs(p).some(r => live.has(r.id)));

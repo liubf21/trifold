@@ -1,5 +1,5 @@
 import { PointEffort } from './PointEffort.tsx';
-import { DecisionForm, type AnswerPoint } from './DecisionForm.tsx';
+import { decisionKey, DecisionForm, type AnswerPoint } from './DecisionForm.tsx';
 import { diagnostic, EVENT_KIND_LABEL, terminalResumeCommand } from '../lib/diagnostics.ts';
 import { displayTasks, goalLabel } from '../lib/starter.ts';
 import { language, tr, type Message } from '../lib/i18n.ts';
@@ -839,7 +839,7 @@ export function PointDrawer({
 
       {needsDecision && (
         <DecisionForm
-          key={point.questionId}
+          key={decisionKey(point)}
           point={point}
           downstreamCount={blastPoints.length}
           disabled={promptDirty || actionBusy !== null || savingPrompt}

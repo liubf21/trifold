@@ -9,6 +9,12 @@ export type AnswerPoint = (
   body: { answer: string; rerunPoint: boolean; questionId: string },
 ) => Promise<boolean>;
 
+// Context edits require a fresh confirmation, not a new draft. Replacing the question resets both.
+export function decisionKey(point: Point) {
+  const q = point.pendingQuestion;
+  return JSON.stringify([point.id, q?.runId, q?.askedAt]);
+}
+
 export function DecisionForm({
   point, downstreamCount, onAnswer, disabled = false, children,
 }: {
@@ -18,13 +24,19 @@ export function DecisionForm({
   disabled?: boolean;
   children: ReactNode;
 }) {
-  const [draft, setDraft] = useState('');
+  const [draft, updateDraft] = useState('');
+  const [reviewedId, setReviewedId] = useState(point.questionId);
+  const changed = Boolean(draft) && reviewedId !== point.questionId;
+  function setDraft(value: string) {
+    if (!draft) setReviewedId(point.questionId);
+    updateDraft(value);
+  }
   const [submitting, setSubmitting] = useState<'save' | 'run' | null>(null);
   const question = point.pendingQuestion;
   const workerQuestion = Boolean(question?.runId);
   const waitingForExit = Boolean(point.activeRunId);
   const answer = draft.trim();
-  const busy = !point.questionId || disabled || submitting !== null;
+  const busy = changed || !point.questionId || disabled || submitting !== null;
 
   async function submit(run: boolean, answer = draft.trim()) {
     if (!point.questionId || !answer || busy || (run && waitingForExit)) return;
@@ -63,6 +75,13 @@ export function DecisionForm({
       <div className="tf-decision-question">
         {question?.question || tr('请确认本步骤的决定。')}
       </div>
+      {changed && (
+        <div role="alert">
+          {tr('拍板依据已变化，草稿已保留。请核对最新内容再提交。')}
+          <button type="button" className="tf-btn tf-btn-sm" disabled={disabled || submitting !== null}
+            onClick={() => setReviewedId(point.questionId)}>{tr('已重新核对')}</button>
+        </div>
+      )}
       {question?.answeredAt && (
         <div className="tf-decision-previous">
           <div>

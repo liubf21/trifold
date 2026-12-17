@@ -66,9 +66,9 @@ export function gateNotDueReason(store: StoreLike, point: Point): string | null 
 }
 
 // Bind the decision to the brief, placement and direct inputs the operator saw.
-export function questionId(p: Point, goal: Goal, edges: Edge[], byId: ReadonlyMap<string, Point>): string {
+export function questionId(p: Point, goal: Goal, taskDescription: string, edges: Edge[], byId: ReadonlyMap<string, Point>): string {
   const inputs = edges.filter(e => e.toPointId === p.id).map(e => [e.fromPointId, byId.get(e.fromPointId)?.version]);
-  const context = [goal.id, goal.description, goal.cwd, goal.remote, p.taskId, p.id, p.version,
+  const context = [goal.id, goal.description, goal.cwd, goal.remote, p.taskId, taskDescription, p.id, p.version,
     p.title, p.prompt, p.pendingQuestion, inputs];
   return 'q_' + createHash('sha256').update(JSON.stringify(context)).digest('base64url');
 }

@@ -322,6 +322,8 @@ export const english = {
   '已在「{0}」': 'In “{0}”',
   '仅元数据': 'Metadata only',
   '确认并继续执行': 'Save & run',
+  '拍板依据已变化，草稿已保留。请核对最新内容再提交。': 'The decision context changed. Your draft was kept. Review the latest details before submitting.',
+  '已重新核对': 'Reviewed changes',
   '请先撤销或保存指令修改再拍板。保存修改后请重新核对问题。': 'Discard or save the instruction changes before answering. Review the question again after saving.',
   '确认决定': 'Save decision',
   '只保存并结束本步': 'Save & finish step',

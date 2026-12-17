@@ -3,8 +3,9 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import {
-  accessSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync,
+  accessSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync,
 } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -1351,8 +1352,19 @@ function createPageChecks(fixture, width, height) {
     const requests = [];
     let warning = '';
     let live = false;
+    let savedPrompt;
     window.confirm = text => { warning = text; return false; };
     window.fetch = async (url, init) => {
+      if (init?.method === 'PATCH' && url.endsWith('/points/' + fixture.gate.id)) {
+        savedPrompt = JSON.parse(init.body).prompt;
+        return Response.json({ staledPointIds: [] });
+      }
+      if (savedPrompt && url.endsWith('/graph')) {
+        const graph = await (await fetch(url, init)).json();
+        const p = graph.points.find(p => p.id === fixture.gate.id);
+        Object.assign(p, { prompt: savedPrompt, version: p.version + 1, questionId: 'q_edited' });
+        return Response.json(graph);
+      }
       if (live && /\/graph$/.test(url)) {
         const graph = await (await fetch(url, init)).json();
         const point = graph.points.find(p => p.id === fixture.gate.id);
@@ -1397,6 +1409,18 @@ function createPageChecks(fixture, width, height) {
         $(decision + ' textarea').value === 'Approve', 'enable continuation without losing the draft after exit');
       check(requests[2]?.url === `/api/points/${fixture.gate.id}/answer` && requests[2].rerunPoint &&
         requests[3]?.url === `/api/points/${fixture.gate.id}/stop`, 'answer-and-continue or stop failed');
+      setVal($(decision + ' textarea'), 'Deploy after checking');
+      setVal($('#drawer-prompt'), 'Changed instructions');
+      await click('.tf-drawer section button', '保存');
+      await wait(() => savedPrompt && !find('.tf-drawer button', '撤销'), 'prompt saved');
+      check($(decision + ' textarea').value === 'Deploy after checking', 'saving the prompt discarded a decision draft');
+      check(!!find(decision, '拍板依据已变化') && $(decision + ' button[type="submit"]').disabled,
+        'draft must be reviewed against the changed context');
+      await click(decision + ' button', '已重新核对');
+      $(decision).requestSubmit();
+      await wait(() => requests.length === 5, 'reviewed submission');
+      check(requests[4].questionId === 'q_edited' && requests[4].answer === 'Deploy after checking',
+        'wrong question after reviewing a draft');
     } finally { Object.assign(window, { fetch, confirm }); }
     await closeDrawer();
   });
@@ -2520,17 +2544,23 @@ async function main() {
       if (stderr) console.error('Chrome stderr:\n' + stderr.trimEnd());
       if (page) report(`Chrome disconnected unexpectedly (${browser.signalCode ?? browser.exitCode ?? 'CDP closed'})`);
     }
-    page?.ws.close();
     if (browser?.pid && browser.exitCode === null && !browser.signalCode) {
       const exited = once(browser, 'exit');
-      browser.kill();
-      const timer = setTimeout(() => browser.kill('SIGKILL'), 3000);
+      // Ask Chrome to flush the profile and stop its helpers before deleting their files.
+      const timer = setTimeout(() => browser.kill('SIGKILL'), 5000);
+      if (page?.ws.readyState === WebSocket.OPEN) {
+        // Chrome can close the socket before acknowledging Browser.close.
+        void page.send('Browser.close').catch(() => browser.kill());
+      } else {
+        browser.kill();
+      }
       await exited;
       clearTimeout(timer);
     }
+    page?.ws.close();
     for (const message of failures) console.error(message);
     // Chrome helpers can still be flushing profile files after the parent exits.
-    rmSync(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 250 });
+    await rm(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 250 });
   }
   if (failures.size) {
     throw new Error(`UI verification failed: ${failures.size} distinct findings.`);

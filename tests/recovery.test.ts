@@ -462,7 +462,9 @@ test('a restart skips archived work and resumes only independent active work acr
   const active = store.createTask({ goalId, title: 'Active' });
   const add = (title: string, dependsOn: string[] = []) =>
     store.createPoint({ goalId, taskId: active.id, title, prompt: title, dependsOn }).point.id;
-  const gate = add('Decision'), blocked = add('Dependent', [gate]), free = add('Independent');
+  const gate = add('Decision'), middle = add('Previous result', [gate]);
+  store.updatePoint(middle, { status: 'done' });
+  const blocked = add('Dependent', [middle]), free = add('Independent');
   store.updatePoint(gate, { status: 'needs_human' });
   const runner = newRunner();
   assert.deepEqual((await runner.maybeAutoAdvance(goalId)).startedRuns.map(r => r.pointId), [free]);
