@@ -22,8 +22,8 @@ import { HarnessRunner } from '../server/src/harnesses/runner.ts';
 import { listSshHosts } from '../server/src/harnesses/ssh.ts';
 import { InvalidEdgeEndpointError, TrifoldStore } from '../server/src/core/store.ts';
 import {
-  applyGraphPatch, EdgeConflictError, forkPoint, getDownstreamPointIds, getReadyPoints, isGraphPatchOp,
-  propagateGoalStale, propagateStale, wouldCreateCycle,
+  applyGraphPatch, EdgeConflictError, forkPoint, getDownstreamPointIds, getReadyPoints, GOAL_DESCRIPTION_CHANGED,
+  isGraphPatchOp, propagateGoalStale, propagateStale, wouldCreateCycle,
 } from '../server/src/core/graph.ts';
 import { compilePointPrompt, isTrifoldSkillInstalled, planPointContext } from '../server/src/core/context-compiler.ts';
 import { TrifoldEventBus } from '../server/src/core/events.ts';
@@ -261,7 +261,7 @@ test('staleness crosses pending nodes; goal changes cover all branches', t => {
   assert.deepEqual(store.getPoint(d.id), gate);
   assert.equal(store.getPoint(e.id)?.status, 'done');
   assert.deepEqual(propagateStale(store, a.id, 'Again'), []);
-  assert.deepEqual(propagateGoalStale(store, goalId, 'Policy'), [a.id, e.id]);
+  assert.deepEqual(propagateGoalStale(store, goalId, GOAL_DESCRIPTION_CHANGED, 'Policy'), [a.id, e.id]);
   assert.deepEqual(store.getPoint(d.id), gate);
 });
 
@@ -531,7 +531,9 @@ test('resume and inheritance refresh only the Goal when the target or source car
   const description = 'Only use audited data';
   await request('PATCH', 'goals/' + goal.id, { description });
   assert.equal(store.getPoint(source.id)?.staleReason, '目标描述已变更');
+  assert.deepEqual(store.getPoint(source.id)?.staleCodes, ['goal_description_changed']);
   assert.equal(store.getPoint(child.id)?.staleReason, null);
+  assert.deepEqual(store.getPoint(child.id)?.staleCodes, []);
   for (const [target, query, strategy] of [
     [source, 'mode=resume', 'resume_self'],
     [child, 'inheritStrategy=append', 'append_upstream'],
@@ -544,9 +546,19 @@ test('resume and inheritance refresh only the Goal when the target or source car
     assert.doesNotMatch(plan.compiledPrompt, /No network|Workspace cwd:|Task:|TRIFOLD_CLI/);
   }
 
-  store.updatePoint(source.id, { staleReason: '上游目标描述已变更' });
-  const resume = await request('GET', `points/${source.id}/context?mode=resume`);
-  assert.ok(!resume.compiledPrompt.includes(description));
+  // Context refresh depends on structured staleCodes, not Chinese display prose.
+  store.updatePoint(source.id, { staleReason: 'Goal brief updated in English' });
+  const englishReason = await request('GET', `points/${source.id}/context?mode=resume`);
+  assert.ok(englishReason.compiledPrompt.includes(description));
+
+  store.updatePoint(source.id, { staleReason: '目标描述已变更', staleCodes: [] });
+  const proseOnly = await request('GET', `points/${source.id}/context?mode=resume`);
+  assert.ok(!proseOnly.compiledPrompt.includes(description));
+
+  store.updatePoint(source.id, { staleCodes: ['goal_description_changed'] });
+  store.updatePoint(source.id, { staleReason: null });
+  assert.deepEqual(store.getPoint(source.id)?.staleCodes, []);
+  await request('PATCH', 'points/' + source.id, { staleCodes: ['not_a_code'] }, 400);
 });
 
 test('imported sessions receive the missing Trifold context on resume and inheritance', t => {
@@ -1574,15 +1586,47 @@ test('PATCH task description and goal cwd invalidate completed work and refresh 
   const taskPatch = await request('PATCH', 'tasks/' + task.id, { description: 'TASK_LIMIT_FIVE' });
   assert.deepEqual(taskPatch.staledPointIds, [a.id, b.id]);
   assert.equal(store.getPoint(a.id)?.staleReason, '任务描述已变更');
+  assert.deepEqual(store.getPoint(a.id)?.staleCodes, ['task_description_changed']);
+  assert.deepEqual(store.getPoint(b.id)?.staleCodes, ['upstream_changed']);
   const resumedTask = await request('GET', `points/${a.id}/context?mode=resume`);
   assert.ok(resumedTask.compiledPrompt.includes('TASK_LIMIT_FIVE'));
   assert.ok(!resumedTask.compiledPrompt.includes('Workspace cwd:'));
 
   const goalCwdPatch = await request('PATCH', 'goals/' + goalId, { cwd: '/workspace/new-root' });
   assert.deepEqual(goalCwdPatch.staledPointIds, []);
+  assert.deepEqual(store.getPoint(a.id)?.staleCodes, ['task_description_changed', 'goal_cwd_changed']);
   const resumedCwd = await request('GET', `points/${a.id}/context?mode=resume`);
   assert.ok(resumedCwd.compiledPrompt.includes('TASK_LIMIT_FIVE'));
   assert.ok(resumedCwd.compiledPrompt.includes('Workspace cwd: /workspace/new-root'));
+});
+
+test('staleCodes migration backfills legacy Chinese context-change markers once on reopen', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'stale-codes-migrate-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const initial = new TrifoldStore(dir);
+  const goalId = initial.createGoal({ title: 'Legacy', cwd: dir }).id;
+  const taskId = initial.createTask({ goalId, title: 'Main' }).id;
+  const p1 = initial.createPoint({ goalId, taskId, title: 'One', prompt: '1' }).point.id;
+  const p2 = initial.createPoint({ goalId, taskId, title: 'Two', prompt: '2' }).point.id;
+  const p3 = initial.createPoint({ goalId, taskId, title: 'Three', prompt: '3' }).point.id;
+  const p4 = initial.createPoint({ goalId, taskId, title: 'Four', prompt: '4' }).point.id;
+  initial.close();
+
+  const legacy = new DatabaseSync(join(dir, 'trifold.sqlite'));
+  legacy.exec('ALTER TABLE points DROP COLUMN staleCodes');
+  const setReason = legacy.prepare('UPDATE points SET staleReason = ? WHERE id = ?');
+  setReason.run('目标描述已变更', p1);
+  setReason.run('运行期间目标描述已变更；任务描述已变更 (v1 → v2)', p2);
+  setReason.run('目标远端 SSH 配置已变更；目标工作目录已变更', p3);
+  setReason.run('上游目标描述已变更', p4);
+  legacy.close();
+
+  const upgraded = new TrifoldStore(dir);
+  assert.deepEqual(upgraded.getPoint(p1)?.staleCodes, ['goal_description_changed']);
+  assert.deepEqual(upgraded.getPoint(p2)?.staleCodes, ['goal_description_changed', 'task_description_changed']);
+  assert.deepEqual(upgraded.getPoint(p3)?.staleCodes, ['goal_remote_changed', 'goal_cwd_changed']);
+  assert.deepEqual(upgraded.getPoint(p4)?.staleCodes, []);
+  upgraded.close();
 });
 
 test('cross-goal move rolls back both graphs if updating Run history fails', t => {

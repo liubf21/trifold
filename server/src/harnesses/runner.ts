@@ -15,7 +15,8 @@ import type {
 import { autoResumeCount, planPointContext } from '../core/context-compiler.ts';
 import { newEventsPath, removeRunEvents } from '../core/events.ts';
 import {
-  gateNotDueReason, getReadyPoints, graphPatchFields, isGraphPatchOp, propagateStale, runConclusionPatch, type TransactionalStore,
+  gateNotDueReason, getReadyPoints, graphPatchFields, isGraphPatchOp, mergeReason, mergeStaleCodes, propagateStale,
+  runConclusionPatch, type TransactionalStore,
 } from '../core/graph.ts';
 import { buildDeterministicOrganizePlan, buildOrganizePrompt, validateOrganizePlan } from '../core/session-organizer.ts';
 import { ensureActiveTask, TargetGoalNotFoundError } from '../core/store.ts';
@@ -793,7 +794,7 @@ export class HarnessRunner implements HarnessRunnerLike {
     if (point.harness !== harness || args.model) store.updatePoint(pointId, { harness, model });
     const running = this.runtime(pointId, {
       status: 'running', activeRunId: run.id, nativeSessionId: initialNativeId, nativeSessionPath: run.nativeSessionPath,
-      pendingQuestion: null, staleReason: null,
+      pendingQuestion: null, staleReason: null, staleCodes: [],
     });
     const ids = { goalId, pointId, runId: run.id };
     let active: Active | undefined;
@@ -914,7 +915,8 @@ export class HarnessRunner implements HarnessRunnerLike {
           if (interrupted) runtime.status = 'failed';
           else if (stopped) {
             runtime.status = initial.status === 'stale' ? 'stale' : 'pending';
-            runtime.staleReason = initial.staleReason;
+            runtime.staleReason = point.staleReason ? mergeReason(initial.staleReason, point.staleReason) : initial.staleReason;
+            runtime.staleCodes = mergeStaleCodes(initial.staleCodes, point.staleCodes);
           } else if (error) runtime.status = 'failed';
           else Object.assign(runtime, runConclusionPatch(store, point, current, {
             summary, artifacts: [], highlights: [], updatedAt: endedAt, source: 'stream_extract',

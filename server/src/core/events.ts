@@ -245,7 +245,7 @@ export class TrifoldEventBus implements EventBusLike {
     }
     const exact = eventIndex !== undefined;
     const level = exact ? 'slice' : args.level;
-    const { id: pointId, title, status, harness, version, lockedByHuman, conclusion, pendingQuestion, staleReason } = point;
+    const { id: pointId, title, status, harness, version, lockedByHuman, conclusion, pendingQuestion, staleReason, staleCodes } = point;
     const from = exact ? 0 : Math.max(0, Math.trunc(args.from ?? 0));
     const limit = exact ? 1 : Math.max(0, Math.trunc(args.limit ?? 30));
     const totalEvents = level === 'card' && run ? sessionTail(run.eventsPath).next : 0;
@@ -253,7 +253,7 @@ export class TrifoldEventBus implements EventBusLike {
       level, pointId, runId: run?.id ?? null, harness: run?.harness ?? harness,
       nativeSessionId: run?.nativeSessionId ?? point.nativeSessionId,
       nativeSessionPath: run?.nativeSessionPath ?? point.nativeSessionPath,
-      card: { pointId, title, status, harness, version, lockedByHuman, conclusion, pendingQuestion, staleReason,
+      card: { pointId, title, status, harness, version, lockedByHuman, conclusion, pendingQuestion, staleReason, staleCodes,
         nativeSessionId: point.nativeSessionId, crossReads, ...(level === 'card' && { totalEvents }) },
       totalEvents, from, limit, events: [],
     };
