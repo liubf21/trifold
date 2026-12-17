@@ -27,12 +27,14 @@ const { HARNESSES, REASONING_EFFORTS } = await import(`../shared/types.${ext}`);
 const { id, request } = await import(`../server/src/cli/client.${ext}`);
 const { version } = createRequire(import.meta.url)('../package.json');
 
-const usage = `Usage: trifold [--host <host>] [--port <port>] [--data-dir <dir>] [--no-open]
+const usage = `Usage: trifold [--host <host>] [--port <port>] [--data-dir <dir>] [--no-open] [--supervised]
   Start the local app and open a browser (default: http://127.0.0.1:4319).
-  serve [same options] [--watch]  Start without opening a browser
-  --watch  Reload backend changes after workers and planners finish
+  serve [same options] [--supervised] [--watch]  Start without opening a browser
+  --supervised  Run under a reload supervisor for explicit graceful reload (\`trifold reload --yes\` or SIGHUP)
+  --watch       Also watch backend files and reload after workers and planners finish
   --help | --version
   doctor [--json] [--ssh <target> [--remote-cwd <dir>]]  Check local setup; SSH is opt-in
+  reload [--yes] [--wait [--timeout <seconds>]] [--json]  Drain active work and reload a supervised server
   status [--goal <id>] [--json]  Show what is running and what needs you
   wait --goal <id> [--after <cursor>] [--timeout <seconds>] [--json]
        Block until a decision, a failure, or a finished or idle Goal needs you
@@ -262,10 +264,17 @@ async function main([command, ...argv]) {
   if (command === undefined || command === 'serve' || command.startsWith('-')) {
     const { values } = parseArgs({
       args: command?.startsWith('-') ? [command, ...argv] : argv,
-      options: { host: string, port: string, 'data-dir': string, 'no-open': { type: 'boolean' }, watch: { type: 'boolean' } },
+      options: {
+        host: string, port: string, 'data-dir': string, 'no-open': { type: 'boolean' },
+        watch: { type: 'boolean' }, supervised: { type: 'boolean' },
+      },
     });
-    const { listen } = await import(`../server/src/${values.watch ? 'watch' : 'index'}.${ext}`);
-    const url = await listen({ host: values.host, port: values.port, dataDir: values['data-dir'] });
+    const supervised = Boolean(values.watch || values.supervised);
+    const { listen } = await import(`../server/src/${supervised ? 'watch' : 'index'}.${ext}`);
+    const url = await listen({
+      host: values.host, port: values.port, dataDir: values['data-dir'],
+      ...(supervised && { watch: Boolean(values.watch) }),
+    });
     if (command !== 'serve' && !values['no-open']) openBrowser(url);
     return;
   }

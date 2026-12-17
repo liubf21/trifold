@@ -159,6 +159,11 @@ test('npm tarball installs offline and serves the UI, CLI, MCP and Skill without
     assert.equal(graph.goal.cwd, join(cwd, 'local data', 'starter'));
     assert.ok(existsSync(graph.goal.cwd));
   });
+  await launch(options, bin, [...prefix, 'serve', '--supervised', '--host', '127.0.0.1', '--port', '0', '--data-dir', 'local data'], false, async url => {
+    const supervised = await (await fetch(url + '/api/health')).json();
+    assert.equal(supervised.reloadable, true);
+    assert.equal(supervised.generation, 1);
+  });
   await launch(options, bin, [...prefix, 'serve', '--watch', '--host', '127.0.0.1', '--port', '0', '--data-dir', 'local data'], false);
   assert.equal(health.dataDir, join(cwd, 'local data'));
   assert.ok(!existsSync(env.TRIFOLD_DATA_DIR!));
