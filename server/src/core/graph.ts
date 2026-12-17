@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { isActiveHumanGate } from '../../../shared/human-gate.ts';
 import type { StoreLike, UpdatePointRuntimeInput } from '../../../shared/interfaces.ts';
 import { archivedTaskIds, isArchivedConclusion, isHarness, isReasoningEffort } from '../../../shared/types.ts';
-import type { Edge, Goal, GraphPatchOp, Point, PointConclusion, Run } from '../../../shared/types.ts';
+import type { Edge, Goal, GraphPatchOp, Point, PointConclusion, Run, StaleCode } from '../../../shared/types.ts';
 
 export { getReadyPoints } from '../../../shared/ready-points.ts';
 
@@ -74,19 +74,24 @@ export function questionId(p: Point, goal: Goal, taskDescription: string, edges:
 }
 
 /** What a finished Point becomes when its inputs or brief change: a person's decision is asked again, other work goes stale. */
-export function outdatedPatch({ pendingQuestion: asked }: Point, staleReason: string) {
+export function outdatedPatch(
+  { pendingQuestion: asked, staleCodes }: Point,
+  staleReason: string,
+  codes: readonly StaleCode[] = [],
+) {
+  const nextCodes = mergeStaleCodes(staleCodes, codes);
   return asked?.answeredAt
-    ? { status: 'needs_human' as const, staleReason, pendingQuestion: { ...asked, askedAt: new Date().toISOString() } }
-    : { status: 'stale' as const, staleReason };
+    ? { status: 'needs_human' as const, staleCodes: nextCodes, staleReason, pendingQuestion: { ...asked, askedAt: new Date().toISOString() } }
+    : { status: 'stale' as const, staleCodes: nextCodes, staleReason };
 }
 
-function markStale(store: StoreLike, points: Point[], reason: string): string[] {
+function markStale(store: StoreLike, points: Point[], reason: string, codes: readonly StaleCode[] = []): string[] {
   // An unanswered question is not a completed result to invalidate.
   // One that is being asked again gets a new ID, so an answer meant for the previous change is refused.
   const changed = points.filter(point => point.status === 'done' ||
     (point.status === 'needs_human' && point.pendingQuestion?.answeredAt));
   for (const point of changed) {
-    store.updatePoint(point.id, outdatedPatch(point, reason));
+    store.updatePoint(point.id, outdatedPatch(point, reason, codes));
   }
   return changed.map(point => point.id);
 }
@@ -115,12 +120,31 @@ export function invalidateAddedPrerequisite(
   });
 }
 
-export const GOAL_DESCRIPTION_CHANGED = '目标描述已变更';
-export const GOAL_CWD_CHANGED = '目标工作目录已变更';
-export const GOAL_REMOTE_CHANGED = '目标远端 SSH 配置已变更';
-export const TASK_DESCRIPTION_CHANGED = '任务描述已变更';
+export const GOAL_DESCRIPTION_CHANGED: StaleCode = 'goal_description_changed';
+export const GOAL_CWD_CHANGED: StaleCode = 'goal_cwd_changed';
+export const GOAL_REMOTE_CHANGED: StaleCode = 'goal_remote_changed';
+export const TASK_DESCRIPTION_CHANGED: StaleCode = 'task_description_changed';
 
-function mergeReason(existing: string | null, next: string): string {
+export const STALE_CODE_LABELS: Record<StaleCode, string> = {
+  goal_description_changed: '目标描述已变更',
+  goal_cwd_changed: '目标工作目录已变更',
+  goal_remote_changed: '目标远端 SSH 配置已变更',
+  task_description_changed: '任务描述已变更',
+};
+
+export function formatStaleCodes(codes: readonly StaleCode[]): string {
+  return codes.map(code => STALE_CODE_LABELS[code]).join('；');
+}
+
+export function mergeStaleCodes(existing: readonly StaleCode[] | null | undefined, next: readonly StaleCode[]): StaleCode[] {
+  const merged = existing ? [...existing] : [];
+  for (const code of next) {
+    if (!merged.includes(code)) merged.push(code);
+  }
+  return merged;
+}
+
+export function mergeReason(existing: string | null, next: string): string {
   if (!existing) return next;
   const parts = existing.split('；');
   for (const part of next.split('；')) {
@@ -129,48 +153,77 @@ function mergeReason(existing: string | null, next: string): string {
   return parts.join('；');
 }
 
-function markContextChanged(store: StoreLike, points: Point[], reason: string): void {
+function markContextChanged(store: StoreLike, points: Point[], codes: readonly StaleCode[], reason: string): void {
+  const descriptionOnly = codes.length === 1 && codes[0] === GOAL_DESCRIPTION_CHANGED;
   for (const point of points) {
     const current = store.getPoint(point.id);
     if (!current) continue;
     if (current.status === 'running' || current.activeRunId ||
         (current.status === 'needs_human' && current.pendingQuestion?.runId)) {
-      store.updatePoint(current.id, { staleReason: mergeReason(current.staleReason, reason), bumpVersion: true });
+      store.updatePoint(current.id, {
+        staleCodes: mergeStaleCodes(current.staleCodes, codes),
+        staleReason: mergeReason(current.staleReason, reason),
+        bumpVersion: true,
+      });
     } else if (current.nativeSessionId && (['stale', 'failed', 'needs_human'].includes(current.status) ||
-        (current.status === 'done' && reason === GOAL_DESCRIPTION_CHANGED))) {
-      const merged = mergeReason(current.staleReason, reason);
-      if (merged !== current.staleReason) store.updatePoint(current.id, { staleReason: merged });
+        (current.status === 'done' && descriptionOnly))) {
+      const nextCodes = mergeStaleCodes(current.staleCodes, codes);
+      const nextReason = mergeReason(current.staleReason, reason);
+      if (nextCodes.length !== current.staleCodes.length || nextReason !== current.staleReason) {
+        store.updatePoint(current.id, { staleCodes: nextCodes, staleReason: nextReason });
+      }
     }
   }
 }
 
-export function propagateGoalStale(store: StoreLike, goalId: string, reason: string): string[] {
+export function propagateGoalStale(
+  store: StoreLike,
+  goalId: string,
+  codes: StaleCode | readonly StaleCode[],
+  reason?: string,
+): string[] {
+  const list = Array.isArray(codes) ? [...new Set(codes)] : [codes];
+  const displayReason = reason ?? formatStaleCodes(list);
+  const descriptionOnly = list.length === 1 && list[0] === GOAL_DESCRIPTION_CHANGED;
   return atomic(store, () => {
     const points = store.listPoints(goalId);
     // A new brief alone preserves archived conclusions. Workspace changes still invalidate them.
-    const archived = reason === GOAL_DESCRIPTION_CHANGED ? archivedTaskIds(store.listTasks(goalId)) : null;
+    const archived = descriptionOnly ? archivedTaskIds(store.listTasks(goalId)) : null;
     const targets = archived
       ? points.filter(p => !isArchivedConclusion(p, archived))
       : points;
-    const staled = markStale(store, targets, reason);
-    markContextChanged(store, points, reason);
+    const staled = markStale(store, targets, displayReason, list);
+    markContextChanged(store, points, list, displayReason);
     return staled;
   });
 }
 
-export function propagateTaskStale(store: StoreLike, goalId: string, taskId: string, reason: string): string[] {
+export function propagateTaskStale(
+  store: StoreLike,
+  goalId: string,
+  taskId: string,
+  codes: StaleCode | readonly StaleCode[] = TASK_DESCRIPTION_CHANGED,
+  reason?: string,
+): string[] {
+  const list = Array.isArray(codes) ? [...new Set(codes)] : [codes];
+  const displayReason = reason ?? formatStaleCodes(list);
   return atomic(store, () => {
     const points = store.listPoints(goalId);
     const edges = store.listEdges(goalId);
     const taskPoints = points.filter(point => point.taskId === taskId);
-    const affectedIds = new Set<string>();
+    const taskPointIds = new Set(taskPoints.map(point => point.id));
+    const downstreamIds = new Set<string>();
     for (const point of taskPoints) {
-      affectedIds.add(point.id);
-      for (const id of getDownstreamPointIds(edges, point.id)) affectedIds.add(id);
+      for (const id of getDownstreamPointIds(edges, point.id)) {
+        if (!taskPointIds.has(id)) downstreamIds.add(id);
+      }
     }
-    const affected = points.filter(point => affectedIds.has(point.id));
-    const staled = markStale(store, affected, reason);
-    markContextChanged(store, taskPoints, reason);
+    const crossTaskDownstream = points.filter(point => downstreamIds.has(point.id));
+    const staled = [
+      ...markStale(store, taskPoints, displayReason, list),
+      ...markStale(store, crossTaskDownstream, displayReason),
+    ];
+    markContextChanged(store, taskPoints, list, displayReason);
     return staled;
   });
 }
@@ -207,7 +260,10 @@ export function runConclusionPatch(
   const staleReason = runDriftReason(store, point, run);
   const ownVersionDrifted = Boolean(run && point.version !== run.pointVersion);
   return {
-    status: staleReason ? 'stale' : 'done', staleReason, pendingQuestion: null,
+    status: staleReason ? 'stale' : 'done',
+    staleReason,
+    staleCodes: staleReason ? point.staleCodes : [],
+    pendingQuestion: null,
     conclusion, bumpVersion: true,
     sessionVersion: run?.nativeSessionId && run.id === point.activeRunId
       ? (ownVersionDrifted ? run.pointVersion : point.version + 1)

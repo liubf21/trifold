@@ -22,13 +22,16 @@ import { HarnessRunner } from '../server/src/harnesses/runner.ts';
 import { listSshHosts } from '../server/src/harnesses/ssh.ts';
 import { InvalidEdgeEndpointError, TrifoldStore } from '../server/src/core/store.ts';
 import {
-  applyGraphPatch, EdgeConflictError, forkPoint, getDownstreamPointIds, getReadyPoints, isGraphPatchOp,
-  propagateGoalStale, propagateStale, wouldCreateCycle,
+  applyGraphPatch, EdgeConflictError, forkPoint, getDownstreamPointIds, getReadyPoints, GOAL_DESCRIPTION_CHANGED,
+  isGraphPatchOp, propagateGoalStale, propagateStale, wouldCreateCycle,
 } from '../server/src/core/graph.ts';
 import { compilePointPrompt, isTrifoldSkillInstalled, planPointContext } from '../server/src/core/context-compiler.ts';
 import { TrifoldEventBus } from '../server/src/core/events.ts';
 import { buildDeterministicOrganizePlan, validateOrganizePlan } from '../server/src/core/session-organizer.ts';
 import { computeGraphLayout, projectTasks } from '../web/src/lib/layout.ts';
+import {
+  isRecentDone, RECENT_DONE_WINDOW_MS, selectGlobalInboxPoints, sortGlobalInboxSections,
+} from '../web/src/lib/global-inbox.ts';
 
 const conclusion: PointConclusion = {
   summary: 'Validated the data', artifacts: ['report.csv'], highlights: ['OK'],
@@ -261,7 +264,7 @@ test('staleness crosses pending nodes; goal changes cover all branches', t => {
   assert.deepEqual(store.getPoint(d.id), gate);
   assert.equal(store.getPoint(e.id)?.status, 'done');
   assert.deepEqual(propagateStale(store, a.id, 'Again'), []);
-  assert.deepEqual(propagateGoalStale(store, goalId, 'Policy'), [a.id, e.id]);
+  assert.deepEqual(propagateGoalStale(store, goalId, GOAL_DESCRIPTION_CHANGED, 'Policy'), [a.id, e.id]);
   assert.deepEqual(store.getPoint(d.id), gate);
 });
 
@@ -531,7 +534,9 @@ test('resume and inheritance refresh only the Goal when the target or source car
   const description = 'Only use audited data';
   await request('PATCH', 'goals/' + goal.id, { description });
   assert.equal(store.getPoint(source.id)?.staleReason, '目标描述已变更');
+  assert.deepEqual(store.getPoint(source.id)?.staleCodes, ['goal_description_changed']);
   assert.equal(store.getPoint(child.id)?.staleReason, null);
+  assert.deepEqual(store.getPoint(child.id)?.staleCodes, []);
   for (const [target, query, strategy] of [
     [source, 'mode=resume', 'resume_self'],
     [child, 'inheritStrategy=append', 'append_upstream'],
@@ -544,9 +549,19 @@ test('resume and inheritance refresh only the Goal when the target or source car
     assert.doesNotMatch(plan.compiledPrompt, /No network|Workspace cwd:|Task:|TRIFOLD_CLI/);
   }
 
-  store.updatePoint(source.id, { staleReason: '上游目标描述已变更' });
-  const resume = await request('GET', `points/${source.id}/context?mode=resume`);
-  assert.ok(!resume.compiledPrompt.includes(description));
+  // Context refresh depends on structured staleCodes, not Chinese display prose.
+  store.updatePoint(source.id, { staleReason: 'Goal brief updated in English' });
+  const englishReason = await request('GET', `points/${source.id}/context?mode=resume`);
+  assert.ok(englishReason.compiledPrompt.includes(description));
+
+  store.updatePoint(source.id, { staleReason: '目标描述已变更', staleCodes: [] });
+  const proseOnly = await request('GET', `points/${source.id}/context?mode=resume`);
+  assert.ok(!proseOnly.compiledPrompt.includes(description));
+
+  store.updatePoint(source.id, { staleCodes: ['goal_description_changed'] });
+  store.updatePoint(source.id, { staleReason: null });
+  assert.deepEqual(store.getPoint(source.id)?.staleCodes, []);
+  await request('PATCH', 'points/' + source.id, { staleCodes: ['not_a_code'] }, 400);
 });
 
 test('imported sessions receive the missing Trifold context on resume and inheritance', t => {
@@ -1484,18 +1499,22 @@ function moveFixture(t: TestContext) {
   return { ...api, moving, pending, end, output: c, sourceGraph, path: `points/${b.id}/move` };
 }
 
-test('same-goal move changes only the Task and update time, preserving links, reads and history', async t => {
+test('same-goal move changes only the Task, refresh code and update time, preserving links, reads and history', async t => {
   const { store, goalId, moving, request, path, sourceGraph } = moveFixture(t);
-  const task = store.createTask({ goalId, title: 'Review' });
+  const task = store.createTask({ goalId, title: 'Review', description: 'REVIEW_RULES' });
   const before = sourceGraph();
   const result = await request('POST', path, { targetTaskId: task.id });
-  const expected = { ...moving, taskId: task.id, updatedAt: result.point.updatedAt };
+  const expected = {
+    ...moving, taskId: task.id, staleCodes: ['task_description_changed'], updatedAt: result.point.updatedAt,
+  };
   assert.deepEqual(result, {
     point: expected, sourceGoalId: goalId, targetGoalId: goalId, removedEdgeCount: 0, staledPointIds: [],
   });
   assert.deepEqual(sourceGraph(), {
     ...before, points: before.points.map(p => p.id === moving.id ? expected : p),
   });
+  const resumed = await request('GET', `points/${moving.id}/context?mode=resume`);
+  assert.ok(resumed.compiledPrompt.includes('REVIEW_RULES'));
 });
 
 test('cross-goal move keeps Point identity and Run history, removes incident links and stales descendants', async t => {
@@ -1574,15 +1593,54 @@ test('PATCH task description and goal cwd invalidate completed work and refresh 
   const taskPatch = await request('PATCH', 'tasks/' + task.id, { description: 'TASK_LIMIT_FIVE' });
   assert.deepEqual(taskPatch.staledPointIds, [a.id, b.id]);
   assert.equal(store.getPoint(a.id)?.staleReason, '任务描述已变更');
+  assert.deepEqual(store.getPoint(a.id)?.staleCodes, ['task_description_changed']);
+  assert.deepEqual(store.getPoint(b.id)?.staleCodes, []);
   const resumedTask = await request('GET', `points/${a.id}/context?mode=resume`);
   assert.ok(resumedTask.compiledPrompt.includes('TASK_LIMIT_FIVE'));
   assert.ok(!resumedTask.compiledPrompt.includes('Workspace cwd:'));
 
+  // Moving a cross-Task descendant with a native session into the edited Task refreshes the Task block on resume.
+  store.updatePointRuntime(b.id, { nativeSessionId: 'self-b', sessionVersion: b.version });
+  await request('POST', `points/${b.id}/move`, { targetTaskId: task.id });
+  assert.deepEqual(store.getPoint(b.id)?.staleCodes, ['task_description_changed']);
+  const resumedMovedB = await request('GET', `points/${b.id}/context?mode=resume`);
+  assert.ok(resumedMovedB.compiledPrompt.includes('TASK_LIMIT_FIVE'));
+
   const goalCwdPatch = await request('PATCH', 'goals/' + goalId, { cwd: '/workspace/new-root' });
   assert.deepEqual(goalCwdPatch.staledPointIds, []);
+  assert.deepEqual(store.getPoint(a.id)?.staleCodes, ['task_description_changed', 'goal_cwd_changed']);
   const resumedCwd = await request('GET', `points/${a.id}/context?mode=resume`);
   assert.ok(resumedCwd.compiledPrompt.includes('TASK_LIMIT_FIVE'));
   assert.ok(resumedCwd.compiledPrompt.includes('Workspace cwd: /workspace/new-root'));
+});
+
+test('staleCodes migration backfills legacy Chinese context-change markers once on reopen', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'stale-codes-migrate-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const initial = new TrifoldStore(dir);
+  const goalId = initial.createGoal({ title: 'Legacy', cwd: dir }).id;
+  const taskId = initial.createTask({ goalId, title: 'Main' }).id;
+  const p1 = initial.createPoint({ goalId, taskId, title: 'One', prompt: '1' }).point.id;
+  const p2 = initial.createPoint({ goalId, taskId, title: 'Two', prompt: '2' }).point.id;
+  const p3 = initial.createPoint({ goalId, taskId, title: 'Three', prompt: '3' }).point.id;
+  const p4 = initial.createPoint({ goalId, taskId, title: 'Four', prompt: '4' }).point.id;
+  initial.close();
+
+  const legacy = new DatabaseSync(join(dir, 'trifold.sqlite'));
+  legacy.exec('ALTER TABLE points DROP COLUMN staleCodes');
+  const setReason = legacy.prepare('UPDATE points SET staleReason = ? WHERE id = ?');
+  setReason.run('目标描述已变更', p1);
+  setReason.run('运行期间目标描述已变更；任务描述已变更 (v1 → v2)', p2);
+  setReason.run('目标远端 SSH 配置已变更；目标工作目录已变更', p3);
+  setReason.run('上游目标描述已变更', p4);
+  legacy.close();
+
+  const upgraded = new TrifoldStore(dir);
+  assert.deepEqual(upgraded.getPoint(p1)?.staleCodes, ['goal_description_changed']);
+  assert.deepEqual(upgraded.getPoint(p2)?.staleCodes, ['goal_description_changed', 'task_description_changed']);
+  assert.deepEqual(upgraded.getPoint(p3)?.staleCodes, ['goal_remote_changed', 'goal_cwd_changed']);
+  assert.deepEqual(upgraded.getPoint(p4)?.staleCodes, []);
+  upgraded.close();
 });
 
 test('cross-goal move rolls back both graphs if updating Run history fails', t => {
@@ -3074,4 +3132,128 @@ test('trifold reload CLI rejects unsupervised servers with exit 4 and validates 
     promisify(execFile)(process.execPath, ['bin/trifold.mjs', 'reload', '--timeout', '5'], { env }),
     (err: { code?: number; stderr?: string }) => err.code === 2 && /--timeout requires --wait/.test(err.stderr ?? ''),
   );
+});
+
+test('selectGlobalInboxPoints keeps recent unarchived completion frontiers and orders Option B sections', t => {
+  const { store, goal, task } = fixture(t);
+  const archivedTask = store.createTask({ goalId: goal.id, title: 'Archived lane' });
+  store.updateTask(archivedTask.id, { archived: true });
+  const now = Date.parse('2026-12-17T12:00:00.000Z');
+  const iso = (minutesAgo: number) => new Date(now - minutesAgo * 60_000).toISOString();
+  const doneConclusion = (minutesAgo: number, source: PointConclusion['source'] = 'agent_commit'): PointConclusion => ({
+    summary: `Summary ${minutesAgo}m`, highlights: [], artifacts: [], updatedAt: iso(minutesAgo), source,
+  });
+  const add = (title: string, dependsOn: string[] = [], taskId = task.id) =>
+    store.createPoint({ goalId: goal.id, taskId, title, prompt: title, dependsOn }).point;
+
+  // Chain: older done -> newer done -> pending (only newer done should appear).
+  const step1 = add('Step 1');
+  const step2 = add('Step 2', [step1.id]);
+  const step3Pending = add('Step 3 pending', [step2.id]);
+  store.updatePoint(step1.id, { status: 'done', conclusion: doneConclusion(30) });
+  store.updatePoint(step2.id, { status: 'done', conclusion: doneConclusion(10) });
+
+  // Re-run upstream whose downstream is stale: upstream stays visible because stale is older.
+  const rerunSource = add('Rerun source');
+  const staleChild = add('Stale child', [rerunSource.id]);
+  store.updatePoint(rerunSource.id, { status: 'done', conclusion: doneConclusion(5) });
+  store.updatePoint(staleChild.id, { status: 'stale', staleReason: 'Upstream changed' });
+
+  // Done upstream feeding a running child is superseded; parallel done sibling stays visible.
+  const branchRoot = add('Branch root');
+  const runningChild = add('Running child', [branchRoot.id]);
+  const siblingDone = add('Sibling done', [branchRoot.id]);
+  store.updatePoint(branchRoot.id, { status: 'done', conclusion: doneConclusion(20) });
+  store.updatePoint(runningChild.id, { status: 'running' });
+  store.updatePoint(siblingDone.id, { status: 'done', conclusion: doneConclusion(15) });
+
+  // Done upstream feeding an active human gate is superseded; not-yet-due gate keeps upstream visible.
+  const beforeDueGate = add('Before due gate');
+  const dueGate = add('Due gate', [beforeDueGate.id]);
+  store.updatePoint(beforeDueGate.id, { status: 'done', conclusion: doneConclusion(12) });
+  store.updatePoint(dueGate.id, {
+    status: 'needs_human', pendingQuestion: { question: 'Ship?', options: [], askedAt: iso(8) },
+  });
+
+  const beforeFutureGate = add('Before future gate');
+  const futureGate = add('Future gate', [beforeFutureGate.id, step3Pending.id]);
+  store.updatePoint(beforeFutureGate.id, { status: 'done', conclusion: doneConclusion(2) });
+  store.updatePoint(futureGate.id, {
+    status: 'needs_human', pendingQuestion: { question: 'Later?', options: [], askedAt: iso(1) },
+  });
+
+  // Failed point supersedes its done upstream.
+  const beforeFailed = add('Before failed');
+  const failedChild = add('Failed child', [beforeFailed.id]);
+  store.updatePoint(beforeFailed.id, { status: 'done', conclusion: doneConclusion(18) });
+  store.updatePoint(failedChild.id, { status: 'failed' });
+
+  // Excluded done points: archived task, native import (including edited conclusion), older than 24h.
+  const archivedDone = add('Archived done', [], archivedTask.id);
+  store.updatePoint(archivedDone.id, { status: 'done', conclusion: doneConclusion(1) });
+  const importedDone = add('Imported done');
+  store.updatePoint(importedDone.id, { status: 'done', conclusion: doneConclusion(1, 'native_import') });
+  const editedImport = add('Edited native import');
+  const importRun = store.createRun({
+    goalId: goal.id, pointId: editedImport.id, harness: editedImport.harness,
+    mode: 'fresh', model: 'native', sessionStrategy: null,
+    nativeSessionId: 'imported-1', compiledPrompt: editedImport.prompt, eventsPath: join(store.runsDir, 'imp.jsonl'),
+  });
+  store.updateRun(importRun.id, { status: 'done', endedAt: iso(3 * 24 * 60) });
+  store.updatePoint(editedImport.id, { status: 'done', conclusion: doneConclusion(1, 'human_edit') });
+  // A native import that was later re-run by a real worker counts as a recent completion.
+  const rerunImport = add('Rerun native import');
+  const impRun2 = store.createRun({
+    goalId: goal.id, pointId: rerunImport.id, harness: rerunImport.harness,
+    mode: 'fresh', model: 'native', sessionStrategy: null,
+    nativeSessionId: 'imported-2', compiledPrompt: rerunImport.prompt, eventsPath: join(store.runsDir, 'imp2.jsonl'),
+  });
+  store.updateRun(impRun2.id, { status: 'done', endedAt: iso(3 * 24 * 60) });
+  const workerRun = store.createRun({
+    goalId: goal.id, pointId: rerunImport.id, harness: rerunImport.harness,
+    mode: 'resume', model: 'default', sessionStrategy: 'resume_self',
+    nativeSessionId: 'imported-2', compiledPrompt: 'follow up', eventsPath: join(store.runsDir, 'imp2-run.jsonl'),
+  });
+  store.updateRun(workerRun.id, { status: 'done', endedAt: iso(3) });
+  store.updatePoint(rerunImport.id, { status: 'done', conclusion: doneConclusion(3, 'agent_commit') });
+  const oldDone = add('Old done');
+  store.updatePoint(oldDone.id, { status: 'done', conclusion: doneConclusion(24 * 60 + 5) });
+
+  // Active done point whose only child is in an archived task stays visible.
+  const activeBeforeArchived = add('Active before archived');
+  const archivedChild = add('Archived child', [activeBeforeArchived.id], archivedTask.id);
+  store.updatePoint(activeBeforeArchived.id, { status: 'done', conclusion: doneConclusion(7) });
+  store.updatePoint(archivedChild.id, { status: 'done', conclusion: doneConclusion(6) });
+
+  const snapshot = store.getGoalGraphSnapshot(goal.id, [])!;
+  const selected = selectGlobalInboxPoints(snapshot, now, RECENT_DONE_WINDOW_MS);
+  assert.deepEqual(
+    selected.map(entry => `${entry.point.status}:${entry.point.title}`),
+    [
+      'needs_human:Due gate',
+      'failed:Failed child',
+      'running:Running child',
+      'done:Before future gate',
+      'done:Rerun native import',
+      'done:Rerun source',
+      'done:Active before archived',
+      'done:Step 2',
+      'done:Sibling done',
+    ],
+  );
+
+  const gDoneOld = store.createGoal({ title: 'Done older', description: '', cwd: goal.cwd });
+  const gActive = store.createGoal({ title: 'Active goal', description: '', cwd: goal.cwd });
+  const gDoneNew = store.createGoal({ title: 'Done newer', description: '', cwd: goal.cwd });
+  const gError = store.createGoal({ title: 'Error goal', description: '', cwd: goal.cwd });
+  const byId = new Map(snapshot.points.map(p => [p.id, p]));
+  const sorted = sortGlobalInboxSections([
+    { goal: gDoneOld, rows: [{ point: byId.get(siblingDone.id)!, doneAt: iso(15) }] },
+    { goal: gActive, rows: [{ point: byId.get(runningChild.id)!, doneAt: null }] },
+    { goal: gDoneNew, rows: [{ point: byId.get(beforeFutureGate.id)!, doneAt: iso(2) }] },
+    { goal: gError, rows: { error: 'Network error' } },
+  ]);
+  assert.deepEqual(sorted.map(s => s.goal.title), ['Active goal', 'Error goal', 'Done newer', 'Done older']);
+  assert.equal(isRecentDone(iso(24 * 60 - 1), now, RECENT_DONE_WINDOW_MS), true);
+  assert.equal(isRecentDone(iso(24 * 60 + 1), now, RECENT_DONE_WINDOW_MS), false);
 });
