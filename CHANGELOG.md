@@ -7,7 +7,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Removed
-- Removed the local workspace-conflict guard (`WORKSPACE_CONFLICT` 409 check, confirmation modal, and `force` / `--force` option on `run` and `answer`). Parallel runs in the same directory now start directly, while hard guards for duplicate Point runs and active upstream native sessions remain enforced.
+- Removed the local workspace-conflict guard (`WORKSPACE_CONFLICT` 409 checks for same-directory live runs and Git merge/rebase/index-lock markers, the confirmation modal, and `force` / `--force` option on `run` and `answer`). Parallel runs in the same directory now start directly, while hard guards for duplicate Point runs and concurrent writes to an active native session remain enforced.
 
 ## [0.10.0] - 2026-12-17
 

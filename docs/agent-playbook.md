@@ -140,6 +140,8 @@ trifold auto "$goal" on
 - **One wave:** `run-ready` fills up to three slots with ready `pending` Points. Add `--include-stale` to include ready stale work. Manual waves do not observe the automatic failure pause. Check `started` in the JSON result.
 - **Persistent automation:** `auto on` can start paid work immediately and after successful completions or exits at a human gate, without a planner. It uses up to three live slots per Goal, not a lifetime budget. A setting change does not prove a launch. Graph edits alone do not trigger dispatch. `trifold auto "$goal" off` disables future starts immediately. It does not stop workers. Use `trifold stop "$point"` only when authorized to interrupt that Point. If a worker hangs after committing, the UI hides Stop on the completed Point. Check the Running list in `trifold status --goal "$goal"` and use the same stop command for the still-live worker.
 
+Trifold does not check for other workers or unfinished Git operations in the same directory. Resolve Git operations first, and give parallel Points separate files or worktrees.
+
 A wave requires the whole input chain `done` and direct input processes exited. A failure in an active Task pauses **automatic** waves across the Goal; it does not clear the flag. A gate blocks only its downstream edges. To hold a whole wave, link the gate to each entry Point or keep automation off.
 
 #### Unattended recovery

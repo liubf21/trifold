@@ -3736,6 +3736,96 @@ if (!isResume && process.env.HOLD_AFTER_COMMIT === pointId) {
   assert.equal(store.listRunsForPoint(b)[0].sessionStrategy, 'append_upstream');
 });
 
+test('active native session guard blocks resuming a Point while a downstream append is live, before applying answers', async t => {
+  const { store, runner, apiUrl, bin, goalId, taskId, create } = await httpFixture(t);
+  isolateHome(t, store.dataDir);
+  const releaseFile = join(store.dataDir, 'release-append');
+  writeFileSync(bin, `#!/usr/bin/env node
+const fs = require('node:fs');
+if (process.argv[2] !== 'exec') process.exit(0);
+const pointId = process.env.TRIFOLD_POINT_ID;
+if (process.env.HOLD_BEFORE_SESSION === pointId) {
+  fs.writeFileSync(${JSON.stringify(store.dataDir)} + '/' + pointId + '.started', 'ok');
+  const timer = setInterval(() => {
+    if (fs.existsSync(${JSON.stringify(releaseFile)})) {
+      clearInterval(timer);
+      console.log(JSON.stringify({ type: 'thread.started', thread_id: 'thread-shared' }));
+      console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'done ' + pointId } }));
+      process.exit(0);
+    }
+  }, 20);
+} else {
+  console.log(JSON.stringify({ type: 'thread.started', thread_id: pointId === process.env.SHARED_OWNER ? 'thread-shared' : 'thread-' + pointId }));
+  console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'done ' + pointId } }));
+}
+`, { mode: 0o755 });
+
+  const waitFor = async (check: () => boolean, label: string) => {
+    for (let i = 0; i < 200; i++) {
+      if (check()) return;
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    assert.fail('Timed out waiting for ' + label);
+  };
+
+  const a = create('Upstream A');
+  const b = store.createPoint({ goalId, taskId, title: 'Downstream B', prompt: 'B', dependsOn: [a] }).point.id;
+  const c = create('Parallel C');
+  setEnv(t, 'SHARED_OWNER', a);
+  setEnv(t, 'HOLD_BEFORE_SESSION', b);
+
+  try {
+    await runner.startPointRun({ pointId: a });
+    await waitFor(() => store.getPoint(a)?.status === 'done', 'A done');
+    assert.equal(store.getPoint(a)?.nativeSessionId, 'thread-shared');
+
+    // B appends to A's session and pauses before emitting thread.started, so B.nativeSessionId is still null.
+    await runner.startPointRun({ pointId: b });
+    await waitFor(() => existsSync(join(store.dataDir, b + '.started')), 'B started');
+    assert.equal(store.getPoint(b)?.nativeSessionId, null);
+
+    const resumeA = await fetch(`${apiUrl}/api/points/${a}/run`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ mode: 'resume' }),
+    });
+    assert.equal(resumeA.status, 409);
+    assert.match(await resumeA.text(), /Native session is still active/);
+    assert.equal(store.listRunsForPoint(a).length, 1);
+
+    // An answer-and-rerun targeting the active native session leaves the decision unapplied.
+    const gatedA = store.updatePoint(a, {
+      status: 'needs_human',
+      pendingQuestion: { question: 'Proceed?', options: [], askedAt: now },
+    });
+    const answerBlocked = await fetch(`${apiUrl}/api/points/${a}/answer`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ answer: 'Yes', rerunPoint: true }),
+    });
+    assert.equal(answerBlocked.status, 409);
+    assert.deepEqual(store.getPoint(a), gatedA);
+    assert.equal(store.listRunsForPoint(a).length, 1);
+
+    // Parallel work in the same workspace remains unrestricted.
+    const parallelC = await fetch(`${apiUrl}/api/points/${c}/run`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ mode: 'auto' }),
+    });
+    assert.equal(parallelC.status, 200, await parallelC.text());
+    await waitFor(() => store.getPoint(c)?.status === 'done', 'C done');
+
+    // Once B exits (marked stale because upstream A switched to needs_human), answering and resuming A succeeds cleanly.
+    writeFileSync(releaseFile, 'go');
+    await waitFor(() => runner.getLiveRunIds().length === 0, 'B exit');
+    assert.equal(store.getPoint(b)?.status, 'stale');
+    const answerAfter = await fetch(`${apiUrl}/api/points/${a}/answer`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ answer: 'Yes', rerunPoint: true }),
+    });
+    assert.equal(answerAfter.status, 200, await answerAfter.text());
+    await waitFor(() => store.getPoint(a)?.status === 'done' && store.listRunsForPoint(a).length === 2, 'A resumed done');
+    assert.equal(store.listRunsForPoint(a)[0].sessionStrategy, 'resume_self');
+  } finally {
+    writeFileSync(releaseFile, 'go');
+    await runner.shutdown();
+  }
+});
+
 test('Task archive CLI sets and restores only the named task without a Goal or worker context', async t => {
   const { store, apiUrl, taskId, goalId } = await httpFixture(t);
   const other = store.createTask({ goalId, title: 'Other' });

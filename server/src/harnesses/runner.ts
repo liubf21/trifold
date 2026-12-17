@@ -51,7 +51,8 @@ type PreparedSession = Pick<OrganizeSessionItem, 'sessionId' | 'harness' | 'titl
   eventsPath: string; prompt: string; summary: string; usage?: RunUsage; saved: boolean;
 };
 type Active = {
-  child: ChildProcess; goalId: string; pointId: string; runId: string; stopping: boolean; finished: Promise<void>;
+  child: ChildProcess; goalId: string; pointId: string; runId: string; harness: HarnessKind; sessionId?: string;
+  stopping: boolean; finished: Promise<void>;
   /** Stopped by the server exiting, not by a person. */
   shutdown?: boolean;
   /** That, in a Goal that resumes the session after the restart. */
@@ -704,24 +705,32 @@ export class HarnessRunner implements HarnessRunnerLike {
     if (goal.remote && goal.cwd === join(store.dataDir, 'remote-workspaces', goal.id)) {
       mkdirSync(goal.cwd, { recursive: true });
     }
+    const compilePlan = (target: Point) => planPointContext({
+      goal, task, point: target, allPoints: store.listPoints(goalId), edges: store.listEdges(goalId),
+      previousRuns: store.listRunsForPoint(pointId), apiUrl, cliPath, harness, mode, inheritFromPointId, inheritStrategy, extraInstruction,
+      autoResumeOf,
+    });
+    const preview = compilePlan(current);
+    if (mode === 'resume' && preview.sessionStrategy !== 'resume_self') {
+      throw new Error('Resume requires a native session for the selected harness');
+    }
+    if (preview.inheritFromPointId &&
+        (this.activeProcesses.has(preview.inheritFromPointId) || this.checking.has(preview.inheritFromPointId))) {
+      throw new WorkerConflictError('Upstream session is still active; wait for it to exit or run in fresh mode');
+    }
+    const targetSessionId = preview.inheritNativeSessionId;
+    if (targetSessionId && [...this.activeProcesses.values()].some(
+      live => live.harness === harness && live.sessionId === targetSessionId,
+    )) {
+      throw new WorkerConflictError('Native session is still active in another running Point; wait for it to exit or run in fresh mode');
+    }
     const point = applyAnswer ? applyAnswer() : current;
     const settings = store.getSettings();
     const explicitEffort = Boolean(args.effort);
     const model = args.model || (point.harness === harness && point.model) || settings.defaultModels[harness] || 'default';
     const effort = args.effort ?? resolveEffort(harness, model, point.effort ?? settings.defaultEffort);
-    const plan = planPointContext({
-      goal, task, point, allPoints: store.listPoints(goalId), edges: store.listEdges(goalId),
-      previousRuns: store.listRunsForPoint(pointId), apiUrl, cliPath, harness, mode, inheritFromPointId, inheritStrategy, extraInstruction,
-      autoResumeOf,
-    });
+    const plan = applyAnswer ? compilePlan(point) : preview;
     const { compiledPrompt, sessionStrategy, inheritNativeSessionId: inheritedId } = plan;
-    if (mode === 'resume' && sessionStrategy !== 'resume_self') {
-      throw new Error('Resume requires a native session for the selected harness');
-    }
-    if (plan.inheritFromPointId &&
-        (this.activeProcesses.has(plan.inheritFromPointId) || this.checking.has(plan.inheritFromPointId))) {
-      throw new WorkerConflictError('Upstream session is still active; wait for it to exit or run in fresh mode');
-    }
     const forkId = sessionStrategy === 'fork_upstream' ? inheritedId : null;
     const resumeId = sessionStrategy === 'fork_upstream' ? null : inheritedId;
     // Resume writes to the same rollout, so snapshot its totals before spawning.
@@ -781,7 +790,7 @@ export class HarnessRunner implements HarnessRunnerLike {
       stopped: () => active?.stopping ?? false,
       onSpawn: child => {
         if (!active) {
-          active = { child, ...ids, stopping: false, finished: Promise.resolve() };
+          active = { child, ...ids, harness, sessionId: resumeId ?? undefined, stopping: false, finished: Promise.resolve() };
           this.activeProcesses.set(pointId, active);
         } else active.child = child;
         // A compatibility retry can respawn after a stop was requested; it must not outlive that stop.
@@ -789,6 +798,7 @@ export class HarnessRunner implements HarnessRunnerLike {
         run = store.updateRun(run.id, { pid: child.pid ?? null })!;
       },
       onSession: nativeSessionId => {
+        if (active) active.sessionId = nativeSessionId;
         store.transaction(() => {
           const bound = store.updateRun(run.id, { nativeSessionId });
           if (!bound) return;
