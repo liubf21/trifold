@@ -491,6 +491,15 @@ test('archiving a Task while waiting prevents the scheduled resume', async t => 
   assert.deepEqual(runner.getResumingPointIds(goalId), []);
   await sleep(350);
   assert.equal(runs(point).length, 1);
+
+  await runner.stopPointRun(point);
+  assert.equal(runs(point)[0].status, 'stopped');
+  store.updateTask(taskId, { archived: false });
+  const restarted = newRunner();
+  await restarted.maybeAutoAdvance(goalId);
+  assert.deepEqual(restarted.getResumingPointIds(goalId), []);
+  await sleep(350);
+  assert.equal(runs(point).length, 1);
 });
 
 test('archiving the Goal cancels a waiting resume', { timeout: 20000 }, async t => {

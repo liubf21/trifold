@@ -955,11 +955,15 @@ export class HarnessRunner implements HarnessRunnerLike {
     if (advanceAfterExit || updated?.status === 'failed') void this.maybeAutoAdvance(goalId);
   }
 
-  /** The ended run an unattended Goal may resume by itself, derived from the Point and its Run history alone. */
-  private resumable(point: Point, goal: Goal): { run: Run; attempt: number; delayMs: number } | null {
-    if (!goal.autoAdvance || point.status !== 'failed' || point.activeRunId ||
-        this.options.store.getTask(point.taskId)?.archived ||
-        this.activeProcesses.has(point.id) || !canAutoResume(point.harness)) return null;
+  private resumable(point: Point, goal: Goal) {
+    const candidate = goal.autoAdvance ? this.resumeCandidate(point) : null;
+    return candidate && this.options.store.getTask(point.taskId)?.archived ? null : candidate;
+  }
+
+  // A stop must persist even when automation is off or the Task is temporarily archived.
+  private resumeCandidate(point: Point): { run: Run; attempt: number; delayMs: number } | null {
+    if (point.status !== 'failed' || point.activeRunId || this.activeProcesses.has(point.id) ||
+        !canAutoResume(point.harness)) return null;
     const runs = this.options.store.listRunsForPoint(point.id);
     const [run] = runs;
     const attempt = autoResumeCount(runs);
@@ -1034,12 +1038,8 @@ export class HarnessRunner implements HarnessRunnerLike {
     const { store } = this.options;
     clearTimeout(this.resumeTimers.get(pointId)?.timer);
     this.resumeTimers.delete(pointId);
-    // Record the stop on the run itself, whether or not a timer is waiting: a shutdown drops the timers, a resume held
-    // back for a live old worker leaves none, and the next check or restart would schedule the resume again. The same
-    // goes for a stop while auto-advance is off, so look as if it were on.
     const point = store.getPoint(pointId);
-    const goal = point && store.getGoal(point.goalId);
-    const waiting = point && goal && this.resumable(point, { ...goal, autoAdvance: true });
+    const waiting = point && this.resumeCandidate(point);
     if (waiting) store.updateRun(waiting.run.id, { status: 'stopped' });
     this.checking.delete(pointId);
     const active = this.activeProcesses.get(pointId);

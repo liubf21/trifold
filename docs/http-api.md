@@ -57,7 +57,7 @@ Treat SSE as a notification, not a durable log. Frames are `data:` lines contain
 
 **Guarded deletion.** On Goal, Task and Point DELETE, `?refuseLive=true` checks affected Points in the write transaction and returns `409` for an active Run, running Point or pending launch instead of stopping it. This is the CLI path. Without the guard, the cascade stops workers first.
 
-**Task archive.** `archived: true` removes the Task from planning, ready waves and automatic recovery, not from the graph or history. Its inputs still constrain other Tasks. Goal status hides archived planned gates but still reports questions from workers dispatched before archival. A Goal description change alone preserves inactive completed work in archived Tasks; explicit input or workspace changes can invalidate it. Omitted Task destinations use the first active Task or create one.
+**Task archive.** `archived: true` removes the Task from planning, ready waves and automatic recovery, not from the graph or history. Its inputs still constrain other Tasks. Goal status hides unstarted archived gates but still reports worker questions and reopened decisions once due. A Goal description change alone preserves inactive completed work in archived Tasks; explicit input or workspace changes can invalidate it. Omitted Task destinations use the first active Task or create one.
 
 **Deletion and retention.** Deleting a Point, directly or through its Task or Goal, removes its Run records. After SQLite commits and before responding, Trifold attempts to remove each local event log and lock under `<dataDir>/runs/<uuid>/` unless another Run still references the log. Rollback preserves logs. Task and Goal deletion return `409` if a new worker is still active after stopping the original workers.
 

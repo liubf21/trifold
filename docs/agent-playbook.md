@@ -161,11 +161,11 @@ A Goal with `autoAdvance` on gets through temporary failures by itself. Archived
 
 **Operating sequence:**
 
-1. **Create graph** with the [graph commands](#building-and-changing-a-graph) or over HTTP: Create Goal (`POST /api/goals`) -> Tasks (`POST /api/goals/:id/tasks`) -> Points with `lockedByHuman: true` and explicit `dependsOn` (or one atomic `POST /api/goals/:id/apply-patch`).
+1. **Create graph** with the [graph commands](#11-build-and-preview-a-graph) or over HTTP: Create Goal (`POST /api/goals`) -> Tasks (`POST /api/goals/:id/tasks`) -> Points with `lockedByHuman: true` and explicit `dependsOn` (or one atomic `POST /api/goals/:id/apply-patch`).
 2. **Pre-flight context check**: Query `GET /api/points/:id/context` on join/downstream points to verify expected `sessionStrategy` and `upstreams`.
-3. **Dispatch** with the [run commands](#starting-and-stopping-runs) or over HTTP: Enable automatic dispatch as above or request a single wave via `POST /api/goals/:id/run-ready` with `{ "maxConcurrency": 3, "includeStale": false }`.
-4. **Monitor without busy-spinning**: Run [`trifold wait`](#status-and-wait) in the background. Without the CLI, subscribe to `GET /api/events?goalId=<id>` (wait for `run.completed` / `graph.changed`), or poll `GET /api/goals/:id/graph` checking `liveRunIds` and per-point `status`.
-5. **Resolve gates (`needs_human`)** with [`trifold answer`](#answering-a-gate) or over HTTP:
+3. **Dispatch** with the [run commands](#13-operator-execution-pattern-parallel-waves--gates) or over HTTP: Enable automatic dispatch as above or request a single wave via `POST /api/goals/:id/run-ready` with `{ "maxConcurrency": 3, "includeStale": false }`.
+4. **Monitor without busy-spinning**: Run [`trifold wait`](#monitor-and-recover) in the background. Without the CLI, subscribe to `GET /api/events?goalId=<id>` (wait for `run.completed` / `graph.changed`), or poll `GET /api/goals/:id/graph` checking `liveRunIds` and per-point `status`.
+5. **Resolve gates (`needs_human`)** with [`trifold answer`](#answer-a-human-gate) or over HTTP:
    - Decision-only gate (point exists solely to collect a human choice): `POST /api/points/:id/answer` with `{ "answer": "...", "rerunPoint": false }` -> sets `done` and checks automatic dispatch if enabled.
    - Mid-execution worker question: the inbox and drawer prioritize **Save & run**. Wait for the asking process to exit. If further execution is authorized, choose this action or send `{ "answer": "...", "rerunPoint": true }` to the same endpoint. This resumes the worker with the decision or starts fresh if there is no native session. **Save & finish step** marks the Point done instead, or stale if its inputs changed since the worker asked. The API still defaults to `rerunPoint: false`. Neither action creates downstream Points.
 6. **Recover failures / stale nodes**:
@@ -204,7 +204,7 @@ Pass on only an answer the user gave. `status` and `wait` print the question ID 
 
 By default, a Point that has run before runs again with the answer, and a gate without runs only records it. Answer writes immediately without a preview. Even a finish-only decision can release paid downstream work with auto-advance on. Wait for worker exit before continuing. If the asking Run’s inputs have drifted or are unfinished, a finish-only answer with the latest ID records the decision but leaves the Point `stale`. Its dependents stay blocked. An outdated ID still returns 409. Never rerun without approval.
 
-A planned gate opens when all direct inputs are done. A worker question opens immediately, even if its Task has since been archived. Both `status` and `wait` report it. A decision recorded without a worker after the upgrade reopens if the work it was based on changes. Review the previous answer and the reason before keeping or replacing it. A direct `run` cannot take over a human gate. Exit code `4` means the Point was already answered or its question changed: check `status` again instead of retrying.
+A planned gate opens when all direct inputs are done. A worker question opens immediately. A decision recorded without a worker after the upgrade reopens if the work it was based on changes. Both `status` and `wait` report worker questions and due reopened decisions even in archived Tasks. Review the previous answer and the reason before keeping or replacing it. A direct `run` cannot take over a human gate. Exit code `4` means the Point was already answered or its question changed: check `status` again instead of retrying.
 
 #### Self-evolving review
 
@@ -284,7 +284,7 @@ Never test against the live store or port. Use an isolated checkout for builds i
 
 ### 3.3 Safe Rebuild & Restart After Code Edits
 
-`trifold serve --watch` in a trusted development installation drains workers, planners and accepted SSH checks before backend reload. New starts and plans are refused during drain. Only deferred automatic dispatches are reconsidered; they may incur charges. A normal startup does not sweep enabled Goals. Recheck state after reconnecting. Watch mode neither rebuilds the UI nor provides schema rollback.
+`trifold serve --watch` in a trusted development installation drains workers, planners and accepted SSH checks before backend reload. New starts and plans are refused during drain. A watch reload reconsiders only deferred automatic dispatches, which may incur charges. Recheck state after reconnecting. Watch mode neither rebuilds the UI nor provides schema rollback.
 
 **A live swap requires separate authorization. A normal startup can launch paid work in any Goal with auto-advance enabled.** Do not restart a server from a Point it hosts.
 

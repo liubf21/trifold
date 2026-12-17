@@ -330,6 +330,29 @@ test('status and wait surface a worker question even after Task archive', async 
   }
 });
 
+test('status and wait surface a reopened decision in an archived Task once its input is done', async t => {
+  const { cli, goalId, store, create, graph } = await serve(t);
+  const input = create('Review');
+  const taskId = store.createTask({ goalId, title: 'Archived' }).id;
+  const gate = store.createPoint({ goalId, taskId, title: 'Decision', prompt: 'Ship?', dependsOn: [input] }).point.id;
+  create('Publish', gate);
+  const askedAt = '2026-01-01T00:00:00.000Z';
+  store.updatePointRuntime(gate, { status: 'needs_human', staleReason: 'Review changed',
+    pendingQuestion: { question: 'Ship?', options: [], askedAt, answeredAt: askedAt, answer: 'Yes' } });
+  store.updateTask(taskId, { archived: true });
+  assert.deepEqual(assessGoal(graph()).needsHuman, []);
+  store.updatePoint(input, { status: 'done' });
+  for (const command of ['status', 'wait']) {
+    const result = await cli([command, '--goal', goalId, '--json']);
+    assert.equal(result.code, 0);
+    const view = JSON.parse(result.stdout);
+    assert.equal(view.reason, 'needs_human');
+    assert.equal(view.needsHuman[0].id, gate);
+    assert.equal(view.needsHuman[0].previousAnswer, 'Yes');
+    assert.deepEqual(view.ready, []);
+  }
+});
+
 test('automatic preview excludes manual stops but not work independent of a decision', async t => {
   const { cli, goalId, store, create, createRun, ask } = await serve(t);
   const gate = create('Decision'), stopped = create('Stopped'), free = create('Free');
