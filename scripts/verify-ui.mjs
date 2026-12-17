@@ -886,13 +886,23 @@ function createPageChecks(fixture, width, height) {
     check(!find('.tf-import-row', 'Design the alpha pipeline'), 'local results leaked into SSH tab');
     await click('.tf-import-row button', '预览');
     await audit('SSH preview', () => !!find('.tf-import-scroll', 'Remote answer'));
-    await click('.tf-import-footer button', '导入快照');
-    await audit('SSH snapshot', () => !$(modal) && !!find('.tf-drawer', 'Remote answer'));
-    await closeDrawer();
-    await openSidebar();
-    await click(action('删除目标'));
-    await click('.tf-sidebar section[aria-label="目标列表"] button.tf-btn-danger', '删除');
-    await audit('remote ssh goal deleted', () => !$(nav + ' [aria-label="远端 SSH 目标"]') && cards() === fixture.count);
+    let ledgerSignal;
+    window.fetch = (url, init) => {
+      if (url.endsWith('/usage')) ledgerSignal = init.signal;
+      if (init?.method === 'DELETE') {
+        check(ledgerSignal?.aborted, 'the selected Goal must cancel its usage request before deletion');
+      }
+      return fetch(url, init);
+    };
+    try {
+      await click('.tf-import-footer button', '导入快照');
+      await audit('SSH snapshot', () => !$(modal) && !!find('.tf-drawer', 'Remote answer'));
+      await closeDrawer();
+      await openSidebar();
+      await click(action('删除目标'));
+      await click('.tf-sidebar section[aria-label="目标列表"] button.tf-btn-danger', '删除');
+      await audit('remote ssh goal deleted', () => !$(nav + ' [aria-label="远端 SSH 目标"]') && cards() === fixture.count);
+    } finally { window.fetch = fetch; }
     await click('.tf-sidebar button', '导入本地会话');
     await closeSidebar();
     await click('.tf-import-header button[role="tab"]', '导入到当前目标');

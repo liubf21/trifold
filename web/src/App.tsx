@@ -427,7 +427,7 @@ export function App() {
   const crossReads = snapshot?.crossReads ?? [];
   const liveRunIds = snapshot?.liveRunIds ?? [];
   const runsByPoint = snapshot?.runsByPoint ?? {};
-  const ledger = useUsageLedger(snapshot?.goal.id === selectedGoalId ? snapshot : null);
+  const { ledger, cancel: cancelUsage } = useUsageLedger(snapshot?.goal.id === selectedGoalId ? snapshot : null);
   const goalUsage = usageBadge(ledger?.usage);
   const goalRuns = useMemo(() => Object.values(runsByPoint).flat(), [runsByPoint]);
 
@@ -569,7 +569,12 @@ export function App() {
 
   const handleDeleteGoal = async (goalId: string) => {
     deletingGoalIdRef.current = goalId;
-    if (currentGoalId.current === goalId) clearScheduledRefresh();
+    if (currentGoalId.current === goalId) {
+      clearScheduledRefresh();
+      // A late graph response would start a fresh ledger request during deletion.
+      ++graphRequestSeqRef.current;
+      cancelUsage();
+    }
     try {
       await deleteGoal(goalId);
       viewports.current.delete(goalId);
@@ -586,6 +591,7 @@ export function App() {
       });
       pushToast(tr('目标已删除'));
     } catch (err) {
+      if (currentGoalId.current === goalId) void refreshGraph(goalId, { silent: true });
       pushToast(tr('删除目标失败：{0}', getErrorMessage(err)), 'error');
     } finally {
       if (deletingGoalIdRef.current === goalId) deletingGoalIdRef.current = null;

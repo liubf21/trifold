@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { GoalGraphSnapshot, GoalUsageLedger, Run, SessionStrategy, UsageSummary } from '../../../shared/types.ts';
 import { fetchGoalUsage } from '../lib/api.ts';
 import { tr, type Message } from '../lib/i18n.ts';
@@ -15,10 +15,12 @@ export const SESSION_STRATEGY_LABEL: Record<SessionStrategy | 'unknown', Message
 
 export function useUsageLedger(snapshot: GoalGraphSnapshot | null) {
   const id = snapshot?.goal.id;
+  const request = useRef<AbortController | null>(null);
   const [result, setResult] = useState<{ id: string; ledger: GoalUsageLedger | null }>();
   useEffect(() => {
     if (!id) return;
     const controller = new AbortController();
+    request.current = controller;
     const { signal } = controller;
     void fetchGoalUsage(id, signal).then(
       ledger => { if (!signal.aborted) setResult({ id, ledger }); },
@@ -26,7 +28,10 @@ export function useUsageLedger(snapshot: GoalGraphSnapshot | null) {
     );
     return () => controller.abort();
   }, [id, snapshot?.runsByPoint]);
-  return result?.id === id ? result?.ledger : undefined;
+  return {
+    ledger: result?.id === id ? result?.ledger : undefined,
+    cancel: () => request.current?.abort(),
+  };
 }
 
 const compactTokens = new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 });
