@@ -87,7 +87,7 @@ export function RunActions({
         disabled={disabled || savingAutoAdvance || goal.archived || (!goal.autoAdvance && noHarness)}
         aria-pressed={goal.autoAdvance}
         onClick={() => void handleToggleAutoAdvance()}
-        title={tr('开启或重启服务均可触发计费。失败暂停推进，临时失败或中断最多自动续跑两次。待拍板仅阻断下游，归档任务不自动运行。')}
+        title={tr('开启或重启服务均可触发计费。失败暂停推进，临时失败或中断最多自动续跑两次。待确认仅阻断下游，归档任务不自动运行。')}
       >
         <span>{tr('自动推进')}</span>
         <span className="tf-switch-track" aria-hidden="true" />
@@ -100,13 +100,13 @@ export function RunActions({
         onClick={() => void onRunReady(false)}
         title={
           readyCount === 0
-            ? tr('还没有可以开始的步骤，请先完成前面的卡片')
-            : tr('只运行准备好的步骤，最多同时运行 3 个，可能消耗额度')
+            ? tr('没有就绪的探索点，请先完成上游')
+            : tr('只运行就绪的探索点，最多同时运行 3 个，可能消耗额度')
         }
       >
         {runningReady ? <Loader2 size={16} className="animate-spin" /> : <Play size={16} />}
         <span>
-          {tr('运行就绪步骤')}
+          {tr('运行就绪点')}
           {readyCount > 0 ? ` (${readyCount})` : ''}
         </span>
       </button>
@@ -116,10 +116,10 @@ export function RunActions({
           className="tf-btn"
           disabled={disabled || runningReady}
           onClick={() => void onRunReady(true)}
-          title={tr('包含已过期节点，重算受影响的下游')}
+          title={tr('重跑已过期的探索点和受影响的下游')}
         >
           <RotateCcw size={16} />
-          <span className="tf-tabular">{tr('重算过期点 ({0})', staleCount)}</span>
+          <span className="tf-tabular">{tr('重跑过期点 ({0})', staleCount)}</span>
         </button>
       )}
       {children}
@@ -195,8 +195,8 @@ export function CommandBar({
             <>
               <span>
                 {noPlanner
-                  ? tr('暂无就绪的 AI 工具。可以先用「新建点」手写步骤。')
-                  : tr('暂无就绪的执行器运行步骤，但仍可使用下方 AI 规划或手动「新建点」。')}
+                  ? tr('暂无就绪的执行器。可以先用「新建点」手写探索点。')
+                  : tr('暂无就绪的执行器，但仍可使用下方 AI 规划或手动「新建点」。')}
               </span>
               <button type="button" className="tf-btn tf-btn-sm" onClick={onOpenHarnesses}>{tr('查看安装提示')}</button>
             </>
@@ -204,12 +204,12 @@ export function CommandBar({
             <span>{tr('点「新建点」手写第一步，或在下方输入「帮我把这个目标拆成三步」，点「生成改动预览」。AI 预览可能消耗额度。')}</span>
           ) : offline ? (
             <button type="button" className="tf-btn tf-btn-sm" onClick={() => onOpenPoint(offline)}>
-              {tr('有步骤的执行器离线，点此切换')}
+              {tr('有探索点的执行器离线，点此切换')}
             </button>
           ) : instruction.trim() ? (
             <span>{tr('AI 会先给出计划，点「应用改动」才会保存。生成预览可能消耗额度。')}</span>
           ) : gettingStarted && !gates.length && readyCount > 0 ? (
-            <span>{tr('点开卡片可单独运行，或点「运行就绪步骤」批量开始。完成后点开卡片看结果。运行可能消耗额度。')}</span>
+            <span>{tr('点开卡片可单独运行，或点「运行就绪点」批量开始。完成后点开卡片看结果。运行可能消耗额度。')}</span>
           ) : null}
         </div>
       )}
@@ -406,7 +406,7 @@ export function CommandBar({
           type="submit"
           className="tf-btn tf-btn-primary"
           disabled={!canSubmit}
-          title={tr('让 AI 拆成步骤或调整计划。预览会消耗额度，确认前不会改动计划。')}
+          title={tr('让 AI 拆成探索点或调整计划。预览会消耗额度，确认前不会改动计划。')}
         >
           {planning ? <Loader2 size={16} className="animate-spin" /> : <ArrowUp size={16} />}
           <span>{tr('生成改动预览')}</span>
@@ -453,7 +453,7 @@ function PlanOpSummary({
           )}
           {op.dependsOn && op.dependsOn.length > 0 && (
             <span style={{ color: 'var(--color-muted)' }}>
-              {tr('前置 {0} 项', op.dependsOn.length)}
+              {tr('上游 {0} 项', op.dependsOn.length)}
             </span>
           )}
         </>
@@ -463,7 +463,7 @@ function PlanOpSummary({
       const target = pointsById.get(op.pointId);
       const changes: string[] = [];
       if (op.title) changes.push(tr('标题 → {0}', op.title));
-      if (op.prompt) changes.push(tr('更新意图与要求'));
+      if (op.prompt) changes.push(tr('更新要求'));
       if (op.harness) changes.push(tr('执行器 → {0}', getHarnessShortName(op.harness)));
       if (op.model) changes.push(tr('模型 → {0}', op.model));
       return (

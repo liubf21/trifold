@@ -171,9 +171,9 @@ export function GoalModal({ goal, focusBackground, goals, autoSpawnedCount, full
         const done = graph.points.filter(p => p.status === 'done' && !isArchivedConclusion(p, archived)).length;
         const questions = graph.points.filter(p => p.status === 'needs_human' && p.pendingQuestion?.runId).length;
         const warning = !questions
-          ? tr('修改目标背景会让 {0} 个已完成的步骤过期，需要重新运行。', done)
+          ? tr('修改目标背景会让 {0} 个已完成的探索点过期，需要重跑。', done)
           : done
-            ? tr('修改目标背景会让 {0} 个已完成步骤过期，{1} 个进行中的人工提问只保存答复后仍需重跑。', done, questions)
+            ? tr('修改目标背景会让 {0} 个已完成的探索点过期，{1} 个进行中的人工提问只保存答复后仍需重跑。', done, questions)
             : tr('修改目标背景会让 {0} 个进行中的人工提问只保存答复后仍需重跑。', questions);
         if (!await confirmAction(tr('保存目标背景？'), tr('保存'), warning)) return false;
         patch.description = description;

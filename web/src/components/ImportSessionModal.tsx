@@ -142,7 +142,7 @@ export function ImportSessionModal({
   const [error, setError] = useState('');
   const [lastImport, setLastImport] = useState('');
   const [taskId, setTaskId] = useState(defaultTaskId);
-  const [newTaskTitle, setNewTaskTitle] = useState(tr('导入的原生会话'));
+  const [newTaskTitle, setNewTaskTitle] = useState(tr('导入的会话'));
   const [planner, setPlanner] = useState<HarnessKind>();
   const [preview, setPreview] = useState<Preview | null>(null);
   const [busy, setBusy] = useState<Action | null>(null);
@@ -253,7 +253,7 @@ export function ImportSessionModal({
       setLastImport('');
       await onImport({
         ...('key' in session ? { remoteKey: session.key } : sessionItem(session)), taskId: target?.id,
-        newTaskTitle: target ? undefined : newTaskTitle.trim() || tr('导入的原生会话'),
+        newTaskTitle: target ? undefined : newTaskTitle.trim() || tr('导入的会话'),
       });
       if ('key' in session) return onClose();
       setLastImport(session.title || session.sessionId);
@@ -263,9 +263,9 @@ export function ImportSessionModal({
   }
 
   const canOrganize = !busy && !loading && selected.size > 0;
-  const heading = remote ? tr('远端会话') : !batch ? tr('导入本机原生 Session') : editing ? tr('编辑预览') : tr('选择历史会话');
+  const heading = remote ? tr('远端会话') : !batch ? tr('导入本地会话') : editing ? tr('编辑预览') : tr('选择历史会话');
   return (
-    <dialog className="tf-modal-backdrop tf-dialog" ref={dialog} aria-label={tr('导入原生 Session')}
+    <dialog className="tf-modal-backdrop tf-dialog" ref={dialog} aria-label={tr('导入会话')}
       onCancel={e => { e.preventDefault(); if (!writing) onClose(); }}
       onClick={e => { if (e.target === e.currentTarget && !writing) onClose(); }}>
       <div className="tf-modal tf-import" aria-busy={!!busy}>
@@ -336,7 +336,7 @@ export function ImportSessionModal({
               ) : scanError ? (
                 <div className="tf-import-error" role="alert">{tr('读取本地会话失败：')}{scanError}</div>
               ) : !sessions.length ? (
-                <div className="tf-import-empty">{tr('未发现可导入的本地原生会话。')}</div>
+                <div className="tf-import-empty">{tr('未发现可导入的本地会话。')}</div>
               ) : !visibleSessions.length ? (
                 <div className="tf-import-empty">
                   {hideImported && importedTotal > 0 && !search
@@ -388,7 +388,7 @@ export function ImportSessionModal({
         {mode === 'single' && (
           <footer className="tf-import-footer">
             <span className="tf-import-meta tf-clamp-1" role="status">
-              {lastImport ? tr('已导入原生 Session「{0}」', lastImport) : goal && goalLabel(goal)}
+              {lastImport ? tr('已导入会话「{0}」', lastImport) : goal && goalLabel(goal)}
             </span>
             <button className="tf-btn" disabled={writing} onClick={onClose}>{tr('完成')}</button>
           </footer>
@@ -663,7 +663,7 @@ function PreviewEditor({ preview, active, saving, currentGoal, selected, onRemov
         )}
         {!retained.length ? <div className="tf-import-empty">{tr('没有可导入的会话，请返回重选。')}</div>
           : cards.some((card, i) => card.moved || card.output.tasks.length !== draft[i].tasks.length) && (
-            <div className="tf-import-notice">{tr('空分组不会创建，缺少前置会话的依赖和待办会移除。')}</div>
+            <div className="tf-import-notice">{tr('空分组不会创建，缺少上游会话的依赖和待办会移除。')}</div>
           )}
         {draft.map((goal, i) => {
           const { count, edgeCount, validCwd, directories, rows, output } = cards[i];

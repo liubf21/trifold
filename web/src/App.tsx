@@ -574,7 +574,7 @@ export function App() {
       setGoals((prev) => prev.map((g) => (g.id === goalId ? goal : g)));
       await refreshGraph(goalId, { silent: true });
       if (staledPointIds && staledPointIds.length > 0) {
-        pushToast(tr('目标设置已保存，{0} 个探索点标为需重算', staledPointIds.length), 'warning');
+        pushToast(tr('目标设置已保存，{0} 个探索点需要重跑', staledPointIds.length), 'warning');
       } else {
         pushToast(tr('目标设置已保存'));
       }
@@ -638,7 +638,7 @@ export function App() {
       const res = await updateTask(taskId, data);
       await refreshGraph(selectedGoalId, { silent: true });
       if (res.staledPointIds.length > 0) {
-        pushToast(tr('任务已保存，{0} 个探索点标为需重算', res.staledPointIds.length), 'warning');
+        pushToast(tr('任务已保存，{0} 个探索点需要重跑', res.staledPointIds.length), 'warning');
       } else {
         pushToast(tr('任务已保存'));
       }
@@ -714,7 +714,7 @@ export function App() {
           await runPoint(res.point.id, { mode: 'auto' });
           started = true;
         } catch (runErr) {
-          pushToast(tr('节点已创建，但启动运行失败：{0}', getErrorMessage(runErr)), 'error');
+          pushToast(tr('探索点已创建，但启动运行失败：{0}', getErrorMessage(runErr)), 'error');
         }
       }
       await refreshGraph(selectedGoalId, { silent: true });
@@ -743,7 +743,7 @@ export function App() {
       await refreshGraph(selectedGoalId, { silent: true });
       if (res.staledPointIds.length > 0) {
         pushToast(
-          tr('已保存变更，并将 {0} 个下游探索点标记为需重算', res.staledPointIds.length),
+          tr('已保存，{0} 个下游探索点需要重跑', res.staledPointIds.length),
           'warning',
         );
       }
@@ -802,10 +802,10 @@ export function App() {
       refreshInbox.current?.(goal.id);
       await refreshGraph(goal.id, { silent: true });
       if (res.point.status === 'stale') {
-        pushToast(tr('决定已记录，但本步的输入已变更，后续步骤不会继续。请检查后重跑本步。'), 'warning');
+        pushToast(tr('决定已保存，但上游内容已变更，下游不会继续。请检查后重跑此探索点。'), 'warning');
       } else if (res.staledPointIds.length > 0) {
         pushToast(
-          tr('已确认决定，{0} 个下游探索点标为需重算', res.staledPointIds.length),
+          tr('已确认决定，{0} 个下游探索点需要重跑', res.staledPointIds.length),
           'warning',
         );
       } else if (body.rerunPoint) {
@@ -814,8 +814,8 @@ export function App() {
         pushToast(tr('已保存决定，本分支已结束'));
       } else {
         pushToast(goal.autoAdvance
-          ? tr('本步已完成。自动推进已开启，将检查就绪步骤。')
-          : tr('本步已完成。自动推进已关闭，请手动运行就绪步骤。'));
+          ? tr('探索点已完成。自动推进已开启，将检查就绪的探索点。')
+          : tr('探索点已完成。自动推进已关闭，请手动运行就绪点。'));
       }
       return true;
     } catch (err) {
@@ -863,9 +863,9 @@ export function App() {
       const res = await forkPoint(pointId);
       await refreshGraph(selectedGoalId, { silent: true });
       handleSelectPoint(res.point.id, 'overview');
-      pushToast(tr('已分叉出新探索点「{0}」', res.point.title));
+      pushToast(tr('已复制为新探索点「{0}」', res.point.title));
     } catch (err) {
-      pushToast(tr('分叉失败：{0}', getErrorMessage(err)), 'error');
+      pushToast(tr('复制失败：{0}', getErrorMessage(err)), 'error');
     }
   };
 
@@ -905,7 +905,7 @@ export function App() {
         pushToast(tr('已并行启动 {0} 个探索点', res.startedRuns.length));
       }
     } catch (err) {
-      pushToast(tr('推进就绪点失败：{0}', getErrorMessage(err)), 'error');
+      pushToast(tr('运行就绪点失败：{0}', getErrorMessage(err)), 'error');
     } finally {
       setRunningReady(false);
     }
@@ -1002,13 +1002,13 @@ export function App() {
     const res = 'remoteKey' in data
       ? await importRemoteSession(selectedGoalId, data.remoteKey, { taskId, newTaskTitle })
       : await importNativeSession(selectedGoalId, {
-          taskId: taskId ?? (await createTask(selectedGoalId, { title: newTaskTitle || tr('导入的原生会话') })).task.id,
+          taskId: taskId ?? (await createTask(selectedGoalId, { title: newTaskTitle || tr('导入的会话') })).task.id,
           harness: data.harness, sessionId: data.sessionId, path: data.path, title: data.title,
         });
     if (currentGoalId.current !== selectedGoalId) return;
     await refreshGraph(selectedGoalId, { silent: true });
     handleSelectPoint(res.point.id, 'session');
-    pushToast(tr('已导入原生 Session「{0}」', res.point.title));
+    pushToast(tr('已导入会话「{0}」', res.point.title));
   };
 
   const handleUpdateSettings = useCallback(
@@ -1116,7 +1116,7 @@ export function App() {
             </button>
 
             {activeView === 'global' ? (
-              <h1 className="tf-goal-title">{tr('全局指挥台')}</h1>
+              <h1 className="tf-goal-title">{tr('总览')}</h1>
             ) : selectedGoal ? (
               <>
                 <h1
@@ -1219,7 +1219,7 @@ export function App() {
               }}
             >
               <Loader2 size={16} className="animate-spin" />
-              <span>{tr('正在连接 Trifold 控制面…')}</span>
+              <span>{tr('正在连接 Trifold 服务…')}</span>
             </div>
           ) : !selectedGoal ? (
             <EmptyGoalWorkspace onCreateGoal={handleCreateGoal} />
@@ -1290,7 +1290,7 @@ export function App() {
                   {([
                     ['graph', Workflow, '图谱'],
                     ['list', List, '列表'],
-                    ['inbox', Inbox, '待拍板'],
+                    ['inbox', Inbox, '待处理'],
                   ] as const).map(([view, Icon, label]) => (
                     <button key={view} type="button" role="tab" className="tf-viewtab" data-view={view}
                       aria-selected={activeView === view} onClick={() => setActiveView(view)}>

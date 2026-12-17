@@ -777,13 +777,13 @@ export function GraphCanvas({
                       <span className="tf-badge tf-badge-spawned">{tr('自动派生')}</span>
                     )}
                     {xReadCount > 0 && (
-                      <span className="tf-badge tf-badge-xread tf-tabular" title={tr('已读取 {0} 个上游 Session', xReadCount)}>
+                      <span className="tf-badge tf-badge-xread tf-tabular" title={tr('已跨读 {0} 个上游会话', xReadCount)}>
                         <BookOpen size={11} />
                         <span>{xReadCount}</span>
                       </span>
                     )}
                     {point.lockedByHuman && (
-                      <span title={tr('人工已锁定')} aria-label={tr('人工已锁定')}><LockKeyhole size={16} /></span>
+                      <span title={tr('已锁定')} aria-label={tr('已锁定')}><LockKeyhole size={16} /></span>
                     )}
                   </span>
                 </span>
@@ -815,8 +815,8 @@ export function GraphCanvas({
                   left: node.x + node.width - 10,
                   top: node.y + node.height / 2 - 11,
                 }}
-                aria-label={tr('在「{0}」后续接探索点', point.title)}
-                title={tr('在此节点后续接新探索点')}
+                aria-label={tr('在「{0}」之后新建探索点', point.title)}
+                title={tr('在此之后新建探索点')}
                 onClick={(e) => {
                   e.stopPropagation();
                   onContinuePoint(point);

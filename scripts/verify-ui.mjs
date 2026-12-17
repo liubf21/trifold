@@ -805,9 +805,9 @@ function createPageChecks(fixture, width, height) {
     await click('.tf-drawer form button[type="submit"]', '关联');
     await audit('drawer downstream added', () => !!find('.tf-drawer', fixture.interrupted.title));
     await click('.tf-point-actions button', '新建下一步');
-    const contModal = modal + '[aria-label="续接探索点"]';
+    const contModal = modal + '[aria-label="新建下一步"]';
     await audit('continue modal from drawer', () => !!$(contModal + ' .tf-modal') &&
-      $('#cp-harness')?.value === 'dsh' && !!find(contModal, '承接 · Temporary check') && !!find(contModal + ' [role="tab"]', '前置 (1)') &&
+      $('#cp-harness')?.value === 'dsh' && !!find(contModal, '上游 · Temporary check') && !!find(contModal + ' [role="tab"]', '上游 (1)') &&
       !!find(contModal + ' button[type="submit"]', '创建探索点'));
     await click(contModal + ' button', '取消');
     await audit('continue modal closed', () => !$(contModal));
@@ -815,17 +815,17 @@ function createPageChecks(fixture, width, height) {
     await click('.tf-node-card', fixture.rich.title);
     await wait(() => $('.tf-drawer')?.getAttribute('aria-label') === '探索点详情：' + fixture.rich.title,
       'select rich point for canvas continue');
-    const canvasContinueBtn = `.tf-node-continue-btn[aria-label="在「${fixture.rich.title}」后续接探索点"]`;
+    const canvasContinueBtn = `.tf-node-continue-btn[aria-label="在「${fixture.rich.title}」之后新建探索点"]`;
     await wait(() => visible($(canvasContinueBtn)), 'canvas continue + handle should appear for selected node');
     await click(canvasContinueBtn);
     await audit('continue modal from canvas', () => !!$(contModal + ' .tf-modal') &&
-      !!find(contModal, `承接 · ${fixture.rich.title}`) && !!find(contModal + ' [role="tab"]', '前置 (1)') &&
+      !!find(contModal, `上游 · ${fixture.rich.title}`) && !!find(contModal + ' [role="tab"]', '上游 (1)') &&
       !!find(contModal + ' button', '仅创建') && !!find(contModal + ' button[type="submit"]', '创建并运行'));
     setVal($(contModal + ' #cp-prompt'), 'Follow-up after rich');
     await click(contModal + ' button', '仅创建');
     await audit('continued point created', () => !$(contModal) && cards() === fixture.count + 2 &&
       $('.tf-drawer')?.getAttribute('aria-label') === '探索点详情：Follow-up after rich' &&
-      !!find('.tf-drawer', '前置') && !!find('.tf-drawer', fixture.rich.title));
+      !!find('.tf-drawer', '上游') && !!find('.tf-drawer', fixture.rich.title));
     await click('[aria-label="删除探索点"]');
     await click('[aria-label="确认删除探索点"] button', '确认删除');
     await audit('continued point deleted', () => !$('.tf-drawer') && cards() === fixture.count + 1);
@@ -984,7 +984,7 @@ function createPageChecks(fixture, width, height) {
   scenarios.set('continuation after health changes', async () => {
     const { fetch } = window;
     const dialog = modal + '[aria-label="设置"]';
-    const cp = modal + '[aria-label="续接探索点"]';
+    const cp = modal + '[aria-label="新建下一步"]';
     const shortcut = () => $('#cp-prompt').dispatchEvent(new KeyboardEvent('keydown',
       { key: 'Enter', ctrlKey: true, bubbles: true, cancelable: true }));
     const created = [];
@@ -1069,7 +1069,7 @@ function createPageChecks(fixture, width, height) {
       choose('.tf-command-form select', 'claude');
       await frame();
       check($('.tf-command-form select').value === 'claude' && !$('.tf-command-form select').disabled &&
-        !$('.tf-command-form button[type="submit"]').disabled && find('.tf-graph-actions button', '运行就绪步骤').disabled,
+        !$('.tf-command-form button[type="submit"]').disabled && find('.tf-graph-actions button', '运行就绪点').disabled,
         'planner-ready harness should keep read-only planning enabled when only workers are restricted');
       setVal($('.tf-command-form textarea'), '');
       await goal(main);
@@ -1287,8 +1287,8 @@ function createPageChecks(fixture, width, height) {
     await drawer(fixture.spawned);
     await click('.tf-spawn-lineage button', fixture.rich.title);
     await audit('lineage parent', () => drawerShows(fixture.rich) && !!find('.tf-drawer [aria-selected="true"]', '详情'));
-    await click('.tf-drawer [role="tab"]', 'Session');
-    await click('.tf-event-row', 'Agent 派生新节点');
+    await click('.tf-drawer [role="tab"]', '会话记录');
+    await click('.tf-event-row', 'Agent 派生新探索点');
     await audit('spawn event', () => !!find('.tf-event-actions button', fixture.spawned.title));
     await click('.tf-event-actions button', fixture.spawned.title);
     await audit('spawn event target', () => drawerShows(fixture.spawned) && !!$('.tf-spawn-lineage button'));
@@ -1515,9 +1515,9 @@ function createPageChecks(fixture, width, height) {
       $(decision).requestSubmit();
       await wait(() => !$(decision + ' textarea').value, 'decision submitted');
       await click(decision + ' button', 'Revise');
-      await click(decision + ' button[type="button"]', '只保存并结束本步');
+      await click(decision + ' button[type="button"]', '只保存，不继续运行');
       await wait(() => !$(decision + ' textarea').value, 'explicit save only');
-      check(!!find('.tf-toast', '请手动运行就绪步骤'), 'explain manual dispatch when auto-advance is off');
+      check(!!find('.tf-toast', '请手动运行就绪点'), 'explain manual dispatch when auto-advance is off');
       check(requests.length === 2 && requests.every(r => r.url === `/api/points/${fixture.gate.id}/answer` && r.questionId === fixture.questionId) &&
         requests[0].answer === 'Approve' && requests[0].rerunPoint === true &&
         requests[1].answer === 'Revise' && requests[1].rerunPoint === false,
@@ -1539,7 +1539,7 @@ function createPageChecks(fixture, width, height) {
       await click('.tf-drawer section button', '保存');
       await wait(() => savedPrompt && !find('.tf-drawer button', '撤销'), 'prompt saved');
       check($(decision + ' textarea').value === 'Deploy after checking', 'saving the prompt discarded a decision draft');
-      check(!!find(decision, '拍板依据已变化') && $(decision + ' button[type="submit"]').disabled,
+      check(!!find(decision, '相关内容已变化') && $(decision + ' button[type="submit"]').disabled,
         'draft must be reviewed against the changed context');
       await click(decision + ' button', '已重新核对');
       $(decision).requestSubmit();
@@ -1552,7 +1552,7 @@ function createPageChecks(fixture, width, height) {
 
   scenarios.set('native resume commands', async () => {
     await drawer(fixture.session);
-    await click('.tf-drawer [role="tab"]', 'Session');
+    await click('.tf-drawer [role="tab"]', '会话记录');
     let copied;
     const clipboard = navigator.clipboard;
     clipboard.writeText = async text => { copied = text; };
@@ -1574,13 +1574,13 @@ function createPageChecks(fixture, width, height) {
 
   scenarios.set('session', async () => {
     await drawer(fixture.session);
-    await click('.tf-drawer [role="tab"]', 'Session');
+    await click('.tf-drawer [role="tab"]', '会话记录');
     const rows = () => all('.tf-event-row').length;
     // Index intentionally excludes tool_result. Only the full trace contains the last row.
     await audit('session index', () => rows() === 200 && !!find('.tf-timeline', '200 / 204'));
-    check(!!find('.tf-run-telemetry span[title*="当前已加载的时间线事件"]', '报错 1 次') &&
+    check(!!find('.tf-run-telemetry span[title*="当前已加载的事件"]', '报错 1 次') &&
       !find('.tf-run-telemetry span', '工具'), 'Timeline errors must be scoped and visible without tool calls');
-    await click('.tf-timeline-tools button', '全部轨迹');
+    await click('.tf-timeline-tools button', '全部记录');
     const more = '加载全部（剩余 5 条）';
     await audit('session first page', () => rows() === 200 && !!find('.tf-timeline button', more));
     await click('.tf-timeline button', more);
@@ -1599,15 +1599,15 @@ function createPageChecks(fixture, width, height) {
 
   scenarios.set('session continuation', async () => {
     await drawer(fixture.session);
-    await click('.tf-drawer [role="tab"]', 'Session');
+    await click('.tf-drawer [role="tab"]', '会话记录');
     const anchor = '.tf-resume-anchor';
     await audit('resume anchor', () => visible($(anchor)) && !!find('.tf-timeline', '200 / 204'));
     const bar = $(anchor);
     const rect = bar.getBoundingClientRect();
     const panel = $('.tf-session').getBoundingClientRect();
     const label = $(anchor + ' .tf-clamp-1');
-    const button = find(anchor + ' button', '查看前序轨迹');
-    check(label?.textContent === `承接自中断运行 ${fixture.priorRunId} · 同一会话 fixture-…`,
+    const button = find(anchor + ' button', '查看更早的记录');
+    check(label?.textContent === `延续自中断运行 ${fixture.priorRunId} · 同一会话 fixture-…`,
       `${anchor}: unexpected label ${label?.textContent}`);
     check(rect.left >= panel.left && rect.right <= panel.right && rect.top >= panel.top && rect.bottom <= panel.bottom &&
       bar.scrollWidth <= bar.clientWidth + 1 && rect.height <= 36,
@@ -1618,11 +1618,11 @@ function createPageChecks(fixture, width, height) {
       return getComputedStyle(el).whiteSpace === 'nowrap' && el.scrollHeight <= el.clientHeight + 1 &&
         Math.abs(pos.top + pos.height / 2 - rect.top - rect.height / 2) <= 1;
     }), `${anchor}: expected visible, single-line label and button`);
-    await click(anchor + ' button', '查看前序轨迹');
+    await click(anchor + ' button', '查看更早的记录');
     await audit('prior interrupted run', () => $('[aria-label="选择运行记录"]')?.value === fixture.priorRunId &&
       !!find('.tf-event-row', 'Simulation checkpoint'));
     check(!$(anchor), `${anchor}: unexpected continuation on the first run`);
-    await click('.tf-timeline-tools button', '全部轨迹');
+    await click('.tf-timeline-tools button', '全部记录');
     await wait(() => all('.tf-event-row').length === 3, 'full prior trace');
     const prompt = $('.tf-event-row').textContent;
     check(prompt.split('指令').length === 2 && prompt.includes('Run simulation') &&
@@ -1650,20 +1650,20 @@ function createPageChecks(fixture, width, height) {
 
     // Empty replies state offers one-click switch back to 关键步骤.
     await drawer(fixture.rich);
-    await click('.tf-drawer [role="tab"]', 'Session');
+    await click('.tf-drawer [role="tab"]', '会话记录');
     await click('.tf-timeline-tools button', '只看回复');
     await audit('replies empty state', () => !!find('.tf-reply-empty', '本次运行暂无文本回复') &&
       !!find('.tf-reply-empty button', '查看关键步骤'));
     await click('.tf-reply-empty button', '查看关键步骤');
-    await audit('switch back to key steps', () => !!find('.tf-event-row', 'Agent 派生新节点'));
+    await audit('switch back to key steps', () => !!find('.tf-event-row', 'Agent 派生新探索点'));
     await closeDrawer();
   });
 
   const view = name => click('.tf-viewbar [role="tab"]', name);
   scenarios.set('task archive', async () => {
-    const archive = 'button[aria-label="归档命题「Release checks」"]';
-    const restore = 'button[aria-label="恢复命题「Release checks」"]';
-    const badge = '来自已归档命题 · 1';
+    const archive = 'button[aria-label="归档任务「Release checks」"]';
+    const restore = 'button[aria-label="恢复任务「Release checks」"]';
+    const badge = '来自已归档任务 · 1';
     const confirm = window.confirm;
     let warning = '';
     try {
@@ -1679,7 +1679,7 @@ function createPageChecks(fixture, width, height) {
       check(warning.includes('未完成') && cards() === fixture.count, 'cancel must preserve unfinished task');
       window.confirm = () => true;
       await click(archive);
-      await audit('collapsed task', () => !!find('summary', '已归档命题 (1)') &&
+      await audit('collapsed task', () => !!find('summary', '已归档任务 (1)') &&
         !find('.tf-node-card', fixture.gate.title) && !!find('button', badge));
       await click('button', badge);
       await audit('archived input', () => drawerShows(fixture.gate));
@@ -1687,21 +1687,21 @@ function createPageChecks(fixture, width, height) {
       await view('列表');
       await audit('archived task in list', () => !find('tbody tr', fixture.gate.title) &&
         find('tbody tr', fixture.blocked.title)?.textContent.includes(badge));
-      await click('summary', '已归档命题 (1)');
+      await click('summary', '已归档任务 (1)');
       await click(restore);
       await audit('restored list', () => !!find('tbody tr', fixture.gate.title) && !find('button', badge));
       await click(archive);
       await audit('archive from list', () => !!find('button', badge));
       await view('图谱');
-      await click('button[aria-label="归档命题「Risk analysis」"]');
-      await audit('all tasks archived', () => !cards() && !!find('summary', '已归档命题 (2)'));
+      await click('button[aria-label="归档任务「Risk analysis」"]');
+      await audit('all tasks archived', () => !cards() && !!find('summary', '已归档任务 (2)'));
       await view('列表');
       await view('图谱');
-      await click('summary', '已归档命题 (2)');
-      await click('button[aria-label="恢复命题「Risk analysis」"]');
+      await click('summary', '已归档任务 (2)');
+      await click('button[aria-label="恢复任务「Risk analysis」"]');
       await audit('one lane restored', () => !!find('button', badge));
       await click(restore);
-      await audit('restored canvas', () => cards() === fixture.count && !find('summary', '已归档命题'));
+      await audit('restored canvas', () => cards() === fixture.count && !find('summary', '已归档任务'));
       const wheel = new WheelEvent('wheel', { deltaY: 10, cancelable: true });
       $('.tf-canvas-viewport').dispatchEvent(wheel);
       check(wheel.defaultPrevented, 'restored canvas no longer handles wheel input');
@@ -1755,9 +1755,9 @@ function createPageChecks(fixture, width, height) {
       await audit('list', () => all(rows).length === fixture.count);
       checkPreviews(rows);
       const future = find(rows, 'Keep monitoring?');
-      check(future?.textContent.includes('尚未轮到拍板') && !future.querySelector('button'), 'future gate must wait in the list');
-      check(find('.tf-list-filters button', '待拍板')?.textContent === '待拍板3', 'list should count only due gates');
-      await click('.tf-list-filters button', '待拍板');
+      check(future?.textContent.includes('等待上游完成') && !future.querySelector('button'), 'future gate must wait in the list');
+      check(find('.tf-list-filters button', '待确认')?.textContent === '待确认3', 'list should count only due gates');
+      await click('.tf-list-filters button', '待确认');
       await audit('due gates', () => all(rows).length === 3 && !find(rows, 'Keep monitoring?'));
       await click('.tf-list-filters button', '全部');
       await wait(() => all(rows).length === fixture.count, 'all points');
@@ -1767,7 +1767,7 @@ function createPageChecks(fixture, width, height) {
       check(!warning && !runs.length && find(rows, fixture.gate.title).querySelector('button').disabled,
         'list Run must not bypass a human decision');
       await expectRun(find(rows, fixture.spawned.title).querySelector('button'), fixture.spawned, 'auto');
-      await view('待拍板');
+      await view('待处理');
       const failed = 'section[aria-label="执行失败"]';
       const stale = 'section[aria-label="受上游更新影响的过期点"]';
       await audit('inbox', () => !!$(failed));
@@ -1807,7 +1807,7 @@ function createPageChecks(fixture, width, height) {
     const notice = '.tf-commandbar-wrap [role="status"]';
     check(!$(notice), 'pause notice shown while auto-advance is off');
     await click(button, '自动推进');
-    await audit('auto-advance paused', () => !!find(notice, '2 个点执行失败') && !find(notice, '待拍板'));
+    await audit('auto-advance paused', () => !!find(notice, '2 个点执行失败') && !find(notice, '待确认'));
     await reachable($(notice + ' button'));
     await click(notice + ' button', '去处理');
     await audit('paused in inbox', () => !!$('section[aria-label="执行失败"]'));
@@ -1840,19 +1840,19 @@ function createPageChecks(fixture, width, height) {
   });
 
   scenarios.set('gate not due yet', async () => {
-    check(!!find('.tf-node-card[data-status="pending"]', '尚未轮到拍板'), 'future gate is not marked on the graph');
-    check(find('.tf-viewbar [role="tab"]', '待拍板')?.textContent === '待拍板7', 'badge should count three due gates, two stale and two failed points');
+    check(!!find('.tf-node-card[data-status="pending"]', '等待上游完成'), 'future gate is not marked on the graph');
+    check(find('.tf-viewbar [role="tab"]', '待处理')?.textContent === '待处理7', 'badge should count three due gates, two stale and two failed points');
     await drawer({ title: 'Monitor' });
-    await audit('future gate drawer', () => !!find('.tf-drawer', '等待前置完成：Publish'));
+    await audit('future gate drawer', () => !!find('.tf-drawer', '等待上游完成：Publish'));
     check(!$('.tf-drawer textarea[placeholder="输入决策答复…"]'), 'future gate offers an answer');
     check(!find('.tf-point-actions button', '运行'), 'future gate offers a run');
     await closeDrawer();
-    await view('待拍板');
-    await wait(() => $('section[aria-label="待人工拍板"]'), 'decisions');
-    check(all('section[aria-label="待人工拍板"] form').length === 3 && !find('.tf-workspace-body form', 'Keep monitoring?'),
+    await view('待处理');
+    await wait(() => $('section[aria-label="待确认"]'), 'decisions');
+    check(all('section[aria-label="待确认"] form').length === 3 && !find('.tf-workspace-body form', 'Keep monitoring?'),
       'Review should list only the gates that are due');
     await openSidebar();
-    await click(nav + ' button', '全局指挥台');
+    await click(nav + ' button', '总览');
     await wait(() => !!find('form', 'Approve the revised risk budget?'), 'global worker question');
     check(!find('form', 'Keep monitoring?'), 'global inbox must hide the future decision');
     await goal($(nav + ' button[title="Portfolio risk review"]').title);
@@ -1864,7 +1864,7 @@ function createPageChecks(fixture, width, height) {
     const { fetch } = window;
     window.fetch = (url, init) => /run-ready$/.test(url) ? new Promise(() => {}) : fetch(url, init);
     try {
-      const ready = find('.tf-graph-actions button', '运行就绪步骤');
+      const ready = find('.tf-graph-actions button', '运行就绪点');
       const { left, top, width, height } = ready.getBoundingClientRect();
       ready.click();
       await wait(() => ready.disabled, 'run request in flight');
@@ -1880,15 +1880,15 @@ function createPageChecks(fixture, width, height) {
     const confirm = window.confirm;
     window.confirm = () => true;
     try {
-      await click('button[aria-label="归档命题「Release checks」"]');
-      await click('button', '来自已归档命题 · 1');
+      await click('button[aria-label="归档任务「Release checks」"]');
+      await click('button', '来自已归档任务 · 1');
       await audit('archived input open', () => drawerShows(fixture.gate));
       const covered = all('.tf-view button, .tf-view summary, .tf-view textarea').filter(el =>
         el.checkVisibility({ visibilityProperty: true }) && !el.closest('[inert]'));
       check(innerWidth >= 1080 || !covered.length, 'controls under the panel stay in the tab order: ' + covered.slice(0, 3).map(describe).join(', '));
       await closeDrawer();
-      await click('summary', '已归档命题 (1)');
-      await click('button[aria-label="恢复命题「Release checks」"]');
+      await click('summary', '已归档任务 (1)');
+      await click('button[aria-label="恢复任务「Release checks」"]');
       await audit('restored', () => cards() === fixture.count);
     } finally { window.confirm = confirm; }
   });
@@ -1902,7 +1902,7 @@ function createPageChecks(fixture, width, height) {
       return Promise.resolve(Response.json({ point: { status: 'done' }, staledPointIds: [] }));
     };
     try {
-      await view('待拍板');
+      await view('待处理');
       await audit('decision asked again', () => !!find('.tf-decision-previous', '你上次的决定：Publish today'));
       check(!!find('.tf-decision-previous', 'Draft') && all('.tf-decision-previous').length === 1,
         'only a decision asked again should say what changed');
@@ -1943,14 +1943,14 @@ function createPageChecks(fixture, width, height) {
       await closeDrawer();
       await drawer({ title: 'Sign off notes' });
       check($(form + ' button[type="submit"].tf-btn-primary')?.textContent === '确认决定' &&
-        $(form).textContent.includes('没有后续步骤'), 'planned leaf should explain the end of this branch');
+        $(form).textContent.includes('没有下游探索点'), 'planned leaf should explain the end of this branch');
       const input = await submit(form, '确认决定');
       await wait(() => input.value === '', 'saved answer cleared');
       check(!!find('.tf-toast', '本分支已结束'), 'saved leaf should not promise future work');
       check(asked === 1 && answers.length === 1 && answers[0].rerunPoint === false,
         `saving only should not warn: asked=${asked}, answers=${JSON.stringify(answers)}`);
       await closeDrawer();
-      await view('待拍板');
+      await view('待处理');
       const asking = find('form', 'Skip the slow checks?');
       asking.dataset.test = 'asking';
       const inboxInput = await submit('form[data-test="asking"]', '确认并继续执行');
@@ -1963,7 +1963,7 @@ function createPageChecks(fixture, width, height) {
       await frame();
       planned.requestSubmit();
       await wait(() => !planned.querySelector('textarea').value, 'planned inbox decision');
-      check(!!find('.tf-toast', '本步的输入已变更'), 'an answer to changed inputs must say that later steps stay blocked');
+      check(!!find('.tf-toast', '上游内容已变更'), 'an answer to changed inputs must say that later steps stay blocked');
       const worker = find('form', 'Approve the revised risk budget?');
       check(worker.querySelector('button[type="submit"].tf-btn-primary')?.textContent === '确认并继续执行',
         'inbox worker question should prioritize continuation');

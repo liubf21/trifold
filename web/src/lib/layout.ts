@@ -127,8 +127,8 @@ export function getStatusPresentation(
       };
     }
     return {
-      label: tr('状态未观测'),
-      shortLabel: tr('未观测'),
+      label: tr('状态未知'),
+      shortLabel: tr('未知'),
       dotClass: 'tf-dot-running-unobserved',
       badgeClass: '',
     };
@@ -137,15 +137,15 @@ export function getStatusPresentation(
     case 'needs_human':
       if (notDue) {
         return {
-          label: tr('尚未轮到拍板'),
-          shortLabel: tr('尚未轮到拍板'),
+          label: tr('等待上游完成'),
+          shortLabel: tr('等待上游完成'),
           dotClass: 'tf-dot-pending',
           badgeClass: '',
         };
       }
       return {
-        label: tr('待拍板'),
-        shortLabel: tr('待拍板'),
+        label: tr('待确认'),
+        shortLabel: tr('待确认'),
         dotClass: 'tf-dot-needs_human',
         badgeClass: 'tf-badge-needs_human',
       };

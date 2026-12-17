@@ -288,9 +288,9 @@ export function Sidebar({
         <div className="tf-nav">
           {/* Not about one Goal, so it stands above them all. */}
           <div className="tf-nav-row" data-current={globalOpen}>
-            <button type="button" aria-current={globalOpen} title={tr('所有目标中运行中、待拍板和失败的步骤')} onClick={onOpenGlobal}>
+            <button type="button" aria-current={globalOpen} title={tr('所有目标中运行中、待确认和失败的探索点')} onClick={onOpenGlobal}>
               <Globe size={16} aria-hidden="true" />
-              <span>{tr('全局指挥台')}</span>
+              <span>{tr('总览')}</span>
             </button>
           </div>
 

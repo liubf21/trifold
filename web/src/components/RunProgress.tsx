@@ -103,7 +103,7 @@ export function RunProgress({ runId }: { runId: string }) {
       <span className="tf-clamp-1" title={summary}>{summary}</span>
       <span className="tf-tabular">
         {tr('已运行 {0}', clock(elapsed))}
-        {quiet >= QUIET_MS && <span className="tf-run-quiet"> · {tr('静默 {0}', clock(quiet))}</span>}
+        {quiet >= QUIET_MS && <span className="tf-run-quiet"> · {tr('{0} 无新输出', clock(quiet))}</span>}
       </span>
     </div>
   );

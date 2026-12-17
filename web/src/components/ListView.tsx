@@ -45,7 +45,7 @@ interface ListViewProps {
 const STATUS_FILTERS: { key: 'all' | PointStatus; label: Message }[] = [
   { key: 'all', label: '全部' },
   { key: 'running', label: '运行中' },
-  { key: 'needs_human', label: '待拍板' },
+  { key: 'needs_human', label: '待确认' },
   { key: 'stale', label: '已过期' },
   { key: 'failed', label: '失败' },
   { key: 'pending', label: '待执行' },
@@ -351,7 +351,7 @@ export function ListView({
                               {usage && (
                                 <span
                                   className="tf-mono tf-tabular tf-clamp-1"
-                                  title={tr('本点累计\n{0}', usage.detail)}
+                                  title={tr('探索点累计\n{0}', usage.detail)}
                                   style={{
                                     marginLeft: 'auto',
                                     flexShrink: 0,
@@ -381,8 +381,8 @@ export function ListView({
                                     alignItems: 'center',
                                     color: 'var(--color-muted)',
                                   }}
-                                  title={tr('人工已锁定')}
-                                  aria-label={tr('人工已锁定')}
+                                  title={tr('已锁定')}
+                                  aria-label={tr('已锁定')}
                                 >
                                   <LockKeyhole size={14} />
                                 </span>
@@ -390,7 +390,7 @@ export function ListView({
                               {xCount > 0 && (
                                 <span
                                   className="tf-badge tf-badge-xread tf-mono"
-                                  title={tr('已读取 {0} 个上游 Session', xCount)}
+                                  title={tr('已跨读 {0} 个上游会话', xCount)}
                                 >
                                   <BookOpen size={11} />
                                   {xCount}

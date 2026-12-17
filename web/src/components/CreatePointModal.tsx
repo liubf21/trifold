@@ -163,7 +163,7 @@ export function CreatePointModal({
       className="tf-modal-backdrop"
       role="dialog"
       aria-modal="true"
-      aria-label={continueFromPoint ? tr('续接探索点') : tr('新建探索点')}
+      aria-label={continueFromPoint ? tr('新建下一步') : tr('新建探索点')}
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -182,15 +182,15 @@ export function CreatePointModal({
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
             <h2 style={{ margin: 0, fontSize: 'var(--text-lead)', fontWeight: 600, flexShrink: 0 }}>
-              {continueFromPoint ? tr('续接探索点') : tr('新建探索点')}
+              {continueFromPoint ? tr('新建下一步') : tr('新建探索点')}
             </h2>
             {continueFromPoint && (
               <span
                 className="tf-badge tf-clamp-1"
-                title={tr('承接：{0}', continueFromPoint.title)}
+                title={tr('上游：{0}', continueFromPoint.title)}
                 style={{ maxWidth: 280 }}
               >
-                {tr('承接 ·')} {continueFromPoint.title}
+                {tr('上游 ·')} {continueFromPoint.title}
               </span>
             )}
           </div>
@@ -356,7 +356,7 @@ export function CreatePointModal({
                     data-active={linkTab === 'dependsOn' ? 'true' : 'false'}
                     onClick={() => setLinkTab('dependsOn')}
                   >
-                    {tr('前置')}{dependsOn.length > 0 ? ` (${dependsOn.length})` : ''}
+                    {tr('上游')}{dependsOn.length > 0 ? ` (${dependsOn.length})` : ''}
                   </button>
                   <button
                     type="button"
@@ -419,7 +419,7 @@ export function CreatePointModal({
                             flexShrink: 0,
                           }}
                         >
-                          {linkTab === 'dependsOn' ? tr('已选下游') : tr('已选前置')}
+                          {linkTab === 'dependsOn' ? tr('已选下游') : tr('已选上游')}
                         </span>
                       ) : taskName ? (
                         <span
@@ -473,7 +473,7 @@ export function CreatePointModal({
                 type="submit"
                 className="tf-btn tf-btn-primary"
                 disabled={!canSubmit}
-                title={tr('创建并立即续跑（⌘/Ctrl+Enter）')}
+                title={tr('创建并立即运行（⌘/Ctrl+Enter）')}
               >
                 {submittingMode === 'run' ? (
                   <Loader2 size={14} className="animate-spin" />
