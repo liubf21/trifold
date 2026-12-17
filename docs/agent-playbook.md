@@ -250,8 +250,9 @@ The [compiler](../server/src/core/context-compiler.ts) checks `skills/trifold/SK
 
 ### 2.2 `$TRIFOLD_CLI` Command Contract
 
-- Inspect with `node "$TRIFOLD_CLI" graph`. For needed evidence use the bounded commands below. Do not run operator mutations, including answering a gate yourself.
+- Inspect with `node "$TRIFOLD_CLI" graph` or `status`. For needed evidence use the bounded commands below. Do not run other operator mutations (such as `answer`, `run`, `auto`, `edit`, `delete`, or `settings`).
 - Only if authorized, `spawn-point` and `link` extend the graph using the current caller and Run IDs. `--depends-on` and `--insert-before` add edges atomically with the new Point, never removing old ones. Current worker-created Points count against `goal.maxAutoSpawns` even when complete. Links do not. On quota conflict ask a human and stop; on a superseded Run stop without retrying.
+- Only if authorized, `archive-task <taskId>` and `restore-task <taskId>` hide or restore a Task within the current Goal using the active Run ID (no spawn quota consumed, audited via `graph_op`; workers cannot edit Task titles or descriptions). Archiving removes a Task from planning, ready waves, failure pauses and unstarted gate views; restoring an unfinished Task can start billable work when `autoAdvance` is on. Do not archive a Task with active failures or open gates to bypass a pause, and do not restore an unfinished Task archived by a person unless explicitly asked.
 - For a blocking decision use `node "$TRIFOLD_CLI" ask-human --question "$question" --options 'A|B'` and stop. Never commit while waiting.
 
 ### 2.3 Progressive L0 / L1 / L2 Session Zoom

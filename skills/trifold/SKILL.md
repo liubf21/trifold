@@ -59,7 +59,7 @@ Inspect with `graph [--goal <goalId>]`. Change the graph only when authorized:
 
 - `spawn-point --task <taskId> --title '...' --prompt '...' [--harness claude|codex|agy|dsh|cursor] [--effort <level>] [--depends-on id1,id2] [--insert-before id3,id4]` creates a Point and both sets of edges atomically. The new Point depends on the first list and becomes a prerequisite of the second. Existing edges stay intact. Omit effort for DSH and Cursor.
 - `link <fromPointId> <toPointId>` makes **to** depend on **from**. Avoid duplicate edges and cycles. A link consumes no spawn quota.
-- `archive-task <taskId>` and `restore-task <taskId>` hide or restore a Task within the current Goal without deleting history or stopping live runs. They consume no spawn quota.
+- `archive-task <taskId>` and `restore-task <taskId>` hide or restore a Task within the current Goal without deleting history or stopping live runs. They consume no spawn quota and are recorded in the Run timeline. Archiving removes the Task from planning, ready waves, failure pauses and unstarted gate views; restoring an unfinished Task can start billable work when `autoAdvance` is on. Use them only when authorized—do not archive failed or open-gate Tasks to bypass a pause, and do not restore an unfinished Task archived by a person unless explicitly asked.
 
 These commands forward the injected Point and Run IDs. Never strip or replace them. A stale Run conflict (HTTP 409) means stop. For a review fix, make the fix depend on the current review, then insert a single delta review after both and before the human gate. Finish wiring the graph before completing the review.
 
