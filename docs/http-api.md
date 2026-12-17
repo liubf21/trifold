@@ -85,8 +85,9 @@ Each affected Goal receives a `graph.changed` event after commit. Moving a Point
 
 | Method & Path | Body | Response & Semantics |
 | --- | --- | --- |
-| `POST /api/goals/:goalId/apply-patch` | `{ ops: GraphPatchOp[], reason? }` | `200 { createdTaskIds, createdPointIds, staledPointIds, snapshot }`. Atomic SQLite transaction (`BEGIN IMMEDIATE`). Reference only earlier `tempId` declarations within `ops`. |
-| `POST /api/goals/:goalId/plan` | `{ instruction, harness?, apply? }` | `200 PlanResult`. Runs read-only sandboxed planner (defaults to `settings.defaultHarness`, 180s timeout, all `TRIFOLD_*` env vars stripped). Applies patch only when `apply: true`. |
+| `POST /api/goals/:goalId/preview-patch` | `{ ops: GraphPatchOp[] }` | `200 { staledPointIds, previewId }`. Applies the patch and rolls it back: nothing is written or published. `staledPointIds` includes decisions that would be asked again. Errors are those of `apply-patch`. |
+| `POST /api/goals/:goalId/apply-patch` | `{ ops: GraphPatchOp[], reason?, previewId? }` | `200 { createdTaskIds, createdPointIds, staledPointIds, snapshot }`. Atomic SQLite transaction (`BEGIN IMMEDIATE`). Reference only earlier `tempId` declarations within `ops`. Errors name the operation. With `previewId`: `409` and no change unless the operations, the Tasks and Points they name and the stale list are as previewed. Work elsewhere in the Goal does not conflict. |
+| `POST /api/goals/:goalId/plan` | `{ instruction, harness?, apply? }` | `200 PlanResult`. Runs read-only sandboxed planner (defaults to `settings.defaultHarness`, 180s timeout, all `TRIFOLD_*` env vars stripped). Applies patch only when `apply: true`. Otherwise previews it: `staledPointIds` and `previewId`, or `problem` when it cannot be applied. |
 | `POST /api/goals/:goalId/import-native-session` | `{ harness, sessionId, path, taskId?, title? }` | `201 { point, run }`. Verifies `path` matches canonical session file; rejects `.db` metadata-only files. |
 
 [GraphPatchOp](../shared/types.ts) and [field validation](../server/src/core/graph.ts) define `create_task`, `create_point`, `update_point` and `add_edge`. Point operations accept `effort` or `null`. On human-locked Points the planner silently ignores title and prompt updates. Harness and model changes still apply and invalidate completed work; effort alone is a preference for future runs.

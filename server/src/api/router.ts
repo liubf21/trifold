@@ -11,7 +11,7 @@ import type {
 } from '../../../shared/interfaces.ts';
 import {
   AUTO_SPAWNS, isAutoSpawnLimit, isHarness, isReasoningEffort, PERMISSION_MODES, REASONING_EFFORTS, SESSION_EVENT_KINDS,
-  type Edge, type Point, type GoalRemoteConfig, type HarnessKind, type OrganizedGoalDraft, type ReasoningEffort,
+  type Edge, type GraphPatchOp, type Point, type GoalRemoteConfig, type HarnessKind, type OrganizedGoalDraft, type ReasoningEffort,
   type Run, type SessionEvent, type SessionEventKind, type SshHostEntry, type SshTestResult,
 } from '../../../shared/types.ts';
 import { isActiveHumanGate } from '../../../shared/human-gate.ts';
@@ -28,7 +28,7 @@ import {
   gateNotDueReason, questionId, runConclusionPatch, runDriftReason,
   TASK_DESCRIPTION_CHANGED,
   EdgeConflictError, outdatedPatch,
-  isGraphPatchOp,
+  graphPatchProblem, PreviewChangedError, previewGraphPatch,
   type TransactionalStore,
 } from '../core/graph.ts';
 import {
@@ -795,13 +795,18 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           return;
         }
 
-        if (sub === 'apply-patch' && method === 'POST') {
+        // A path of its own, not a flag: a server without it answers 404 instead of writing.
+        if ((sub === 'apply-patch' || sub === 'preview-patch') && method === 'POST') {
           if (!store.getGoal(goalId)) return sendError(res, 404, 'Goal not found');
-          const body = await readJsonBody<{ ops?: unknown; reason?: string }>(req);
-          if (!Array.isArray(body.ops) || !body.ops.every(isGraphPatchOp)) {
-            return sendError(res, 400, 'Invalid graph patch');
+          const body = await readJsonBody<{ ops?: unknown; reason?: string; previewId?: unknown }>(req);
+          const problem = graphPatchProblem(body.ops);
+          if (problem) return sendError(res, 400, `Invalid graph patch: ${problem}`);
+          if (body.previewId !== undefined && typeof body.previewId !== 'string') {
+            return sendError(res, 400, 'previewId must be a string');
           }
-          const resPatch = applyGraphPatch(store, goalId, body.ops, body.reason || '应用图谱改动预览');
+          const ops = body.ops as GraphPatchOp[];
+          if (sub === 'preview-patch') return sendJson(res, 200, previewGraphPatch(store, goalId, ops));
+          const resPatch = applyGraphPatch(store, goalId, ops, body.reason || '应用图谱改动预览', body.previewId);
           eventBus.publish({ type: 'graph.changed', goalId });
           const snapshot = store.getGoalGraphSnapshot(goalId, runner.getLiveRunIds()) || undefined;
           sendJson(res, 200, { ...resPatch, snapshot });
@@ -830,6 +835,15 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             createdPointIds = resPatch.createdPointIds;
             eventBus.publish({ type: 'graph.changed', goalId });
           }
+          let previewId: string | undefined, problem: string | undefined;
+          if (!applied) {
+            // The plan is paid for: return it with the reason instead of failing the request.
+            try {
+              ({ staledPointIds, previewId } = previewGraphPatch(store, goalId, plan.ops));
+            } catch (error) {
+              problem = error instanceof Error ? error.message : String(error);
+            }
+          }
           const snapshot = applied
             ? store.getGoalGraphSnapshot(goalId, runner.getLiveRunIds()) || undefined
             : undefined;
@@ -839,6 +853,8 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             staledPointIds,
             createdPointIds,
             snapshot,
+            previewId,
+            problem,
           });
           return;
         }
@@ -1372,7 +1388,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
       if (err instanceof RemoteSessionTooLargeError) return sendError(res, 413, message);
       if (err instanceof SessionPlannerError || err instanceof SshPrecheckError ||
           err instanceof SshDirectoryError || err instanceof SshReadError) return sendError(res, 502, message);
-      const conflict = err instanceof EdgeConflictError || err instanceof WorkerConflictError || err instanceof PointRunConflictError;
+      const conflict = err instanceof EdgeConflictError || err instanceof PreviewChangedError || err instanceof WorkerConflictError || err instanceof PointRunConflictError;
       sendError(res, conflict ? 409 : 500, message);
     }
   };

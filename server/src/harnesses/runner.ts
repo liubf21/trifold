@@ -9,13 +9,13 @@ import { isDeepStrictEqual } from 'node:util';
 import type { EventBusLike, HarnessRunnerLike, UpdatePointRuntimeInput } from '../../../shared/interfaces.ts';
 import { archivedTaskIds, HARNESSES, HARNESS_NAMES, isHarness } from '../../../shared/types.ts';
 import type {
-  CommitOrganizedGoalsResult, Goal, GoalRemoteConfig, HarnessKind, NativeSessionSummary, OrganizeSessionItem,
+  CommitOrganizedGoalsResult, Goal, GoalRemoteConfig, GraphPatchOp, HarnessKind, NativeSessionSummary, OrganizeSessionItem,
   Point, ReasoningEffort, Run, RunUsage, SessionEvent, TrifoldSettings,
 } from '../../../shared/types.ts';
 import { autoResumeCount, planPointContext } from '../core/context-compiler.ts';
 import { newEventsPath, removeRunEvents } from '../core/events.ts';
 import {
-  gateNotDueReason, getReadyPoints, graphPatchFields, isGraphPatchOp, propagateStale, runConclusionPatch, type TransactionalStore,
+  gateNotDueReason, getReadyPoints, graphPatchFields, graphPatchProblem, propagateStale, runConclusionPatch, type TransactionalStore,
 } from '../core/graph.ts';
 import { buildDeterministicOrganizePlan, buildOrganizePrompt, validateOrganizePlan } from '../core/session-organizer.ts';
 import { ensureActiveTask, TargetGoalNotFoundError } from '../core/store.ts';
@@ -1201,10 +1201,12 @@ export class HarnessRunner implements HarnessRunnerLike {
     ].join('\n');
     const plan = await this.planJson(harness, prompt, goal.cwd, 180_000);
     if (!plan || typeof plan !== 'object' || !('summary' in plan) || typeof plan.summary !== 'string' ||
-        !('ops' in plan) || !Array.isArray(plan.ops) || !plan.ops.every(isGraphPatchOp)) {
-      throw new Error('Invalid graph patch from planner');
+        !('ops' in plan)) {
+      throw new Error('Invalid graph patch from planner: expected a summary and ops');
     }
-    return { summary: plan.summary, ops: plan.ops, plannerHarness: harness };
+    const problem = graphPatchProblem(plan.ops);
+    if (problem) throw new Error(`Invalid graph patch from planner: ${problem}`);
+    return { summary: plan.summary, ops: plan.ops as GraphPatchOp[], plannerHarness: harness };
   }
 
   private async planJson(harness: HarnessKind, prompt: string, cwd: string, timeoutMs: number, model?: string) {

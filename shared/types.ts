@@ -442,9 +442,14 @@ export interface PlanResult {
   ops: GraphPatchOp[];
   plannerHarness: HarnessKind;
   applied: boolean;
+  /** Without `apply`, what applying the plan now would outdate. */
   staledPointIds: string[];
   createdPointIds: string[];
   snapshot?: GoalGraphSnapshot;
+  /** Send it when applying: the server refuses if the previewed change no longer has the same effect. */
+  previewId?: string;
+  /** Why the plan cannot be applied as it is. */
+  problem?: string;
 }
 
 export type ContextDelivery = 'inherited_prefix' | 'inline_text' | 'card_and_read';

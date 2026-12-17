@@ -1861,12 +1861,15 @@ function createPageChecks(fixture, width, height) {
     const { fetch } = window;
     const reply = Promise.withResolvers();
     const applied = [];
+    let recheck = { staledPointIds: ['p_x'], previewId: 'v_2' };
     window.fetch = (url, init) => {
       if (url.endsWith('/plan')) return reply.promise;
+      // The first two attempts meet a graph that changed after the preview.
       if (url.endsWith('/apply-patch')) {
-        applied.push(url);
-        return Promise.resolve(Response.json({ staledPointIds: [] }));
+        applied.push([url, JSON.parse(init.body).previewId]);
+        return Promise.resolve(applied.length < 3 ? Response.json({ error: 'changed' }, { status: 409 }) : Response.json({ staledPointIds: [] }));
       }
+      if (url.endsWith('/preview-patch')) return Promise.resolve(Response.json(recheck, { status: recheck.error ? 409 : 200 }));
       return fetch(url, init);
     };
     const preview = '[aria-label="图谱改动预览"]';
@@ -1879,7 +1882,7 @@ function createPageChecks(fixture, width, height) {
       await goal(fixture.target.title);
       reply.resolve(Response.json({
         summary: 'Split', plannerHarness: 'codex', applied: false, staledPointIds: [], createdPointIds: [],
-        ops: [{ op: 'create_task', title: 'Planned task' }],
+        ops: [{ op: 'create_task', title: 'Planned task' }], previewId: 'v_1',
       }));
       await audit('preview ready elsewhere', () => !!find('.tf-toast', '切回该目标查看'));
       check(!$(preview), 'preview leaked into another goal');
@@ -1890,9 +1893,15 @@ function createPageChecks(fixture, width, height) {
       await reachable(find(preview + ' button', '取消'));
       await click('.tf-planner-toggle');
       await click(preview + ' button', '应用改动');
+      await audit('preview checked again', () => !!find(preview, '应用后有 1 个已完成的步骤') && !!find('.tf-toast', '图已变化'));
+      check($('.tf-command-form input').value === 'Split', 'a refused plan lost its instruction');
+      await click(preview + ' button', '应用改动');
+      await wait(() => applied.length === 2 && $(preview + ' .tf-btn-primary:enabled'), 'second check');
+      await click(preview + ' button', '应用改动');
       await wait(() => !$(preview), 'preview applied');
-      check(applied.length === 1 && applied[0] === '/api/goals/' + fixture.session.goalId + '/apply-patch',
-        'wrong preview destination: ' + applied);
+      check(JSON.stringify(applied) === JSON.stringify(['v_1', 'v_2', 'v_2'].map(id => ['/api/goals/' + fixture.session.goalId + '/apply-patch', id])),
+        'wrong preview destination or ID: ' + applied);
+      check($('.tf-command-form input').value === '', 'an applied plan kept its instruction');
     } finally { window.fetch = fetch; }
   });
 

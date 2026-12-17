@@ -6,7 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- Preview a graph change without writing it: `trifold apply --preview` or `POST /api/goals/:goalId/preview-patch`. It lists the finished Points that would become stale or ask for a decision again. Pass the returned ID when applying and Trifold refuses if the change would no longer have the same effect.
+
+### Changed
+- Errors in a graph patch name the operation and the field, instead of only `Invalid graph patch`.
+
 ### Fixed
+- A plan preview in the web UI now says how many finished Points it would outdate, and why a plan cannot be applied. Before, the first was always empty and the second only appeared after clicking Apply.
+- Applying a plan no longer overwrites a title, harness or model that changed after the preview. The preview is checked again at no model cost. A refused plan keeps your instruction.
 - With auto-advance on, a normal server restart no longer starts an unfinished DSH or Cursor run over from scratch. The Point stays `failed` until you run it again, as after a crash, and automatic starts in that Goal wait until then.
 
 ## [0.11.0] - 2026-12-17

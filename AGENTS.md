@@ -76,7 +76,7 @@ Full HTTP API, CLI/MCP, context-compilation, and RSI self-iteration manual: `doc
 | `server/src/api/router.ts` | HTTP REST + SSE (`/api/events`) handler, static SPA fallback, stale triggers, human-answer and agent `commit`/`ask-human` endpoints. |
 | `server/src/api/seed.ts` | `ensureStarterGoal`: seeds one runnable starter goal only when DB has zero goals. |
 | `server/src/core/store.ts` | `TrifoldStore` over `node:sqlite` (`DatabaseSync`), idempotent legacy and V0.4 snapshot migrations, transactions, snapshots. |
-| `server/src/core/graph.ts` | DAG cycle detection, downstream BFS, `propagateStale`, `propagateGoalStale`, `outdatedPatch`, `forkPoint`, `isGraphPatchOp`, transactional `applyGraphPatch`. |
+| `server/src/core/graph.ts` | DAG cycle detection, downstream BFS, `propagateStale`, `propagateGoalStale`, `outdatedPatch`, `forkPoint`, `graphPatchProblem`, `previewGraphPatch` (apply, then roll back), transactional `applyGraphPatch`. |
 | `server/src/core/attention.ts` | `assessGoal`: what needs the operator since a given cursor. Used by `trifold status` and `trifold wait`. |
 | `server/src/core/context-compiler.ts` | `planPointContext` / `compilePointPrompt`: session strategy (`fresh`, `fork_upstream`, `append_upstream`, `resume_self`) and upstream delivery (`inherited_prefix`, `inline_text`, `card_and_read`). |
 | `server/src/core/events.ts` | `TrifoldEventBus`: SSE fan-out + 15s heartbeat, locked JSONL event append, progressive L0/L1/L2 `buildSessionView`. |

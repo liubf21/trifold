@@ -22,7 +22,7 @@ import { HarnessRunner } from '../server/src/harnesses/runner.ts';
 import { listSshHosts } from '../server/src/harnesses/ssh.ts';
 import { InvalidEdgeEndpointError, TrifoldStore } from '../server/src/core/store.ts';
 import {
-  applyGraphPatch, EdgeConflictError, forkPoint, getDownstreamPointIds, getReadyPoints, isGraphPatchOp,
+  applyGraphPatch, EdgeConflictError, forkPoint, getDownstreamPointIds, getReadyPoints, graphPatchProblem,
   propagateGoalStale, propagateStale, wouldCreateCycle,
 } from '../server/src/core/graph.ts';
 import { compilePointPrompt, isTrifoldSkillInstalled, planPointContext } from '../server/src/core/context-compiler.ts';
@@ -1726,6 +1726,76 @@ for (const via of ['PATCH', 'apply-patch']) {
   });
 }
 
+test('a patch preview changes nothing, predicts the result and binds the apply to what was seen', async t => {
+  const { store, goalId, task, point, request, eventBus } = apiFixture(t);
+  const a = point('A'), b = point('B', a), gate = point('Gate', b), other = point('Other');
+  const finish = (p: Point) => store.updatePoint(p.id, { status: 'done', conclusion });
+  for (const p of [a, b, gate]) finish(p);
+  store.updatePoint(gate.id, { pendingQuestion: { question: 'Ship?', options: [], askedAt: a.createdAt, answeredAt: a.createdAt, answer: 'Yes' } });
+  const path = `goals/${goalId}/`, graph = () => store.getGoalGraphSnapshot(goalId, []);
+  const ops = [
+    { op: 'create_task', tempId: 't', title: 'New' }, { op: 'create_point', taskId: 't', title: 'N', prompt: 'N', dependsOn: [a.id] },
+    { op: 'update_point', pointId: a.id, prompt: 'Changed' },
+  ];
+  const before = graph(), publish = t.mock.method(eventBus, 'publish');
+  const preview = await request('POST', path + 'preview-patch', { ops });
+  assert.deepEqual(preview.staledPointIds.toSorted(), [a.id, b.id, gate.id].toSorted());
+  assert.deepEqual(graph(), before);
+  assert.equal(publish.mock.callCount(), 0);
+
+  // Anything that changes what the person approved refuses the whole patch.
+  const refused = async (change: () => unknown, undo: () => unknown) => {
+    change();
+    const changed = graph();
+    assert.match((await request('POST', path + 'apply-patch', { ops, previewId: preview.previewId }, 409)).error, /changed after this preview/);
+    assert.deepEqual(graph(), changed);
+    undo();
+  };
+  await refused(() => store.updatePoint(a.id, { title: 'Renamed' }), () => store.updatePoint(a.id, { title: 'A' }));
+  await refused(() => store.updatePoint(a.id, { harness: 'claude' }), () => store.updatePoint(a.id, { harness: a.harness }));
+  await refused(() => store.updatePoint(a.id, { lockedByHuman: true }), () => store.updatePoint(a.id, { lockedByHuman: false }));
+  await refused(() => store.updatePoint(b.id, { status: 'stale' }), () => finish(b));
+  const missing = [{ op: 'update_point', pointId: other.id, title: 'X' }];
+  const { previewId } = await request('POST', path + 'preview-patch', { ops: missing });
+  await request('POST', path + 'apply-patch', { ops, previewId }, 409);
+  store.deletePoint(other.id);
+  assert.match((await request('POST', path + 'apply-patch', { ops: missing, previewId }, 409)).error, /changed after this preview.*Operation 1/);
+
+  // Work elsewhere in the Goal does not get in the way.
+  point('Unrelated');
+  const applied = await request('POST', path + 'apply-patch', { ops, previewId: preview.previewId });
+  assert.deepEqual(applied.staledPointIds.toSorted(), preview.staledPointIds.toSorted());
+  assert.deepEqual([a, b, gate].map(p => store.getPoint(p.id)?.status), ['stale', 'stale', 'needs_human']);
+  assert.equal(publish.mock.callCount(), 1);
+
+  for (const [bad, status, message] of [
+    [[{ op: 'add_edge', fromPointId: a.id, toPointId: a.id }], 409, /^Operation 1 \(add_edge\): .*cycle/],
+    [[ops[0], { op: 'add_edge', fromPointId: a.id, toPointId: b.id }], 409, /^Operation 2 \(add_edge\): Duplicate/],
+    [[ops[0], { op: 'create_point', taskId: task.id, title: 'N' }], 400, /operation 2: create_point needs prompt/],
+    [[{ op: 'update_point', pointId: a.id, why: 'x' }], 400, /operation 1: update_point has no field why/],
+    [[{ op: 'delete_point' }], 400, /operation 1: op must be one of/], ['x', 400, /ops must be an array/],
+  ] as [unknown, number, RegExp][]) {
+    for (const route of ['preview-patch', 'apply-patch']) assert.match((await request('POST', path + route, { ops: bad }, status)).error, message);
+  }
+});
+
+test('a plan comes back with its effect, or with the reason it cannot be applied', async t => {
+  const { store, goalId, point, request, runner } = apiFixture(t);
+  const a = point('A'), b = point('B', a);
+  for (const p of [a, b]) store.updatePoint(p.id, { status: 'done', conclusion });
+  let ops: Parameters<typeof applyGraphPatch>[2] = [{ op: 'update_point', pointId: a.id, prompt: 'Changed' }];
+  t.mock.method(runner, 'planGraph', async () => ({ summary: 'Plan', ops, plannerHarness: 'codex' as const }));
+  const path = `goals/${goalId}/`, plan = () => request('POST', path + 'plan', { instruction: 'x' });
+  const good = await plan();
+  assert.deepEqual([good.applied, good.staledPointIds.toSorted(), good.problem], [false, [a.id, b.id].toSorted(), undefined]);
+  assert.equal(store.getPoint(a.id)?.status, 'done');
+  await request('POST', path + 'apply-patch', { ops, previewId: good.previewId });
+  ops = [{ op: 'add_edge', fromPointId: b.id, toPointId: a.id }];
+  const bad = await plan();
+  assert.deepEqual([bad.ops, bad.staledPointIds, bad.previewId], [ops, [], undefined]);
+  assert.match(bad.problem, /^Operation 1 \(add_edge\): .*cycle/);
+});
+
 test('session kinds filter composes with pagination, search, and rejects invalid values', async t => {
   const { point, run, eventBus, request } = apiFixture(t);
   const p = point('Dialogue'), r = run(p);
@@ -2990,8 +3060,8 @@ test('a Point keeps its own effort through the API, patches, forks and migration
   assert.equal(forkPoint(store, point.id).point.effort, 'low');
   applyGraphPatch(store, goalId, [{ op: 'update_point', pointId: point.id, effort: 'max' }]);
   assert.deepEqual([store.getPoint(point.id)?.effort, store.getPoint(point.id)?.version], ['max', point.version]);
-  assert.equal(isGraphPatchOp({ op: 'update_point', pointId: point.id, effort: null }), true);
-  assert.equal(isGraphPatchOp({ op: 'update_point', pointId: point.id, effort: 'huge' }), false);
+  assert.equal(graphPatchProblem([{ op: 'update_point', pointId: point.id, effort: null }]), null);
+  assert.match(graphPatchProblem([{ op: 'update_point', pointId: point.id, effort: 'huge' }])!, /operation 1: effort must be one of low, /);
   assert.equal((await request('PATCH', `points/${point.id}`, { effort: null })).point.effort, null);
 
   const dir = mkdtempSync(join(tmpdir(), 'trifold-effort-'));

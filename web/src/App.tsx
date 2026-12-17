@@ -33,7 +33,9 @@ import {
 } from '../../shared/types.ts';
 import {
   answerPoint,
+  ApiError,
   applyGoalPatch,
+  previewGoalPatch,
   commitOrganizedGoals,
   createEdge,
   createGoal,
@@ -950,7 +952,7 @@ export function App() {
 
   // Apply the exact reviewed GraphPatchOp list atomically via the lock-sovereign server owner
   const handleApplyPreview = async (plan: PlanResult) => {
-    if (!preview || preview.plan !== plan || preview.goalId !== currentGoalId.current || applyingPreview) return;
+    if (!preview || preview.plan !== plan || preview.goalId !== currentGoalId.current || applyingPreview) return false;
     const { goalId } = preview;
     const seq = graphRequestSeqRef.current;
     setApplyingPreview(true);
@@ -958,6 +960,7 @@ export function App() {
       const res = await applyGoalPatch(goalId, {
         ops: plan.ops,
         reason: plan.summary ? tr('应用规划预览: {0}', plan.summary.slice(0, 60)) : tr('应用图谱改动预览'),
+        previewId: plan.previewId,
       });
       setPreview(current => current === preview ? null : current);
       if (goalId === currentGoalId.current && res.snapshot && seq === graphRequestSeqRef.current) {
@@ -972,8 +975,17 @@ export function App() {
           : tr('已应用 {0} 项图谱改动', plan.ops.length),
         res.staledPointIds.length > 0 ? 'warning' : 'info',
       );
+      return true;
     } catch (err) {
-      pushToast(tr('应用预览失败：{0}', getErrorMessage(err)), 'error');
+      if (err instanceof ApiError && err.status === 409) {
+        // The plan is already paid for: show what it would do to the graph as it is now, and ask again.
+        await refreshGraph(goalId, { silent: true });
+        const checked = await previewGoalPatch(goalId, plan.ops)
+          .catch(error => ({ staledPointIds: [], previewId: undefined, problem: getErrorMessage(error) }));
+        setPreview(current => current === preview ? { goalId, plan: { ...plan, problem: undefined, ...checked } } : current);
+        pushToast(tr('图已变化，没有应用。请重新核对预览。'), 'warning');
+      } else pushToast(tr('应用预览失败：{0}', getErrorMessage(err)), 'error');
+      return false;
     } finally {
       setApplyingPreview(false);
     }

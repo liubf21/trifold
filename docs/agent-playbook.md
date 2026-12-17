@@ -48,7 +48,7 @@ trifold run-ready --goal "$goal" --json
 
 Expect exit code 3, `preview: true` and only **Audit retries** in `points`. The second Point waits for the first. See [dispatch and gates](#13-operator-execution-pattern-parallel-waves--gates) before launching. A prompt is not a sandbox; check the actual permission mode. For a remote Goal pass `--ssh "$target" --remote-cwd "$directory"` to `create-goal`. Supply an existing local directory with `--cwd` even for remote Goals. The harness still runs locally; check both paths before dispatch.
 
-**Batch alternative:** `apply` takes an array, not an envelope. The following **adds** a separate Task to `$goal` immediately. Reference a temporary ID only after declaring it in the same patch. A failed operation rolls back the whole batch.
+**Batch alternative:** `apply` takes an array, not an envelope. The following **adds** a separate Task to `$goal` immediately. Reference a temporary ID only after declaring it in the same patch. A failed operation rolls back the whole batch. Add `--preview` to see the effect without writing (exit code 3), then pass the printed ID with `--preview-id` in its place: a graph that has changed since is refused with exit code 4.
 
 ```bash
 trifold apply --goal "$goal" --file - <<'JSON'

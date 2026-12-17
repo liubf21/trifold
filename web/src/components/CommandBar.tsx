@@ -45,7 +45,8 @@ interface CommandBarProps {
   applyingPreview: boolean;
   runningReady: boolean;
   onPlan: (instruction: string, harness: HarnessKind) => Promise<void>;
-  onApplyPreview: (plan: PlanResult) => Promise<void>;
+  /** Resolves to false when nothing was applied. */
+  onApplyPreview: (plan: PlanResult) => Promise<boolean>;
   onDismissPreview: () => void;
   onOpenInbox?: () => void;
   onOpenCreatePoint: () => void;
@@ -389,10 +390,9 @@ export function CommandBar({
               <button
                 type="button"
                 className="tf-btn tf-btn-sm tf-btn-primary"
-                disabled={applyingPreview || previewPlan.ops.length === 0}
+                disabled={applyingPreview || previewPlan.ops.length === 0 || Boolean(previewPlan.problem)}
                 onClick={async () => {
-                  await onApplyPreview(previewPlan);
-                  setInstruction('');
+                  if (await onApplyPreview(previewPlan)) setInstruction('');
                 }}
               >
                 {applyingPreview ? (
@@ -447,6 +447,12 @@ export function CommandBar({
             </ul>
           )}
 
+          {previewPlan.problem && (
+            <div role="alert" style={{ fontSize: 'var(--text-caption)', color: 'var(--color-stale)' }}>
+              {tr('这份计划不能应用：{0}', previewPlan.problem)}
+            </div>
+          )}
+
           {previewPlan.staledPointIds.length > 0 && (
             <div
               style={{
@@ -459,7 +465,7 @@ export function CommandBar({
             >
               <AlertTriangle size={14} style={{ flexShrink: 0 }} />
               <span>
-                {tr('应用后预计会将 {0} 个下游探索点标记为已过期 (stale)。', previewPlan.staledPointIds.length)}
+                {tr('应用后有 {0} 个已完成的步骤会过期或需要重新拍板。', previewPlan.staledPointIds.length)}
               </span>
             </div>
           )}
