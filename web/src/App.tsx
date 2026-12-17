@@ -1532,7 +1532,7 @@ export function App() {
             checkFailed={Boolean(healthError)}
             onOpenHarnesses={() => setSettingsTab('harnesses')}
             tasks={activeTasks}
-            points={points}
+            points={activePoints}
             harnesses={health?.harnesses ?? []}
             defaultHarness={health?.settings?.defaultHarness}
             defaultEffort={health?.settings?.defaultEffort ?? 'high'}
