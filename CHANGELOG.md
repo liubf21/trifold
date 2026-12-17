@@ -7,6 +7,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
+- Global inbox now shows recently completed (last 24 hours) unarchived frontier Points under each Goal—hiding completed upstreams once a downstream progresses—ordered after active items, with completion-only Goals listed below active ones.
 - Active workers can run `archive-task` and `restore-task` (CLI and MCP) within their own Goal, verified against the active Run and recorded as `graph_op` events.
 - Support [unattended automatic resume](./docs/agent-playbook.md#unattended-recovery) for DSH (`--session-id`) after temporary failures, the run time limit, graceful shutdowns and crashes, preserving DSH structured error codes (`dsh: RATE_LIMIT:`, `dsh: SERVER:`, `dsh: TRANSPORT:`, `dsh: TIMEOUT:`, `dsh: STREAM_CLOSED:`) and guarding against permanent errors (`QUOTA`, `AUTH`, `CONTEXT_WINDOW_EXCEEDED`, `INVALID_REQUEST`). **Upgrade note:** on the first server start after upgrading, any existing failed or interrupted DSH Point in an active Task of a Goal with `autoAdvance` enabled (whose last Run has a matching session, a temporary error or interruption, and was not stopped by a person) can resume immediately because its backoff has already elapsed; turn off `autoAdvance` or stop those Points first if you do not want old failures resumed. Cursor remains excluded from unattended resume due to pre-checkpoint session loss on `--resume`.
 

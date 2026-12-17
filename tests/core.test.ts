@@ -29,6 +29,9 @@ import { compilePointPrompt, isTrifoldSkillInstalled, planPointContext } from '.
 import { TrifoldEventBus } from '../server/src/core/events.ts';
 import { buildDeterministicOrganizePlan, validateOrganizePlan } from '../server/src/core/session-organizer.ts';
 import { computeGraphLayout, projectTasks } from '../web/src/lib/layout.ts';
+import {
+  isRecentDone, RECENT_DONE_WINDOW_MS, selectGlobalInboxPoints, sortGlobalInboxSections,
+} from '../web/src/lib/global-inbox.ts';
 
 const conclusion: PointConclusion = {
   summary: 'Validated the data', artifacts: ['report.csv'], highlights: ['OK'],
@@ -3129,4 +3132,128 @@ test('trifold reload CLI rejects unsupervised servers with exit 4 and validates 
     promisify(execFile)(process.execPath, ['bin/trifold.mjs', 'reload', '--timeout', '5'], { env }),
     (err: { code?: number; stderr?: string }) => err.code === 2 && /--timeout requires --wait/.test(err.stderr ?? ''),
   );
+});
+
+test('selectGlobalInboxPoints keeps recent unarchived completion frontiers and orders Option B sections', t => {
+  const { store, goal, task } = fixture(t);
+  const archivedTask = store.createTask({ goalId: goal.id, title: 'Archived lane' });
+  store.updateTask(archivedTask.id, { archived: true });
+  const now = Date.parse('2026-12-17T12:00:00.000Z');
+  const iso = (minutesAgo: number) => new Date(now - minutesAgo * 60_000).toISOString();
+  const doneConclusion = (minutesAgo: number, source: PointConclusion['source'] = 'agent_commit'): PointConclusion => ({
+    summary: `Summary ${minutesAgo}m`, highlights: [], artifacts: [], updatedAt: iso(minutesAgo), source,
+  });
+  const add = (title: string, dependsOn: string[] = [], taskId = task.id) =>
+    store.createPoint({ goalId: goal.id, taskId, title, prompt: title, dependsOn }).point;
+
+  // Chain: older done -> newer done -> pending (only newer done should appear).
+  const step1 = add('Step 1');
+  const step2 = add('Step 2', [step1.id]);
+  const step3Pending = add('Step 3 pending', [step2.id]);
+  store.updatePoint(step1.id, { status: 'done', conclusion: doneConclusion(30) });
+  store.updatePoint(step2.id, { status: 'done', conclusion: doneConclusion(10) });
+
+  // Re-run upstream whose downstream is stale: upstream stays visible because stale is older.
+  const rerunSource = add('Rerun source');
+  const staleChild = add('Stale child', [rerunSource.id]);
+  store.updatePoint(rerunSource.id, { status: 'done', conclusion: doneConclusion(5) });
+  store.updatePoint(staleChild.id, { status: 'stale', staleReason: 'Upstream changed' });
+
+  // Done upstream feeding a running child is superseded; parallel done sibling stays visible.
+  const branchRoot = add('Branch root');
+  const runningChild = add('Running child', [branchRoot.id]);
+  const siblingDone = add('Sibling done', [branchRoot.id]);
+  store.updatePoint(branchRoot.id, { status: 'done', conclusion: doneConclusion(20) });
+  store.updatePoint(runningChild.id, { status: 'running' });
+  store.updatePoint(siblingDone.id, { status: 'done', conclusion: doneConclusion(15) });
+
+  // Done upstream feeding an active human gate is superseded; not-yet-due gate keeps upstream visible.
+  const beforeDueGate = add('Before due gate');
+  const dueGate = add('Due gate', [beforeDueGate.id]);
+  store.updatePoint(beforeDueGate.id, { status: 'done', conclusion: doneConclusion(12) });
+  store.updatePoint(dueGate.id, {
+    status: 'needs_human', pendingQuestion: { question: 'Ship?', options: [], askedAt: iso(8) },
+  });
+
+  const beforeFutureGate = add('Before future gate');
+  const futureGate = add('Future gate', [beforeFutureGate.id, step3Pending.id]);
+  store.updatePoint(beforeFutureGate.id, { status: 'done', conclusion: doneConclusion(2) });
+  store.updatePoint(futureGate.id, {
+    status: 'needs_human', pendingQuestion: { question: 'Later?', options: [], askedAt: iso(1) },
+  });
+
+  // Failed point supersedes its done upstream.
+  const beforeFailed = add('Before failed');
+  const failedChild = add('Failed child', [beforeFailed.id]);
+  store.updatePoint(beforeFailed.id, { status: 'done', conclusion: doneConclusion(18) });
+  store.updatePoint(failedChild.id, { status: 'failed' });
+
+  // Excluded done points: archived task, native import (including edited conclusion), older than 24h.
+  const archivedDone = add('Archived done', [], archivedTask.id);
+  store.updatePoint(archivedDone.id, { status: 'done', conclusion: doneConclusion(1) });
+  const importedDone = add('Imported done');
+  store.updatePoint(importedDone.id, { status: 'done', conclusion: doneConclusion(1, 'native_import') });
+  const editedImport = add('Edited native import');
+  const importRun = store.createRun({
+    goalId: goal.id, pointId: editedImport.id, harness: editedImport.harness,
+    mode: 'fresh', model: 'native', sessionStrategy: null,
+    nativeSessionId: 'imported-1', compiledPrompt: editedImport.prompt, eventsPath: join(store.runsDir, 'imp.jsonl'),
+  });
+  store.updateRun(importRun.id, { status: 'done', endedAt: iso(3 * 24 * 60) });
+  store.updatePoint(editedImport.id, { status: 'done', conclusion: doneConclusion(1, 'human_edit') });
+  // A native import that was later re-run by a real worker counts as a recent completion.
+  const rerunImport = add('Rerun native import');
+  const impRun2 = store.createRun({
+    goalId: goal.id, pointId: rerunImport.id, harness: rerunImport.harness,
+    mode: 'fresh', model: 'native', sessionStrategy: null,
+    nativeSessionId: 'imported-2', compiledPrompt: rerunImport.prompt, eventsPath: join(store.runsDir, 'imp2.jsonl'),
+  });
+  store.updateRun(impRun2.id, { status: 'done', endedAt: iso(3 * 24 * 60) });
+  const workerRun = store.createRun({
+    goalId: goal.id, pointId: rerunImport.id, harness: rerunImport.harness,
+    mode: 'resume', model: 'default', sessionStrategy: 'resume_self',
+    nativeSessionId: 'imported-2', compiledPrompt: 'follow up', eventsPath: join(store.runsDir, 'imp2-run.jsonl'),
+  });
+  store.updateRun(workerRun.id, { status: 'done', endedAt: iso(3) });
+  store.updatePoint(rerunImport.id, { status: 'done', conclusion: doneConclusion(3, 'agent_commit') });
+  const oldDone = add('Old done');
+  store.updatePoint(oldDone.id, { status: 'done', conclusion: doneConclusion(24 * 60 + 5) });
+
+  // Active done point whose only child is in an archived task stays visible.
+  const activeBeforeArchived = add('Active before archived');
+  const archivedChild = add('Archived child', [activeBeforeArchived.id], archivedTask.id);
+  store.updatePoint(activeBeforeArchived.id, { status: 'done', conclusion: doneConclusion(7) });
+  store.updatePoint(archivedChild.id, { status: 'done', conclusion: doneConclusion(6) });
+
+  const snapshot = store.getGoalGraphSnapshot(goal.id, [])!;
+  const selected = selectGlobalInboxPoints(snapshot, now, RECENT_DONE_WINDOW_MS);
+  assert.deepEqual(
+    selected.map(entry => `${entry.point.status}:${entry.point.title}`),
+    [
+      'needs_human:Due gate',
+      'failed:Failed child',
+      'running:Running child',
+      'done:Before future gate',
+      'done:Rerun native import',
+      'done:Rerun source',
+      'done:Active before archived',
+      'done:Step 2',
+      'done:Sibling done',
+    ],
+  );
+
+  const gDoneOld = store.createGoal({ title: 'Done older', description: '', cwd: goal.cwd });
+  const gActive = store.createGoal({ title: 'Active goal', description: '', cwd: goal.cwd });
+  const gDoneNew = store.createGoal({ title: 'Done newer', description: '', cwd: goal.cwd });
+  const gError = store.createGoal({ title: 'Error goal', description: '', cwd: goal.cwd });
+  const byId = new Map(snapshot.points.map(p => [p.id, p]));
+  const sorted = sortGlobalInboxSections([
+    { goal: gDoneOld, rows: [{ point: byId.get(siblingDone.id)!, doneAt: iso(15) }] },
+    { goal: gActive, rows: [{ point: byId.get(runningChild.id)!, doneAt: null }] },
+    { goal: gDoneNew, rows: [{ point: byId.get(beforeFutureGate.id)!, doneAt: iso(2) }] },
+    { goal: gError, rows: { error: 'Network error' } },
+  ]);
+  assert.deepEqual(sorted.map(s => s.goal.title), ['Active goal', 'Error goal', 'Done newer', 'Done older']);
+  assert.equal(isRecentDone(iso(24 * 60 - 1), now, RECENT_DONE_WINDOW_MS), true);
+  assert.equal(isRecentDone(iso(24 * 60 + 1), now, RECENT_DONE_WINDOW_MS), false);
 });
