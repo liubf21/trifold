@@ -360,9 +360,23 @@ function command(args: Invocation, plain: boolean, noEphemeral = false) {
     '--skip-git-repo-check', '--json', '-C', cwd, '-'];
 }
 
+function matchJoined(parts: string[], target: string): '' | '\n' | '\n\n' | null {
+  if (!parts.length) return null;
+  if (target === parts.join('').trim()) return '';
+  const nonEmpty = parts.map(part => part.trim()).filter(Boolean);
+  if (nonEmpty.length <= 1) return null;
+  if (target === nonEmpty.join('\n')) return '\n';
+  if (target === nonEmpty.join('\n\n')) return '\n\n';
+  return null;
+}
+
 function stream(args: Invocation, markFirstEvent: () => void) {
   const pending = new Map<number, Event>();
   const result: Result = { message: '' };
+  const trackMessages = args.harness !== 'codex';
+  const messages: string[] = [];
+  let turnStart = 0;
+  let turnEnded = false;
   let sessionId: string | undefined;
   let lastError = '';
   let seen = false;
@@ -371,9 +385,44 @@ function stream(args: Invocation, markFirstEvent: () => void) {
   let finalMessage: string | undefined;
 
   function emit(e: Event) {
-    if (e.kind === 'message' && e.text.trim()) result.message = e.text;
+    if (e.kind === 'message') {
+      if (trackMessages) {
+        if (turnEnded) {
+          turnStart = messages.length;
+          turnEnded = false;
+        }
+        messages.push(e.text);
+      }
+      if (e.text.trim()) result.message = e.text;
+    } else if (trackMessages && (e.kind === 'tool_call' || e.kind === 'tool_result')) {
+      turnStart = messages.length;
+      turnEnded = false;
+    }
     if (e.kind === 'error') lastError = e.text;
     args.onEvent?.(e);
+  }
+
+  function dedupeFinal(text: string): boolean {
+    if (!messages.length) return false;
+    const trimmed = text.trim();
+    if (!trimmed) return false;
+    if (text === result.message || trimmed === result.message.trim()) return true;
+    const turn = messages.slice(turnStart);
+    if (matchJoined(turn, trimmed) !== null) {
+      result.message = text;
+      return true;
+    }
+    const allJoin = matchJoined(messages, trimmed);
+    if (allJoin !== null) {
+      if (turn.length) {
+        const joined = allJoin === ''
+          ? turn.join('')
+          : turn.map(part => part.trim()).filter(Boolean).join(allJoin);
+        if (joined.trim()) result.message = joined;
+      }
+      return true;
+    }
+    return false;
   }
 
   function flush(index: number) {
@@ -432,16 +481,20 @@ function stream(args: Invocation, markFirstEvent: () => void) {
       return;
     }
     if (frame.finalMessage !== undefined || frame.failure) pending.forEach((_, index) => flush(index));
+    const isFinal = frame.finalMessage !== undefined;
     for (const e of frame.events) {
-      if (args.harness !== 'codex' && e.kind === 'message' && e.text === result.message) continue;
+      if (trackMessages && e.kind === 'message') {
+        if (isFinal ? dedupeFinal(e.text) : e.text === result.message) continue;
+      }
       emit(e);
     }
+    if (isFinal && trackMessages) turnEnded = true;
   }
 
   return { line, finish() {
     pending.forEach((_, index) => flush(index));
     if (requiresFinal) {
-      result.message = finalMessage ?? '';
+      if (!finalMessage?.trim()) result.message = '';
       if (finalMessage === undefined && seen) result.error ||= `Missing completed ${HARNESS_NAMES[args.harness]} final`;
       if (args.harness === 'dsh' && result.usage && Object.keys(result.usage).length) {
         emit({ kind: 'usage', title: 'DSH', timestamp: now(), text: JSON.stringify(result.usage) });

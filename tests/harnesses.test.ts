@@ -1754,6 +1754,242 @@ send({event:'result',result:{status:'SUCCESS',response:'Hi'}});
   assert.deepEqual(runner.getLiveRunIds(), []);
 });
 
+function writePortableNodeStub(bin: string, script: string) {
+  if (process.platform === 'win32') {
+    const rel = 'node_modules\\stub.cjs';
+    const entry = join(dirname(bin), 'node_modules', 'stub.cjs');
+    mkdirSync(dirname(entry), { recursive: true });
+    writeFileSync(entry, script);
+    writeFileSync(bin + '.cmd', npmJsShim(rel));
+    return;
+  }
+  writeFileSync(bin, '#!/usr/bin/env node\n' + script, { mode: 0o755 });
+}
+
+test('runner deduplicates multi-step concatenated AGY result without dropping distinct answers', async t => {
+  const { goalId, taskId, store, bus, bin, runner } = fixture(t, 'TRIFOLD_AGY_BIN');
+  const runCase = async (script: string) => {
+    writePortableNodeStub(bin, script);
+    const point = store.createPoint({ goalId, taskId, title: 'AGY multi', prompt: 'Test', harness: 'agy' }).point;
+    const done = new Promise<void>(resolve => {
+      const publish = bus.publish.bind(bus);
+      bus.publish = event => {
+        publish(event);
+        if (event.type === 'run.completed' && event.pointId === point.id) {
+          bus.publish = publish;
+          resolve();
+        }
+      };
+    });
+    const { run } = await runner.startPointRun({ pointId: point.id });
+    await done;
+    return {
+      point: store.getPoint(point.id)!,
+      run: store.getRun(run.id)!,
+      messages: bus.readSessionEvents(run.eventsPath).filter(e => e.kind === 'message').map(e => e.text),
+    };
+  };
+
+  // Multi-step turn with tool calls: AGY concatenates every assistant step into result.response.
+  const multi = await runCase(`
+const send = v => console.log(JSON.stringify(v));
+send({event:'init', conversation_id:'agy-multi', init:{}});
+send({event:'step_update',step_update:{step_index:1,state:'DONE',step_type:'agent_response',text_delta:'Progress 1\\n'}});
+send({event:'step_update',step_update:{step_index:2,state:'ACTIVE',step_type:'tool',tool_info:{name:'read_file',parameters:{path:'a.ts'}}}});
+send({event:'step_update',step_update:{step_index:2,state:'DONE',step_type:'tool',tool_info:{name:'read_file',output:'ok'}}});
+send({event:'step_update',step_update:{step_index:3,state:'DONE',step_type:'agent_response',text_delta:'Progress 2\\n'}});
+send({event:'step_update',step_update:{step_index:4,state:'ACTIVE',step_type:'tool',tool_info:{name:'run_command',parameters:{cmd:'npm test'}}}});
+send({event:'step_update',step_update:{step_index:4,state:'DONE',step_type:'tool',tool_info:{name:'run_command',output:'ok'}}});
+send({event:'step_update',step_update:{step_index:5,state:'ACTIVE',step_type:'agent_response',text_delta:'Final '}});
+send({event:'step_update',step_update:{step_index:5,state:'DONE',step_type:'agent_response',text_delta:'answer\\n'}});
+send({event:'result',result:{status:'SUCCESS',response:'Progress 1\\nProgress 2\\nFinal answer\\n',usage:{input_tokens:50,output_tokens:10}}});
+`);
+  assert.equal(multi.run.status, 'done', multi.run.error ?? '');
+  assert.deepEqual(multi.messages, ['Progress 1\n', 'Progress 2\n', 'Final answer\n']);
+  assert.equal(multi.point.conclusion?.summary, 'Final answer');
+  assert.equal(multi.run.usage?.inputTokens, 50);
+  assert.equal(multi.run.usage?.outputTokens, 10);
+
+  // Multiple response steps after the last tool call stay together as the final turn conclusion.
+  const multiPostTool = await runCase(`
+const send = v => console.log(JSON.stringify(v));
+send({event:'init', conversation_id:'agy-post-tool', init:{}});
+send({event:'step_update',step_update:{step_index:1,state:'DONE',step_type:'agent_response',text_delta:'Progress\\n'}});
+send({event:'step_update',step_update:{step_index:2,state:'DONE',step_type:'tool',tool_info:{name:'read_file',output:'ok'}}});
+send({event:'step_update',step_update:{step_index:3,state:'DONE',step_type:'agent_response',text_delta:'Part 1\\n'}});
+send({event:'step_update',step_update:{step_index:4,state:'DONE',step_type:'agent_response',text_delta:'Part 2\\n'}});
+send({event:'result',result:{status:'SUCCESS',response:'Progress\\nPart 1\\nPart 2\\n'}});
+`);
+  assert.deepEqual(multiPostTool.messages, ['Progress\n', 'Part 1\n', 'Part 2\n']);
+  assert.equal(multiPostTool.point.conclusion?.summary, 'Part 1\nPart 2');
+
+  // Separator-joined concatenation across a tool boundary keeps only the post-tool answer as conclusion.
+  const joined = await runCase(`
+const send = v => console.log(JSON.stringify(v));
+send({event:'init', conversation_id:'agy-joined', init:{}});
+send({event:'step_update',step_update:{step_index:1,state:'DONE',step_type:'agent_response',text_delta:'Draft'}});
+send({event:'step_update',step_update:{step_index:2,state:'DONE',step_type:'tool',tool_info:{name:'read_file',output:'ok'}}});
+send({event:'step_update',step_update:{step_index:3,state:'DONE',step_type:'agent_response',text_delta:'Final'}});
+send({event:'result',result:{status:'SUCCESS',response:'Draft\\n\\nFinal'}});
+`);
+  assert.deepEqual(joined.messages, ['Draft', 'Final']);
+  assert.equal(joined.point.conclusion?.summary, 'Final');
+
+  // Unflushed ACTIVE steps in the same turn (no tool boundary) preserve the combined turn answer without duplicating events.
+  const unflushed = await runCase(`
+const send = v => console.log(JSON.stringify(v));
+send({event:'init', conversation_id:'agy-unflushed', init:{}});
+send({event:'step_update',step_update:{step_index:1,state:'ACTIVE',step_type:'agent_response',text_delta:'Step 1\\n'}});
+send({event:'step_update',step_update:{step_index:2,state:'ACTIVE',step_type:'agent_response',text_delta:'Step 2\\n'}});
+send({event:'result',result:{status:'SUCCESS',response:'Step 1\\nStep 2\\n'}});
+`);
+  assert.deepEqual(unflushed.messages, ['Step 1\n', 'Step 2\n']);
+  assert.equal(unflushed.point.conclusion?.summary, 'Step 1\nStep 2');
+
+  // Planner responses split across multiple response steps must keep the complete JSON object.
+  writePortableNodeStub(bin, `
+const send = v => console.log(JSON.stringify(v));
+send({event:'init', conversation_id:'agy-plan', init:{}});
+send({event:'step_update',step_update:{step_index:1,state:'DONE',step_type:'agent_response',text_delta:'{"summary":"ok",'}});
+send({event:'step_update',step_update:{step_index:2,state:'DONE',step_type:'agent_response',text_delta:'"ops":[]}'}});
+send({event:'result',result:{status:'SUCCESS',response:'{"summary":"ok","ops":[]}'}});
+`);
+  assert.deepEqual(await runner.planGraph({ goalId, instruction: 'split json', harness: 'agy' }), {
+    summary: 'ok', ops: [], plannerHarness: 'agy',
+  });
+
+  // Distinct unstreamed text or extra trailing content in result.response is never dropped.
+  const unstreamed = await runCase(`
+const send = v => console.log(JSON.stringify(v));
+send({event:'init', conversation_id:'agy-unstreamed', init:{}});
+send({event:'step_update',step_update:{step_index:1,state:'DONE',step_type:'agent_response',text_delta:'Working\\n'}});
+send({event:'result',result:{status:'SUCCESS',response:'Unstreamed final'}});
+`);
+  assert.deepEqual(unstreamed.messages, ['Working\n', 'Unstreamed final']);
+  assert.equal(unstreamed.point.conclusion?.summary, 'Unstreamed final');
+
+  const extra = await runCase(`
+const send = v => console.log(JSON.stringify(v));
+send({event:'init', conversation_id:'agy-extra', init:{}});
+send({event:'step_update',step_update:{step_index:1,state:'DONE',step_type:'agent_response',text_delta:'Step 1\\n'}});
+send({event:'step_update',step_update:{step_index:2,state:'DONE',step_type:'agent_response',text_delta:'Step 2\\n'}});
+send({event:'result',result:{status:'SUCCESS',response:'Step 1\\nStep 2\\nExtra'}});
+`);
+  assert.deepEqual(extra.messages, ['Step 1\n', 'Step 2\n', 'Step 1\nStep 2\nExtra']);
+  assert.equal(extra.point.conclusion?.summary, 'Step 1\nStep 2\nExtra');
+});
+
+test('Claude multi-block assistant answers preserve full conclusion while deduplicating result', async t => {
+  const { goalId, taskId, store, bus, bin, runner } = fixture(t, 'TRIFOLD_CLAUDE_BIN');
+  isolateHome(t, store.dataDir);
+  store.updateSettings({ permissionMode: 'full-access' });
+  writePortableNodeStub(bin, `
+const send = row => console.log(JSON.stringify(row));
+send({type:'system',subtype:'init',session_id:'claude-multi',model:'stub'});
+send({type:'assistant',message:{content:[{type:'text',text:'Checking...'},{type:'tool_use',id:'t1',name:'Bash',input:{command:'npm test'}}]}});
+send({type:'user',message:{content:[{type:'tool_result',tool_use_id:'t1',content:'ok'}]}});
+send({type:'assistant',message:{content:[{type:'text',text:'Release blocked.'},{type:'text',text:'Tests passed.'}]}});
+send({type:'result',is_error:false,result:'Release blocked.\\nTests passed.'});
+`);
+  const point = store.createPoint({ goalId, taskId, title: 'Claude multi-block', prompt: 'Check', harness: 'claude' }).point;
+  const done = new Promise<void>(resolve => {
+    const publish = bus.publish.bind(bus);
+    bus.publish = event => {
+      publish(event);
+      if (event.type === 'run.completed' && event.pointId === point.id) {
+        bus.publish = publish;
+        resolve();
+      }
+    };
+  });
+  const { run } = await runner.startPointRun({ pointId: point.id });
+  await done;
+  const saved = store.getRun(run.id)!;
+  assert.equal(saved.status, 'done', saved.error ?? '');
+  assert.deepEqual(
+    bus.readSessionEvents(saved.eventsPath).filter(e => e.kind === 'message').map(e => e.text),
+    ['Checking...', 'Release blocked.', 'Tests passed.'],
+  );
+  assert.equal(store.getPoint(point.id)?.conclusion?.summary, 'Release blocked.\nTests passed.');
+
+  // A second Claude turn (e.g., after a background task) resets turn boundaries even without an intervening tool call.
+  writePortableNodeStub(bin, `
+const send = row => console.log(JSON.stringify(row));
+send({type:'system',subtype:'init',session_id:'claude-multi-turn',model:'stub'});
+send({type:'assistant',message:{content:[{type:'text',text:'Task started.'}]}});
+send({type:'result',is_error:false,result:'Task started.'});
+send({type:'assistant',message:{content:[{type:'text',text:'Release blocked.'},{type:'text',text:'Tests passed.'}]}});
+send({type:'result',is_error:false,result:'Release blocked.\\nTests passed.'});
+send({type:'result',is_error:false,result:'Release blocked.\\nTests passed.'});
+`);
+  const secondPoint = store.createPoint({ goalId, taskId, title: 'Claude multi-turn', prompt: 'Check', harness: 'claude' }).point;
+  const secondDone = new Promise<void>(resolve => {
+    const publish = bus.publish.bind(bus);
+    bus.publish = event => {
+      publish(event);
+      if (event.type === 'run.completed' && event.pointId === secondPoint.id) {
+        bus.publish = publish;
+        resolve();
+      }
+    };
+  });
+  const { run: secondRun } = await runner.startPointRun({ pointId: secondPoint.id });
+  await secondDone;
+  const secondSaved = store.getRun(secondRun.id)!;
+  assert.equal(secondSaved.status, 'done', secondSaved.error ?? '');
+  assert.deepEqual(
+    bus.readSessionEvents(secondSaved.eventsPath).filter(e => e.kind === 'message').map(e => e.text),
+    ['Task started.', 'Release blocked.', 'Tests passed.'],
+  );
+  assert.equal(store.getPoint(secondPoint.id)?.conclusion?.summary, 'Release blocked.\nTests passed.');
+});
+
+test('Cursor deduplicates concatenated final result while still rejecting empty final text', async t => {
+  const { bin, store, runner, bus, create } = fixture(t, 'TRIFOLD_CURSOR_BIN');
+  isolateHome(t, store.dataDir);
+  const runCase = async (finalResult: string) => {
+    writePortableNodeStub(bin, `
+const args = process.argv.slice(2);
+if (args[0] === '--help') { console.log('Cursor Agent --print --output-format stream-json --sandbox --mode --resume'); process.exit(0); }
+const emit = row => console.log(JSON.stringify({ session_id: 'chat-dedup', ...row }));
+emit({type:'system', subtype:'init'});
+emit({type:'assistant', message:{content:[{type:'text',text:'Checking\\n'}]}});
+emit({type:'tool_call', subtype:'started', tool_call:{shellToolCall:{args:{command:'pwd'}}}});
+emit({type:'tool_call', subtype:'completed', tool_call:{shellToolCall:{result:{success:{stdout:'ok'}}}}});
+emit({type:'assistant', message:{content:[{type:'text',text:'Done\\n'}]}});
+emit({type:'result', subtype:'success', is_error:false, result:${JSON.stringify(finalResult)}});
+`);
+    const pointId = create('Cursor dedup');
+    const done = new Promise<void>(resolve => {
+      const publish = bus.publish.bind(bus);
+      bus.publish = event => {
+        publish(event);
+        if (event.type === 'run.completed' && event.pointId === pointId) {
+          bus.publish = publish;
+          resolve();
+        }
+      };
+    });
+    const { run } = await runner.startPointRun({ pointId, harness: 'cursor' });
+    await done;
+    return {
+      point: store.getPoint(pointId)!,
+      run: store.getRun(run.id)!,
+      messages: bus.readSessionEvents(run.eventsPath).filter(e => e.kind === 'message').map(e => e.text),
+    };
+  };
+
+  const concat = await runCase('Checking\nDone\n');
+  assert.equal(concat.run.status, 'done', concat.run.error ?? '');
+  assert.deepEqual(concat.messages, ['Checking\n', 'Done\n']);
+  assert.equal(concat.point.conclusion?.summary, 'Done');
+
+  const empty = await runCase('');
+  assert.equal(empty.run.status, 'failed');
+  assert.equal(empty.point.status, 'failed');
+  assert.equal(empty.point.conclusion, null);
+});
+
 function setPlatform(t: TestContext, value: NodeJS.Platform) {
   const original = Object.getOwnPropertyDescriptor(process, 'platform')!;
   Object.defineProperty(process, 'platform', { ...original, value });
