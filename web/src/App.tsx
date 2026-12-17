@@ -64,7 +64,6 @@ import {
   type HealthResponse,
   type SettingsPatch,
 } from './lib/api.ts';
-import { confirmWorkspace } from './lib/workspace.ts';
 import { TaskArchive } from './components/TaskArchive.tsx';
 import { getReadyPoints } from '../../shared/ready-points.ts';
 import { projectTasks, getHarnessShortName, harnessStatusLabel, isPointLive, unfinishedInputs } from './lib/layout.ts';
@@ -696,7 +695,8 @@ export function App() {
       let started = false;
       if (data.autoRun) {
         try {
-          started = !!(await confirmWorkspace(force => runPoint(res.point.id, { mode: 'auto', force })));
+          await runPoint(res.point.id, { mode: 'auto' });
+          started = true;
         } catch (runErr) {
           pushToast(tr('节点已创建，但启动运行失败：{0}', getErrorMessage(runErr)), 'error');
         }
@@ -787,10 +787,7 @@ export function App() {
     const goal = scope?.goal ?? snapshot?.goal;
     if (!goal || (body.rerunPoint && !confirmRun(scope?.unfinished ?? unfinishedInputTitles(pointId)))) return false;
     try {
-      const res = body.rerunPoint
-        ? await confirmWorkspace(force => answerPoint(pointId, { ...body, force }))
-        : await answerPoint(pointId, body);
-      if (!res) return false;
+      const res = await answerPoint(pointId, body);
       refreshInbox.current?.(goal.id);
       await refreshGraph(goal.id, { silent: true });
       if (res.point.status === 'stale') {
@@ -831,7 +828,7 @@ export function App() {
     if (!confirmRun(unfinishedInputTitles(pointId))) return;
     if (savePrompt && !(await savePrompt())) return;
     try {
-      if (!await confirmWorkspace(force => runPoint(pointId, { ...body, force }))) return;
+      await runPoint(pointId, body);
       await refreshGraph(selectedGoalId, { silent: true });
     } catch (err) {
       pushToast(tr('启动运行失败：{0}', getErrorMessage(err)), 'error');

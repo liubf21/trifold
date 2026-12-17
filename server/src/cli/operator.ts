@@ -179,7 +179,7 @@ async function findPoint(pointId: string): Promise<{ point: Point; graph: GoalGr
 async function answer(argv: string[]) {
   const { values, positionals } = parseArgs({
     args: argv, allowPositionals: true, allowNegative: true,
-    options: { 'question-id': string, text: string, rerun: boolean, force: boolean, json: boolean },
+    options: { 'question-id': string, text: string, rerun: boolean, json: boolean },
   });
   const [pointId] = positionals;
   if (positionals.length !== 1 || !values['question-id'] || !values.text) {
@@ -196,7 +196,7 @@ async function answer(argv: string[]) {
   }
   const rerunPoint = values.rerun ?? Boolean(graph.runsByPoint[pointId]?.length);
   const result = await request<{ point: Point; staledPointIds: string[]; run?: Run }>(
-    `points/${id(pointId)}/answer`, { answer: text, questionId: values['question-id'], rerunPoint, force: values.force }, undefined, LAUNCH,
+    `points/${id(pointId)}/answer`, { answer: text, questionId: values['question-id'], rerunPoint }, undefined, LAUNCH,
   );
   if (values.json) {
     return printJson({ point: summary(result.point), runId: result.run?.id ?? null, staledPointIds: result.staledPointIds });
@@ -264,7 +264,7 @@ const printStarted = (json: boolean | undefined, runs: Run[]) => json
 async function run(argv: string[]) {
   const { values, positionals } = parseArgs({
     args: argv, allowPositionals: true,
-    options: { mode: string, harness: string, model: string, effort: string, extra: string, force: boolean, yes: boolean, json: boolean },
+    options: { mode: string, harness: string, model: string, effort: string, extra: string, yes: boolean, json: boolean },
   });
   const [pointId] = positionals;
   if (positionals.length !== 1) {
@@ -289,7 +289,7 @@ async function run(argv: string[]) {
   const plan = await launchPlan(graph.goal, [point], { harness, model, effort });
   if (values.yes) {
     const { run } = await request<{ run: Run }>(
-      `points/${id(pointId)}/run`, { mode, harness, model, effort, extraInstruction, force: values.force }, undefined, LAUNCH,
+      `points/${id(pointId)}/run`, { mode, harness, model, effort, extraInstruction }, undefined, LAUNCH,
     );
     return printStarted(values.json, [run]);
   }

@@ -285,7 +285,6 @@ export function answerPoint(
     answer: string;
     questionId: string;
     rerunPoint?: boolean;
-    force?: boolean;
   },
 ): Promise<{ point: Point; staledPointIds: string[]; run?: Run }> {
   return requestJson<{ point: Point; staledPointIds: string[]; run?: Run }>(
@@ -341,7 +340,6 @@ export function deleteEdge(edgeId: string): Promise<{ ok: true }> {
 export function runPoint(
   pointId: string,
   body?: {
-    force?: boolean;
     mode?: 'auto' | 'fresh' | 'resume';
     harness?: HarnessKind;
     model?: string;

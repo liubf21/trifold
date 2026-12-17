@@ -1,9 +1,9 @@
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, mkdirSync, mkdtempSync, openSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { blockedPointIds, SHUT_DOWN, stoppedByPerson } from '../../../shared/ready-points.ts';
 import { tmpdir, uptime } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { isDeepStrictEqual } from 'node:util';
 import type { EventBusLike, HarnessRunnerLike, UpdatePointRuntimeInput } from '../../../shared/interfaces.ts';
@@ -35,24 +35,6 @@ import { sameGoalRemote, testSshWorkspace } from './ssh.ts';
 export class SshPrecheckError extends Error {}
 export class WorkerConflictError extends Error {}
 
-const gitMarkers = ['rebase-merge', 'rebase-apply', 'MERGE_HEAD', 'index.lock'] as const;
-type WorkspaceConflict =
-  | { kind: 'live_run'; goalId: string; pointId: string; runId: string }
-  | { kind: 'git'; marker: typeof gitMarkers[number] };
-
-export class WorkspaceConflictError extends WorkerConflictError {
-  readonly code = 'WORKSPACE_CONFLICT';
-  readonly cwd: string;
-  readonly conflicts: WorkspaceConflict[];
-
-  constructor(cwd: string, conflicts: WorkspaceConflict[]) {
-    const details = conflicts.map(c => c.kind === 'git' ? c.marker : `live run ${c.runId} (${c.pointId})`);
-    super(`Workspace conflict in ${cwd}: ${details.join(', ')}. Check the workspace before retrying with force: true.`);
-    this.cwd = cwd;
-    this.conflicts = conflicts;
-  }
-}
-
 type Event = Omit<SessionEvent, 'index'>;
 type RunnerOptions = {
   store: TransactionalStore;
@@ -69,7 +51,8 @@ type PreparedSession = Pick<OrganizeSessionItem, 'sessionId' | 'harness' | 'titl
   eventsPath: string; prompt: string; summary: string; usage?: RunUsage; saved: boolean;
 };
 type Active = {
-  child: ChildProcess; goalId: string; localCwd?: string; pointId: string; runId: string; stopping: boolean; finished: Promise<void>;
+  child: ChildProcess; goalId: string; pointId: string; runId: string; harness: HarnessKind; sessionId?: string;
+  stopping: boolean; finished: Promise<void>;
   /** Stopped by the server exiting, not by a person. */
   shutdown?: boolean;
   /** That, in a Goal that resumes the session after the restart. */
@@ -248,25 +231,6 @@ function sameWorkspace(a: string | undefined, b: string | undefined): boolean {
   if (a === b) return true;
   try { return realpathSync(a) === realpathSync(b); }
   catch { return false; }
-}
-
-function gitDirectory(cwd: string): string | undefined {
-  if (!statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) return;
-  let dir = realpathSync(cwd);
-  while (true) {
-    const path = join(dir, '.git');
-    const entry = statSync(path, { throwIfNoEntry: false });
-    if (entry?.isDirectory()) return path;
-    if (entry) {
-      // Linked worktrees and submodules point at their own Git metadata.
-      if (!entry.isFile() || entry.size > 8192) return;
-      const target = /^gitdir: (.+)$/.exec(readFileSync(path, 'utf8').trimEnd())?.[1];
-      return target ? resolve(dir, target) : undefined;
-    }
-    const parent = dirname(dir);
-    if (parent === dir) return;
-    dir = parent;
-  }
 }
 
 function sessionDigests(sessions: OrganizeSessionItem[]): NativeSessionSummary[] {
@@ -704,21 +668,7 @@ export class HarnessRunner implements HarnessRunnerLike {
     }
   }
 
-  private checkWorkspace(cwd: string) {
-    const conflicts: WorkspaceConflict[] = [];
-    for (const { goalId, pointId, runId, localCwd } of this.activeProcesses.values()) {
-      if (sameWorkspace(cwd, localCwd)) conflicts.push({ kind: 'live_run', goalId, pointId, runId });
-    }
-    const gitDir = gitDirectory(cwd);
-    if (gitDir) {
-      for (const marker of gitMarkers) {
-        if (existsSync(join(gitDir, marker))) conflicts.push({ kind: 'git', marker });
-      }
-    }
-    if (conflicts.length) throw new WorkspaceConflictError(cwd, conflicts);
-  }
-
-  async startPointRun(args: Args<'startPointRun'> & { force?: boolean }, applyAnswer?: () => Point, autoResumeOf?: Run) {
+  async startPointRun(args: Args<'startPointRun'>, applyAnswer?: () => Point, autoResumeOf?: Run) {
     const { store } = this.options;
     this.checkDispatch();
     const point = store.getPoint(args.pointId);
@@ -731,7 +681,6 @@ export class HarnessRunner implements HarnessRunnerLike {
     }
     const goal = store.getGoal(point.goalId);
     if (!goal) throw new Error('Goal not found');
-    if (!autoResumeOf && !goal.remote && args.force !== true) this.checkWorkspace(goal.cwd);
     if (goal.remote && !(await this.preflight(goal.remote, [point])).length) {
       throw new WorkerConflictError('SSH launch cancelled');
     }
@@ -768,24 +717,32 @@ export class HarnessRunner implements HarnessRunnerLike {
     if (goal.remote && goal.cwd === join(store.dataDir, 'remote-workspaces', goal.id)) {
       mkdirSync(goal.cwd, { recursive: true });
     }
+    const compilePlan = (target: Point) => planPointContext({
+      goal, task, point: target, allPoints: store.listPoints(goalId), edges: store.listEdges(goalId),
+      previousRuns: store.listRunsForPoint(pointId), apiUrl, cliPath, harness, mode, inheritFromPointId, inheritStrategy, extraInstruction,
+      autoResumeOf,
+    });
+    const preview = compilePlan(current);
+    if (mode === 'resume' && preview.sessionStrategy !== 'resume_self') {
+      throw new Error('Resume requires a native session for the selected harness');
+    }
+    if (preview.inheritFromPointId &&
+        (this.activeProcesses.has(preview.inheritFromPointId) || this.checking.has(preview.inheritFromPointId))) {
+      throw new WorkerConflictError('Upstream session is still active; wait for it to exit or run in fresh mode');
+    }
+    const targetSessionId = preview.inheritNativeSessionId;
+    if (targetSessionId && [...this.activeProcesses.values()].some(
+      live => live.harness === harness && live.sessionId === targetSessionId,
+    )) {
+      throw new WorkerConflictError('Native session is still active in another running Point; wait for it to exit or run in fresh mode');
+    }
     const point = applyAnswer ? applyAnswer() : current;
     const settings = store.getSettings();
     const explicitEffort = Boolean(args.effort);
     const model = args.model || (point.harness === harness && point.model) || settings.defaultModels[harness] || 'default';
     const effort = args.effort ?? resolveEffort(harness, model, point.effort ?? settings.defaultEffort);
-    const plan = planPointContext({
-      goal, task, point, allPoints: store.listPoints(goalId), edges: store.listEdges(goalId),
-      previousRuns: store.listRunsForPoint(pointId), apiUrl, cliPath, harness, mode, inheritFromPointId, inheritStrategy, extraInstruction,
-      autoResumeOf,
-    });
+    const plan = applyAnswer ? compilePlan(point) : preview;
     const { compiledPrompt, sessionStrategy, inheritNativeSessionId: inheritedId } = plan;
-    if (mode === 'resume' && sessionStrategy !== 'resume_self') {
-      throw new Error('Resume requires a native session for the selected harness');
-    }
-    if (plan.inheritFromPointId &&
-        (this.activeProcesses.has(plan.inheritFromPointId) || this.checking.has(plan.inheritFromPointId))) {
-      throw new WorkerConflictError('Upstream session is still active; wait for it to exit or run in fresh mode');
-    }
     const forkId = sessionStrategy === 'fork_upstream' ? inheritedId : null;
     const resumeId = sessionStrategy === 'fork_upstream' ? null : inheritedId;
     // Resume writes to the same rollout, so snapshot its totals before spawning.
@@ -845,8 +802,7 @@ export class HarnessRunner implements HarnessRunnerLike {
       stopped: () => active?.stopping ?? false,
       onSpawn: child => {
         if (!active) {
-          // A Goal can change directory or switch to SSH while its worker is alive.
-          active = { child, ...ids, localCwd: goal.remote ? undefined : goal.cwd, stopping: false, finished: Promise.resolve() };
+          active = { child, ...ids, harness, sessionId: resumeId ?? undefined, stopping: false, finished: Promise.resolve() };
           this.activeProcesses.set(pointId, active);
         } else active.child = child;
         // A compatibility retry can respawn after a stop was requested; it must not outlive that stop.
@@ -854,6 +810,7 @@ export class HarnessRunner implements HarnessRunnerLike {
         run = store.updateRun(run.id, { pid: child.pid ?? null })!;
       },
       onSession: nativeSessionId => {
+        if (active) active.sessionId = nativeSessionId;
         store.transaction(() => {
           const bound = store.updateRun(run.id, { nativeSessionId });
           if (!bound) return;

@@ -657,7 +657,7 @@ test('a clean shutdown interrupts unattended runs for the restart to resume; oth
   for (const id of [a, stoppedByPerson, watched]) steps(id, 'wait');
   const runner = newRunner();
   await runner.maybeAutoAdvance(goalId);
-  await runner.startPointRun({ pointId: watched, force: true });
+  await runner.startPointRun({ pointId: watched });
   await until(() => calls().length === 3, 'three workers');
   const pids = calls().map(call => call.pid);
   // A stop by a person that the shutdown overtakes is still a stop.
@@ -778,7 +778,7 @@ test('a Point only the server stopped is dispatched once auto-advance is on; one
   steps(b, 'wait');
   const runner = newRunner();
   await runner.startPointRun({ pointId: a });
-  await runner.startPointRun({ pointId: b, force: true });
+  await runner.startPointRun({ pointId: b });
   await until(() => calls().length === 2, 'both workers');
   await runner.stopPointRun(b);
   await runner.shutdown();

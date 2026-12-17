@@ -6,8 +6,6 @@ export const english = {
   '没有运行中、待拍板或失败的探索点。': 'No points running, awaiting review or failed.',
   '新目标默认派生上限': 'Spawn limit for new goals',
   '{0}–{1}，仅影响新目标。设为 0 禁止自动派生。': '{0}–{1}. New goals only. Set to 0 to disable automatic spawning.',
-  '运行中：{0} / {1} / {2}': 'Live run: {0} / {1} / {2}',
-  '工作区冲突：{0}\n{1}\n\n继续可能覆盖其他修改或干扰 Git 操作。仍要强制运行吗？': 'Workspace conflict: {0}\n{1}\n\nContinuing may overwrite other changes or disrupt Git operations. Force this run?',
   '用量账本加载失败': 'Could not load usage',
   '正在加载用量…': 'Loading usage…',
   '本点累计': 'Point totals',
