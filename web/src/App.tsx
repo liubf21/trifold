@@ -228,10 +228,21 @@ export function App() {
     })();
   }, [handleRefreshHealth, pushToast]);
 
+  // Coalesced SSE refresh so bursty updates never jitter or drop scroll state
+  const refreshTimerRef = useRef<number | null>(null);
+  const deletingGoalIdRef = useRef<string | null>(null);
+  const clearScheduledRefresh = useCallback(() => {
+    if (refreshTimerRef.current !== null) {
+      window.clearTimeout(refreshTimerRef.current);
+      refreshTimerRef.current = null;
+    }
+  }, []);
+
   // Load graph snapshot for selected goal
   const refreshGraph = useCallback(
     async (goalId: string, opts?: { silent?: boolean }) => {
       if (goalId !== currentGoalId.current) return;
+      clearScheduledRefresh();
       const seq = ++graphRequestSeqRef.current;
       if (!opts?.silent) setLoadingGraph(true);
       try {
@@ -249,7 +260,7 @@ export function App() {
         if (seq === graphRequestSeqRef.current && goalId === currentGoalId.current) setLoadingGraph(false);
       }
     },
-    [],
+    [clearScheduledRefresh],
   );
 
   useEffect(() => {
@@ -263,15 +274,6 @@ export function App() {
     if (selectedGoalId) void refreshGraph(selectedGoalId);
   }, [selectedGoalId, refreshGraph]);
 
-  // Coalesced SSE refresh so bursty updates never jitter or drop scroll state
-  const refreshTimerRef = useRef<number | null>(null);
-  const deletingGoalIdRef = useRef<string | null>(null);
-  const clearScheduledRefresh = useCallback(() => {
-    if (refreshTimerRef.current !== null) {
-      window.clearTimeout(refreshTimerRef.current);
-      refreshTimerRef.current = null;
-    }
-  }, []);
   const scheduleSilentRefresh = useCallback(
     (goalId: string) => {
       if (deletingGoalIdRef.current === goalId) return;
@@ -641,6 +643,8 @@ export function App() {
 
   const handleDeleteTask = async (taskId: string) => {
     if (!selectedGoalId) return;
+    clearScheduledRefresh();
+    ++graphRequestSeqRef.current;
     try {
       await deleteTask(taskId);
       setFocusedTaskId((cur) => (cur === taskId ? null : cur));
@@ -651,6 +655,7 @@ export function App() {
       await refreshGraph(selectedGoalId, { silent: true });
       pushToast(tr('任务已删除'));
     } catch (err) {
+      void refreshGraph(selectedGoalId, { silent: true });
       pushToast(tr('删除任务失败：{0}', getErrorMessage(err)), 'error');
     }
   };
@@ -747,6 +752,8 @@ export function App() {
 
   const handleDeletePoint = async (pointId: string) => {
     if (!selectedGoalId) return;
+    clearScheduledRefresh();
+    ++graphRequestSeqRef.current;
     try {
       await deletePoint(pointId);
       if (selectedPointId === pointId) {
@@ -756,6 +763,7 @@ export function App() {
       await refreshGraph(selectedGoalId, { silent: true });
       pushToast(tr('探索点已删除'));
     } catch (err) {
+      void refreshGraph(selectedGoalId, { silent: true });
       pushToast(tr('删除探索点失败：{0}', getErrorMessage(err)), 'error');
     }
   };

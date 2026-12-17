@@ -280,8 +280,17 @@ export function PointDrawer({
     setPromptSource(null);
   }, [point.id, latestRun?.id]);
 
+  const contextAbortRef = useRef<AbortController | null>(null);
+  const deletingPointIdRef = useRef<string | null>(null);
+
   useEffect(() => {
+    if (deletingPointIdRef.current === point.id) {
+      contextAbortRef.current?.abort();
+      contextAbortRef.current = null;
+      return;
+    }
     const controller = new AbortController();
+    contextAbortRef.current = controller;
     void fetchPointContext(point.id, {
       mode: runContextMode,
       harness: point.harness,
@@ -295,6 +304,7 @@ export function PointDrawer({
       });
     return () => {
       controller.abort();
+      if (contextAbortRef.current === controller) contextAbortRef.current = null;
     };
   }, [point.id, point.harness, allPoints, edges, runs.length, runContextMode]);
 
@@ -776,10 +786,14 @@ export function PointDrawer({
             className="tf-btn tf-btn-sm tf-btn-danger"
             disabled={actionBusy !== null}
             onClick={async () => {
+              deletingPointIdRef.current = point.id;
+              contextAbortRef.current?.abort();
+              contextAbortRef.current = null;
               setActionBusy('delete');
               try {
                 await onDeletePoint(point.id);
               } finally {
+                if (deletingPointIdRef.current === point.id) deletingPointIdRef.current = null;
                 setActionBusy(null);
               }
             }}
@@ -2121,7 +2135,7 @@ function useSessionTimeline(
   }
 
   useEffect(() => {
-    let cancelled = false;
+    const controller = new AbortController();
     const { from } = pageStart;
     setLoading(true);
     setError(null);
@@ -2130,18 +2144,19 @@ function useSessionTimeline(
     const previewChars = scope === 'replies' ? REPLY_PREVIEW_CHARS : 240;
     void fetchPointSession(pointId, {
       level, kinds, runId, query, from, limit: SESSION_PAGE_LIMIT, previewChars,
+      signal: controller.signal,
     }).then(page => {
-      if (cancelled) return;
+      if (controller.signal.aborted) return;
       // Logs are append-only. Refresh the current page without dropping earlier pages.
       setView(prev => from && prev
         ? { ...page, events: [...prev.events.slice(0, from), ...page.events] }
         : page);
     }).catch(err => {
-      if (!cancelled) setError(getErrorMessage(err));
+      if (!controller.signal.aborted) setError(getErrorMessage(err));
     }).finally(() => {
-      if (!cancelled) setLoading(false);
+      if (!controller.signal.aborted) setLoading(false);
     });
-    return () => { cancelled = true; };
+    return () => { controller.abort(); };
   }, [pointId, runId, scope, query, pageStart, refresh]);
 
   return { view, loading, error, loadMore: () => setPageStart({ key, from: view?.events.length ?? 0 }) };

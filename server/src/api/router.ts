@@ -154,7 +154,7 @@ interface RouterDeps {
   eventBus: EventBusLike & {
     subscribe(goalId: string | null, res: http.ServerResponse): () => void;
   };
-  runner: Pick<HarnessRunner, keyof HarnessRunnerLike | 'selectWave' | 'isLaunching'>;
+  runner: Pick<HarnessRunner, keyof HarnessRunnerLike | 'selectWave' | 'isLaunching' | 'getActivePlannerCount' | 'getLaunchingCount'>;
   staticDir: string;
   apiUrl?: string;
   cliPath?: string;
@@ -391,6 +391,8 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           ok: true, harnesses, settings, dataDir: store.dataDir,
           activeRunCount: liveRunIds.length,
           activeRunGoalIds: [...activeRunGoalIds].sort(),
+          activePlannerCount: runner.getActivePlannerCount(),
+          launchingCount: runner.getLaunchingCount(),
         });
         return;
       }

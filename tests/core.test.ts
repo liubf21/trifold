@@ -1236,12 +1236,18 @@ test('GET /api/health counts live runs globally and lists sorted, distinct Goal 
   const idle = await request('GET', 'health');
   assert.equal(idle.activeRunCount, 0);
   assert.deepEqual(idle.activeRunGoalIds, []);
+  assert.equal(idle.activePlannerCount, 0);
+  assert.equal(idle.launchingCount, 0);
 
   runs.sort((a, b) => b.goalId.localeCompare(a.goalId));
   t.mock.method(runner, 'getLiveRunIds', () => runs.map(r => r.id));
+  t.mock.method(runner, 'getActivePlannerCount', () => 2);
+  t.mock.method(runner, 'getLaunchingCount', () => 1);
   const active = await request('GET', 'health');
   assert.equal(active.activeRunCount, 3);
   assert.deepEqual(active.activeRunGoalIds, [goalId, goal.id].sort());
+  assert.equal(active.activePlannerCount, 2);
+  assert.equal(active.launchingCount, 1);
 
   store.deleteGoal(goal.id);
   const exiting = await request('GET', 'health');
