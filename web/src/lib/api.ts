@@ -42,6 +42,8 @@ export interface HealthResponse {
   dataDir: string;
   activeRunCount?: number;
   activeRunGoalIds?: string[];
+  activePlannerCount?: number;
+  launchingCount?: number;
 }
 
 export class ApiError extends Error {
@@ -414,6 +416,7 @@ export function fetchPointSession(
     query?: string;
     kinds?: SessionEventKind[];
     runId?: string;
+    signal?: AbortSignal;
   },
 ): Promise<SessionView> {
   const sp = new URLSearchParams();
@@ -430,6 +433,7 @@ export function fetchPointSession(
   const qs = sp.toString();
   return requestJson<SessionView>(
     `/api/points/${encodeURIComponent(pointId)}/session${qs ? `?${qs}` : ''}`,
+    params?.signal ? { signal: params.signal } : undefined,
   );
 }
 

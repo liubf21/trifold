@@ -364,6 +364,11 @@ async function inspectLanguage(browserDefault) {
   await choose('en', 'en');
   if (!$('[aria-label="New goal"]') || !$('.tf-next-step').innerText.includes('Make a choice') ||
       /\p{Script=Han}/u.test($('.tf-main').innerText)) throw new Error('Starter not in English');
+  const details = $('.tf-topbar [popovertarget]');
+  details.click();
+  const background = $('.tf-goal-info:popover-open .tf-goal-info-desc')?.innerText;
+  if (!background || /\p{Script=Han}/u.test(background)) throw new Error('Starter background not in English');
+  details.click();
   $('.tf-next-step button').click();
   await wait(() => $('.tf-drawer')?.innerText.includes('Complete multiple tasks'));
   if (/\p{Script=Han}/u.test($('.tf-drawer').innerText) || $('#drawer-prompt').checkVisibility()) {

@@ -504,17 +504,15 @@ export function computeGraphLayout(
   }
 
   const depth = new Map<string, number>();
-  const queue = points
-    .filter((p) => (inDegree.get(p.id) ?? 0) === 0)
-    .sort(deterministicCompare);
+  const queue = points.filter((p) => (inDegree.get(p.id) ?? 0) === 0);
   const visited = new Set<string>();
 
   for (const p of queue) {
     depth.set(p.id, 0);
   }
 
-  while (queue.length > 0) {
-    const cur = queue.shift()!;
+  for (let head = 0; head < queue.length; head++) {
+    const cur = queue[head]!;
     if (visited.has(cur.id)) continue;
     visited.add(cur.id);
     const curDepth = depth.get(cur.id) ?? 0;
@@ -526,10 +524,7 @@ export function computeGraphLayout(
       inDegree.set(nextId, nextDeg);
       if (nextDeg <= 0) {
         const nextPoint = pointById.get(nextId);
-        if (nextPoint) {
-          queue.push(nextPoint);
-          queue.sort(deterministicCompare);
-        }
+        if (nextPoint) queue.push(nextPoint);
       }
     }
   }
