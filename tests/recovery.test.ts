@@ -735,32 +735,31 @@ test('a stop after a resume was held back for a live old worker still cancels it
   assert.equal(calls().length, 0);
 });
 
-test('a stop while auto-advance is off still holds when it is turned on again', { timeout: 20000 }, async t => {
-  const { store, goalId, create, steps, runs, status, afterRun, newRunner } = fixture(t);
-  const a = create('Stopped while the resume waits'), b = create('Stopped after the resume lapsed');
-  steps(a, 'rate');
-  steps(b, 'rate');
-  const runner = newRunner();
-  let stopped: Promise<unknown> | undefined;
-  afterRun(a, () => {
-    store.updateGoal(goalId, { autoAdvance: false });
-    stopped = runner.stopPointRun(a);
-  });
-  await runner.maybeAutoAdvance(goalId);
-  await until(() => Boolean(stopped) && status(b) === 'failed', 'both Points to fail');
-  await stopped;
-  // B's timer comes due while the switch is off, so none is left when the stop arrives.
-  await sleep(300);
-  await runner.stopPointRun(b);
+// Isolate the timers: a faster second worker could otherwise resume before the first turned automation off.
+for (const lapsed of [false, true]) {
+  const when = lapsed ? 'after the resume lapsed' : 'while the resume waits';
+  test(`a stop while auto-advance is off still holds when turned on again: ${when}`, { timeout: 20000 }, async t => {
+    const { store, goalId, create, steps, runs, status, afterRun, newRunner } = fixture(t);
+    const point = create('Stopped ' + when);
+    steps(point, 'rate');
+    const runner = newRunner();
+    let stopped: Promise<unknown> | undefined;
+    afterRun(point, () => {
+      store.updateGoal(goalId, { autoAdvance: false });
+      stopped = lapsed ? sleep(300).then(() => runner.stopPointRun(point)) : runner.stopPointRun(point);
+    });
+    await runner.maybeAutoAdvance(goalId);
+    await until(() => Boolean(stopped), 'the switch to close');
+    await stopped;
+    assert.equal(status(point), 'failed');
 
-  store.updateGoal(goalId, { autoAdvance: true });
-  assert.deepEqual(await runner.maybeAutoAdvance(goalId), { startedRuns: [], pausedReason: 'failed' });
-  await sleep(300);
-  for (const id of [a, b]) {
-    assert.deepEqual(runs(id).map(run => [run.status, run.error]), [['stopped', RATE_LIMIT]]);
-    assert.equal(status(id), 'failed');
-  }
-});
+    store.updateGoal(goalId, { autoAdvance: true });
+    assert.deepEqual(await runner.maybeAutoAdvance(goalId), { startedRuns: [], pausedReason: 'failed' });
+    await sleep(300);
+    assert.deepEqual(runs(point).map(run => [run.status, run.error]), [['stopped', RATE_LIMIT]]);
+    assert.equal(status(point), 'failed');
+  });
+}
 
 test('a Point only the server stopped is dispatched once auto-advance is on; one a person stopped is not', { timeout: 20000 }, async t => {
   const { store, goalId, create, steps, calls, runs, status, newRunner } = fixture(t);
