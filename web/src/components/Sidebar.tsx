@@ -7,7 +7,6 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
-  CircleCheck,
   FolderClosed,
   Globe,
   Import,
@@ -42,7 +41,6 @@ import {
 import { getHarnessShortName, getStatusPresentation, harnessStatusLabel, isFutureHumanGate, isPointLive } from '../lib/layout.ts';
 import { StatusLabel } from './StatusIcon.tsx';
 import type { SettingsTab } from './SettingsModal.tsx';
-import { PathField } from './PathField.tsx';
 import { ResizeHandle } from './ResizeHandle.tsx';
 
 interface SidebarProps {
@@ -685,23 +683,16 @@ export function Sidebar({
             hasError={Boolean(healthError)}
             onOpenSettings={() => onOpenSettings('harnesses')}
           />
-          <button type="button" onClick={() => onOpenSettings('run')} aria-label={tr('打开设置')} title={tr('全局默认与当前目标设置')}>
-            <Settings size={17} aria-hidden="true" />
-            <span>{tr('设置')}</span>
-          </button>
-          <div className="tf-nav-status">
-            <button type="button" popoverTarget="tf-live-info" data-tone={sseState.connected ? 'done' : 'warning'}>
-              {sseState.connected ? <CircleCheck size={18} aria-hidden="true" /> : <RefreshCw size={18} aria-hidden="true" />}
-              <span>{sseState.connected ? tr('自动更新中') : sseState.reconnecting ? tr('正在重连后台') : tr('正在连接后台')}</span>
+          {sseState.reconnecting && (
+            <p role="status" data-tone="warning" title={tr('页面内容可能不是最新，正在自动重试。')}>
+              <RefreshCw size={17} aria-hidden="true" /> {tr('正在重新连接')}
+            </p>
+          )}
+          <div className="tf-nav-settings">
+            <button type="button" onClick={() => onOpenSettings('run')} aria-label={tr('打开设置')} title={tr('全局默认与当前目标设置')}>
+              <Settings size={17} aria-hidden="true" />
+              <span>{tr('设置')}</span>
             </button>
-            <div id="tf-live-info" className="tf-popover" popover="auto">
-              <strong>{tr('页面和本机 Trifold 后台的连接')}</strong>
-              <p>{sseState.connected
-                ? tr('运行进度、结论和图谱改动会自动出现，不用刷新页面。')
-                : tr('连接恢复前，页面内容可能不是最新。系统会自动重试。')}</p>
-              <p>{tr('此状态不代表互联网连接，也不代表 AI 工具已登录。')}</p>
-              {health?.dataDir && <PathField label={tr('Trifold 数据目录（目标和运行记录）')} path={health.dataDir} />}
-            </div>
             <label className="tf-icon-btn tf-language-icon">
               <Languages size={16} aria-hidden="true" />
               <select

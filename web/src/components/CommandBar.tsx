@@ -1,3 +1,4 @@
+import { HarnessIcon } from './HarnessIcon.tsx';
 import { tr } from '../lib/i18n.ts';
 import { useState } from 'react';
 import {
@@ -245,7 +246,7 @@ export function CommandBar({
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <span style={{ fontWeight: 600 }}>{tr('计划预览 · 尚未应用')}</span>
                 <span className="tf-badge tf-mono">
-                  {getHarnessShortName(previewPlan.plannerHarness)}
+                  <HarnessIcon kind={previewPlan.plannerHarness} />{getHarnessShortName(previewPlan.plannerHarness)}
                 </span>
                 <span
                   className="tf-mono tf-tabular"
@@ -384,7 +385,7 @@ export function CommandBar({
           aria-label={tr('告诉 AI 你想完成什么，或想怎样调整计划')}
         />
         <label className="tf-command-harness">
-          <Box size={16} aria-hidden="true" />
+          {harness ? <HarnessIcon kind={harness} /> : <Box size={16} aria-hidden="true" />}
           <select
             value={harness ?? ''}
             title={!harness ? tr('执行器不可用，请重新选择') : undefined}

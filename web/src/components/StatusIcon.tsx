@@ -13,7 +13,7 @@ const ICONS: Record<string, [LucideIcon, string]> = {
 
 /** Shape, word and colour together, so a status never depends on colour alone. */
 export function StatusLabel({ meta }: { meta: StatusPresentation }) {
-  const [Icon, color] = ICONS[meta.dotClass] ?? [CircleDashed, 'var(--color-muted)'];
+  const [Icon, color] = ICONS[meta.dotClass] ?? [CircleDashed, 'var(--color-body)'];
   return (
     <span className="tf-status" style={{ color }}>
       <Icon size={15} aria-hidden="true" />

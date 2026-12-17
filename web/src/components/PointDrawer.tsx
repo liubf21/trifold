@@ -1,3 +1,4 @@
+import { HarnessIcon } from './HarnessIcon.tsx';
 import { PointEffort } from './PointEffort.tsx';
 import { decisionKey, DecisionForm, type AnswerPoint } from './DecisionForm.tsx';
 import { diagnostic, EVENT_KIND_LABEL, terminalResumeCommand } from '../lib/diagnostics.ts';
@@ -6,7 +7,6 @@ import { language, tr, type Message } from '../lib/i18n.ts';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
-  AlertTriangle,
   ArrowDown,
   ArrowLeft,
   ArrowRight,
@@ -663,24 +663,6 @@ export function PointDrawer({
         </DecisionForm>
       )}
 
-      {point.status === 'stale' && (
-        <div
-          className="tf-notice"
-          data-tone="warning"
-        >
-          <div style={{ display: 'flex', alignItems: 'flex-start', gap: 8, minWidth: 0 }}>
-            <AlertTriangle
-              size={15}
-              style={{ color: 'var(--color-stale)', flexShrink: 0, marginTop: 2 }}
-            />
-            <div style={{ fontSize: 'var(--text-caption)', color: 'var(--color-ink)', lineHeight: 1.45 }}>
-              <strong>{tr('已过期：')}</strong>
-              {point.staleReason ? diagnostic(point.staleReason) : tr('上游探索点已更新，建议重新计算以同步最新上下文。')}
-            </div>
-          </div>
-        </div>
-      )}
-
       {point.status === 'failed' && (() => {
         const interrupted = latestRun?.status === 'interrupted';
         const canResumeInterrupted = interrupted && Boolean(point.nativeSessionId);
@@ -764,8 +746,8 @@ export function PointDrawer({
       {tab === 'overview' && (
         <div className="tf-drawer-body" key={point.id}>
           <div className="tf-point-status">
-            {/* A notice above already says these, with the reason. */}
-            {point.status !== 'stale' && !needsDecision && <StatusLabel meta={statusMeta} />}
+            {/* The question above already says this. */}
+            {!needsDecision && <StatusLabel meta={statusMeta} />}
             <span className="tf-point-attributes">
               <span>{tr('版本 {0}', point.version)}</span>
               <button
@@ -783,6 +765,11 @@ export function PointDrawer({
               </button>
               </span>
           </div>
+          {point.status === 'stale' && (
+            <p className="tf-point-reason">
+              {point.staleReason ? diagnostic(point.staleReason) : tr('上游探索点已更新，建议重新计算以同步最新上下文。')}
+            </p>
+          )}
           {point.spawnedByRunId && (
             <div className="tf-spawn-lineage">
               <GitFork size={13} aria-hidden="true" />
@@ -983,6 +970,7 @@ export function PointDrawer({
             <div className="tf-point-config">
               <div className="tf-field">
                 <span>{tr('执行器')}</span>
+                <HarnessIcon kind={point.harness} />
                 <select
                   className="tf-select tf-mono"
                   value={point.harness}

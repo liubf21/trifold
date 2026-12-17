@@ -460,7 +460,19 @@ pre {
   overflow-wrap: anywhere;
 }
 
-.tf-nav-footer > button {
+.tf-nav-footer > p[data-tone="warning"] {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  height: 38px;
+  padding: 0 10px;
+  font-size: var(--text-body);
+  font-weight: 500;
+  color: var(--color-stale);
+}
+
+.tf-nav-footer > button,
+.tf-nav-settings > button:first-child {
   display: flex;
   align-items: center;
   gap: 12px;
@@ -474,11 +486,13 @@ pre {
   cursor: pointer;
 }
 
-.tf-nav-footer > button:hover {
+.tf-nav-footer > button:hover,
+.tf-nav-settings > button:first-child:hover {
   background: var(--color-surface-soft);
 }
 
-.tf-nav-footer > button svg {
+.tf-nav-footer > button svg,
+.tf-nav-settings > button:first-child svg {
   flex-shrink: 0;
   color: var(--color-muted);
 }
@@ -493,29 +507,9 @@ pre {
   color: var(--color-danger);
 }
 
-.tf-nav-status {
+.tf-nav-settings {
   display: flex;
   align-items: center;
-  height: 40px;
-  padding-left: 10px;
-  font-size: 0.8125rem;
-  font-weight: 500;
-}
-
-.tf-nav-status > button[popovertarget] {
-  flex: 1;
-  min-width: 0;
-  height: 100%;
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  white-space: nowrap;
-  color: var(--color-done-text);
-  cursor: pointer;
-}
-
-.tf-nav-status > button[data-tone="warning"] {
-  color: var(--color-stale);
 }
 
 .tf-main {
@@ -591,10 +585,6 @@ pre {
     margin: 6px 8px 6px 0;
     position-area: bottom span-right;
     position-try-fallbacks: flip-inline, flip-block, flip-inline flip-block;
-  }
-
-  #tf-live-info {
-    position-area: top span-right;
   }
 }
 
@@ -780,8 +770,7 @@ pre {
   overflow-wrap: anywhere;
 }
 
-.tf-path > span,
-.tf-path summary {
+.tf-path > span {
   color: var(--color-muted);
 }
 
@@ -795,11 +784,6 @@ pre {
   flex: 1;
   min-width: 0;
   font-weight: 500;
-}
-
-.tf-path summary {
-  width: fit-content;
-  cursor: pointer;
 }
 
 .tf-path code {
@@ -1459,6 +1443,33 @@ pre {
   }
 }
 
+.tf-harness-icon {
+  display: inline-block;
+  flex-shrink: 0;
+  margin-right: 5px;
+  vertical-align: -0.28em;
+}
+
+.tf-badge > .tf-harness-icon,
+.tf-command-harness > .tf-harness-icon {
+  margin-right: 0;
+}
+
+.tf-point-config .tf-harness-icon {
+  margin: 0 -14px 0 auto;
+}
+
+/* As wide as the chosen name, so the icon sits beside it. */
+.tf-point-config .tf-harness-icon + .tf-select {
+  field-sizing: content;
+  padding-left: 12px;
+}
+
+[data-far="true"] .tf-node-model .tf-harness-icon {
+  width: 19px;
+  height: 19px;
+}
+
 .tf-badge {
   display: inline-flex;
   align-items: center;
@@ -1937,6 +1948,13 @@ pre {
 
 .tf-point-status .tf-status {
   font-size: var(--text-body);
+}
+
+.tf-point-reason {
+  margin: -14px 0 0;
+  color: var(--color-body);
+  font-size: var(--text-body);
+  overflow-wrap: anywhere;
 }
 
 .tf-point-attributes {
@@ -2964,6 +2982,32 @@ pre.tf-raw {
 
 .tf-dialog::backdrop {
   background: transparent;
+}
+
+.tf-confirm .tf-modal {
+  max-width: 400px;
+  gap: 8px;
+  padding: 20px;
+}
+
+.tf-confirm h2 {
+  font-size: 1rem;
+  overflow-wrap: anywhere;
+}
+
+.tf-confirm p {
+  color: var(--color-body);
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow-y: auto;
+}
+
+.tf-confirm footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 12px;
 }
 
 .tf-import {

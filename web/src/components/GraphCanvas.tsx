@@ -1,3 +1,4 @@
+import { HarnessIcon } from './HarnessIcon.tsx';
 import { ArchiveTaskButton, ArchivedInputBadge } from './TaskArchive.tsx';
 import { language, tr } from '../lib/i18n.ts';
 import {
@@ -794,7 +795,7 @@ export function GraphCanvas({
                   <>
                     <span className="tf-node-preview tf-clamp-1">{pointPreview(point, runsByPoint[point.id]?.[0])}</span>
                     <span className="tf-node-model tf-clamp-1">
-                      {getHarnessShortName(point.harness)}<i>/</i>{pointModel(point, harnesses?.find(h => h.kind === point.harness))}
+                      <HarnessIcon kind={point.harness} />{getHarnessShortName(point.harness)}<i>/</i>{pointModel(point, harnesses?.find(h => h.kind === point.harness))}
                     </span>
                   </>
                 )}

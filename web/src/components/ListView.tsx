@@ -1,3 +1,4 @@
+import { HarnessIcon } from './HarnessIcon.tsx';
 import { usageBadge } from './UsagePanel.tsx';
 import { ArchiveTaskButton, ArchivedInputBadge } from './TaskArchive.tsx';
 import { StatusLabel } from './StatusIcon.tsx';
@@ -368,7 +369,7 @@ export function ListView({
                           </td>
 
                           <td>
-                            {getHarnessShortName(point.harness)}
+                            <HarnessIcon kind={point.harness} />{getHarnessShortName(point.harness)}
                           </td>
 
                           <td>

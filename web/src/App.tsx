@@ -64,6 +64,7 @@ import {
 } from './lib/api.ts';
 import { TaskArchive } from './components/TaskArchive.tsx';
 import { getReadyPoints } from '../../shared/ready-points.ts';
+import { confirmAction } from './lib/confirm.ts';
 import { projectTasks, getHarnessShortName, harnessStatusLabel, isPointLive, unfinishedInputs } from './lib/layout.ts';
 import type { ViewportTransform } from './lib/viewport.ts';
 import { GoalModal } from './components/GoalModal.tsx';
@@ -647,11 +648,11 @@ export function App() {
     }
   };
 
-  const handleArchiveTask = (taskId: string, archived = true) => {
+  const handleArchiveTask = async (taskId: string, archived = true) => {
     const task = tasks.find(t => t.id === taskId);
     if (!task) return;
     if (archived && points.some(p => p.taskId === taskId && (p.status !== 'done' || p.activeRunId)) &&
-      !window.confirm(tr('「{0}」还有未完成的探索点。归档后会跳过自动调度，不会停止运行中的任务。仍要归档吗？', task.title))) return;
+      !await confirmAction(tr('归档「{0}」？', task.title), tr('归档'), tr('还有未完成的探索点。归档后不再自动推进，运行中的任务不会停止。'))) return;
     // handleUpdateTask reports failures via toast.
     void handleUpdateTask(taskId, { archived }).catch(() => {});
   };
@@ -785,14 +786,9 @@ export function App() {
 
   const unfinishedInputTitles = (pointId: string) => unfinishedInputs(pointId, edges, pointsById);
 
-  const confirmRun = (unfinished: string[]): boolean => {
-    return (
-      unfinished.length === 0 ||
-      window.confirm(
-        tr('以下上游还没完成：\n{0}\n\n现在运行会消耗额度，且结果会被标为过期。仍要运行吗？', unfinished.map((title) => `· ${title}`).join('\n')),
-      )
-    );
-  };
+  const confirmRun = async (unfinished: string[]) => unfinished.length === 0 ||
+    confirmAction(tr('上游尚未完成'), tr('仍要运行'),
+      tr('{0}\n\n现在运行会消耗额度，结果会标为过期。', unfinished.map((title) => `· ${title}`).join('\n')));
 
   const handleAnswerPoint = async (
     pointId: string,
@@ -800,7 +796,7 @@ export function App() {
     scope?: DecisionScope,
   ) => {
     const goal = scope?.goal ?? snapshot?.goal;
-    if (!goal || (body.rerunPoint && !confirmRun(scope?.unfinished ?? unfinishedInputTitles(pointId)))) return false;
+    if (!goal || (body.rerunPoint && !await confirmRun(scope?.unfinished ?? unfinishedInputTitles(pointId)))) return false;
     try {
       const res = await answerPoint(pointId, body);
       refreshInbox.current?.(goal.id);
@@ -840,7 +836,7 @@ export function App() {
       return;
     }
     if (point?.status === 'needs_human') return;
-    if (!confirmRun(unfinishedInputTitles(pointId))) return;
+    if (!await confirmRun(unfinishedInputTitles(pointId))) return;
     if (savePrompt && !(await savePrompt())) return;
     try {
       await runPoint(pointId, body);
@@ -1528,6 +1524,7 @@ export function App() {
 
       <SettingsModal
         tab={settingsTab}
+        connected={sseState.connected}
         onTabChange={setSettingsTab}
         onClose={() => setSettingsTab(null)}
         health={health}

@@ -405,6 +405,14 @@ function createPageChecks(fixture, width, height) {
   function check(ok, message) {
     if (!ok) problems.push(`${state}: ${message}`);
   }
+  // Scenarios set window.confirm to the person's answer. The app itself asks in its own dialog, answered here.
+  // Node also calls this function, only to list the scenario names.
+  if (globalThis.document) new MutationObserver(() => {
+    const dialog = $('.tf-confirm[open]');
+    if (!dialog || String(window.confirm).includes('[native code]')) return;
+    const text = [...dialog.querySelectorAll('h2, p')].map(el => el.textContent).join('\n');
+    dialog.querySelector(window.confirm(text) ? '.tf-btn-primary' : '.tf-btn').click();
+  }).observe(document.body, { childList: true });
   async function wait(condition, description) {
     const deadline = performance.now() + 5000;
     while (!condition()) {
@@ -1301,7 +1309,7 @@ function createPageChecks(fixture, width, height) {
   });
   scenarios.set('stale', async () => {
     await drawer(fixture.stale);
-    check(!!find('.tf-drawer', '已过期：Exposure limits changed'), '.tf-drawer: missing stale reason');
+    check(!!find('.tf-point-status', '已过期') && !!find('.tf-point-reason', 'Exposure limits changed'), '.tf-drawer: missing stale status or reason');
     await closeDrawer();
   });
   scenarios.set('drawer controls', async () => {
@@ -1324,7 +1332,8 @@ function createPageChecks(fixture, width, height) {
           await audit('drawer controls ' + lang, () => document.documentElement.lang === lang);
           const model = $('.tf-point-model');
           checkFit(model, model.selectedOptions);
-          checkFit($('.tf-drawer select[aria-label="切换执行器"], .tf-drawer select[aria-label="Switch harness"]'));
+          const harness = $('.tf-drawer select[aria-label="切换执行器"], .tf-drawer select[aria-label="Switch harness"]');
+          checkFit(harness, harness.selectedOptions); // It is as wide as the chosen name.
           checkFit($('.tf-drawer select[aria-label="下次运行模式"], .tf-drawer select[aria-label="Next run mode"]'));
           const effort = $('.tf-drawer select.tf-point-effort');
           if (effort) checkFit(effort);
@@ -1658,6 +1667,13 @@ function createPageChecks(fixture, width, height) {
     const confirm = window.confirm;
     let warning = '';
     try {
+      await click(archive);
+      await audit('archive question', () => visible($('.tf-confirm .tf-btn-primary')));
+      check(document.activeElement === $('.tf-confirm .tf-btn-primary') && $('.tf-confirm h2').textContent === '归档「Release checks」？',
+        'the question must name the task and take focus');
+      await click('.tf-confirm button', '取消');
+      await wait(() => !$('.tf-confirm'), 'question closed');
+      check(cards() === fixture.count, 'cancel must preserve unfinished task');
       window.confirm = text => { warning = text; return false; };
       await click(archive);
       check(warning.includes('未完成') && cards() === fixture.count, 'cancel must preserve unfinished task');

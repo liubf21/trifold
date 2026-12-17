@@ -3,7 +3,7 @@ import { Check, Copy } from 'lucide-react';
 import { tr } from '../lib/i18n.ts';
 import { shortPath } from '../lib/path.ts';
 
-/** A path that reads at a glance and can still be seen and copied whole. */
+/** A path that reads at a glance and can be copied whole. The whole path shows when copying fails. */
 export function PathField({ label, path }: { label: string; path: string }) {
   const [copied, setCopied] = useState<{ path: string; ok: boolean }>();
   const result = copied?.path === path ? copied : undefined;
@@ -27,12 +27,7 @@ export function PathField({ label, path }: { label: string; path: string }) {
           <span>{!result ? tr('复制') : result.ok ? tr('已复制') : tr('请手动复制')}</span>
         </button>
       </div>
-      {short !== path && (
-        <details>
-          <summary>{tr('完整路径')}</summary>
-          <code>{path}</code>
-        </details>
-      )}
+      {result && !result.ok && short !== path && <code>{path}</code>}
     </div>
   );
 }

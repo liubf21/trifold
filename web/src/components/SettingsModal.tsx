@@ -1,3 +1,5 @@
+import { HarnessIcon } from './HarnessIcon.tsx';
+import { PathField } from './PathField.tsx';
 import { tr, type Message } from '../lib/i18n.ts';
 import { useEffect, useState } from 'react';
 import { ChevronRight, RefreshCw, X } from 'lucide-react';
@@ -31,6 +33,8 @@ export type SettingsTab = 'run' | 'models' | 'harnesses';
 interface SettingsModalProps {
   /** The open tab, or null when the dialog is closed. */
   tab: SettingsTab | null;
+  /** This page receives live changes from the server. */
+  connected: boolean;
   onTabChange: (tab: SettingsTab) => void;
   onClose: () => void;
   health: HealthResponse | null;
@@ -42,6 +46,7 @@ interface SettingsModalProps {
 
 export function SettingsModal({
   tab,
+  connected,
   onTabChange,
   onClose,
   health,
@@ -164,7 +169,7 @@ export function SettingsModal({
                 style={{ fontSize: 'var(--text-caption)', lineHeight: 'var(--leading-caption)', color: 'var(--color-muted)' }}
               >
                 <div className="tf-settings-label-row">
-                  <span className="tf-settings-label">{kind === 'dsh' ? 'DeepSeek Harness' : label}</span>
+                  <span className="tf-settings-label"><HarnessIcon kind={kind} />{kind === 'dsh' ? 'DeepSeek Harness' : label}</span>
                   <span className="tf-mono tf-clamp-1" title={info?.version ?? undefined} style={{ marginRight: 'auto' }}>
                     {info?.version}
                   </span>
@@ -314,6 +319,16 @@ export function SettingsModal({
               </div>
               <small>{tr('新建目标的默认值，范围 {0}–{1}；设为 0 则禁止 AI 自动新增。现有目标请在「目标设置」中单独调整。', AUTO_SPAWNS.min, AUTO_SPAWNS.max)}</small>
             </form>
+            <div>
+              <div className="tf-settings-label-row">
+                <span className="tf-settings-label">{tr('Trifold 服务')}</span>
+                <span className="tf-ready">
+                  <span className={`tf-dot tf-dot-${connected ? 'done' : 'failed'}`} />
+                  {connected ? tr('已连接') : tr('未连接')}
+                </span>
+              </div>
+              {health?.dataDir && <PathField label={tr('数据目录')} path={health.dataDir} />}
+            </div>
           </section>}
 
           {/* Its own page: the list grows with every harness, and one scrollbar is enough. */}
@@ -332,7 +347,7 @@ export function SettingsModal({
                   const current = defaultModels[kind] ?? '';
                   return (
                     <div key={kind} className="tf-settings-model-row">
-                      <span className="tf-clamp-1" title={label}>{label}</span>
+                      <span className="tf-clamp-1" title={label}><HarnessIcon kind={kind} />{label}</span>
                       <select
                         className="tf-select tf-mono"
                         aria-label={tr('{0} 默认模型', label)}

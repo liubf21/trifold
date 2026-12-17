@@ -1,3 +1,4 @@
+import { HarnessIcon } from './HarnessIcon.tsx';
 import { isActiveHumanGate } from '../../../shared/human-gate.ts';
 import { decisionKey, DecisionForm, type AnswerPoint } from './DecisionForm.tsx';
 import { diagnostic, failureMessage } from '../lib/diagnostics.ts';
@@ -249,7 +250,7 @@ export function InboxView({
                           </span>
                         )}
                         <span className="tf-badge tf-mono">
-                          {getHarnessShortName(point.harness)}
+                          <HarnessIcon kind={point.harness} />{getHarnessShortName(point.harness)}
                         </span>
                       </div>
                       <div
@@ -372,7 +373,7 @@ export function InboxView({
                           </span>
                         )}
                         <span className="tf-badge tf-mono">
-                          {getHarnessShortName(point.harness)}
+                          <HarnessIcon kind={point.harness} />{getHarnessShortName(point.harness)}
                         </span>
                         {latestRun && (
                           <span
@@ -485,7 +486,7 @@ export function NeedsHumanCard({
             </span>
           )}
           <span className="tf-badge tf-mono">
-            {getHarnessShortName(point.harness)}
+            <HarnessIcon kind={point.harness} />{getHarnessShortName(point.harness)}
           </span>
         </div>
 

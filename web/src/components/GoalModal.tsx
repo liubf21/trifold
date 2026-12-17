@@ -1,3 +1,4 @@
+import { confirmAction } from '../lib/confirm.ts';
 import { useEffect, useRef, useState } from 'react';
 import { FolderOpen, Loader2, X } from 'lucide-react';
 import type { UpdateGoalInput } from '../../../shared/interfaces.ts';
@@ -132,9 +133,9 @@ export function GoalModal({ goal, focusBackground, goals, autoSpawnedCount, full
   const valid = (!goal || limit !== undefined) && Boolean(title && (remote ? remote.sshTarget && remote.remoteCwd : cwd));
   const heading = goal ? tr('目标设置') : tr('新建目标');
 
-  function close() {
+  async function close() {
     if (saving) return;
-    if (JSON.stringify(draft) !== JSON.stringify(initial) && !window.confirm(tr('有未保存的更改，确定放弃吗？'))) return;
+    if (JSON.stringify(draft) !== JSON.stringify(initial) && !await confirmAction(tr('放弃未保存的更改？'), tr('放弃更改'))) return;
     onClose();
   }
 
@@ -170,11 +171,11 @@ export function GoalModal({ goal, focusBackground, goals, autoSpawnedCount, full
         const done = graph.points.filter(p => p.status === 'done' && !isArchivedConclusion(p, archived)).length;
         const questions = graph.points.filter(p => p.status === 'needs_human' && p.pendingQuestion?.runId).length;
         const warning = !questions
-          ? tr('修改目标背景会让 {0} 个已完成的步骤过期，需要重新运行。仍要保存吗？', done)
+          ? tr('修改目标背景会让 {0} 个已完成的步骤过期，需要重新运行。', done)
           : done
-            ? tr('修改目标背景会让 {0} 个已完成步骤过期，{1} 个进行中的人工提问只保存答复后仍需重跑。仍要保存吗？', done, questions)
-            : tr('修改目标背景会让 {0} 个进行中的人工提问只保存答复后仍需重跑。仍要保存吗？', questions);
-        if (!window.confirm(warning)) return false;
+            ? tr('修改目标背景会让 {0} 个已完成步骤过期，{1} 个进行中的人工提问只保存答复后仍需重跑。', done, questions)
+            : tr('修改目标背景会让 {0} 个进行中的人工提问只保存答复后仍需重跑。', questions);
+        if (!await confirmAction(tr('保存目标背景？'), tr('保存'), warning)) return false;
         patch.description = description;
       }
     }
@@ -207,14 +208,14 @@ export function GoalModal({ goal, focusBackground, goals, autoSpawnedCount, full
         if (e.key !== 'Escape') return;
         e.preventDefault();
         e.stopPropagation();
-        close();
+        void close();
       }}
-      onCancel={e => { e.preventDefault(); close(); }}
-      onClick={e => { if (e.target === e.currentTarget) close(); }}>
+      onCancel={e => { e.preventDefault(); void close(); }}
+      onClick={e => { if (e.target === e.currentTarget) void close(); }}>
       <form className="tf-modal tf-goal-form" onSubmit={e => void submit(e)}>
         <header>
           <h2>{heading}</h2>
-          <button type="button" className="tf-icon-btn" aria-label={tr('关闭窗口')} disabled={saving} onClick={close}>
+          <button type="button" className="tf-icon-btn" aria-label={tr('关闭窗口')} disabled={saving} onClick={() => void close()}>
             <X size={16} />
           </button>
         </header>
@@ -306,7 +307,7 @@ export function GoalModal({ goal, focusBackground, goals, autoSpawnedCount, full
           {error && <div role="alert">{error}</div>}
         </div>
         <footer>
-          <button type="button" className="tf-btn tf-btn-ghost" disabled={saving} onClick={close}>{tr('取消')}</button>
+          <button type="button" className="tf-btn tf-btn-ghost" disabled={saving} onClick={() => void close()}>{tr('取消')}</button>
           <button type="submit" className="tf-btn tf-btn-primary" disabled={!valid || saving}>
             {saving && <Loader2 size={14} className="animate-spin" />}
             {goal ? tr('保存') : tr('创建')}

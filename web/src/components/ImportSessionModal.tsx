@@ -1,3 +1,4 @@
+import { HarnessIcon } from './HarnessIcon.tsx';
 import { shortPath } from '../lib/path.ts';
 import { tr } from '../lib/i18n.ts';
 import { useEffect, useRef, useState } from 'react';
@@ -50,7 +51,7 @@ function SessionInfo({ session, single }: { session: NativeSessionSummary; singl
   return (
     <span className="tf-import-info">
       <span className="tf-import-line">
-        <span className="tf-badge tf-mono">{getHarnessShortName(harness)}</span>
+        <span className="tf-badge tf-mono"><HarnessIcon kind={harness} />{getHarnessShortName(harness)}</span>
         <span className="tf-clamp-1" title={title}>{title || sessionId}</span>
       </span>
       {snippet && (
@@ -705,7 +706,7 @@ function PreviewEditor({ preview, active, saving, currentGoal, selected, onRemov
                     const session = sessions.get(id)!;
                     return (
                       <div className="tf-import-assignment" key={id}>
-                        <span className="tf-badge tf-mono">{getHarnessShortName(session.harness)}</span>
+                        <span className="tf-badge tf-mono"><HarnessIcon kind={session.harness} />{getHarnessShortName(session.harness)}</span>
                         <span className="tf-clamp-1" title={session.title}>
                           {duplicates.has(id) && <span className="tf-import-pill">{tr('已导入')}</span>} {session.title}
                         </span>
