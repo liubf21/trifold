@@ -179,6 +179,29 @@ test('only rate limits, overload and dropped connections count as temporary fail
     'socket hang up',
     'No final assistant message\nfetch failed',
     'Run timed out',
+    // DSH real error formats (structured codes and DeepSeek Messages wording).
+    'RATE_LIMIT: Rate limit exceeded',
+    'RATE_LIMIT: DeepSeek Messages request failed (429)',
+    'SERVER: DeepSeek Messages request failed (503)',
+    'SERVER: Overloaded',
+    'SERVER: Upstream failure',
+    'TRANSPORT: DeepSeek Messages transport failed',
+    'TIMEOUT: DeepSeek Messages stream idle timeout',
+    'STREAM_CLOSED: DeepSeek Messages stream ended before message_stop',
+    'DeepSeek Messages request failed (503)',
+    'DeepSeek Messages transport failed',
+    'DeepSeek Messages stream idle timeout',
+    'HTTP_503: https://api.example.com answered HTTP 503',
+    // Cursor real stderr error formats (Connect-RPC / RetriableError / AuthNetworkError).
+    'RetriableError: [resource_exhausted] Rate limit exceeded',
+    'RetriableError: [unavailable] Service temporarily unavailable',
+    'Error: [unavailable] HTTP 502',
+    'Error: [unavailable] Overloaded',
+    'RetriableError: [deadline_exceeded] Deadline exceeded',
+    'RetriableError: [internal] Protocol error',
+    'Error: [internal] Internal server error',
+    'Error: [aborted] socket hang up',
+    '✗ Failed to reach the Cursor API. If you are behind a corporate proxy, set the HTTPS_PROXY environment variable.',
   ]) assert.equal(isTransientFailure(error), true, error);
   for (const error of [
     null, '',
@@ -198,6 +221,29 @@ test('only rate limits, overload and dropped connections count as temporary fail
     'No final assistant message',
     'codex exited (SIGKILL)',
     'Process terminated before completion (recovered on startup)',
+    // DSH permanent codes and non-transient protocol/shutdown errors.
+    'QUOTA: Quota exceeded for this billing period',
+    'QUOTA: Rate limit 429',
+    'ACCOUNT_QUOTA: balance exhausted',
+    'AUTH: Invalid API key',
+    'CONTEXT_WINDOW_EXCEEDED: prompt is too long for context window',
+    'INVALID_REQUEST: bad payload',
+    'NO_ADAPTER: no adapter registered for provider "deepseek-official"',
+    'DSH incomplete final: aborted',
+    'session "session-1": flush on a closed handle',
+    'Missing completed DSH final',
+    // Cursor permanent / action-required / non-retriable errors (including RetriableError wrapping invalid_argument).
+    'Missing completed Cursor final',
+    'ActionRequiredError: [unauthenticated] Invalid credentials',
+    'ActionRequiredError: [resource_exhausted] Upgrade to Pro',
+    'NonRetriableError: [internal] Conversation data missing',
+    'CancelledError: Operation cancelled',
+    'RetriableError: [invalid_argument] Prompt is too long for context window',
+    'RetriableError: [not_found] Session not found',
+    'Error: [resource_exhausted] You have reached your usage limit',
+    'Your stored authentication is invalid. Please log in again.',
+    'Cannot use this model: auto. Available models:',
+    '⚠ Warning: The provided API key is invalid.',
     // A number alone proves nothing: stderr holds any text.
     'wrote 500 lines to out.txt, then exited 1',
   ]) assert.equal(isTransientFailure(error), false, String(error));
@@ -299,7 +345,7 @@ test('a failed run is not resumed while work before it is being redone', { timeo
   assert.equal(runs(publish).length, 2);
 });
 
-test('other errors, a missing session, a closed switch, DSH and Cursor are never resumed', { timeout: 20000 }, async t => {
+test('other errors, a missing session, a closed switch and Cursor are never resumed', { timeout: 20000 }, async t => {
   const { store, goalId, taskId, dir, create, steps, calls, runs, status, newRunner } = fixture(t);
   const runner = newRunner();
   for (const step of ['fatal', 'nosession']) {
@@ -328,22 +374,20 @@ test('other errors, a missing session, a closed switch, DSH and Cursor are never
   assert.equal(runs(manual).length, 1);
   store.deletePoint(manual);
 
-  // DSH and Cursor keep failing for good, even with a session and a temporary error on record.
+  // Cursor stays fail-closed even with a session and a temporary error on record.
   store.updateGoal(goalId, { autoAdvance: true });
-  for (const harness of ['dsh', 'cursor'] as const) {
-    const id = store.createPoint({ goalId, taskId, title: harness, prompt: harness, harness }).point.id;
-    const run = store.createRun({
-      goalId, pointId: id, mode: 'fresh', harness, model: 'default', compiledPrompt: harness,
-      eventsPath: join(dir, 'runs', id, 'events.jsonl'), nativeSessionId: 'native-session',
-    });
-    store.updateRun(run.id, { status: 'failed', error: RATE_LIMIT, endedAt: new Date().toISOString() });
-    store.updatePointRuntime(id, { status: 'failed', lastRunId: run.id, nativeSessionId: 'native-session' });
-    assert.deepEqual(await runner.maybeAutoAdvance(goalId), { startedRuns: [], pausedReason: 'failed' });
-    assert.deepEqual(runner.getResumingPointIds(goalId), []);
-    await sleep(300);
-    assert.equal(runs(id).length, 1, harness);
-    store.deletePoint(id);
-  }
+  const id = store.createPoint({ goalId, taskId, title: 'cursor', prompt: 'cursor', harness: 'cursor' }).point.id;
+  const run = store.createRun({
+    goalId, pointId: id, mode: 'fresh', harness: 'cursor', model: 'default', compiledPrompt: 'cursor',
+    eventsPath: join(dir, 'runs', id, 'events.jsonl'), nativeSessionId: 'native-session',
+  });
+  store.updateRun(run.id, { status: 'failed', error: RATE_LIMIT, endedAt: new Date().toISOString() });
+  store.updatePointRuntime(id, { status: 'failed', lastRunId: run.id, nativeSessionId: 'native-session' });
+  assert.deepEqual(await runner.maybeAutoAdvance(goalId), { startedRuns: [], pausedReason: 'failed' });
+  assert.deepEqual(runner.getResumingPointIds(goalId), []);
+  await sleep(300);
+  assert.equal(runs(id).length, 1, 'cursor');
+  store.deletePoint(id);
   assert.equal(calls().length, 3);
 });
 
@@ -680,14 +724,15 @@ test('a clean shutdown interrupts unattended runs for the restart to resume; oth
   assert.equal(runs(watched).length, 1);
 });
 
-test('a clean shutdown leaves an unattended DSH or Cursor run for a person instead of starting it over', { timeout: 20000 }, async t => {
+test('a clean shutdown without a session leaves DSH for a person, and always leaves Cursor for a person', { timeout: 20000 }, async t => {
   for (const harness of ['dsh', 'cursor'] as const) await t.test(harness, async t => {
     const { store, dir, goalId, create, runs, status, newRunner } = fixture(t);
     const bin = join(dir, harness), started = join(dir, 'started');
     writeFileSync(bin, `#!/usr/bin/env node
-if (process.argv.includes('--version')) console.log('0.2.2');
+if (process.argv.includes('--version')) console.log('0.3.0-rc.2');
 else if (process.argv.includes('--help')) console.log('Cursor Agent stream-json --print --output-format --sandbox --mode --resume');
 else {
+  if (${JSON.stringify(harness)} === 'cursor') console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: 'cursor-chat-1' }));
   require('node:fs').writeFileSync(${JSON.stringify(started)}, '');
   setInterval(() => {}, 1000);
 }
@@ -714,6 +759,152 @@ else {
     await restarted.startPointRun({ pointId: a });
     assert.equal(runs(a).length, 2);
   });
+});
+
+test('DSH resumes unattended after transient errors, timeouts, clean shutdowns and crashes, while rejecting permanent errors', { timeout: 40000 }, async t => {
+  const { store, dir, goalId, create, steps, calls, runs, status, newRunner, sleeper } = fixture(t);
+  const dshBin = join(dir, 'dsh');
+  writeFileSync(dshBin, `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+if (args[0] === '--version') { console.log('0.3.0-rc.2'); process.exit(0); }
+const dir = process.env.STUB_DIR, point = process.env.TRIFOLD_POINT_ID;
+const idx = args.indexOf('--session-id');
+const resume = idx >= 0;
+const session = resume ? args[idx + 1] : 'dsh-session-' + point;
+const file = dir + '/steps.' + point;
+const list = fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\\n').filter(Boolean) : [];
+const step = list.shift() ?? 'ok';
+fs.writeFileSync(file, list.join('\\n'));
+const out = row => console.log(JSON.stringify(row));
+let prompt = '';
+process.stdin.on('data', chunk => { prompt += chunk; }).on('end', () => {
+  out({ type: 'session', sessionId: session, cwd: process.cwd() });
+  fs.appendFileSync(dir + '/calls.jsonl', JSON.stringify({ point, resume, session, step, pid: process.pid, prompt }) + '\\n');
+  if (step === 'ok') {
+    out({ type: 'final', sessionId: session, reason: { kind: 'completed' }, text: 'dsh done ' + point });
+    return;
+  }
+  if (step === 'server500') {
+    out({ type: 'final', sessionId: session, reason: { kind: 'error', error: { code: 'SERVER', message: 'Upstream failure', status: 500 } }, text: '' });
+    process.exit(1);
+  }
+  if (step === 'quota') {
+    out({ type: 'final', sessionId: session, reason: { kind: 'error', error: { code: 'QUOTA', message: 'Quota exceeded', status: 429 } }, text: '' });
+    process.exit(1);
+  }
+  if (step === 'wait') {
+    // Mirror real DSH: SIGTERM triggers graceful exit(0) without a final frame.
+    process.on('SIGTERM', () => {
+      out({ type: 'error', message: 'session "' + session + '": flush on a closed handle' });
+      process.exit(0);
+    });
+    setInterval(() => {}, 1000);
+  }
+});
+`, { mode: 0o755 });
+  const prevDsh = process.env.TRIFOLD_DSH_BIN;
+  process.env.TRIFOLD_DSH_BIN = dshBin;
+  t.after(() => { if (prevDsh === undefined) delete process.env.TRIFOLD_DSH_BIN; else process.env.TRIFOLD_DSH_BIN = prevDsh; });
+
+  const makeDsh = (title: string, ...dependsOn: string[]) => {
+    const id = create(title, ...dependsOn);
+    store.updatePoint(id, { harness: 'dsh' });
+    return id;
+  };
+
+  // 1. Transient SERVER: 500 resumes via --session-id, then downstream finishes.
+  const a = makeDsh('DSH transient'), b = makeDsh('DSH next', a);
+  steps(a, 'server500');
+  const runner = newRunner();
+  await runner.maybeAutoAdvance(goalId);
+  await until(() => status(b) === 'done', 'DSH downstream B to finish');
+  const [resumedA, failedA] = runs(a);
+  assert.deepEqual([failedA.status, failedA.error], ['failed', 'SERVER: Upstream failure']);
+  assert.deepEqual([resumedA.status, resumedA.mode, resumedA.sessionStrategy], ['done', 'resume', 'resume_self']);
+  assert.equal(resumedA.nativeSessionId, 'dsh-session-' + a);
+  assert.ok(resumedA.compiledPrompt.startsWith(mark(failedA)));
+  assert.deepEqual(calls(a).map(c => [c.resume, c.session]), [[false, 'dsh-session-' + a], [true, 'dsh-session-' + a]]);
+  assert.doesNotMatch(calls(a)[1].prompt, /ORIGINAL BRIEF/);
+
+  // 2. Permanent QUOTA error (even with HTTP 429) stays failed and is never resumed.
+  const q = makeDsh('DSH quota');
+  steps(q, 'quota');
+  await runner.maybeAutoAdvance(goalId);
+  await until(() => status(q) === 'failed', 'DSH quota to fail');
+  await sleep(300);
+  assert.equal(runs(q).length, 1);
+  assert.equal(runs(q)[0].error, 'QUOTA: Quota exceeded');
+  store.deletePoint(q);
+
+  // 3. Timeout ends DSH (which exits 0 on SIGTERM) with 'Run timed out' and auto-resumes via --session-id.
+  process.env.TRIFOLD_RUN_TIMEOUT_MS = '1200';
+  const to = makeDsh('DSH timeout');
+  steps(to, 'wait');
+  await runner.maybeAutoAdvance(goalId);
+  await until(() => status(to) === 'done', 'DSH timeout to auto-resume and finish', 15000);
+  process.env.TRIFOLD_RUN_TIMEOUT_MS = '';
+  const [toResumed, toTimedOut] = runs(to);
+  assert.deepEqual([toTimedOut.status, toTimedOut.error], ['failed', 'Run timed out']);
+  assert.equal(toResumed.status, 'done');
+  assert.ok(toResumed.compiledPrompt.startsWith(mark(toTimedOut)));
+  assert.equal(calls(to)[1].resume, true);
+
+  // 4. Clean shutdown interrupts live DSH run with a session; restart resumes it automatically.
+  const sd = makeDsh('DSH shutdown');
+  steps(sd, 'wait');
+  await runner.maybeAutoAdvance(goalId);
+  await until(() => calls(sd).length === 1, 'DSH shutdown worker to open session');
+  await runner.shutdown();
+  assert.deepEqual([runs(sd)[0].status, status(sd)], ['interrupted', 'failed']);
+  const restarted = newRunner();
+  await restarted.maybeAutoAdvance(goalId);
+  await until(() => status(sd) === 'done', 'DSH shutdown run to auto-resume');
+  assert.deepEqual(calls(sd).map(c => [c.resume, c.session]), [[false, 'dsh-session-' + sd], [true, 'dsh-session-' + sd]]);
+
+  // 5. Crash (orphaned run whose old worker exited) resumes DSH automatically.
+  const cr = makeDsh('DSH crash');
+  const old = await sleeper();
+  process.kill(-old.pid!, 'SIGKILL');
+  await once(old, 'exit');
+  const orphanRun = store.createRun({
+    goalId, pointId: cr, mode: 'fresh', sessionStrategy: 'fresh', harness: 'dsh', model: 'default',
+    compiledPrompt: 'ORIGINAL BRIEF', eventsPath: join(dir, 'runs', cr, 'events.jsonl'),
+  });
+  store.updateRun(orphanRun.id, { pid: old.pid!, nativeSessionId: 'dsh-session-' + cr });
+  store.updatePointRuntime(cr, { status: 'running', activeRunId: orphanRun.id, nativeSessionId: 'dsh-session-' + cr });
+  assert.deepEqual(store.reconcileOrphanedRuns(), [orphanRun.id]);
+  await restarted.maybeAutoAdvance(goalId);
+  await until(() => status(cr) === 'done', 'DSH crashed run to auto-resume');
+  assert.deepEqual(calls(cr).map(c => [c.resume, c.session]), [[true, 'dsh-session-' + cr]]);
+});
+
+test('Cursor preserves real stderr failure text instead of masking it with Missing completed final, and stays fail-closed', { timeout: 20000 }, async t => {
+  const { store, dir, goalId, create, runs, status, newRunner } = fixture(t);
+  const cursorBin = join(dir, 'cursor-agent');
+  writeFileSync(cursorBin, `#!/usr/bin/env node
+if (process.argv.includes('--help')) {
+  console.log('Cursor Agent stream-json --print --output-format --sandbox --mode --resume');
+  process.exit(0);
+}
+console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: 'cursor-chat-err' }));
+console.error('RetriableError: [resource_exhausted] Rate limit exceeded');
+process.exit(1);
+`, { mode: 0o755 });
+  const prevCursor = process.env.TRIFOLD_CURSOR_BIN;
+  process.env.TRIFOLD_CURSOR_BIN = cursorBin;
+  t.after(() => { if (prevCursor === undefined) delete process.env.TRIFOLD_CURSOR_BIN; else process.env.TRIFOLD_CURSOR_BIN = prevCursor; });
+
+  const a = create('Cursor 429');
+  store.updatePoint(a, { harness: 'cursor' });
+  const runner = newRunner();
+  await runner.maybeAutoAdvance(goalId);
+  await until(() => status(a) === 'failed', 'Cursor run to fail');
+  await sleep(300);
+  assert.equal(runs(a).length, 1, 'Cursor is not resumed unattended');
+  assert.equal(runs(a)[0].error, 'RetriableError: [resource_exhausted] Rate limit exceeded');
+  assert.equal(isTransientFailure(runs(a)[0].error), true);
+  assert.deepEqual(runner.getResumingPointIds(goalId), []);
 });
 
 test('after a crash, what builds on an early commit waits until that old worker is gone', { timeout: 20000 }, async t => {

@@ -440,14 +440,14 @@ function stream(args: Invocation, markFirstEvent: () => void) {
 
   return { line, finish() {
     pending.forEach((_, index) => flush(index));
+    const missingFinal = requiresFinal && finalMessage === undefined && seen;
     if (requiresFinal) {
       result.message = finalMessage ?? '';
-      if (finalMessage === undefined && seen) result.error ||= `Missing completed ${HARNESS_NAMES[args.harness]} final`;
       if (args.harness === 'dsh' && result.usage && Object.keys(result.usage).length) {
         emit({ kind: 'usage', title: 'DSH', timestamp: now(), text: JSON.stringify(result.usage) });
       }
     }
-    return { result, lastError, seen };
+    return { result, lastError, seen, missingFinal };
   } };
 }
 
@@ -463,8 +463,9 @@ function runTimeoutMs(): number {
   return value > 0 ? Math.min(value, 2 ** 31 - 1) : 2 * 60 * 60 * 1000;
 }
 
-// DSH keeps failing for good: its sessions are not resumed unattended.
-const canAutoResume = (harness: HarnessKind) => harness !== 'dsh' && harness !== 'cursor';
+// Cursor stays fail-closed: it emits `init` before any server checkpoint, deletes empty chat stores on error,
+// and silently opens a blank chat on `--resume` without a persisted checkpoint (dropping the original brief).
+const canAutoResume = (harness: HarnessKind) => harness !== 'cursor';
 
 /** True only when the whole process group of an earlier server's worker is known to be gone. Never signals it. */
 export function workerExited(run: Pick<Run, 'pid' | 'startedAt'>): boolean {
@@ -576,7 +577,7 @@ async function execute(
   }
 
   const code = await closed;
-  const { result, seen, lastError } = parser.finish();
+  const { result, seen, lastError, missingFinal } = parser.finish();
   // Never replay a turn after a model/transport failure: only retry an argument parser rejection.
   if (code && harness === 'codex' && (args.resumeId || args.forkId) && !plain && !failure && !seen &&
       /(?:unexpected|unknown|unrecognized|unsupported)[^\n]*--json\b|--json\b[^\n]*not supported/i.test(stderr)) {
@@ -593,7 +594,12 @@ async function execute(
   if (harness === 'cursor' && code !== 0 && stderr.includes('Authentication required')) {
     stderr = 'Cursor: Authentication required. Run cursor-agent login (or use the executable set in TRIFOLD_CURSOR_BIN).';
   }
-  if (failure || code !== 0) result.error = failure || result.error || stderr.trim() || lastError || `${harness} exited (${code ?? child.signalCode})`;
+  const missingFinalError = missingFinal ? `Missing completed ${HARNESS_NAMES[harness]} final` : '';
+  if (failure || code !== 0) {
+    result.error = failure || result.error || stderr.trim() || lastError || missingFinalError || `${harness} exited (${code ?? child.signalCode})`;
+  } else if (missingFinal) {
+    result.error ||= stderr.trim() || lastError || missingFinalError;
+  }
   if (!result.message && lastError) result.error ||= lastError;
   result.stderr = stderr.trim();
   result.usage = { ...result.usage, durationMs: Math.round(performance.now() - start) };

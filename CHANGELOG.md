@@ -6,11 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- Support [unattended automatic resume](./docs/agent-playbook.md#unattended-recovery) for DSH (`--session-id`) after temporary failures, the run time limit, graceful shutdowns and crashes, preserving DSH structured error codes (`RATE_LIMIT`, `SERVER`, `TRANSPORT`, `TIMEOUT`, `STREAM_CLOSED`) and guarding against permanent errors (`QUOTA`, `AUTH`, `CONTEXT_WINDOW_EXCEEDED`, `INVALID_REQUEST`). Cursor remains excluded from unattended resume due to pre-checkpoint session loss on `--resume`.
+
 ### Changed
 - The sidebar, first Goal form and browser tab share a new folded T logo that adapts to light and dark backgrounds.
 
 ### Fixed
-- With auto-advance on, a normal server restart no longer starts an unfinished DSH or Cursor run over from scratch. The Point stays `failed` until you run it again, as after a crash, and automatic starts in that Goal wait until then.
+- With auto-advance on, a normal server restart no longer starts an unfinished DSH (without an opened session) or Cursor run over from scratch. The Point stays `failed` until you run it again, as after a crash, and automatic starts in that Goal wait until then.
+- Preserve real `stderr` failure messages from Cursor and DSH runs that exit without a `final`/`result` frame instead of masking them with `Missing completed <Harness> final`.
 
 ## [0.11.0] - 2026-12-17
 
