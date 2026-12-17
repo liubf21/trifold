@@ -1594,7 +1594,41 @@ function createPageChecks(fixture, width, height) {
         !find('.tf-node-card', fixture.gate.title) && !!find('button', badge));
       await click('button', badge);
       await audit('archived input', () => drawerShows(fixture.gate));
+      const upOpts = all('.tf-drawer select[aria-label="选择前置探索点"] option').map(o => o.textContent);
+      check(upOpts.includes(fixture.rich.title) && !upOpts.includes(fixture.session.title),
+        'drawer upstream picker showed archived point: ' + JSON.stringify(upOpts));
+      choose('.tf-drawer select[aria-label="关联方向"]', 'downstream');
+      await wait(() => !!$('.tf-drawer select[aria-label="选择下游探索点"]'), 'drawer downstream picker');
+      const downOpts = all('.tf-drawer select[aria-label="选择下游探索点"] option').map(o => o.textContent);
+      check(downOpts.includes(fixture.rich.title) && !downOpts.includes(fixture.session.title),
+        'drawer downstream picker showed archived point: ' + JSON.stringify(downOpts));
+      await click('.tf-drawer button[aria-label="续接新探索点"]');
+      const contModal = '[role="dialog"][aria-label="续接探索点"]';
+      await wait(() => !!$(contModal + ' .tf-modal'), 'continue archived point modal');
+      const contLabels = all(contModal + ' label').map(el => el.textContent);
+      check(contLabels.some(t => t.includes(fixture.gate.title)) &&
+        contLabels.some(t => t.includes(fixture.rich.title)) &&
+        !contLabels.some(t => t.includes(fixture.session.title)),
+        'continue modal leaked other archived points: ' + JSON.stringify(contLabels));
+      await click(contModal + ' button', '取消');
+      await wait(() => !$(contModal), 'close continue modal');
+      await click('[title="移动到其他目标或任务"]');
+      await wait(() => !!$('[aria-label="移入任务"]'), 'move panel');
+      const moveTasks = all('[aria-label="移入任务"] option').map(o => o.textContent);
+      check(moveTasks.includes('Risk analysis') && !moveTasks.includes('Release checks') &&
+        !find('.tf-point-panel button', '确认移动')?.disabled,
+        'move panel showed archived task or blocked moving out: ' + JSON.stringify(moveTasks));
       await closeDrawer();
+      find('.tf-lane', 'Risk analysis').querySelector('button[aria-label*="新增探索点"]').click();
+      const createModal = '[role="dialog"][aria-label="新建探索点"]';
+      await wait(() => !!$(createModal + ' .tf-modal'), 'create point modal');
+      const createLabels = all(createModal + ' label').map(el => el.textContent);
+      check(createLabels.some(t => t.includes(fixture.rich.title)) &&
+        !createLabels.some(t => t.includes(fixture.gate.title)) &&
+        !createLabels.some(t => t.includes(fixture.session.title)),
+        'create modal link list showed archived points: ' + JSON.stringify(createLabels));
+      await click(createModal + ' button', '取消');
+      await wait(() => !$(createModal), 'close create modal');
       await view('列表');
       await audit('archived task in list', () => !find('tbody tr', fixture.gate.title) &&
         find('tbody tr', fixture.blocked.title)?.textContent.includes(badge));
@@ -1769,6 +1803,130 @@ function createPageChecks(fixture, width, height) {
     check(!find('form', 'Keep monitoring?'), 'global inbox must hide the future decision');
     await view('图谱');
     await wait(() => cards() === fixture.count, 'graph');
+  });
+
+  scenarios.set('global inbox', async () => {
+    const checkJumpedCardVisible = async (title) => {
+      await wait(() => !$('.tf-canvas-viewport > div')?.getAnimations()
+        .some(animation => animation.transitionProperty === 'transform'), 'global jump canvas transition');
+      const viewport = $('.tf-canvas-viewport');
+      const card = find('.tf-node-card', title);
+      const drawer = $('.tf-drawer');
+      check(Boolean(viewport && card && drawer), `global jump missing viewport/card/drawer for ${title}`);
+      if (!viewport || !card || !drawer) return;
+      const vRect = viewport.getBoundingClientRect();
+      const cRect = card.getBoundingClientRect();
+      const dRect = drawer.getBoundingClientRect();
+      const visibleRight = vRect.width - dRect.width >= 200 ? dRect.left : vRect.right;
+      check(zoom() >= 85, `global jump zoom=${zoom()}% for ${title} (expected >=85%)`);
+      check(
+        cRect.left >= vRect.left - 1 && cRect.right <= visibleRight + 1
+          && cRect.top >= vRect.top - 1 && cRect.bottom <= vRect.bottom + 1,
+        `global jump card "${title}" out of unobstructed canvas: card=[${Math.round(cRect.left)}..${Math.round(cRect.right)}, ${Math.round(cRect.top)}..${Math.round(cRect.bottom)}], visible=[${Math.round(vRect.left)}..${Math.round(visibleRight)}, ${Math.round(vRect.top)}..${Math.round(vRect.bottom)}]`,
+      );
+    };
+
+    // Pan the current Goal far off-screen first so the saved viewport would hide a jumped node if not re-fit.
+    $('.tf-canvas-viewport')?.dispatchEvent(new WheelEvent('wheel', { deltaX: -900, deltaY: -700 }));
+    await frame();
+
+    await view('全局');
+    await audit('global inbox recent completions', () =>
+      !!find('.tf-global-counts', '最近完成 2')
+      && !!find('.tf-global-row[data-status="done"]', fixture.session.title)
+      && !!find('.tf-global-row[data-status="done"]', fixture.rich.title));
+    const section = $('section[aria-label="Portfolio risk review"]');
+    check(!!section, 'global inbox main goal section');
+    const items = [...section.querySelectorAll('form, .tf-global-row')];
+    const firstDone = items.findIndex(el => el.dataset.status === 'done');
+    const lastActive = items.reduce((max, el, i) => (el.dataset.status !== 'done' ? i : max), -1);
+    check(firstDone > lastActive && lastActive >= 0, `done rows must appear after active rows (lastActive=${lastActive}, firstDone=${firstDone})`);
+    check(!!find('.tf-global-row[data-status="done"]', 'Trials complete'), 'done row must show conclusion preview');
+
+    // Completing a downstream point hides its done upstream so only the latest frontier stays,
+    // and a completion-only Goal stays below Goals with active items.
+    const created = await fetch(`/api/goals/${fixture.session.goalId}/points`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        taskId: fixture.session.taskId,
+        title: 'Publish simulation verdict',
+        prompt: 'Summarize the final simulation verdict.',
+        dependsOn: [fixture.session.id],
+      }),
+    }).then(r => r.json());
+    const targetDone = await fetch(`/api/goals/${fixture.target.id}/points`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        taskId: fixture.destination.id,
+        title: 'Release notes drafted',
+        prompt: 'Draft release notes.',
+      }),
+    }).then(r => r.json());
+    const nextId = created.point.id;
+    const targetDoneId = targetDone.point.id;
+    try {
+      await Promise.all([
+        fetch(`/api/points/${nextId}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            status: 'done',
+            conclusion: {
+              summary: 'Simulation verdict published cleanly.',
+              highlights: [],
+              artifacts: [],
+              source: 'human_edit',
+              updatedAt: new Date().toISOString(),
+            },
+          }),
+        }),
+        fetch(`/api/points/${targetDoneId}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            status: 'done',
+            conclusion: {
+              summary: 'Release notes ready for review.',
+              highlights: [],
+              artifacts: [],
+              source: 'human_edit',
+              updatedAt: new Date().toISOString(),
+            },
+          }),
+        }),
+      ]);
+      await wait(() =>
+        !!find('.tf-global-row[data-status="done"]', 'Publish simulation verdict')
+        && !find('.tf-global-row[data-status="done"]', fixture.session.title)
+        && !!find('.tf-global-row[data-status="done"]', 'Release notes drafted'),
+      'downstream completion supersedes upstream and done-only goal appears in global inbox');
+      const goalHeaders = all('.tf-global-inbox section > h3').map(el => el.textContent?.trim());
+      check(
+        goalHeaders.indexOf('Portfolio risk review') < goalHeaders.indexOf(fixture.target.title),
+        `active goal must precede completion-only goal: ${JSON.stringify(goalHeaders)}`,
+      );
+      await click('.tf-global-row[data-status="done"]', 'Publish simulation verdict');
+      await wait(() => !!find('.tf-drawer', 'Simulation verdict published cleanly.'), 'clicking done row opens its drawer');
+      await checkJumpedCardVisible('Publish simulation verdict');
+      await closeDrawer();
+
+      // Cross-Goal jump from global inbox must also land cleanly inside the unobstructed canvas.
+      await view('全局');
+      await wait(() => !!find('.tf-global-row[data-status="done"]', 'Release notes drafted'), 'global inbox reloaded for cross-goal jump');
+      await click('.tf-global-row[data-status="done"]', 'Release notes drafted');
+      await wait(() => !!find('.tf-drawer', 'Release notes ready for review.'), 'clicking cross-goal row opens its drawer');
+      await checkJumpedCardVisible('Release notes drafted');
+      await closeDrawer();
+      await goal('Portfolio risk review');
+    } finally {
+      await Promise.all([
+        fetch(`/api/points/${nextId}`, { method: 'DELETE' }),
+        fetch(`/api/points/${targetDoneId}`, { method: 'DELETE' }),
+      ]);
+    }
+    await wait(() => cards() === fixture.count, 'graph restored after global inbox check');
   });
 
   scenarios.set('decision asked again', async () => {
@@ -2097,19 +2255,35 @@ function createPageChecks(fixture, width, height) {
       panel.scrollWidth <= panel.clientWidth + 1 && panel.offsetHeight <= 56,
       `${bar} height=${panel.offsetHeight}, scrollWidth=${panel.scrollWidth}, clientWidth=${panel.clientWidth}`);
 
-    await click('[title="移动到其他目标或任务"]');
-    const goals = '[aria-label="移入目标"]';
-    const tasks = '[aria-label="移入任务"]';
-    await audit('move', () => visible($(goals)) && visible($(tasks)));
-    checkToolbar();
-    check(!$(bar), `${bar} still present after opening Move`);
-    choose(goals, fixture.target.id);
-    await wait(() => !!$(`${tasks} option[value="${fixture.destination.id}"]`), 'remote tasks');
-    choose(tasks, fixture.destination.id);
-    await audit('cross-goal destination', () => $(tasks).value === fixture.destination.id);
-    checkToolbar();
-    await click('.tf-point-panel button', '确认移动');
-    await audit('moved', () => !$('.tf-drawer') && cards() === fixture.count - 1);
+    const targetGraph = await (await fetch('/api/goals/' + fixture.target.id + '/graph')).json();
+    const backlog = targetGraph.tasks.find(t => t.title === 'Backlog');
+    check(!!backlog, 'missing Backlog task on target goal');
+    await fetch('/api/tasks/' + backlog.id, {
+      method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ archived: true }),
+    });
+    try {
+      await click('[title="移动到其他目标或任务"]');
+      const goals = '[aria-label="移入目标"]';
+      const tasks = '[aria-label="移入任务"]';
+      await audit('move', () => visible($(goals)) && visible($(tasks)));
+      checkToolbar();
+      check(!$(bar), `${bar} still present after opening Move`);
+      choose(goals, fixture.target.id);
+      await wait(() => !!$(`${tasks} option[value="${fixture.destination.id}"]`), 'remote tasks');
+      check(!$(`${tasks} option[value="${backlog.id}"]`),
+        'cross-goal move showed archived task: ' + all(tasks + ' option').map(o => o.textContent).join(', '));
+      choose(tasks, fixture.destination.id);
+      await audit('cross-goal destination', () => $(tasks).value === fixture.destination.id);
+      checkToolbar();
+      await click('.tf-point-panel button', '确认移动');
+      await audit('moved', () => !$('.tf-drawer') && cards() === fixture.count - 1);
+    } finally {
+      await fetch('/api/tasks/' + backlog.id, {
+        method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ archived: false }),
+      });
+    }
     await drawer(fixture.spawned, 'parent moved away');
     check(!!find('.tf-spawn-lineage', '由 Agent 运行自动派生') && !$('.tf-spawn-lineage button'),
       '.tf-spawn-lineage: missing fallback or broken link to parent in another Goal');

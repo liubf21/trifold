@@ -30,6 +30,8 @@ trifold serve --host 127.0.0.1 --port 0 --data-dir "$(mktemp -d)"
 
 Port 0 selects a free port. Flags override `TRIFOLD_HOST`, `TRIFOLD_PORT` (then `PORT`) and `TRIFOLD_DATA_DIR`. Use a separate store per server. This does not isolate provider accounts or native histories.
 
+The server also reads `TRIFOLD_DEFAULT_EFFORT` (default `high`), `TRIFOLD_PERMISSION_MODE` (`workspace-write` or `full-access`, default `workspace-write`), `TRIFOLD_RUN_TIMEOUT_MS` (default `7200000`, for unattended `autoAdvance` Goals), and per-harness binary overrides `TRIFOLD_CLAUDE_BIN`, `TRIFOLD_CODEX_BIN`, `TRIFOLD_AGY_BIN`, `TRIFOLD_DSH_BIN`, and `TRIFOLD_CURSOR_BIN`.
+
 ## 1. Operator workflow
 
 ### 1.1 Build and preview a graph
@@ -98,9 +100,20 @@ Cross-Goal moves keep the Point ID and Run history but drop incident edges, cros
 | `resume` | Continue the Point's own matching session (`resume_self`). Send changed inputs since the last successful Run there. No matching session means no resume. |
 | `auto` (default) | Choose one direct upstream with a matching harness and usable session. Prefer the same Task, then the most recent update. Otherwise start fresh. |
 
-For `auto`, a single outgoing edge within one Task normally appends to the source thread. At a split or across Tasks, Claude Code and Codex fork an isolated branch; the others start fresh. Detected lossy compaction or ambiguous ownership forces a fresh start. Completed ancestors sharing one continuous append chain ending at the source are safe. A sibling, later writer or unfinished competing owner is not. See the [selection logic](../server/src/core/context-compiler.ts).
+For `auto`, `inheritStrategy` (`auto`, `append`, or `fork`; invalid values return `400`) applies the first matching row for the selected direct upstream:
 
-An inherited prefix replaces that input's card. Human decisions without session history are inline; other inputs use [cards and bounded reads](#23-progressive-l0--l1--l2-session-zoom). Imported prefixes need the full workspace brief. Otherwise unchanged context is omitted. `sessionVersion` tracks what the native session saw, not later edits. A `[SYNC DELTA]` overrides conflicting history.
+| Selected direct upstream | Claude Code / Codex | AGY / DSH / Cursor |
+| --- | --- | --- |
+| No matching native session, or another Point besides the source and target shares its ID | `fresh` | `fresh` |
+| Explicit `append` | `append_upstream` | `append_upstream` |
+| Explicit `fork` | `fork_upstream` | `fresh` |
+| Automatic inheritance after detected lossy compaction | `fresh` | `fresh` |
+| Same Task and exactly one outgoing edge | `append_upstream` | `append_upstream` |
+| Fan-out or cross-Task | `fork_upstream` | `fresh` |
+
+Completed ancestors sharing one continuous append chain ending at the source are safe; a sibling, later writer or unfinished competing owner is not. See the [selection logic](../server/src/core/context-compiler.ts).
+
+An inherited prefix replaces that input's card. Human decisions without session history are inline; other inputs use [cards and bounded reads](#23-progressive-l0--l1--l2-session-zoom). Fresh prompts and imported prefixes send the Goal, cwd and Task (and one CLI fallback line when the Skill is absent); otherwise append/fork/resume omit unchanged Goal/Task context unless `Point.staleCodes` records a `goal_description_changed`, `goal_cwd_changed`, `goal_remote_changed` or `task_description_changed` code (`staleReason` is display-only prose), and self-resume omits unchanged briefs and cards while preserving sync deltas, extra instructions and recovery info. `sessionVersion` tracks what the native session saw, not later edits. A `[SYNC DELTA]` overrides conflicting history.
 
 #### Read the ledger
 
@@ -116,13 +129,13 @@ Use trusted configurations. Workers load local settings and can use the network.
 
 - **Claude Code:** limited workers require macOS, a verified CLI version of at least 2.1.314 and compatible merged settings. Outside-write grants or unverified limits block launch. The sandbox covers shell and built-in file tools, not hooks or MCP servers. See [platform setup](../CONTRIBUTING.md#claude-code-on-linux-and-windows).
 - **Codex:** limited workers use workspace write with network access, no extra writable roots and no approval prompts. Fork and resume reuse native history.
-- **AGY:** a model with a tier suffix keeps its effort unless explicitly overridden for one Run. In limited mode use the six worker commands individually with `BypassSandbox` as instructed; the sandbox blocks loopback. Do not enable blanket permission bypass.
+- **AGY:** a model with a tier suffix keeps its effort unless explicitly overridden for one Run. In limited mode use the allowed worker commands individually with `BypassSandbox` as instructed; the sandbox blocks loopback. Do not enable blanket permission bypass.
 
 On Windows, prefer a native executable or a standard npm shim. Custom batch launchers cannot safely forward some arguments (including multiline prompts) or start in UNC directories. For AGY, use the native binary or a standard npm shim.
 
 #### Cursor Agent
 
-Use `cursor-agent`, not the editor launcher. Verify an alternate binary before setting `TRIFOLD_CURSOR_BIN`. Run `cursor-agent login` and `cursor-agent status` and review workspace trust yourself. For sandboxed use disable unrestricted approvals and insecure or expanded sandbox paths. Trifold does not auto-trust workspaces. Only a matching CLI chat store in the target workspace enables native resume. Editor-only imports still support session reading.
+Use `cursor-agent`, not the editor launcher. Verify an alternate binary before setting `TRIFOLD_CURSOR_BIN`. Run `cursor-agent login` and `cursor-agent status` and review workspace trust yourself. For sandboxed use disable unrestricted approvals and insecure or expanded sandbox paths. Trifold does not auto-trust workspaces. Cursor has no separate effort switch or native fork; local transcript import scans `$CURSOR_DATA_DIR/projects` (default `~/.cursor/projects`). Only a matching CLI chat store in the target workspace enables native resume. Editor-only imports still support session reading.
 
 #### DeepSeek Harness (dsh)
 
@@ -148,17 +161,18 @@ A wave requires the whole input chain `done` and direct input processes exited. 
 
 #### Unattended recovery
 
-A Goal with `autoAdvance` on gets through temporary failures by itself. Archived Tasks do not dispatch or resume automatically. A pending human decision blocks its downstream work only; other branches can start on restart. Recovery covers Codex, AGY and Claude Code; a failed DSH or Cursor run stays `failed`.
+A Goal with `autoAdvance` on gets through temporary failures by itself. Archived Tasks do not dispatch or resume automatically. A pending human decision blocks its downstream work only; other branches can start on restart. Recovery covers Codex, AGY, Claude Code and DSH; a failed or interrupted Cursor run stays `failed`.
 
-- **What is resumed.** A Run that ended `failed` on a rate limit, an overloaded service or a dropped connection ([`isTransientFailure`](../server/src/harnesses/parsers.ts) reads `Run.error`), or on the run time limit, and a Run the server's exit left `interrupted`. Subscription limits that reset in hours, exhausted quota or credit, authentication, content filters, context overflow and every unrecognised error are not resumed. The classifier matches error text: it was checked against the real Codex and Claude Code CLIs talking to a local server that returned the errors, but not against AGY or a live provider limit, so expect to refine it.
+- **What is resumed.** A Run that ended `failed` on a rate limit, an overloaded service or a dropped connection ([`isTransientFailure`](../server/src/harnesses/parsers.ts) reads `Run.error`), or on the run time limit, and a Run the server's exit left `interrupted`. Subscription limits that reset in hours, exhausted quota or credit, authentication, content filters, context overflow and every unrecognised error are not resumed. The classifier matches error text: it was checked against the real Codex, Claude Code, DSH and Cursor CLIs talking to local mock servers that returned the errors, but not against AGY or a live provider limit, so expect to refine it. For DSH, structured `final` error codes are prefixed as `dsh: <CODE>: <message>` (`RATE_LIMIT`, `SERVER`, `TRANSPORT`, `TIMEOUT`, `STREAM_CLOSED`), while permanent codes (`QUOTA`, `AUTH`, `CONTEXT_WINDOW_EXCEEDED`, `INVALID_REQUEST`, `NO_ADAPTER`) stay non-transient; a DSH run that exits without a `final` frame keeps `Missing completed DSH final` (with stderr appended as detail) and is treated as non-transient unless stderr carries an explicit `dsh: <TRANSIENT_CODE>:` line. For Cursor, Trifold preserves the CLI's real `stderr` error text when a run exits non-zero without a `result` frame instead of masking it with `Missing completed Cursor final`.
 - **How.** All earlier work must be done before resuming. The Point stays `failed` and the Goal stays paused while it waits. Then the server resumes the Point's own native session (`sessionStrategy: resume_self`); it never replays the original turn. It waits while any work before the Point is unfinished. A Point without a native session of the same harness is not resumed.
 - **Limits.** At most two automatic resumes in a row per Point, 1 minute and then 5 minutes after the Run they follow ended. After a restart only the remaining wait applies. The count comes from Run history: an automatic resume's `compiledPrompt` starts with `[trifold:auto-resume parent=<runId>]`, and a Run started by a person has no such line and starts the count again. A third failure leaves the Point `failed` for a person.
-- **Run time limit.** A worker of a Goal that had `autoAdvance` on at launch is ended after `TRIFOLD_RUN_TIMEOUT_MS` (default `7200000`, 2 hours): `SIGTERM` to its process group, `SIGKILL` after 3s, `Run.error` `Run timed out`. It is then resumed under the same two-resume limit. DSH and Cursor workers are ended too, but stay `failed`.
-- **Restart.** After binding its port and reconciling orphaned runs, the server checks every Goal with `autoAdvance` on: it resumes interrupted Points and dispatches ready ones, **which can start billable work without any request**. A graceful shutdown finalizes such a Goal's live runs as `interrupted` with the Point `failed`, unless a person was already stopping them. DSH and Cursor Points then stay `failed` and pause automatic starts in the Goal until a person reruns them; a restart never starts them over. After a crash, an interrupted Point is resumed only once the old worker's whole process group (`Run.pid`) is confirmed gone, or the Run predates the machine's boot. The server never signals that old group; while it cannot confirm, the Point stays `failed`, and the next check of the Goal looks again. A worker that had committed early leaves its Point `done` with an `interrupted` Run: the same check holds back the Points that build directly on it, as it would while that worker was live. Only a Point you run yourself skips the check.
+- **Run time limit.** A worker of a Goal that had `autoAdvance` on at launch is ended after `TRIFOLD_RUN_TIMEOUT_MS` (default `7200000`, 2 hours): `SIGTERM` to its process group, `SIGKILL` after 3s, `Run.error` `Run timed out`. It is then resumed under the same two-resume limit. Cursor workers are ended too, but stay `failed`.
+- **Restart.** After binding its port and reconciling orphaned runs, the server checks every Goal with `autoAdvance` on: it resumes eligible interrupted Points and dispatches ready ones, **which can start billable work without any request**. A graceful shutdown finalizes such a Goal's live runs as `interrupted` with the Point `failed`, unless a person was already stopping them. Cursor Points (and any worker killed before it emitted a native session ID) then stay `failed` and pause automatic starts in the Goal until a person reruns them; a restart never starts them over. After a crash, an interrupted Point is resumed only once the old worker's whole process group (`Run.pid`) is confirmed gone, or the Run predates the machine's boot. The server never signals that old group; while it cannot confirm, the Point stays `failed`, and the next check of the Goal looks again. A worker that had committed early leaves its Point `done` with an `interrupted` Run: the same check holds back the Points that build directly on it, as it would while that worker was live. Only a Point you run yourself skips the check.
+- **Cursor hard limits & degradation.** Cursor Agent (`cursor-agent --print --output-format stream-json`) stays excluded from unattended auto-resume because of CLI-side persistence limits verified against `2026.12.15`: (1) `init` emits `session_id` before any server checkpoint arrives, `store.db` is created lazily on the first server checkpoint and deleted on error if empty, and `--resume <id>` silently opens a blank chat when no checkpoint exists—which would drop the Point's original brief (and similarly drops a new Point's brief on an `append_upstream` failure before a new checkpoint); (2) `--print` handles graceful flush on `SIGINT` only, exiting immediately (`143`) on `SIGTERM`. Cursor still performs its own built-in retries within one invocation; once it fails or is interrupted, Trifold records its real error, pauses unattended waves, and leaves the Point `failed` for explicit human rerun (`fresh` if no checkpoint was saved, or `resume` if progress was checkpointed).
 - **Backend reload.** With `--watch`, a resume that falls due during the drain is not started; it and the waiting ones pass to the replacement, or stay with the retained server.
 - **Cancelling.** While a Point waits, the graph response lists it in `resumingPointIds` and its drawer shows 取消自动续跑 (Cancel auto-resume). Stopping a running Point records `stopped`, which is never resumed. `POST /api/points/:id/stop` on a Point that waits for its resume cancels it and changes that failed or interrupted Run to `stopped`, so no later check or restart schedules it again. This holds while `autoAdvance` is off, while the server is shutting down, and for a Point whose resume was held back because the old worker may still be running. Setting `autoAdvance` to `false`, archiving the Goal, shutting the server down, deleting or moving the Point, switching its harness and running it yourself all cancel a waiting resume. Turning `autoAdvance` back on schedules it again.
 - **Remote Goals.** If the SSH pre-flight fails when the resume is due, the Point stays `failed`; nothing counts against the limit.
-- **Changes while waiting.** A `failed` Point that keeps its native session records a Goal description, `cwd`, remote or Task description change in `staleReason` without changing status, so the resumed session, automatic or started by you, receives the new text.
+- **Changes while waiting.** A `failed` Point that keeps its native session records a Goal description, `cwd`, remote or Task description change in `staleCodes` (with human-readable display text in `staleReason`) without changing status, so the resumed session, automatic or started by you, receives the new text.
 - **Windows.** There are no process groups to probe or end. After any restart, a graceful one included, interrupted Points are not resumed and stay `failed` until you run them or the machine reboots; Points that build on an early commit the exit interrupted wait the same way. Stop and timeout request termination of the live worker and its descendant processes using `taskkill /T /F`. If the worker has already exited or tree termination fails, tools it started can still be running. Resumes after a rate limit, an overloaded service or a dropped connection need no such probe.
 
 **Operating sequence:**
@@ -250,8 +264,9 @@ The [compiler](../server/src/core/context-compiler.ts) checks `skills/trifold/SK
 
 ### 2.2 `$TRIFOLD_CLI` Command Contract
 
-- Inspect with `node "$TRIFOLD_CLI" graph`. For needed evidence use the bounded commands below. Do not run operator mutations, including answering a gate yourself.
+- Inspect with `node "$TRIFOLD_CLI" graph` or `status`. For needed evidence use the bounded commands below. Do not run other operator mutations (such as `answer`, `run`, `auto`, `edit`, `delete`, or `settings`).
 - Only if authorized, `spawn-point` and `link` extend the graph using the current caller and Run IDs. `--depends-on` and `--insert-before` add edges atomically with the new Point, never removing old ones. Current worker-created Points count against `goal.maxAutoSpawns` even when complete. Links do not. On quota conflict ask a human and stop; on a superseded Run stop without retrying.
+- Only if authorized, `archive-task <taskId>` and `restore-task <taskId>` hide or restore a Task within the current Goal using the active Run ID (no spawn quota consumed, audited via `graph_op`; workers cannot edit Task titles or descriptions). While `autoAdvance` is on, the server refuses (`409`) worker requests to archive an active Task containing a `failed` Point so a worker cannot lift the Goal's failure pause. Restoring an unfinished Task can still start billable work when `autoAdvance` is on, and archiving hides unstarted gates; use them only when authorized and do not restore an unfinished Task archived by a person unless explicitly asked.
 - For a blocking decision use `node "$TRIFOLD_CLI" ask-human --question "$question" --options 'A|B'` and stop. Never commit while waiting.
 
 ### 2.3 Progressive L0 / L1 / L2 Session Zoom
@@ -268,7 +283,7 @@ The card reports the conclusion and event count. Index searches signals (220-cha
 
 ### 2.4 MCP Stdio Server Contract
 
-`trifold mcp` speaks newline-delimited JSON-RPC 2.0 on stdio. Configure the same server and worker environment. The [registry](../bin/trifold.mjs) exposes only `trifold_graph`, `trifold_read_session`, `trifold_spawn_point`, `trifold_link_points`, `trifold_ask_human` and `trifold_commit`. Discover arguments with `tools/list`. Use native arrays and camelCase keys such as `effort`, not delimited CLI strings. Operator commands are not MCP tools.
+`trifold mcp` speaks newline-delimited JSON-RPC 2.0 on stdio. Configure the same server and worker environment. The [registry](../bin/trifold.mjs) exposes only `trifold_graph`, `trifold_read_session`, `trifold_spawn_point`, `trifold_link_points`, `trifold_archive_task`, `trifold_restore_task`, `trifold_ask_human` and `trifold_commit`. Discover arguments with `tools/list`. Use native arrays and camelCase keys such as `effort`, not delimited CLI strings. Other operator commands are not MCP tools.
 
 ### 2.5 Worker Completion & Lock Rules
 
@@ -286,20 +301,35 @@ Never test against the live store or port. Use an isolated checkout for builds i
 
 ### 3.3 Safe Rebuild & Restart After Code Edits
 
-`trifold serve --watch` in a trusted development installation drains workers, planners and accepted SSH checks before backend reload. New starts and plans are refused during drain. A watch reload reconsiders only deferred automatic dispatches, which may incur charges. Recheck state after reconnecting. Watch mode neither rebuilds the UI nor provides schema rollback.
+- **`trifold serve --supervised`** (recommended for self-hosted RSI and explicit upgrades): runs under the reload supervisor **without** file watching. Reload happens only when explicitly triggered via `trifold reload --yes`, `POST /api/server/reload`, or `SIGHUP` (POSIX). Triggering reload enters drain synchronously (pausing new runs, planners, and `autoAdvance` waves without killing live workers), waits for active work to finish, verifies the new code in a candidate process, swaps the port, and hands deferred `autoAdvance` Goals and waiting auto-resumes to the new generation. If the replacement fails to load or bind, the previous generation stays active and reports `lastReloadError` on `/api/health`.
+- **`trifold serve --watch`** in a trusted development installation adds automatic backend file watching on top of the same supervisor. It neither rebuilds the UI nor provides schema rollback.
 
-**A live swap requires separate authorization. A normal startup can launch paid work in any Goal with auto-advance enabled.** Never stop or replace the host server synchronously from inside a running Point: `SIGTERM` triggers worker shutdown, killing the Point's own process group and marking its Run `interrupted` or `stopped`. With explicit authorization, a hosted Point may perform a [post-exit live swap](#restarting-the-host-server-from-a-hosted-point) via a detached handoff instead.
+**A live swap requires separate authorization. A normal startup can launch paid work in any Goal with auto-advance enabled.** Never stop or replace the host server synchronously from inside a running Point: `SIGTERM` triggers worker shutdown, killing the Point's own process group and marking its Run `interrupted` or `stopped`. With explicit authorization, a hosted Point may trigger a supervised reload (`trifold reload --yes`) or, on an unsupervised server, perform a [post-exit live swap](#restarting-the-host-server-from-a-hosted-point) via a detached handoff.
 
 1. Drain all Goals using the [server-wide health check](http-api.md#server-and-event-stream), not a single Goal's `status`.
 2. Run `npm run typecheck && npm test && npm run build:web`, the full browser gate for Web changes and `npm run test:pack` for packaging or launch changes.
 3. Smoke-test the isolated build: check health and the rebuilt UI, then use `create-goal` and `graph`. Stop the test instance and clean up its store.
-4. Recheck that `activeRunCount`, `activePlannerCount` and `launchingCount` are all zero. Send `SIGTERM` to the intended server, wait for port release and restart the matching installation with the same settings. Recheck health and `trifold graph --goal "$goal"` for unexpected failures or interrupted Runs.
+4. For a supervised server (`reloadable: true`), apply the verified checkout/build and run `trifold reload --yes --wait` (from outside a Point) to verify the new generation binds cleanly. For an unsupervised server, recheck that `activeRunCount`, `activePlannerCount` and `launchingCount` are all zero, send `SIGTERM` to the intended server, wait for port release and restart the matching installation with the same settings. Recheck health and `trifold graph --goal "$goal"` for unexpected failures or interrupted Runs.
 
 Shutdown stops workers; forced termination can leave child processes. After a crash, orphaned Runs become `interrupted` and Points may be `failed`. Check for stray writers before retrying.
 
 #### Restarting the host server from a hosted Point
 
-Self-hosted RSI requires a Point to be able to hand off a verified rebuild and restart without killing itself mid-turn. Follow this post-exit swap contract:
+Self-hosted RSI requires a Point to hand off a verified rebuild and restart without killing itself mid-turn.
+
+##### Preferred path: supervised server (`reloadable: true`)
+
+Check `GET /api/health` first. When `reloadable === true` (started with `trifold serve --supervised` or `--watch`, **not** while editing the live checkout under `--watch`):
+
+1. **Obtain explicit human authorization** for the reload. Never trigger a self-reload from an automatic retry or unattended resume turn without fresh confirmation.
+2. **Verify first in an isolated worktree** (per §3.2): build, test and smoke-check the exact target revision before touching the live checkout.
+3. **Update the live checkout only when idle besides this Point:** confirm `GET /api/health` reports `ok: true`, `reloadable: true`, `activeRunCount === 1`, `activePlannerCount === 0`, `launchingCount === 0` (and clean working tree on the expected `old_rev`). Advance the live checkout and run `npm ci` / `npm run build:web` if needed; if any step fails, restore `old_rev` and abort before requesting reload.
+4. **Schedule the reload and exit:** run `node "$TRIFOLD_CLI" reload --yes --json` (or `POST /api/server/reload`) — **never** pass `--wait` from inside a running Point (it is refused because waiting deadlocks drain). The server enters drain synchronously before replying `202`, so you do **not** need to disable `autoAdvance` on any Goal: when this Point exits, downstream work is deferred to the new generation instead of racing on the old process, and the supervisor forks the new server from its own clean environment.
+5. **Exit immediately** and report the target/previous revisions and post-reload checks (`GET /api/health` confirming `generation` incremented and `reloading: false`, plus a browser hard-refresh if Web assets changed).
+
+##### Fallback path: unsupervised server (`reloadable: false`)
+
+When the host server was started without `--supervised`, follow this post-exit swap contract:
 
 1. **Confirm authorization, `autoAdvance` state, and scope.** Obtain explicit human authorization for the swap. List every Goal with `autoAdvance: true` via `GET /api/goals`, **above all this Point's own Goal**, and ask the human to turn `autoAdvance` off for the swap (or explicitly authorize turning it off before handoff). Leaving `autoAdvance` on in this Goal can launch ready downstream work right after this Point exits—before the helper sees zero—and restarting can resume interrupted Runs and dispatch ready work in any Goal where `autoAdvance` remains enabled. Never trigger a self-restart from an automatic retry or unattended resume turn without fresh confirmation. **Do not use this procedure with `trifold serve --watch`**: watch mode reloads backend changes on its own and changes the server PID when files update; stop watch mode from outside or let the human restart it. If the worker's sandbox blocks loopback access or signaling the host process, stop and give the human the exact restart commands rather than bypassing sandbox limits.
 2. **Verify first in an isolated worktree.** Build, test and smoke-check the exact target revision in a **separate worktree** before starting any handoff (per §3.2). Never edit, switch branches or build inside the live server's checkout while workers, planners or launches are active.
@@ -335,7 +365,7 @@ Omit `--desktop-only` for responsive changes. The full gate is `npm run build:we
 ### 3.4 End-to-End Verification & Public-Safety Pre-Push Checklist
 
 - Before a milestone commit or push, run the full applicable gates above and review the diff. Exclude local paths, private model names, identifiers, credentials and store files. Use only `https://registry.npmjs.org/` for lockfile URLs.
-- Follow the [PR-only policy](../AGENTS.md#4-public-safety--hygiene-rules-hard-constraints). Obtain independent explicit approval for commit, topic push, PR creation, merge, tagging and publication. Never push directly to `main`. Squash only after [CI](../.github/workflows/ci.yml) passes on the current revision and review threads are resolved. See [tag release requirements](../CONTRIBUTING.md#release).
+- Follow the [PR-only policy](../AGENTS.md#2-public-safety--hygiene-rules-hard-constraints). Obtain independent explicit approval for commit, topic push, PR creation, merge, tagging and publication. Never push directly to `main`. Squash only after [CI](../.github/workflows/ci.yml) passes on the current revision and review threads are resolved. See [tag release requirements](../CONTRIBUTING.md#release).
 
 ### 3.5 Review limits
 
