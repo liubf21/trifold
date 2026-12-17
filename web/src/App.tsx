@@ -1318,7 +1318,7 @@ export function App() {
                   </button>
                 </RunActions>
               </div>
-              <TaskArchive key={selectedGoal.id} groups={archivedTasks}
+              <TaskArchive key={`archive ${selectedGoal.id}`} groups={archivedTasks}
                 onRestore={id => handleArchiveTask(id, false)} onSelect={handleSelectPoint} />
               {activeView === 'graph' && snapshot?.goal.id === selectedGoal.id && (
                 <GraphCanvas
