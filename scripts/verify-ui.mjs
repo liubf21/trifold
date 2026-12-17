@@ -1594,6 +1594,24 @@ function createPageChecks(fixture, width, height) {
         !find('.tf-node-card', fixture.gate.title) && !!find('button', badge));
       await click('button', badge);
       await audit('archived input', () => drawerShows(fixture.gate));
+      const upOpts = all('.tf-drawer select[aria-label="选择前置探索点"] option').map(o => o.textContent);
+      check(upOpts.includes(fixture.rich.title) && !upOpts.includes(fixture.session.title),
+        'drawer upstream picker showed archived point: ' + JSON.stringify(upOpts));
+      choose('.tf-drawer select[aria-label="关联方向"]', 'downstream');
+      await wait(() => !!$('.tf-drawer select[aria-label="选择下游探索点"]'), 'drawer downstream picker');
+      const downOpts = all('.tf-drawer select[aria-label="选择下游探索点"] option').map(o => o.textContent);
+      check(downOpts.includes(fixture.rich.title) && !downOpts.includes(fixture.session.title),
+        'drawer downstream picker showed archived point: ' + JSON.stringify(downOpts));
+      await click('.tf-drawer button[aria-label="续接新探索点"]');
+      const contModal = '[role="dialog"][aria-label="续接探索点"]';
+      await wait(() => !!$(contModal + ' .tf-modal'), 'continue archived point modal');
+      const contLabels = all(contModal + ' label').map(el => el.textContent);
+      check(contLabels.some(t => t.includes(fixture.gate.title)) &&
+        contLabels.some(t => t.includes(fixture.rich.title)) &&
+        !contLabels.some(t => t.includes(fixture.session.title)),
+        'continue modal leaked other archived points: ' + JSON.stringify(contLabels));
+      await click(contModal + ' button', '取消');
+      await wait(() => !$(contModal), 'close continue modal');
       await click('[title="移动到其他目标或任务"]');
       await wait(() => !!$('[aria-label="移入任务"]'), 'move panel');
       const moveTasks = all('[aria-label="移入任务"] option').map(o => o.textContent);
@@ -1601,6 +1619,16 @@ function createPageChecks(fixture, width, height) {
         !find('.tf-point-panel button', '确认移动')?.disabled,
         'move panel showed archived task or blocked moving out: ' + JSON.stringify(moveTasks));
       await closeDrawer();
+      find('.tf-lane', 'Risk analysis').querySelector('button[aria-label*="新增探索点"]').click();
+      const createModal = '[role="dialog"][aria-label="新建探索点"]';
+      await wait(() => !!$(createModal + ' .tf-modal'), 'create point modal');
+      const createLabels = all(createModal + ' label').map(el => el.textContent);
+      check(createLabels.some(t => t.includes(fixture.rich.title)) &&
+        !createLabels.some(t => t.includes(fixture.gate.title)) &&
+        !createLabels.some(t => t.includes(fixture.session.title)),
+        'create modal link list showed archived points: ' + JSON.stringify(createLabels));
+      await click(createModal + ' button', '取消');
+      await wait(() => !$(createModal), 'close create modal');
       await view('列表');
       await audit('archived task in list', () => !find('tbody tr', fixture.gate.title) &&
         find('tbody tr', fixture.blocked.title)?.textContent.includes(badge));

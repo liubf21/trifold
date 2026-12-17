@@ -13,7 +13,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - The sidebar, first Goal form and browser tab share a new folded T logo that adapts to light and dark backgrounds.
 
 ### Fixed
-- Hide archived Tasks from the Move Point destination selector for both same-Goal and cross-Goal moves.
+- Hide archived Tasks and their Points from the Move Point destination selector and upstream/downstream link pickers (in both the Point drawer and Create Point modal).
 - With auto-advance on, a normal server restart no longer starts an unfinished DSH or Cursor run over from scratch. The Point stays `failed` until you run it again, as after a crash, and automatic starts in that Goal wait until then.
 
 ## [0.11.0] - 2026-12-17
