@@ -572,11 +572,10 @@ export function SettingsModal({
             borderTop: '1px solid var(--color-border)',
             display: 'flex',
             alignItems: 'center',
-            justifyContent: 'space-between',
+            justifyContent: 'flex-end',
             gap: 10,
           }}
         >
-          <span style={{ fontSize: 'var(--text-caption)', color: 'var(--color-muted)' }}>{tr('改动会立即保存')}</span>
           <button type="button" className="tf-btn tf-btn-sm" onClick={handleClose}>
             {tr('完成')}
           </button>

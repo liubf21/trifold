@@ -39,7 +39,7 @@ import {
   runningRunId,
 } from '../lib/layout.ts';
 import { isActiveHumanGate } from '../../../shared/human-gate.ts';
-import { inReach, shows, zoomAt, hold, nearest, reveal, type ViewportTransform } from '../lib/viewport.ts';
+import { inReach, shows, touches, zoomAt, hold, nearest, reveal, type ViewportTransform } from '../lib/viewport.ts';
 import { pointPreview } from './MarkdownView.tsx';
 import { RunProgress } from './RunProgress.tsx';
 import { StatusLabel } from './StatusIcon.tsx';
@@ -250,7 +250,7 @@ export function GraphCanvas({
     const wasVisible = !!last && !!before && reveal(view, before, last.pane) === view;
     const anchor = !last || last.layout === layout ? undefined
       : before && layout.nodesById.has(before.point.id) ? before
-      : nearest(view, last.pane, last.layout.nodes, id => layout.nodesById.has(id));
+      : nearest(view, last.pane, last.layout.nodes.filter(n => touches(view, n, last.pane)), id => layout.nodesById.has(id));
     const held = (v: ViewportTransform) =>
       last ? hold(v, last.pane, pane, anchor, anchor && layout.nodesById.get(anchor.point.id)) : v;
 
@@ -284,6 +284,8 @@ export function GraphCanvas({
       next = fitFor('overview', pane);
       home = undefined;
     }
+    // Whatever the reader was looking at may be gone, for example with an archived Task.
+    if (last && layout !== last.layout) next = inReach(next, layout, pane);
     detour.current = home ? { view: next, home } : null;
     settled.current = { pane, layout, selected: selectedId, beside, wide, view: next, pushed };
     viewports.current.set(goalId, home ?? next);

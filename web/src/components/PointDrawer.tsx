@@ -1039,7 +1039,7 @@ export function PointDrawer({
                     aria-label={tr('下次运行模式')}
                     title={tr('仅影响下次手动运行')}
                     value={runContextMode}
-                    disabled={actionBusy !== null}
+                    disabled={gated || actionBusy !== null || savingPrompt}
                     onChange={(e) => setNextMode(e.target.value as PointContextPlan['requestedMode'])}
                   >
                     <option value="auto">{tr('自动')}</option>

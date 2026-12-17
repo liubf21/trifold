@@ -30,6 +30,7 @@ import type { UpdateGoalInput } from '../../../shared/interfaces.ts';
 import { HARNESSES } from '../../../shared/types.ts';
 import type {
   Goal,
+  HarnessKind,
   Point,
   Task,
 } from '../../../shared/types.ts';
@@ -629,6 +630,7 @@ export function Sidebar({
           </button>
           <HarnessSummaryBar
             harnesses={harnesses}
+            defaultHarness={health?.settings?.defaultHarness}
             loaded={Boolean(health)}
             hasError={Boolean(healthError)}
             onOpenSettings={() => onOpenSettings('harnesses')}
@@ -682,11 +684,13 @@ export function Sidebar({
 
 function HarnessSummaryBar({
   harnesses,
+  defaultHarness,
   loaded,
   hasError,
   onOpenSettings,
 }: {
   harnesses: HealthResponse['harnesses'];
+  defaultHarness?: HarnessKind;
   loaded: boolean;
   hasError: boolean;
   onOpenSettings: () => void;
@@ -698,7 +702,8 @@ function HarnessSummaryBar({
     : ready.length ? tr('{0}/{1} 就绪', ready.length, total) : tr('都不可用');
 
   const tooltipLines = harnesses.map((h) => {
-    const label = getHarnessShortName(h.kind);
+    const name = getHarnessShortName(h.kind);
+    const label = h.kind === defaultHarness ? tr('{0}（默认）', name) : name;
     return h.available
       ? tr('{0}：就绪{1}{2}', label, h.version ? ` (${h.version})` : '', h.defaultModel ? tr(' · 默认 {0}', h.modelLabels?.[h.defaultModel] ?? h.defaultModel) : '')
       : tr('{0}：{1}{2}', label, harnessStatusLabel(h), h.detail ? `（${h.detail}）` : '');

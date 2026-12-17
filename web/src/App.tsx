@@ -937,8 +937,8 @@ export function App() {
   };
 
   // Apply the exact reviewed GraphPatchOp list atomically via the lock-sovereign server owner
-  const handleApplyPreview = async (plan: PlanResult) => {
-    if (!preview || preview.plan !== plan || preview.goalId !== currentGoalId.current || applyingPreview) return;
+  const handleApplyPreview = async (plan: PlanResult): Promise<boolean> => {
+    if (!preview || preview.plan !== plan || preview.goalId !== currentGoalId.current || applyingPreview) return false;
     const { goalId } = preview;
     const seq = graphRequestSeqRef.current;
     setApplyingPreview(true);
@@ -960,8 +960,10 @@ export function App() {
           : tr('已应用 {0} 项图谱改动', plan.ops.length),
         res.staledPointIds.length > 0 ? 'warning' : 'info',
       );
+      return true;
     } catch (err) {
       pushToast(tr('应用预览失败：{0}', getErrorMessage(err)), 'error');
+      return false;
     } finally {
       setApplyingPreview(false);
     }
@@ -1168,6 +1170,9 @@ export function App() {
                 </div>
                 <div id="tf-usage-info" className="tf-popover" popover="auto" key={selectedGoal.id}>
                   <strong>{tr('目标用量')}</strong>
+                  {(selectedGoal.archived || livePointCount > 0) && (
+                    <p>{[selectedGoal.archived && tr('已归档'), livePointCount > 0 && `${livePointCount} ${tr('运行中')}`].filter(Boolean).join(' · ')}</p>
+                  )}
                   <p>{tr('「{0}」里所有探索点、全部运行的累计，共 {1} 次运行。', goalLabel(selectedGoal), goalRuns.length)}</p>
                   <UsagePanel usage={ledger && ledger.usage} runs={goalRuns} />
                   {selectedGoal.remote && (
@@ -1383,7 +1388,7 @@ export function App() {
 
               <CommandBar
                 draft={planDrafts[selectedGoal.id] ?? { instruction: '' }}
-                onDraftChange={(draft) => setPlanDrafts(all => ({ ...all, [selectedGoal.id]: draft }))}
+                onDraftChange={(update) => setPlanDrafts(all => ({ ...all, [selectedGoal.id]: update(all[selectedGoal.id] ?? { instruction: '' }) }))}
                 disabled={snapshot?.goal.id !== selectedGoalId}
                 goal={selectedGoal}
                 harnesses={healthError ? [] : health?.harnesses}
@@ -1488,6 +1493,7 @@ export function App() {
 
       {goalModal && (
         <GoalModal
+          key={goalModal.goal?.id ?? 'new'}
           {...goalModal}
           goals={goals}
           fullAccess={health?.settings?.permissionMode === 'full-access'}

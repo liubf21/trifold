@@ -32,6 +32,13 @@ export function shows(view: ViewportTransform, node: Box, pane: Size): boolean {
   return x >= 0 && y >= 0 && x + node.width * view.scale <= pane.width && y + node.height * view.scale <= pane.height;
 }
 
+/** Whether any of the card is on screen. */
+export function touches(view: ViewportTransform, node: Box, pane: Size): boolean {
+  const x = view.x + node.x * view.scale;
+  const y = view.y + node.y * view.scale;
+  return x < pane.width && y < pane.height && x + node.width * view.scale > 0 && y + node.height * view.scale > 0;
+}
+
 /** Keep the same content under the same screen pixel after the pane's origin or a card's layout position moved. */
 export function hold(
   view: ViewportTransform, pane: { left: number; top: number }, nextPane: { left: number; top: number },

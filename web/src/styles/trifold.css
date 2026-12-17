@@ -832,11 +832,16 @@ pre {
   text-align: center;
 }
 
-/* No room for a button that cannot be used yet. */
+/* No room for a button with nothing to run. It stays while its request is on the way: a second click must not land
+   on whatever slides into its place, least of all on the switch that starts paid runs by itself. */
 @container (max-width: 900px) {
-  .tf-graph-actions .tf-btn:disabled:not(.tf-btn-primary) {
+  .tf-graph-actions [data-idle="true"] {
     display: none;
   }
+}
+
+.tf-graph-actions .tf-switch {
+  margin-right: auto;
 }
 
 @container (max-width: 760px) {
@@ -853,6 +858,7 @@ pre {
 
 @container (max-width: 680px) {
   .tf-graph-actions {
+  flex: 1;
     padding-bottom: 10px;
   }
 }
@@ -3337,7 +3343,7 @@ pre.tf-raw {
   }
 
   /* A full-width drawer must not leave run buttons underneath in the tab order. */
-  .tf-workspace-body:has(> .tf-drawer) > .tf-view > :is(.tf-viewbar, .tf-list-view, .tf-inbox-view, .tf-commandbar-wrap) {
+  .tf-workspace-body:has(> .tf-drawer) > .tf-view > :not([inert]) {
     visibility: hidden;
   }
 }

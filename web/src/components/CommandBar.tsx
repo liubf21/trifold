@@ -44,7 +44,7 @@ interface CommandBarProps extends Pick<RunActionsProps, 'disabled' | 'goal' | 'h
   /** Points of Tasks that are not archived. */
   activePoints: Point[];
   draft: PlanDraft;
-  onDraftChange: (draft: PlanDraft) => void;
+  onDraftChange: (update: (draft: PlanDraft) => PlanDraft) => void;
   onOpenPoint: (pointId: string) => void;
   onOpenHarnesses: () => void;
   pointsById: Map<string, Point>;
@@ -53,7 +53,8 @@ interface CommandBarProps extends Pick<RunActionsProps, 'disabled' | 'goal' | 'h
   planning: boolean;
   applyingPreview: boolean;
   onPlan: (instruction: string, harness: HarnessKind) => Promise<void>;
-  onApplyPreview: (plan: PlanResult) => Promise<void>;
+  /** Resolves to whether the plan was applied. */
+  onApplyPreview: (plan: PlanResult) => Promise<boolean>;
   onDismissPreview: () => void;
   onOpenInbox?: () => void;
 }
@@ -94,6 +95,7 @@ export function RunActions({
         type="button"
         className="tf-btn"
         disabled={disabled || runningReady || noHarness || readyCount === 0}
+        data-idle={readyCount === 0 && !runningReady}
         onClick={() => void onRunReady(false)}
         title={
           readyCount === 0
@@ -146,8 +148,8 @@ export function CommandBar({
   onDraftChange,
 }: CommandBarProps) {
   const { instruction, harness: chosenHarness } = draft;
-  const setInstruction = (instruction: string) => onDraftChange({ ...draft, instruction });
-  const setHarness = (harness: HarnessKind) => onDraftChange({ ...draft, harness });
+  const setInstruction = (instruction: string) => onDraftChange(draft => ({ ...draft, instruction }));
+  const setHarness = (harness: HarnessKind) => onDraftChange(draft => ({ ...draft, harness }));
   const available = harnesses?.filter(h => h.available);
   const planners = harnesses?.filter(h => h.plannerAvailable ?? h.available);
   const harness = planners?.find(h => h.kind === (chosenHarness ?? defaultHarness))?.kind;
@@ -283,8 +285,10 @@ export function CommandBar({
                 className="tf-btn tf-btn-primary"
                 disabled={applyingPreview || previewPlan.ops.length === 0}
                 onClick={async () => {
-                  await onApplyPreview(previewPlan);
-                  setInstruction('');
+                  // Keep the words after a failure, and whatever was typed meanwhile.
+                  if (await onApplyPreview(previewPlan)) {
+                    onDraftChange(draft => draft.instruction === instruction ? { ...draft, instruction: '' } : draft);
+                  }
                 }}
               >
                 {applyingPreview ? (

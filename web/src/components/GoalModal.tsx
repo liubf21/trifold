@@ -197,6 +197,13 @@ export function GoalModal({ goal, focusBackground, goals, fullAccess, onClose, o
 
   return (
     <dialog ref={dialog} className="tf-modal-backdrop tf-dialog" aria-label={heading}
+      // A browser lets a page refuse only one Escape in a row, so keep the key from becoming a close request.
+      onKeyDown={e => {
+        if (e.key !== 'Escape') return;
+        e.preventDefault();
+        e.stopPropagation();
+        close();
+      }}
       onCancel={e => { e.preventDefault(); close(); }}
       onClick={e => { if (e.target === e.currentTarget) close(); }}>
       <form className="tf-modal tf-goal-form" onSubmit={e => void submit(e)}>

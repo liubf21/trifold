@@ -1138,7 +1138,7 @@ function createPageChecks(fixture, width, height) {
     check(!$(dialog + ' [aria-label="默认思考强度"]'), 'the harness tab should not show run settings');
     await click(dialog + ' [aria-label="关闭窗口"]');
     await openSidebar();
-    check(!!find(summaryBar, '5/5 就绪') && $(summaryBar).title.includes('AGY'),
+    check(!!find(summaryBar, '5/5 就绪') && $(summaryBar).title.includes('Codex（默认）'),
       `expected a refreshed harness row saying 5/5 ready, got ${$(summaryBar)?.textContent}`);
     await click('.tf-sidebar button[aria-label="打开设置"]');
     const inputSelector = dialog + ' input[aria-label="Agent 自动派生上限"]';
@@ -1154,7 +1154,7 @@ function createPageChecks(fixture, width, height) {
     const defaults = dialog + ' [aria-label="默认执行器"]';
     check($(defaults)?.value === 'codex', 'default harness should not follow alphabetical order');
     choose(defaults, 'cursor');
-    await audit('default harness changed', () => $(defaults + ':enabled')?.value === 'cursor' &&
+    await audit('default harness changed', () => $(defaults + ':enabled')?.value === 'cursor' && $(summaryBar).title.includes('Cursor（默认）') &&
       $('.tf-command-form select').value === 'cursor');
     await click(dialog + ' [aria-label="关闭窗口"]');
     await closeSidebar();
@@ -1802,6 +1802,40 @@ function createPageChecks(fixture, width, height) {
     check(!find('form', 'Keep monitoring?'), 'global inbox must hide the future decision');
     await goal($(nav + ' button[title="Portfolio risk review"]').title);
     await wait(() => cards() === fixture.count, 'graph');
+  });
+
+  scenarios.set('run actions keep their place', async () => {
+    // "Run ready" disables itself once pressed. A second click at the same spot must not reach the auto-advance switch.
+    const { fetch } = window;
+    window.fetch = (url, init) => /run-ready$/.test(url) ? new Promise(() => {}) : fetch(url, init);
+    try {
+      const ready = find('.tf-graph-actions button', '运行就绪步骤');
+      const { left, top, width, height } = ready.getBoundingClientRect();
+      ready.click();
+      await wait(() => ready.disabled, 'run request in flight');
+      await frame();
+      for (const x of [left + 4, left + width / 2, left + width - 4]) {
+        const hit = document.elementFromPoint(x, top + height / 2)?.closest('button');
+        check(!hit || hit === ready, 'a second click on "run ready" would press ' + (hit && describe(hit)));
+      }
+    } finally { window.fetch = fetch; }
+  });
+
+  scenarios.set('archived point over the graph', async () => {
+    const confirm = window.confirm;
+    window.confirm = () => true;
+    try {
+      await click('button[aria-label="归档命题「Release checks」"]');
+      await click('button', '来自已归档命题 · 1');
+      await audit('archived input open', () => drawerShows(fixture.gate));
+      const covered = all('.tf-view button, .tf-view summary, .tf-view textarea').filter(el =>
+        el.checkVisibility({ visibilityProperty: true }) && !el.closest('[inert]'));
+      check(innerWidth >= 1080 || !covered.length, 'controls under the panel stay in the tab order: ' + covered.slice(0, 3).map(describe).join(', '));
+      await closeDrawer();
+      await click('summary', '已归档命题 (1)');
+      await click('button[aria-label="恢复命题「Release checks」"]');
+      await audit('restored', () => cards() === fixture.count);
+    } finally { window.confirm = confirm; }
   });
 
   scenarios.set('decision asked again', async () => {

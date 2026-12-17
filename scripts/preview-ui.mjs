@@ -12,7 +12,12 @@ const stub = join(home, 'preview-worker.mjs');
 copyFileSync(join(import.meta.dirname, 'preview-worker.mjs'), stub);
 chmodSync(stub, 0o755);
 for (const kind of HARNESSES) process.env[`TRIFOLD_${kind.toUpperCase()}_BIN`] = stub;
-process.env.TRIFOLD_SSH_BIN = stub; // Never open a real connection.
+// Never open a real connection, and never let a remote command reach the worker above.
+const noSsh = join(home, 'no-ssh');
+writeFileSync(noSsh, '#!/bin/sh\necho "The preview does not connect anywhere." >&2\nexit 255\n', { mode: 0o755 });
+process.env.TRIFOLD_SSH_BIN = noSsh;
+// Started from inside a Trifold worker, the preview must not talk to the server of that worker.
+for (const name of ['API_URL', 'CLI', 'GOAL_ID', 'POINT_ID', 'RUN_ID', 'SSH_TARGET', 'REMOTE_CWD', 'DATA_DIR']) delete process.env['TRIFOLD_' + name];
 // Importers must not list the operator's own sessions. Windows reads USERPROFILE and APPDATA.
 process.env.HOME = process.env.USERPROFILE = home;
 process.env.APPDATA = join(home, 'AppData/Roaming');
@@ -40,6 +45,9 @@ const { store, eventBus, runner } = app;
 // Single runs, batches and automatic resumes all end up in launchPointRun.
 const launch = runner.launchPointRun.bind(runner);
 runner.launchPointRun = (...args) => { assertStub(); return launch(...args); };
+// Plans and session organizing go this way instead.
+const plan = runner.planJson.bind(runner);
+runner.planJson = async (...args) => { assertStub(); return plan(...args); };
 runner.detectHarnesses = async () => HARNESSES.map(kind => ({
   kind, available: ['codex', 'agy'].includes(kind),
   detail: ['codex', 'agy'].includes(kind) ? undefined : '预览只模拟 Codex 和 AGY',

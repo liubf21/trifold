@@ -10,7 +10,8 @@ const codex = args[0] === 'exec';
 const prompt = codex ? readFileSync(0, 'utf8') : args.join('\n');
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 const send = row => console.log(JSON.stringify(row));
-const session = codex && args[1] === 'resume' ? args.at(-2) : randomUUID();
+const resumed = codex ? args[1] === 'resume' && args.at(-2) : args[args.indexOf('--conversation') + 1];
+const session = (codex || args.includes('--conversation')) && resumed || randomUUID();
 
 let answer = '';
 function say(text) {
