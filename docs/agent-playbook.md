@@ -98,9 +98,20 @@ Cross-Goal moves keep the Point ID and Run history but drop incident edges, cros
 | `resume` | Continue the Point's own matching session (`resume_self`). Send changed inputs since the last successful Run there. No matching session means no resume. |
 | `auto` (default) | Choose one direct upstream with a matching harness and usable session. Prefer the same Task, then the most recent update. Otherwise start fresh. |
 
-For `auto`, a single outgoing edge within one Task normally appends to the source thread. At a split or across Tasks, Claude Code and Codex fork an isolated branch; the others start fresh. Detected lossy compaction or ambiguous ownership forces a fresh start. Completed ancestors sharing one continuous append chain ending at the source are safe. A sibling, later writer or unfinished competing owner is not. See the [selection logic](../server/src/core/context-compiler.ts).
+For `auto`, `inheritStrategy` (`auto`, `append`, or `fork`; invalid values return `400`) applies the first matching row for the selected direct upstream:
 
-An inherited prefix replaces that input's card. Human decisions without session history are inline; other inputs use [cards and bounded reads](#23-progressive-l0--l1--l2-session-zoom). Imported prefixes need the full workspace brief. Otherwise unchanged context is omitted. `sessionVersion` tracks what the native session saw, not later edits. A `[SYNC DELTA]` overrides conflicting history.
+| Selected direct upstream | Claude Code / Codex | AGY / DSH / Cursor |
+| --- | --- | --- |
+| No matching native session, or another Point besides the source and target shares its ID | `fresh` | `fresh` |
+| Explicit `append` | `append_upstream` | `append_upstream` |
+| Explicit `fork` | `fork_upstream` | `fresh` |
+| Automatic inheritance after detected lossy compaction | `fresh` | `fresh` |
+| Same Task and exactly one outgoing edge | `append_upstream` | `append_upstream` |
+| Fan-out or cross-Task | `fork_upstream` | `fresh` |
+
+Completed ancestors sharing one continuous append chain ending at the source are safe; a sibling, later writer or unfinished competing owner is not. See the [selection logic](../server/src/core/context-compiler.ts).
+
+An inherited prefix replaces that input's card. Human decisions without session history are inline; other inputs use [cards and bounded reads](#23-progressive-l0--l1--l2-session-zoom). Fresh prompts and imported prefixes send the Goal, cwd and Task (and one CLI fallback line when the Skill is absent); otherwise append/fork/resume omit unchanged Goal/Task context unless invalidated by a Goal description, cwd, remote or Task description change, and self-resume omits unchanged briefs and cards while preserving sync deltas, extra instructions and recovery info. `sessionVersion` tracks what the native session saw, not later edits. A `[SYNC DELTA]` overrides conflicting history.
 
 #### Read the ledger
 
@@ -122,7 +133,7 @@ On Windows, prefer a native executable or a standard npm shim. Custom batch laun
 
 #### Cursor Agent
 
-Use `cursor-agent`, not the editor launcher. Verify an alternate binary before setting `TRIFOLD_CURSOR_BIN`. Run `cursor-agent login` and `cursor-agent status` and review workspace trust yourself. For sandboxed use disable unrestricted approvals and insecure or expanded sandbox paths. Trifold does not auto-trust workspaces. Only a matching CLI chat store in the target workspace enables native resume. Editor-only imports still support session reading.
+Use `cursor-agent`, not the editor launcher. Verify an alternate binary before setting `TRIFOLD_CURSOR_BIN`. Run `cursor-agent login` and `cursor-agent status` and review workspace trust yourself. For sandboxed use disable unrestricted approvals and insecure or expanded sandbox paths. Trifold does not auto-trust workspaces. Cursor has no separate effort switch or native fork; local transcript import scans `$CURSOR_DATA_DIR/projects` (default `~/.cursor/projects`). Only a matching CLI chat store in the target workspace enables native resume. Editor-only imports still support session reading.
 
 #### DeepSeek Harness (dsh)
 
