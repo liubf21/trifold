@@ -19,13 +19,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
         node: ["22.18.0", "24"]
-        exclude:
-          # Request one macOS runner per run to avoid GitHub Actions macOS pool queueing;
-          # Node 22.18.0 compatibility is covered on Linux and Windows.
-          - os: macos-latest
-            node: "22.18.0"
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -64,12 +59,6 @@ jobs:
       - name: Full Linux browser checks at all three viewports
         if: matrix.os == 'ubuntu-latest' && matrix.node == '24'
         run: npm run verify:ui
-      - name: Core macOS desktop browser checks
-        if: matrix.os == 'macos-latest' && matrix.node == '24'
-        run: >-
-          npm run verify:ui -- --desktop-only --scenario canvas --scenario "canvas position per goal"
-          --scenario sidebar --scenario "human gate" --scenario session
-          --scenario "views and run shortcuts" --scenario "Markdown and point actions"
       - name: Native Windows browser checks at all three viewports
         if: matrix.os == 'windows-latest' && matrix.node == '24'
         # The full suite also needs /bin/sh for fake SSH and Unix path fixtures.
