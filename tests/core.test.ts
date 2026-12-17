@@ -1491,17 +1491,20 @@ test('startup migration assigns distinct pin ranks to legacy tied pinned=1 Goals
   store.close();
 
   const migrated = new TrifoldStore(store.dataDir);
-  t.after(() => migrated.close());
-  // Existing display order (updatedAt DESC) is preserved on upgrade.
-  assert.deepEqual(migrated.listGoals().map(g => g.id), [third.id, second.id, goalId]);
-  // Subsequent edits to an older pinned Goal no longer jump it to the top.
-  t.mock.timers.tick(1000);
-  migrated.updateGoal(goalId, { autoAdvance: true });
-  assert.deepEqual(migrated.listGoals().map(g => g.id), [third.id, second.id, goalId]);
-  // Newly pinned Goals append after migrated pinned Goals.
-  const fourth = migrated.createGoal({ title: 'Fourth' });
-  migrated.updateGoal(fourth.id, { pinned: true });
-  assert.deepEqual(migrated.listGoals().map(g => g.id), [third.id, second.id, goalId, fourth.id]);
+  try {
+    // Existing display order (updatedAt DESC) is preserved on upgrade.
+    assert.deepEqual(migrated.listGoals().map(g => g.id), [third.id, second.id, goalId]);
+    // Subsequent edits to an older pinned Goal no longer jump it to the top.
+    t.mock.timers.tick(1000);
+    migrated.updateGoal(goalId, { autoAdvance: true });
+    assert.deepEqual(migrated.listGoals().map(g => g.id), [third.id, second.id, goalId]);
+    // Newly pinned Goals append after migrated pinned Goals.
+    const fourth = migrated.createGoal({ title: 'Fourth' });
+    migrated.updateGoal(fourth.id, { pinned: true });
+    assert.deepEqual(migrated.listGoals().map(g => g.id), [third.id, second.id, goalId, fourth.id]);
+  } finally {
+    migrated.close();
+  }
 });
 
 test('Goal PATCH enforces archive conflicts and pinning restores without enabling autoAdvance', async t => {
