@@ -1,0 +1,41 @@
+name: macOS
+
+# Non-blocking macOS verification kept separate from ci.yml so GitHub Actions
+# macOS ARM64 runner pool queueing does not block pull requests or releases.
+"on":
+  push:
+    branches: [main]
+  schedule:
+    # Daily off-peak run (03:17 UTC) so macOS coverage catches drift even if a push run is queued out.
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: npm
+      - run: npm ci
+      - run: node --check bin/trifold.mjs
+      - run: npm test
+      # test:pack runs npm prepack (tsc -p tsconfig.pack.json && build:web), leaving dist/web ready for verify:ui.
+      - run: npm run test:pack
+      - name: Core macOS desktop browser checks
+        run: >-
+          npm run verify:ui -- --desktop-only --scenario canvas --scenario "canvas position per goal"
+          --scenario sidebar --scenario "human gate" --scenario session
+          --scenario "views and run shortcuts" --scenario "Markdown and point actions"

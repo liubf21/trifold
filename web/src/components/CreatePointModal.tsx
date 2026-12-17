@@ -82,10 +82,8 @@ export function CreatePointModal({
 
   const orderedPoints = useMemo(() => {
     if (!continueFromPoint) return points;
-    const pinned = points.find((p) => p.id === continueFromPoint.id);
-    if (!pinned) return points;
-    return [pinned, ...points.filter((p) => p.id !== continueFromPoint.id)];
-  }, [points, continueFromPoint?.id]);
+    return [continueFromPoint, ...points.filter((p) => p.id !== continueFromPoint.id)];
+  }, [points, continueFromPoint]);
 
   const submitting = submittingMode !== null;
   const creatingNewTask = tasks.length === 0 || taskId === NEW_TASK_OPTION;
@@ -98,7 +96,7 @@ export function CreatePointModal({
   const validModel = useDefault ? validDefault : availableModels.includes(model);
   const manualOnly = ready.length === 0;
   const validSelection = Boolean(harnessInfo) && validModel;
-  const pointsById = new Map(points.map((p) => [p.id, p]));
+  const pointsById = new Map(orderedPoints.map((p) => [p.id, p]));
   const canRunNow = validSelection && dependsOn.every((id) => pointsById.get(id)?.status === 'done');
   const primaryAutoRun = Boolean(continueFromPoint) && canRunNow;
 
@@ -353,7 +351,7 @@ export function CreatePointModal({
           </div>
 
           {/* Upstream / Downstream Links */}
-          {points.length > 0 && (
+          {orderedPoints.length > 0 && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
               <div
                 style={{

@@ -49,7 +49,7 @@ Link the issue, explain what changes for users and list the checks you ran. Incl
 
 Never post credentials, private model IDs, local paths, raw sessions or database dumps. Keep lockfile URLs on the public npm registry.
 
-[CI](./.github/workflows/ci.yml) has one required job, `verify`. It requires five combinations: Node 22.18.0 and 24 on Linux and Windows, plus Node 24 on macOS. All run CLI syntax, non-package tests (full on Linux and macOS; core, scale, platform, operator, harness and recovery subsets on Windows) and `test:pack` (which also builds `dist/web`). On Node 24, Linux runs `typecheck`, private-reference and public-registry lockfile checks, and all browser scenarios across all three viewports; macOS runs core desktop browser scenarios; Windows runs the portable browser scenarios across all three viewports.
+[CI](./.github/workflows/ci.yml) has one required job, `verify`. It requires four combinations: Node 22.18.0 and 24 on Linux and Windows. All run CLI syntax, non-package tests (full on Linux; core, scale, platform, operator, harness and recovery subsets on Windows) and `test:pack` (which also builds `dist/web`). On Node 24, Linux runs `typecheck`, private-reference and public-registry lockfile checks, and all browser scenarios across all three viewports; Windows runs the portable browser scenarios across all three viewports. A separate non-blocking [macOS workflow](./.github/workflows/macos.yml) runs Node 24 tests, `test:pack`, and core desktop browser scenarios on `main` pushes, on a daily schedule, and via manual dispatch, so GitHub Actions macOS ARM64 runner pool queueing does not block pull requests or releases.
 
 ## Review and merging
 

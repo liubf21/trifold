@@ -24,6 +24,7 @@ import type {
   SessionEvent,
   SessionEventKind,
   SessionView,
+  StaleCode,
   Task,
   TrifoldSettings,
   TrifoldSseEvent,
@@ -79,6 +80,7 @@ export interface UpdatePointInput {
   conclusion?: PointConclusion | null;
   pendingQuestion?: PointQuestion | null;
   staleReason?: string | null;
+  staleCodes?: StaleCode[];
   taskId?: string;
   bumpVersion?: boolean;
 }
@@ -97,7 +99,7 @@ export interface MovePointResult {
 }
 
 export type UpdatePointRuntimeInput = Pick<UpdatePointInput,
-  'status' | 'conclusion' | 'pendingQuestion' | 'staleReason' | 'bumpVersion'
+  'status' | 'conclusion' | 'pendingQuestion' | 'staleReason' | 'staleCodes' | 'bumpVersion'
 > & Partial<Pick<Point, 'activeRunId' | 'lastRunId' | 'nativeSessionId' | 'nativeSessionPath' | 'sessionVersion'>>;
 
 export interface CreateRunInput {

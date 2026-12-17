@@ -726,3 +726,76 @@ export function computeGraphLayout(
     height: totalHeight,
   };
 }
+
+export interface ViewportTransform {
+  x: number;
+  y: number;
+  scale: number;
+}
+
+export const MIN_VIEWPORT_SCALE = 0.35;
+export const MAX_VIEWPORT_SCALE = 1.8;
+export const READABLE_MIN_SCALE = 0.85;
+
+/**
+ * Fit the graph or center a focus node within the unobstructed canvas area.
+ * When a right-hand drawer overlays the canvas, keep the target clear of it
+ * unless the remaining strip would be narrower than 200px (e.g. mobile).
+ */
+export function computeFitViewport({
+  viewportWidth,
+  viewportHeight,
+  rightInset = 0,
+  layoutWidth,
+  layoutHeight,
+  focusNode,
+  mode = 'readable',
+}: {
+  viewportWidth: number;
+  viewportHeight: number;
+  rightInset?: number;
+  layoutWidth: number;
+  layoutHeight: number;
+  focusNode?: Pick<LayoutNode, 'x' | 'y' | 'width' | 'height'>;
+  mode?: 'readable' | 'overview';
+}): ViewportTransform {
+  const visibleW =
+    rightInset > 0 && viewportWidth - rightInset >= 200
+      ? viewportWidth - rightInset
+      : viewportWidth;
+  const pad = visibleW < 640 ? 8 : 16;
+  const availW = Math.max(120, visibleW - pad * 2);
+  const availH = Math.max(120, viewportHeight - pad * 2);
+  // The world already includes CANVAS_PAD on each side of the lanes.
+  const contentW = Math.max(1, layoutWidth - 2 * CANVAS_PAD);
+  const contentH = Math.max(1, layoutHeight - 2 * CANVAS_PAD);
+  const rawFitScale = Math.min(availW / contentW, availH / contentH);
+  const floor = mode === 'overview' ? MIN_VIEWPORT_SCALE : READABLE_MIN_SCALE;
+  const scale = Math.min(1, Math.max(floor, rawFitScale));
+
+  const minX = visibleW - pad - (layoutWidth - CANVAS_PAD) * scale;
+  const maxX = pad - CANVAS_PAD * scale;
+  let x: number;
+  if (contentW * scale <= availW) {
+    x = Math.round((visibleW - layoutWidth * scale) / 2);
+  } else if (focusNode) {
+    const centered = visibleW / 2 - (focusNode.x + focusNode.width / 2) * scale;
+    x = Math.round(Math.min(maxX, Math.max(minX, centered)));
+  } else {
+    x = Math.round(maxX);
+  }
+
+  const minY = viewportHeight - pad - (layoutHeight - CANVAS_PAD) * scale;
+  const maxY = pad - CANVAS_PAD * scale;
+  let y: number;
+  if (contentH * scale <= availH) {
+    y = Math.round(Math.max(maxY, Math.min(48, (viewportHeight - layoutHeight * scale) / 2)));
+  } else if (focusNode) {
+    const centered = viewportHeight * 0.42 - (focusNode.y + focusNode.height / 2) * scale;
+    y = Math.round(Math.min(maxY, Math.max(minY, centered)));
+  } else {
+    y = Math.round(maxY);
+  }
+
+  return { x, y, scale };
+}

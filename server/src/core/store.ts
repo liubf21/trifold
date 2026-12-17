@@ -11,7 +11,7 @@ import type {
 import {
   AUTO_SPAWNS, HARNESSES, isAutoSpawnLimit, isHarness, isReasoningEffort, parseAutoSpawnLimit, PERMISSION_MODES, supportsSeparateEffort,
   type CrossReadRecord, type Edge, type Goal, type GoalGraphSnapshot, type GoalUsageLedger, type GoalUsageSummary,
-  type HarnessKind, type PermissionMode, type Point, type ReasoningEffort, type Run, type Task, type TrifoldSettings, type UsageSummary,
+  type HarnessKind, type PermissionMode, type Point, type ReasoningEffort, type Run, type StaleCode, type Task, type TrifoldSettings, type UsageSummary,
 } from '../../../shared/types.ts';
 import { InvalidRemoteConfigError, normalizeGoalRemote } from '../harnesses/ssh.ts';
 import { hasCompactionEvent, removeRunEvents } from './events.ts';
@@ -36,7 +36,17 @@ export class PointRunConflictError extends Error {}
 
 const id = (prefix: string) => prefix + '_' + randomBytes(4).toString('hex');
 const now = () => new Date().toISOString();
-const jsonColumns = new Set(['conclusion', 'pendingQuestion', 'usage', 'upstreamVersions', 'remote']);
+const jsonColumns = new Set(['conclusion', 'pendingQuestion', 'usage', 'upstreamVersions', 'remote', 'staleCodes']);
+
+function normalizeStalePatch<T extends { staleReason?: string | null; staleCodes?: StaleCode[] }>(input: T): T {
+  if (input.staleCodes !== undefined) {
+    return { ...input, staleCodes: [...new Set(input.staleCodes)] };
+  }
+  if (input.staleReason === null) {
+    return { ...input, staleCodes: [] };
+  }
+  return input;
+}
 const goalFlags = ['autoAdvance', 'pinned', 'archived'] as const;
 const harnessCheck = `CHECK(harness IN (${HARNESSES.map(kind => `'${kind}'`).join(',')}))`;
 const spawnLimitColumn = `maxAutoSpawns INTEGER NOT NULL DEFAULT ${AUTO_SPAWNS.default}
@@ -187,6 +197,7 @@ export class TrifoldStore implements StoreLike {
         model TEXT, status TEXT NOT NULL DEFAULT 'pending'
           CHECK(status IN ('pending','running','needs_human','done','stale','failed')),
         locked_by_human INTEGER NOT NULL DEFAULT 0, conclusion TEXT, pendingQuestion TEXT, staleReason TEXT,
+        staleCodes TEXT NOT NULL DEFAULT '[]',
         version INTEGER NOT NULL DEFAULT 1, activeRunId TEXT, lastRunId TEXT, spawnedByRunId TEXT,
         nativeSessionId TEXT, nativeSessionPath TEXT, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL,
         UNIQUE(goalId, id), FOREIGN KEY(goalId, taskId) REFERENCES tasks(goalId, id) ON DELETE CASCADE
@@ -242,6 +253,17 @@ export class TrifoldStore implements StoreLike {
     }
     if (!goalColumns.has('remote')) this.db.exec('ALTER TABLE goals ADD COLUMN remote TEXT');
     if (goalColumns.has('version')) this.db.exec('ALTER TABLE goals DROP COLUMN version');
+    // Legacy databases stored pinned as a bare 1 flag; assign distinct pin ranks preserving current order.
+    if (this.db.prepare('SELECT 1 FROM goals WHERE pinned > 0 GROUP BY pinned HAVING COUNT(*) > 1 LIMIT 1').get()) {
+      this.db.exec(`
+        WITH ranked AS (
+          SELECT id, ROW_NUMBER() OVER (ORDER BY pinned ASC, updatedAt DESC, rowid DESC) AS rank
+          FROM goals WHERE pinned > 0
+        )
+        UPDATE goals SET pinned = (SELECT rank FROM ranked WHERE ranked.id = goals.id)
+        WHERE pinned > 0
+      `);
+    }
     const pointColumns = this.columns('points');
     if (!pointColumns.has('effort')) this.db.exec('ALTER TABLE points ADD COLUMN effort TEXT');
     if (!pointColumns.has('spawnedByRunId')) this.db.exec('ALTER TABLE points ADD COLUMN spawnedByRunId TEXT');
@@ -250,6 +272,10 @@ export class TrifoldStore implements StoreLike {
     }
     if (!pointColumns.has('sessionVersion')) {
       this.db.exec('ALTER TABLE points ADD COLUMN sessionVersion INTEGER');
+    }
+    if (!pointColumns.has('staleCodes')) {
+      this.db.exec("ALTER TABLE points ADD COLUMN staleCodes TEXT NOT NULL DEFAULT '[]'");
+      this.backfillLegacyStaleCodes();
     }
     if (pointColumns.has('sessionGoalVersion')) this.db.exec('ALTER TABLE points DROP COLUMN sessionGoalVersion');
     const runColumns = this.columns('runs');
@@ -322,6 +348,31 @@ export class TrifoldStore implements StoreLike {
   private columns(table: string) {
     const info = this.db.prepare(`PRAGMA table_info(${table})`).all();
     return new Map(info.map(col => [String(col.name), col]));
+  }
+
+  /** One-time upgrade for pre-staleCodes rows whose context-refresh markers lived only in Chinese prose. */
+  private backfillLegacyStaleCodes(): void {
+    const legacyMarkers: readonly [string, StaleCode][] = [
+      ['目标描述已变更', 'goal_description_changed'],
+      ['目标工作目录已变更', 'goal_cwd_changed'],
+      ['目标远端 SSH 配置已变更', 'goal_remote_changed'],
+      ['任务描述已变更', 'task_description_changed'],
+    ];
+    const rows = this.db.prepare('SELECT id, staleReason FROM points WHERE staleReason IS NOT NULL').all();
+    const update = this.db.prepare('UPDATE points SET staleCodes = ? WHERE id = ?');
+    for (const row of rows) {
+      const reason = String(row.staleReason ?? '');
+      const codes: StaleCode[] = [];
+      for (const part of reason.split('；')) {
+        const normalized = part.replace(/^运行期间/, '');
+        for (const [token, code] of legacyMarkers) {
+          if ((normalized === token || normalized.startsWith(token + ' ')) && !codes.includes(code)) {
+            codes.push(code);
+          }
+        }
+      }
+      if (codes.length) update.run(JSON.stringify(codes), row.id);
+    }
   }
 
   private renameLegacyColumns(table: string, names: string[]) {
@@ -416,6 +467,10 @@ export class TrifoldStore implements StoreLike {
     for (const name of columns) {
       const value = input[name];
       if (value === undefined) continue;
+      if (table === 'goals' && name === 'pinned' && value) {
+        fields.push('pinned = CASE WHEN pinned > 0 THEN pinned ELSE COALESCE((SELECT MAX(pinned) FROM goals WHERE pinned > 0), 0) + 1 END');
+        continue;
+      }
       if (name === 'lockedByHuman' || goalFlags.some(key => key === name)) {
         fields.push(name === 'lockedByHuman' ? 'locked_by_human = ?' : name + ' = ?');
         values.push(Number(value));
@@ -520,7 +575,7 @@ export class TrifoldStore implements StoreLike {
   }
 
   listGoals(): Goal[] {
-    return this.all('SELECT * FROM goals ORDER BY archived ASC, pinned DESC, updatedAt DESC, rowid DESC');
+    return this.all('SELECT * FROM goals ORDER BY archived ASC, (pinned > 0) DESC, pinned ASC, updatedAt DESC, rowid DESC');
   }
 
   getGoal(key: string): Goal | null {
@@ -647,13 +702,15 @@ export class TrifoldStore implements StoreLike {
     });
   }
 
-  updatePoint(key: string, input: UpdatePointInput): Point | null {
+  updatePoint(key: string, rawInput: UpdatePointInput): Point | null {
+    const input = normalizeStalePatch(rawInput);
     const fields: (keyof Point)[] = [
       'title', 'prompt', 'harness', 'model', 'effort', 'lockedByHuman', 'taskId',
-      'status', 'conclusion', 'pendingQuestion', 'staleReason',
+      'status', 'conclusion', 'pendingQuestion', 'staleReason', 'staleCodes',
     ];
     return this.transaction(() => {
-      const current = input.harness !== undefined || input.effort !== undefined ? this.getPoint(key) : null;
+      const needsCurrent = input.harness !== undefined || input.effort !== undefined || input.taskId !== undefined;
+      const current = needsCurrent ? this.getPoint(key) : null;
       if (current) pointEffort(input.harness ?? current.harness, input.effort);
       if (current && input.harness !== undefined && current.harness !== input.harness) {
         // A live worker can still bind its session after an early commit.
@@ -665,7 +722,13 @@ export class TrifoldStore implements StoreLike {
           nativeSessionId: null, nativeSessionPath: null, sessionVersion: null,
         }, [...fields, 'nativeSessionId', 'nativeSessionPath', 'sessionVersion'], input.bumpVersion);
       }
-      return this.update<Point>('points', key, input, fields, input.bumpVersion);
+      const next = current && input.taskId !== undefined && input.taskId !== current.taskId && current.nativeSessionId
+        ? {
+            ...input,
+            staleCodes: [...new Set([...(input.staleCodes ?? current.staleCodes), 'task_description_changed' as const])],
+          }
+        : input;
+      return this.update<Point>('points', key, next, fields, input.bumpVersion);
     });
   }
 
@@ -710,10 +773,11 @@ export class TrifoldStore implements StoreLike {
     });
   }
 
-  updatePointRuntime(key: string, patch: UpdatePointRuntimeInput): Point | null {
+  updatePointRuntime(key: string, rawPatch: UpdatePointRuntimeInput): Point | null {
+    const patch = normalizeStalePatch(rawPatch);
     return this.update<Point>('points', key, patch, [
       'activeRunId', 'lastRunId', 'nativeSessionId', 'nativeSessionPath', 'sessionVersion',
-      'status', 'conclusion', 'pendingQuestion', 'staleReason',
+      'status', 'conclusion', 'pendingQuestion', 'staleReason', 'staleCodes',
     ], patch.bumpVersion);
   }
 
