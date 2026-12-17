@@ -553,8 +553,9 @@ export function parseDshStreamLine(line: string, now = new Date().toISOString())
       if (reason.kind !== 'completed' || typeof row.text !== 'string') {
         const err = object(reason.error);
         const code = string(err.code), message = string(err.message);
-        const failure = (code && message && !message.startsWith(code + ':') ? `${code}: ${message}` : message || code)
-          || 'DSH incomplete final: ' + (string(reason.kind) || 'unknown');
+        const detail = message && code && !message.startsWith(code + ':') ? `${code}: ${message}` : (message || code);
+        const failure = code && !detail.startsWith('dsh: ') ? `dsh: ${detail}`
+          : detail || 'DSH incomplete final: ' + (string(reason.kind) || 'unknown');
         return { events: [], failure };
       }
       return { sessionId, finalMessage: body, events: body ? [event(now, 'message', 'DSH', body, 'ok')] : [] };
@@ -927,13 +928,13 @@ const PERMANENT_FAILURE = new RegExp([
   'content_(?:filter|policy)', 'context[ _](?:window|length)', 'conversation_too_long', 'prompt is too long', 'max_tokens',
   'authenticat', 'unauthori[sz]ed', 'oauth', 'api key', 'permission', 'ineligible', 'invalid_request', 'certificate',
   'cannot use this model',
-  '(?:error|status|http)\\W{0,4}40[01234]\\b',
+  '(?:error|status)\\W{0,4}40[01234]\\b',
   '\\[(?:invalid_argument|not_found|permission_denied|unauthenticated|failed_precondition|out_of_range|unimplemented)\\]',
 ].join('|'), 'i');
-const PERMANENT_CODE = /\b(?:ActionRequiredError|NonRetriableError|CancelledError|ACCOUNT_QUOTA|INVALID_CREDENTIAL|MISSING_CREDENTIAL|CONTEXT_WINDOW_EXCEEDED|MODEL_UNSUPPORTED|UNKNOWN_MODEL|NO_ADAPTER|CLIENT_UPGRADE_REQUIRED)\b|^(?:dsh:\s*)?(?:AUTH|QUOTA|INVALID_REQUEST|HTTP_40[01234]):/m;
+const PERMANENT_CODE = /\b(?:ActionRequiredError|NonRetriableError|CancelledError|ACCOUNT_QUOTA|INVALID_CREDENTIAL|MISSING_CREDENTIAL|CONTEXT_WINDOW_EXCEEDED|MODEL_UNSUPPORTED|UNKNOWN_MODEL|NO_ADAPTER|CLIENT_UPGRADE_REQUIRED)\b|^dsh:\s*(?:AUTH|QUOTA|INVALID_REQUEST|HTTP_40[01234])(?::|$)/m;
 // Rate limits, overload and dropped connections. A bare number is not enough: stderr can hold any text.
 const TRANSIENT_FAILURE = new RegExp([
-  '(?:error|status|rejected|repeated|http|request failed)\\W{0,4}(?:429|50[0234]|529)\\b', 'too many requests', 'rate.?limit',
+  '(?:error|status|rejected|repeated|request failed)\\W{0,4}(?:429|50[0234]|529)\\b', 'too many requests', 'rate.?limit',
   'internal server error', 'bad gateway', 'service unavailable', 'gateway time-?out',
   'overload', 'at capacity', 'capacity_unavailable', 'high demand',
   'stream (?:disconnected|closed|ended)', 'stream failed', 'stream idle timeout', 'transport failed',
@@ -944,12 +945,17 @@ const TRANSIENT_FAILURE = new RegExp([
   '\\bRetriableError:\\s*\\[(?:internal|aborted)\\]',
   '\\bE(?:CONNRESET|CONNREFUSED|TIMEDOUT|AI_AGAIN|NOTFOUND)\\b',
 ].join('|'), 'i');
-const TRANSIENT_CODE = /\b(?:UNAVAILABLE|RESOURCE_EXHAUSTED|DEADLINE_EXCEEDED)\b|^(?:dsh:\s*)?(?:RATE_LIMIT|SERVER|TRANSPORT|TIMEOUT|STREAM_CLOSED|HTTP_(?:429|50[0234]|529)):/m;
+const DSH_TRANSIENT_CODE = /^dsh:\s*(?:RATE_LIMIT|SERVER|TRANSPORT|TIMEOUT|STREAM_CLOSED|HTTP_(?:429|50[0234]|529))(?::|$)/m;
+const TRANSIENT_GRPC = /\b(?:UNAVAILABLE|RESOURCE_EXHAUSTED|DEADLINE_EXCEEDED)\b/;
+const MISSING_FINAL = /^Missing completed (?:DSH|Cursor) final(?:\n|$)/;
 
 /** Whether a failed run ended on something that is likely to pass by itself. Unknown errors are not transient. */
 export function isTransientFailure(error: string | null | undefined): boolean {
   if (!error) return false;
   if (error === RUN_TIMED_OUT) return true;
-  return !PERMANENT_FAILURE.test(error) && !PERMANENT_CODE.test(error) &&
-    (TRANSIENT_FAILURE.test(error) || TRANSIENT_CODE.test(error));
+  if (PERMANENT_FAILURE.test(error) || PERMANENT_CODE.test(error)) return false;
+  // A run without its required terminal frame can carry unrelated warnings in stderr. Only an explicit
+  // `dsh: <CODE>:` diagnostic line makes a missing-final failure transient.
+  if (MISSING_FINAL.test(error)) return DSH_TRANSIENT_CODE.test(error);
+  return TRANSIENT_FAILURE.test(error) || TRANSIENT_GRPC.test(error) || DSH_TRANSIENT_CODE.test(error);
 }

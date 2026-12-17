@@ -595,10 +595,14 @@ async function execute(
     stderr = 'Cursor: Authentication required. Run cursor-agent login (or use the executable set in TRIFOLD_CURSOR_BIN).';
   }
   const missingFinalError = missingFinal ? `Missing completed ${HARNESS_NAMES[harness]} final` : '';
+  const detail = stderr.trim();
   if (failure || code !== 0) {
-    result.error = failure || result.error || stderr.trim() || lastError || missingFinalError || `${harness} exited (${code ?? child.signalCode})`;
+    result.error = failure || result.error
+      || (missingFinal && harness === 'dsh'
+        ? [missingFinalError, detail || lastError].filter(Boolean).join('\n')
+        : detail || lastError || missingFinalError || `${harness} exited (${code ?? child.signalCode})`);
   } else if (missingFinal) {
-    result.error ||= stderr.trim() || lastError || missingFinalError;
+    result.error ||= [missingFinalError, detail || lastError].filter(Boolean).join('\n');
   }
   if (!result.message && lastError) result.error ||= lastError;
   result.stderr = stderr.trim();

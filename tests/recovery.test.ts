@@ -179,19 +179,20 @@ test('only rate limits, overload and dropped connections count as temporary fail
     'socket hang up',
     'No final assistant message\nfetch failed',
     'Run timed out',
-    // DSH real error formats (structured codes and DeepSeek Messages wording).
-    'RATE_LIMIT: Rate limit exceeded',
-    'RATE_LIMIT: DeepSeek Messages request failed (429)',
-    'SERVER: DeepSeek Messages request failed (503)',
-    'SERVER: Overloaded',
-    'SERVER: Upstream failure',
-    'TRANSPORT: DeepSeek Messages transport failed',
-    'TIMEOUT: DeepSeek Messages stream idle timeout',
-    'STREAM_CLOSED: DeepSeek Messages stream ended before message_stop',
+    // DSH real error formats (structured `dsh: <CODE>:` and DeepSeek Messages wording).
+    'dsh: RATE_LIMIT: Rate limit exceeded',
+    'dsh: RATE_LIMIT: DeepSeek Messages request failed (429)',
+    'dsh: SERVER: DeepSeek Messages request failed (503)',
+    'dsh: SERVER: Overloaded',
+    'dsh: SERVER: Upstream failure',
+    'dsh: TRANSPORT: DeepSeek Messages transport failed',
+    'dsh: TIMEOUT: DeepSeek Messages stream idle timeout',
+    'dsh: STREAM_CLOSED: DeepSeek Messages stream ended before message_stop',
     'DeepSeek Messages request failed (503)',
     'DeepSeek Messages transport failed',
     'DeepSeek Messages stream idle timeout',
-    'HTTP_503: https://api.example.com answered HTTP 503',
+    'dsh: HTTP_503: https://api.example.com answered HTTP 503',
+    'Missing completed DSH final\ndsh: TRANSPORT: DeepSeek Messages transport failed',
     // Cursor real stderr error formats (Connect-RPC / RetriableError / AuthNetworkError).
     'RetriableError: [resource_exhausted] Rate limit exceeded',
     'RetriableError: [unavailable] Service temporarily unavailable',
@@ -222,16 +223,22 @@ test('only rate limits, overload and dropped connections count as temporary fail
     'codex exited (SIGKILL)',
     'Process terminated before completion (recovered on startup)',
     // DSH permanent codes and non-transient protocol/shutdown errors.
-    'QUOTA: Quota exceeded for this billing period',
-    'QUOTA: Rate limit 429',
-    'ACCOUNT_QUOTA: balance exhausted',
-    'AUTH: Invalid API key',
-    'CONTEXT_WINDOW_EXCEEDED: prompt is too long for context window',
-    'INVALID_REQUEST: bad payload',
-    'NO_ADAPTER: no adapter registered for provider "deepseek-official"',
+    'dsh: QUOTA: Quota exceeded for this billing period',
+    'dsh: QUOTA: Rate limit 429',
+    'dsh: ACCOUNT_QUOTA: balance exhausted',
+    'dsh: AUTH: Invalid API key',
+    'dsh: CONTEXT_WINDOW_EXCEEDED: prompt is too long for context window',
+    'dsh: INVALID_REQUEST: bad payload',
+    'dsh: NO_ADAPTER: no adapter registered for provider "deepseek-official"',
     'DSH incomplete final: aborted',
     'session "session-1": flush on a closed handle',
     'Missing completed DSH final',
+    'Missing completed DSH final\n[mcp] docs server: fetch failed, continuing without it',
+    // Bare log prefixes and unrelated http text in stderr must never trigger resumes.
+    'SERVER: listening on 3000\nfatal: bad config',
+    'TRANSPORT: stdio\nerror: unknown option',
+    'warn\nTIMEOUT: tool foo',
+    'GET http 503 from localhost test server',
     // Cursor permanent / action-required / non-retriable errors (including RetriableError wrapping invalid_argument).
     'Missing completed Cursor final',
     'ActionRequiredError: [unauthenticated] Invalid credentials',
@@ -793,6 +800,11 @@ process.stdin.on('data', chunk => { prompt += chunk; }).on('end', () => {
     out({ type: 'final', sessionId: session, reason: { kind: 'error', error: { code: 'QUOTA', message: 'Quota exceeded', status: 429 } }, text: '' });
     process.exit(1);
   }
+  if (step === 'warn_nofinal_exit0' || step === 'warn_nofinal_sigkill') {
+    console.error('[mcp] docs server: fetch failed, continuing without it');
+    if (step === 'warn_nofinal_sigkill') process.kill(process.pid, 'SIGKILL');
+    process.exit(0);
+  }
   if (step === 'wait') {
     // Mirror real DSH: SIGTERM triggers graceful exit(0) without a final frame.
     process.on('SIGTERM', () => {
@@ -820,7 +832,7 @@ process.stdin.on('data', chunk => { prompt += chunk; }).on('end', () => {
   await runner.maybeAutoAdvance(goalId);
   await until(() => status(b) === 'done', 'DSH downstream B to finish');
   const [resumedA, failedA] = runs(a);
-  assert.deepEqual([failedA.status, failedA.error], ['failed', 'SERVER: Upstream failure']);
+  assert.deepEqual([failedA.status, failedA.error], ['failed', 'dsh: SERVER: Upstream failure']);
   assert.deepEqual([resumedA.status, resumedA.mode, resumedA.sessionStrategy], ['done', 'resume', 'resume_self']);
   assert.equal(resumedA.nativeSessionId, 'dsh-session-' + a);
   assert.ok(resumedA.compiledPrompt.startsWith(mark(failedA)));
@@ -834,8 +846,21 @@ process.stdin.on('data', chunk => { prompt += chunk; }).on('end', () => {
   await until(() => status(q) === 'failed', 'DSH quota to fail');
   await sleep(300);
   assert.equal(runs(q).length, 1);
-  assert.equal(runs(q)[0].error, 'QUOTA: Quota exceeded');
+  assert.equal(runs(q)[0].error, 'dsh: QUOTA: Quota exceeded');
   store.deletePoint(q);
+
+  // 2b. Missing final with unrelated stderr warning (exit 0 or SIGKILL) keeps Missing completed DSH final and never auto-resumes.
+  for (const mode of ['warn_nofinal_exit0', 'warn_nofinal_sigkill'] as const) {
+    const w = makeDsh('DSH ' + mode);
+    steps(w, mode);
+    await runner.maybeAutoAdvance(goalId);
+    await until(() => status(w) === 'failed', mode + ' to fail');
+    await sleep(300);
+    assert.equal(runs(w).length, 1, mode + ' must not trigger paid resumes');
+    assert.equal(runs(w)[0].error, 'Missing completed DSH final\n[mcp] docs server: fetch failed, continuing without it');
+    assert.equal(isTransientFailure(runs(w)[0].error), false);
+    store.deletePoint(w);
+  }
 
   // 3. Timeout ends DSH (which exits 0 on SIGTERM) with 'Run timed out' and auto-resumes via --session-id.
   process.env.TRIFOLD_RUN_TIMEOUT_MS = '1200';
