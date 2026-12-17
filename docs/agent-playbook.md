@@ -30,6 +30,8 @@ trifold serve --host 127.0.0.1 --port 0 --data-dir "$(mktemp -d)"
 
 Port 0 selects a free port. Flags override `TRIFOLD_HOST`, `TRIFOLD_PORT` (then `PORT`) and `TRIFOLD_DATA_DIR`. Use a separate store per server. This does not isolate provider accounts or native histories.
 
+The server also reads `TRIFOLD_DEFAULT_EFFORT` (default `high`), `TRIFOLD_PERMISSION_MODE` (`workspace-write` or `full-access`, default `workspace-write`), `TRIFOLD_RUN_TIMEOUT_MS` (default `7200000`, for unattended `autoAdvance` Goals), and per-harness binary overrides `TRIFOLD_CLAUDE_BIN`, `TRIFOLD_CODEX_BIN`, `TRIFOLD_AGY_BIN`, `TRIFOLD_DSH_BIN`, and `TRIFOLD_CURSOR_BIN`.
+
 ## 1. Operator workflow
 
 ### 1.1 Build and preview a graph

@@ -20,7 +20,7 @@ Root constitution for AI agents working in or operating Trifold. Keep this file 
 
 ### Explicit Authority & Truthfulness
 - **Human sovereignty**: Human locks, gates, and stops are never silently overridden by automation or planners.
-- **Bounded autonomy & explicit consent**: Keep defaults conservative and bounded; require explicit approval for destructive actions or external/irreversible side effects; never widen scope or bypass gates.
+- **Bounded autonomy & explicit consent**: Keep defaults conservative and bounded; require explicit human approval for destructive actions or external/irreversible side effects; never widen scope or bypass gates.
 - **Fail-closed truthfulness**: Report live reality only—never substitute harnesses silently, fabricate missing metrics as zero, or treat blocked checks or stubs as proof.
 
 ## 2. Public-Safety & Hygiene Rules (Hard Constraints)
@@ -30,7 +30,7 @@ Root constitution for AI agents working in or operating Trifold. Keep this file 
 3. **Public npm registry only**: Every `"resolved"` URL in `package-lock.json` MUST start with `https://registry.npmjs.org/`.
 4. **Never mutate live `~/.trifold` in tests**: Always isolate test data dirs and use ephemeral ports.
 5. **Respect file ownership in parallel runs**: As a Point worker, edit ONLY files owned by your brief.
-6. **PR-only `main`**: Changes reach `main` via PR after CI passes and review threads resolve; never commit, push, or force-push `main`. Require **independent explicit approval** per action: commit, push, PR, merge, tag, publish (one does not imply another). Sign off commits (`git commit -s`).
+6. **PR-only `main`**: Changes reach `main` via PR after CI passes and review threads resolve; never commit, push, or force-push `main`. Require **independent explicit human approval** per action: commit, push, PR, merge, tag, publish (one does not imply another). Sign off commits (`git commit -s`).
 
 ## 3. Where to Read Details (Before Acting)
 
