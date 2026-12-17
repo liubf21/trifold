@@ -32,6 +32,24 @@ test('no line runs behind a card it does not join', () => {
   }
 });
 
+test('a Task box covers only its own columns, and boxes never overlap', () => {
+  const tasks = [0, 1, 2].map(i => ({ id: `t${i}`, title: '', position: i }) as unknown as Task);
+  const points = ['t0-a', 't0-b', 't1-c', 't1-d', 't2-e'].map((id, i) => ({ id, taskId: id.slice(0, 2), title: '', status: 'pending', createdAt: String(i) }) as unknown as Point);
+  const edges = [['t0-a', 't0-b'], ['t0-b', 't1-c'], ['t1-c', 't1-d'], ['t0-a', 't2-e']].map(([from, to]) =>
+    ({ id: `${from}>${to}`, fromPointId: from, toPointId: to }) as unknown as Edge);
+  for (const archived of [new Map(), new Map([['t1-c', [points[0]!]]])]) {
+    const { lanes, nodes } = computeGraphLayout(tasks, points, edges, [], archived);
+    for (const n of nodes) {
+      const l = lanes.find(lane => lane.taskId === n.taskId)!;
+      assert.ok(n.x > l.x && n.x + n.width < l.x + l.width && n.y > l.y && n.y + n.height < l.y + l.height);
+    }
+    for (const [i, a] of lanes.entries()) for (const b of lanes.slice(i + 1)) {
+      assert.ok(a.x + a.width <= b.x || b.x + b.width <= a.x || a.y + a.height <= b.y || b.y + b.height <= a.y, `${a.taskId} overlaps ${b.taskId}`);
+    }
+    assert.equal(lanes[1]!.y, lanes[0]!.y, 'a later step sits beside the first, not below it');
+  }
+});
+
 test('lines into a card mirror lines out of one', () => {
   const task = { id: 't', title: 'T', position: 0 } as unknown as Task;
   const points = ['a', 'b', 'c', 'd'].map((id, i) => ({ id, taskId: 't', title: '', status: 'pending', createdAt: String(i) }) as unknown as Point);

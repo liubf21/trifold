@@ -1623,6 +1623,11 @@ pre {
   color: var(--color-muted);
 }
 
+/* In a narrow box the description gives way before the name does. */
+.tf-lane-count.tf-clamp-1 {
+  flex-shrink: 1000;
+}
+
 .tf-lane-header {
   color: var(--color-ink);
 }

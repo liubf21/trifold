@@ -185,11 +185,18 @@ export function GraphCanvas({
             layout.nodes.find((n) => n.point.status === 'failed' || n.point.status === 'stale')
           : undefined;
 
-      // In the middle where there is room. Otherwise from the top left, panned only as far as the point that needs attention.
+      // In the middle where there is room. Otherwise from the top left.
       const place = (content: number, avail: number) => pad - CANVAS_PAD * scale + Math.max(0, avail - content * scale) / 2;
       const start = { x: place(contentW, availW), y: place(contentH, availH), scale };
       if (mode === 'overview') return { ...start, whole: true };
-      return focusNode && scale > all ? reveal(start, focusNode, rect) : start;
+      if (!focusNode || scale <= all) return start;
+      // Put that point in the middle, without showing empty space past the edge of the graph.
+      const centre = (at: number, size: number, from: number, content: number, avail: number) =>
+        Math.min(from, Math.max(from + Math.min(0, avail - content * scale), pad + avail / 2 - (at + size / 2) * scale));
+      return reveal({
+        x: centre(focusNode.x, focusNode.width, start.x, contentW, availW),
+        y: centre(focusNode.y, focusNode.height, start.y, contentH, availH), scale,
+      }, focusNode, rect);
     },
     [layout.width, layout.height, layout.nodes, layout.nodesById, selectedPointId, liveRunIds, pointsById, edges],
   );
@@ -349,9 +356,10 @@ export function GraphCanvas({
     const el = containerRef.current;
     if (!lane || !el) return;
     const rect = el.getBoundingClientRect();
+    // A box wider than the pane shows its start.
     setTransform((prev) => ({
       scale: prev.scale,
-      x: Math.min(40, rect.width / 2 - (lane.x + lane.width / 2) * prev.scale),
+      x: Math.max(40, (rect.width - lane.width * prev.scale) / 2) - lane.x * prev.scale,
       y: Math.max(24, rect.height * 0.25 - lane.y * prev.scale),
     }));
   }, [focusedTaskId]);

@@ -567,14 +567,17 @@ export function computeGraphLayout(
     });
   }
 
-  // Widen only the gutters with archived inputs, keeping columns aligned across lanes.
+  // Widen only the gutters with archived inputs, keeping columns aligned across lanes. The box on the left ends before it.
+  const badgeSpace = (id: string) => {
+    const count = archivedInputs.get(id)?.length ?? 0;
+    return count ? (count > 1 ? 220 : 128) : 0;
+  };
   const gutters = Array<number>(maxCol + 1).fill(COL_GAP);
   gutters[0] = LANE_PADDING_X;
-  for (const [id, inputs] of archivedInputs) {
+  for (const id of archivedInputs.keys()) {
     const col = depth.get(id);
     if (col === undefined) continue;
-    const badgeWidth = inputs.length > 1 ? 220 : 128;
-    gutters[col] = Math.max(gutters[col], badgeWidth + LANE_PADDING_X);
+    gutters[col] = Math.max(gutters[col], badgeSpace(id) + LANE_PADDING_X + (col ? LANE_PADDING_X + LANE_GAP : 0));
   }
   let laneWidth = 0;
   const columnX = gutters.map(gap => {
@@ -588,7 +591,8 @@ export function computeGraphLayout(
   const nodesById = new Map<string, LayoutNode>();
   const lanes: LayoutLane[] = [];
 
-  let cursorY = CANVAS_PAD;
+  // Each box covers only its own columns, and moves up as far as the boxes before it in those columns allow.
+  const bottom = Array<number>(maxCol + 1).fill(CANVAS_PAD - LANE_GAP);
 
   for (const bucket of laneBuckets) {
     // Group bucket points by topological column
@@ -612,14 +616,20 @@ export function computeGraphLayout(
           Math.max(0, maxRowsInLane - 1) * ROW_GAP;
     const laneHeight = LANE_PADDING_TOP + contentHeight + LANE_PADDING_BOTTOM;
 
+    const firstCol = cols.size ? Math.min(...cols.keys()) : 0;
+    const lastCol = cols.size ? Math.max(...cols.keys()) : 0;
+    const left = columnX[firstCol]! - LANE_PADDING_X - Math.max(0, ...(cols.get(firstCol) ?? []).map(p => badgeSpace(p.id)));
+    const laneY = Math.max(...bottom.slice(firstCol, lastCol + 1)) + LANE_GAP;
+    bottom.fill(laneY + laneHeight, firstCol, lastCol + 1);
+
     lanes.push({
       taskId: bucket.taskId,
       title: bucket.title,
       description: bucket.description,
       isVirtual: bucket.isVirtual,
-      x: CANVAS_PAD,
-      y: cursorY,
-      width: laneWidth,
+      x: left,
+      y: laneY,
+      width: columnX[lastCol]! + NODE_WIDTH + LANE_PADDING_X - left,
       height: laneHeight,
       pointCount: bucket.points.length,
       doneCount: bucket.points.filter((p) => p.status === 'done').length,
@@ -631,7 +641,7 @@ export function computeGraphLayout(
       list.forEach((point, rowIdx) => {
         const x = columnX[col];
         const y =
-          cursorY + LANE_PADDING_TOP + offset + rowIdx * (NODE_HEIGHT + ROW_GAP);
+          laneY + LANE_PADDING_TOP + offset + rowIdx * (NODE_HEIGHT + ROW_GAP);
         const node: LayoutNode = {
           point,
           taskId: bucket.taskId,
@@ -646,8 +656,31 @@ export function computeGraphLayout(
         nodesById.set(point.id, node);
       });
     }
+  }
 
-    cursorY += laneHeight + LANE_GAP;
+  // Cards that share a column of a box follow the height of the cards they are joined to, so lines cross less.
+  // ponytail: one pass from left to right. It matched a search for the best order on most real graphs tried.
+  const joined = new Map<string, LayoutNode[]>(nodes.map(n => [n.point.id, []]));
+  for (const { fromPointId, toPointId } of uniqueEdges) {
+    const [from, to] = [nodesById.get(fromPointId), nodesById.get(toPointId)];
+    if (!from || !to) continue;
+    joined.get(fromPointId)!.push(to);
+    joined.get(toPointId)!.push(from);
+  }
+  const stacks = new Map<string, LayoutNode[]>();
+  for (const n of nodes) {
+    const key = `${n.taskId} ${n.col}`;
+    const stack = stacks.get(key);
+    if (stack) stack.push(n);
+    else stacks.set(key, [n]);
+  }
+  for (const stack of [...stacks.values()].sort((a, b) => a[0]!.col - b[0]!.col)) {
+    const rows = stack.map(n => n.y);
+    const height = new Map(stack.map(n => {
+      const near = joined.get(n.point.id)!;
+      return [n, near.length ? near.reduce((sum, other) => sum + other.y, 0) / near.length : n.y];
+    }));
+    stack.sort((a, b) => height.get(a)! - height.get(b)!).forEach((n, i) => { n.y = rows[i]!; n.rowInCol = i; });
   }
 
   // Index observed cross-session reads by (targetPointId => callerPointId)
@@ -670,7 +703,7 @@ export function computeGraphLayout(
     const to = nodesById.get(edge.toPointId);
     return from && to ? [{ id: edge.id, edge, from, to }] : [];
   });
-  const routes = routeEdges(links.filter(l => l.to.col > l.from.col), nodes, lanes);
+  const routes = routeEdges(links.filter(l => l.to.col > l.from.col), nodes, lanes, columnX);
   for (const { edge, from, to } of links) {
     const pairKey = `${edge.fromPointId}=>${edge.toPointId}`;
     layoutEdges.push({
@@ -705,7 +738,7 @@ export function computeGraphLayout(
   }
 
   const totalWidth = CANVAS_PAD * 2 + laneWidth;
-  const totalHeight = cursorY - LANE_GAP + CANVAS_PAD;
+  const totalHeight = Math.max(...bottom) + CANVAS_PAD;
 
   return {
     nodes,
