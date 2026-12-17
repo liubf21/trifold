@@ -60,6 +60,17 @@ trifold wait --goal "$goal" --timeout 300
 
 For regular use, `npm install -g trifold` gives you `trifold`, `trifold doctor` and `trifold install-skill`. The explicit `trifold serve` command stays headless.
 
+## What we're betting on
+
+Trifold's design rests on four bets:
+
+- **Frontier models and their native agents will co-evolve.** Foundation labs tune their own CLIs and harnesses alongside every new model release. A thick third-party framework competing on tool loops or prompt scaffolding gets wiped out every few months. Trifold stays thin—orchestrating native harnesses instead of rebuilding them.
+- **Combining frontier agents beats betting on a single vendor.** No model wins at every part of a hard job. Pairing different harnesses—one to explore and build, another to audit—breaks correlated blind spots. No lab has an incentive to orchestrate its competitors, so that layer has to stay vendor-neutral.
+- **Sharing raw trajectories beats passing chat summaries.** Handing Agent B a summary from Agent A drops the messy evidence: failed commands, edge cases, exact outputs. Keeping raw sessions folded by default—and letting downstream agents inspect the actual trace on demand—beats lossy telephone.
+- **The real bottleneck in AI work is human intent, not autonomy.** Humans are on the hook for delivery, yet rarely know the exact spec up front. On complex work, intent emerges only after seeing intermediate outputs and steering in detail. Instead of locking you out of a black box or trapping you in one linear chat thread, Trifold lets you lock key decisions, revise one node, and re-run only what depends on it.
+
+**What we're not betting on:** single-shot fixes belong in a plain chat window—don't bring a graph to a five-line edit. Prompt-and-pray full autonomy won't carry complex engineering on its own. Individual models and sessions are disposable; what should survive locally is the task graph: dependencies, raw evidence, and human decisions.
+
 ## Why *Trifold*
 
 The name and core mechanics borrow three ideas from Liu Cixin’s *The Three-Body Problem*:
