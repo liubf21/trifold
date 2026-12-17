@@ -3,7 +3,7 @@
 Machine-readable root contract for AI agents (Claude Code, Codex, Antigravity/AGY, DeepSeek Harness/DSH, Cursor) working in or operating Trifold.
 Full HTTP API, CLI/MCP, context-compilation, and RSI self-iteration manual: `docs/agent-playbook.md`.
 
-**Cold start:** Outside a Point, run `node bin/trifold.mjs doctor --json` (installed CLI: `trifold doctor --json`) in the intended workspace. Check the chosen harness, not just the exit code. No server or model call is required. Only add `--ssh <target>` for an authorized connection. Follow the [operator handoff](docs/agent-playbook.md#cold-start-and-handoff) before dispatch. Inside a Point, use the injected CLI and IDs instead of bootstrapping a second server.
+**Cold start:** Outside a Point, run `node bin/trifold.mjs doctor --json` (installed CLI: `trifold doctor --json`) in the intended workspace. Check the chosen harness, not just the exit code. No server or model call is required. Only add `--ssh <target>` for an authorized connection. Follow the [operator handoff](docs/agent-playbook.md#cold-start-and-handoff) before dispatch. Inside a Point, use the injected CLI and IDs instead of bootstrapping a second server (except an authorized [post-exit live swap](docs/agent-playbook.md#restarting-the-host-server-from-a-hosted-point)).
 
 ## 1. Design Invariants (Non-Negotiable)
 

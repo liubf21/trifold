@@ -28,7 +28,7 @@ Use `trifold` from the same version as the server (in a checkout: `node bin/trif
 
 ## Worker context
 
-Skip operator setup. Never start a second server or answer your own gate. Prefix each command below with `node "$TRIFOLD_CLI"`. The runner supplies:
+Skip operator setup. Never start a second server (except an authorized post-exit live swap per `docs/agent-playbook.md`) or answer your own gate. Prefix each command below with `node "$TRIFOLD_CLI"`. The runner supplies:
 
 - `TRIFOLD_CLI`: CLI entry point; `TRIFOLD_API_URL`: control-plane base URL.
 - `TRIFOLD_GOAL_ID`: default graph; `TRIFOLD_POINT_ID`: caller for cross-reads and target of `ask-human` and `commit`.

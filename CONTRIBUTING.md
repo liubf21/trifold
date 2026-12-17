@@ -49,7 +49,7 @@ Link the issue, explain what changes for users and list the checks you ran. Incl
 
 Never post credentials, private model IDs, local paths, raw sessions or database dumps. Keep lockfile URLs on the public npm registry.
 
-[CI](./.github/workflows/ci.yml) has one required job, `verify`. It requires six combinations of Node 22.18.0 and 24 on Linux, macOS and Windows. All run typecheck, CLI syntax, package acceptance and the web build. Linux and macOS run all non-package tests and browser scenarios; Windows runs the portable subsets listed in the workflow. Linux also checks for private references.
+[CI](./.github/workflows/ci.yml) has one required job, `verify`. It requires six combinations of Node 22.18.0 and 24 on Linux, macOS and Windows. All run CLI syntax, non-package tests (full on Linux and macOS; core, scale, platform, operator, harness and recovery subsets on Windows) and `test:pack` (which also builds `dist/web`). On Node 24, Linux runs `typecheck`, private-reference and public-registry lockfile checks, and all browser scenarios across all three viewports; macOS runs core desktop browser scenarios; Windows runs the portable browser scenarios across all three viewports.
 
 ## Review and merging
 

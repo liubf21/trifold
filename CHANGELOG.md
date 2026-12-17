@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- Discover Codex bundled with VS Code or VS Code Server and AGY in its local install directory. Windows workers can use npm shims and compatible batch launchers.
+
+### Fixed
+- Cancel in-flight Point context/session previews and pending graph refreshes before deleting a Point or Task, preventing transient 404 errors during rapid deletion.
+- Compute blocked-Point readiness and topological graph layout in linear time for large DAGs.
+
 ## [0.10.0] - 2026-12-17
 
 ### Changed

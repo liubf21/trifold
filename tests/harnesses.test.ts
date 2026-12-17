@@ -4179,3 +4179,90 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
     await runner.shutdown();
   }
 });
+
+test('GET /api/health reports live planners and SSH pre-flight launches, and local workers strip stale SSH env', { timeout: 15000 }, async t => {
+  const { store, runner, apiUrl, goalId, bin, create } = await httpFixture(t);
+  const gateDir = mkdtempSync(join(tmpdir(), 'trifold-health-gate-'));
+  t.after(() => rmSync(gateDir, { recursive: true, force: true }));
+  const planReady = join(gateDir, 'plan-ready');
+  const planRelease = join(gateDir, 'plan-release');
+  const sshReady = join(gateDir, 'ssh-ready');
+  const sshRelease = join(gateDir, 'ssh-release');
+
+  writeFileSync(bin, `#!/usr/bin/env node
+const fs = require('node:fs');
+const path = require('node:path');
+if (process.env.TRIFOLD_POINT_ID) {
+  const out = { target: process.env.TRIFOLD_SSH_TARGET ?? null, remoteCwd: process.env.TRIFOLD_REMOTE_CWD ?? null };
+  console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify(out) } }));
+  process.exit(0);
+}
+fs.writeFileSync(${JSON.stringify(planReady)}, '1');
+const timer = setInterval(() => {
+  if (!fs.existsSync(${JSON.stringify(planRelease)})) return;
+  clearInterval(timer);
+  console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify({ summary: 'ok', ops: [] }) } }));
+}, 20);
+`, { mode: 0o755 });
+
+  const sshBin = join(gateDir, 'fake-ssh');
+  writeFileSync(sshBin, `#!/usr/bin/env node
+const fs = require('node:fs');
+fs.writeFileSync(${JSON.stringify(sshReady)}, '1');
+const timer = setInterval(() => {
+  if (!fs.existsSync(${JSON.stringify(sshRelease)})) return;
+  clearInterval(timer);
+  console.error('Connection refused');
+  process.exit(255);
+}, 20);
+`, { mode: 0o755 });
+  setEnv(t, 'TRIFOLD_SSH_BIN', sshBin);
+
+  const waitFor = async (check: () => boolean, label: string) => {
+    const deadline = Date.now() + 8000;
+    while (!check()) {
+      assert.ok(Date.now() < deadline, `timed out waiting for ${label}`);
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+  };
+  const health = async () => (await fetch(apiUrl + '/api/health')).json() as Promise<{
+    activeRunCount: number; activePlannerCount: number; launchingCount: number;
+  }>;
+
+  try {
+    // 1. Live planner is visible on /api/health until planGraph completes.
+    const planPromise = runner.planGraph({ goalId, instruction: 'Check health' });
+    await waitFor(() => existsSync(planReady), 'planner started');
+    const duringPlan = await health();
+    assert.equal(duringPlan.activeRunCount, 0);
+    assert.equal(duringPlan.activePlannerCount, 1);
+    assert.equal(duringPlan.launchingCount, 0);
+    writeFileSync(planRelease, '1');
+    await planPromise;
+    assert.equal((await health()).activePlannerCount, 0);
+
+    // 2. Pending SSH pre-flight check is visible on /api/health until it finishes.
+    const remoteGoal = store.createGoal({ title: 'Remote', remote: { sshTarget: 'devbox', remoteCwd: '/srv/repo' } });
+    const remoteTask = store.createTask({ goalId: remoteGoal.id, title: 'T' });
+    const remotePoint = store.createPoint({ goalId: remoteGoal.id, taskId: remoteTask.id, title: 'P', prompt: 'Check' }).point;
+    const launchPromise = runner.startPointRun({ pointId: remotePoint.id });
+    await waitFor(() => existsSync(sshReady), 'ssh preflight started');
+    const duringLaunch = await health();
+    assert.equal(duringLaunch.activeRunCount, 0);
+    assert.equal(duringLaunch.activePlannerCount, 0);
+    assert.equal(duringLaunch.launchingCount, 1);
+    writeFileSync(sshRelease, '1');
+    await assert.rejects(launchPromise, /Connection refused/);
+    assert.equal((await health()).launchingCount, 0);
+
+    // 3. Local Goal worker never inherits stray TRIFOLD_SSH_TARGET / TRIFOLD_REMOTE_CWD from server process.env.
+    setEnv(t, 'TRIFOLD_SSH_TARGET', 'stale-host');
+    setEnv(t, 'TRIFOLD_REMOTE_CWD', '/stale/cwd');
+    const localPoint = create('Local env check');
+    await runner.startPointRun({ pointId: localPoint });
+    await waitFor(() => store.getPoint(localPoint)?.status === 'done', 'local point done');
+    assert.deepEqual(JSON.parse(store.getPoint(localPoint)!.conclusion!.summary), { target: null, remoteCwd: null });
+  } finally {
+    await runner.shutdown();
+  }
+});

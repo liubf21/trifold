@@ -542,6 +542,9 @@ async function execute(
   const env: NodeJS.ProcessEnv = withHarnessPath({ ...process.env, ...args.env }, bin);
   if (planning) {
     for (const key of Object.keys(env)) if (key.startsWith('TRIFOLD_')) delete env[key];
+  } else if (!args.env?.TRIFOLD_SSH_TARGET) {
+    delete env.TRIFOLD_SSH_TARGET;
+    delete env.TRIFOLD_REMOTE_CWD;
   }
   if (limited && (harness === 'claude' || harness === 'agy' || harness === 'cursor') && args.env?.TRIFOLD_SSH_TARGET) {
     const label = harness === 'agy' ? 'AGY' : HARNESS_NAMES[harness];
@@ -638,6 +641,7 @@ export class HarnessRunner implements HarnessRunnerLike {
   private readonly options: RunnerOptions;
   private readonly activeProcesses = new Map<string, Active>();
   private readonly plannerProcesses = new Set<ChildProcess>();
+  private activePlanners = 0;
   private readonly pausedAutoAdvance = new Map<string, number>();
   private deferredGoals?: Set<string>;
   private shutdownPromise: Promise<void> | undefined;
@@ -664,6 +668,14 @@ export class HarnessRunner implements HarnessRunnerLike {
 
   getLiveRunIds() {
     return Array.from(this.activeProcesses.values(), active => active.runId);
+  }
+
+  getActivePlannerCount() {
+    return Math.max(this.activePlanners, this.plannerProcesses.size);
+  }
+
+  getLaunchingCount() {
+    return this.checking.size;
   }
 
   private runtime(pointId: string, patch: UpdatePointRuntimeInput): Point {
@@ -1095,7 +1107,7 @@ export class HarnessRunner implements HarnessRunnerLike {
   async drainForReload() {
     this.deferredGoals = new Set();
     // An already accepted SSH preflight may still become a live worker.
-    while (this.checking.size || this.activeProcesses.size || this.plannerProcesses.size) {
+    while (this.checking.size || this.activeProcesses.size || this.activePlanners || this.plannerProcesses.size) {
       await new Promise(resolve => setTimeout(resolve, 50));
     }
   }
@@ -1240,18 +1252,23 @@ export class HarnessRunner implements HarnessRunnerLike {
     const settings = this.options.store.getSettings();
     this.checkDispatch();
     const plannerModel = model || settings.defaultModels[harness] || 'default';
-    const result = await execute({
-      harness, prompt, cwd, planning: { timeoutMs }, stopped: () => !!this.shutdownPromise,
-      onSpawn: child => {
-        this.plannerProcesses.add(child);
-        child.once('close', () => this.plannerProcesses.delete(child));
-        if (this.shutdownPromise) terminate(child, 'SIGKILL');
-      },
-      model: plannerModel,
-      effort: resolveEffort(harness, plannerModel, settings.defaultEffort), settings,
-    });
-    if (result.error) throw new Error(result.error);
-    return extractJsonFromText(result.message);
+    this.activePlanners++;
+    try {
+      const result = await execute({
+        harness, prompt, cwd, planning: { timeoutMs }, stopped: () => !!this.shutdownPromise,
+        onSpawn: child => {
+          this.plannerProcesses.add(child);
+          child.once('close', () => this.plannerProcesses.delete(child));
+          if (this.shutdownPromise) terminate(child, 'SIGKILL');
+        },
+        model: plannerModel,
+        effort: resolveEffort(harness, plannerModel, settings.defaultEffort), settings,
+      });
+      if (result.error) throw new Error(result.error);
+      return extractJsonFromText(result.message);
+    } finally {
+      this.activePlanners--;
+    }
   }
 
   async organizeNativeSessions({

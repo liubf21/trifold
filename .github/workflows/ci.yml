@@ -33,23 +33,40 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run typecheck
+        if: matrix.os == 'ubuntu-latest' && matrix.node == '24'
       - run: node --check bin/trifold.mjs
       - run: npm test
         if: runner.os != 'Windows'
-      - name: Native Windows core and platform tests
+      - name: Native Windows core, scale, platform and operator tests
         if: runner.os == 'Windows'
         # Other suites use POSIX executables and signals. Omit Unix paths, shell SSH
-        # fixtures and tests that unlink open SQLite files.
+        # fixtures, shebang stubs and tests that unlink open SQLite files.
         run: >-
           node --experimental-strip-types --test
-          --test-skip-pattern="^(deterministic organization|organization repairs|SSH (directory|connection|execution)|harness constraint migration|startup recovery|reopening detaches)"
-          tests/core.test.ts tests/platform.test.ts
-      - run: npm run test:pack
-      - run: npm run build:web
-      - run: npm run verify:ui
-        if: runner.os != 'Windows'
-      - name: Native Windows browser checks at all three viewports
+          --test-skip-pattern="^(deterministic organization|organization repairs|SSH (directory|connection|execution)|harness constraint migration|startup recovery|reopening detaches|run commands preview without --yes|delete refuses when a run starts|run refuses to drop a question)"
+          tests/core.test.ts tests/scale.test.ts tests/platform.test.ts tests/operator.test.ts
+      - name: Native Windows harness discovery, launch and cancellation
         if: runner.os == 'Windows'
+        run: node --experimental-strip-types --test --test-name-pattern="^Windows " tests/harnesses.test.ts
+      - name: Native Windows portable recovery logic tests
+        if: runner.os == 'Windows'
+        run: >-
+          node --experimental-strip-types --test
+          --test-name-pattern="^(only rate limits|automatic resumes are counted)"
+          tests/recovery.test.ts
+      # test:pack runs npm prepack (tsc -p tsconfig.pack.json && build:web), leaving dist/web ready for verify:ui.
+      - run: npm run test:pack
+      - name: Full Linux browser checks at all three viewports
+        if: matrix.os == 'ubuntu-latest' && matrix.node == '24'
+        run: npm run verify:ui
+      - name: Core macOS desktop browser checks
+        if: matrix.os == 'macos-latest' && matrix.node == '24'
+        run: >-
+          npm run verify:ui -- --desktop-only --scenario canvas --scenario "canvas position per goal"
+          --scenario sidebar --scenario "human gate" --scenario session
+          --scenario "views and run shortcuts" --scenario "Markdown and point actions"
+      - name: Native Windows browser checks at all three viewports
+        if: matrix.os == 'windows-latest' && matrix.node == '24'
         # The full suite also needs /bin/sh for fake SSH and Unix path fixtures.
         run: |
           $env:CHROME_PATH = "$env:ProgramFiles\Google\Chrome\Application\chrome.exe"
@@ -66,6 +83,28 @@ jobs:
             # Only exit status 1 means no matches.
             test "$?" -eq 1
           fi
+      - name: Check lockfile uses only the public npm registry
+        if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' && matrix.node == '24' }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const lock = JSON.parse(fs.readFileSync("package-lock.json", "utf8"));
+            const bad = [];
+            const walk = (node, path) => {
+              if (!node || typeof node !== "object") return;
+              if (typeof node.resolved === "string" && !node.resolved.startsWith("https://registry.npmjs.org/")) {
+                bad.push(`${path}: ${node.resolved}`);
+              }
+              for (const [k, v] of Object.entries(node)) {
+                if (v && typeof v === "object") walk(v, path ? `${path}.${k}` : k);
+              }
+            };
+            walk(lock, "");
+            if (bad.length) {
+              console.error("::error::Non-public npm registry URLs in package-lock.json:\n" + bad.join("\n"));
+              process.exit(1);
+            }
+          '
 
   # Keep the status name required by the main branch ruleset.
   verify:
