@@ -33,13 +33,16 @@ export interface TrifoldSettings {
   maxAutoSpawns: number;
 }
 
-export type PointStatus =
-  | 'pending'
-  | 'running'
-  | 'needs_human'
-  | 'done'
-  | 'stale'
-  | 'failed';
+export const POINT_STATUSES = [
+  'pending',
+  'running',
+  'needs_human',
+  'done',
+  'stale',
+  'failed',
+] as const;
+
+export type PointStatus = (typeof POINT_STATUSES)[number];
 
 export type RunStatus = 'running' | 'done' | 'failed' | 'stopped' | 'interrupted';
 

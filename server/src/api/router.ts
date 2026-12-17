@@ -10,8 +10,8 @@ import type {
   UpdateGoalInput, UpdatePointInput, UpdateTaskInput,
 } from '../../../shared/interfaces.ts';
 import {
-  AUTO_SPAWNS, isAutoSpawnLimit, isHarness, isReasoningEffort, PERMISSION_MODES, REASONING_EFFORTS, SESSION_EVENT_KINDS,
-  type Edge, type Point, type GoalRemoteConfig, type HarnessKind, type OrganizedGoalDraft, type ReasoningEffort,
+  AUTO_SPAWNS, isAutoSpawnLimit, isHarness, isReasoningEffort, PERMISSION_MODES, POINT_STATUSES, REASONING_EFFORTS, SESSION_EVENT_KINDS,
+  type Edge, type Point, type GoalRemoteConfig, type HarnessKind, type OrganizedGoalDraft, type PointStatus, type ReasoningEffort,
   type Run, type SessionEvent, type SessionEventKind, type SshHostEntry, type SshTestResult,
 } from '../../../shared/types.ts';
 import { isActiveHumanGate } from '../../../shared/human-gate.ts';
@@ -174,6 +174,7 @@ const MIME_TYPES: Record<string, string> = {
   '.jpg': 'image/jpeg',
   '.woff2': 'font/woff2',
   '.woff': 'font/woff',
+  '.ttf': 'font/ttf',
   '.ico': 'image/x-icon',
 };
 
@@ -259,6 +260,11 @@ async function readJsonBody<T = Record<string, unknown>>(req: http.IncomingMessa
   return JSON.parse(raw) as T;
 }
 
+function isWithinDir(root: string, target: string): boolean {
+  const rel = path.relative(root, target);
+  return rel !== '' && rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel);
+}
+
 function serveStatic(res: http.ServerResponse, staticDir: string, pathname: string): void {
   if (!fs.existsSync(staticDir)) {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -269,22 +275,80 @@ function serveStatic(res: http.ServerResponse, staticDir: string, pathname: stri
     return;
   }
 
-  const safePath = path.normalize(pathname).replace(/^(\.\.[/\\])+/, '');
-  let filePath = path.join(staticDir, safePath === '/' ? 'index.html' : safePath);
-  if (!filePath.startsWith(staticDir)) {
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(pathname);
+  } catch {
+    sendError(res, 400, 'Invalid path encoding');
+    return;
+  }
+  if (decoded.includes('\0')) {
+    sendError(res, 400, 'Invalid path');
+    return;
+  }
+
+  const root = path.resolve(staticDir);
+  const candidate = path.resolve(root, decoded.startsWith('/') ? '.' + decoded : decoded);
+  if (candidate !== root && !isWithinDir(root, candidate)) {
     sendError(res, 403, 'Forbidden');
     return;
   }
-  if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
-    filePath = path.join(staticDir, 'index.html');
+
+  let filePath = candidate;
+  try {
+    if (!fs.statSync(filePath, { throwIfNoEntry: false })?.isFile()) {
+      filePath = path.join(root, 'index.html');
+      if (!fs.statSync(filePath, { throwIfNoEntry: false })?.isFile()) {
+        sendError(res, 404, 'Not found');
+        return;
+      }
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENAMETOOLONG' || code === 'EINVAL') {
+      sendError(res, 400, 'Invalid path');
+    } else if (code === 'ENOENT' || code === 'ENOTDIR') {
+      sendError(res, 404, 'Not found');
+    } else {
+      sendError(res, 500, 'Failed to read static file');
+    }
+    return;
   }
-  if (!fs.existsSync(filePath)) {
+
+  let realRoot: string;
+  let realFile: string;
+  try {
+    realRoot = fs.realpathSync(root);
+    realFile = fs.realpathSync(filePath);
+  } catch {
     sendError(res, 404, 'Not found');
     return;
   }
-  const ext = path.extname(filePath).toLowerCase();
-  res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'application/octet-stream' });
-  fs.createReadStream(filePath).pipe(res);
+  if (!isWithinDir(realRoot, realFile)) {
+    sendError(res, 403, 'Forbidden');
+    return;
+  }
+
+  const ext = path.extname(realFile).toLowerCase();
+  const stream = fs.createReadStream(realFile);
+  stream.on('error', (error: NodeJS.ErrnoException) => {
+    if (!res.headersSent) {
+      sendError(res, error.code === 'ENOENT' ? 404 : 500, error.code === 'ENOENT' ? 'Not found' : 'Failed to read static file');
+    } else {
+      res.destroy();
+    }
+  });
+  res.on('close', () => {
+    if (!res.writableEnded) stream.destroy();
+  });
+  stream.once('open', () => {
+    if (res.writableEnded || res.destroyed) {
+      stream.destroy();
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'application/octet-stream' });
+    stream.pipe(res);
+  });
 }
 
 function parseUrl(value: string): URL | null {
@@ -926,9 +990,13 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
       const edgeMatch = pathname.match(/^\/api\/edges\/([^/]+)$/);
       if (edgeMatch && method === 'DELETE') {
         const edgeId = decodeURIComponent(edgeMatch[1]);
-        const ok = store.deleteEdge(edgeId);
-        if (!ok) return sendError(res, 404, 'Edge not found');
-        eventBus.publish({ type: 'graph.changed' });
+        const deleted = store.transaction(() => {
+          const edge = store.getEdge?.(edgeId) ?? null;
+          if (!store.deleteEdge(edgeId)) return null;
+          return { goalId: edge?.goalId };
+        });
+        if (!deleted) return sendError(res, 404, 'Edge not found');
+        eventBus.publish({ type: 'graph.changed', ...(deleted.goalId && { goalId: deleted.goalId }) });
         sendJson(res, 200, { ok: true });
         return;
       }
@@ -940,48 +1008,119 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
         const sub = pointMatch[2] || '';
 
         if (!sub && method === 'PATCH') {
-          const body = await readJsonBody<UpdatePointInput>(req);
-          const existing = store.getPoint(pointId);
-          if (!existing) return sendError(res, 404, 'Point not found');
-          if (body.lockedByHuman !== undefined && typeof body.lockedByHuman !== 'boolean') {
-            return sendError(res, 400, 'lockedByHuman must be a boolean');
+          const body = await readJsonBody<Record<string, unknown>>(req);
+          if (!body || typeof body !== 'object' || Array.isArray(body)) {
+            return sendError(res, 400, 'Expected a point patch object');
           }
-          if (body.taskId !== undefined && body.taskId !== existing.taskId) {
-            const conflict = activeMoveConflict(existing, runner);
-            if (conflict) return sendError(res, 409, conflict);
+          const patch: UpdatePointInput = {};
+          if (body.title !== undefined) {
+            if (typeof body.title !== 'string' || !body.title.trim()) {
+              return sendError(res, 400, 'title must be a non-empty string');
+            }
+            patch.title = body.title.trim();
           }
-          const promptChanged = typeof body.prompt === 'string' && body.prompt !== existing.prompt;
-          const conclusionChanged =
-            body.conclusion !== undefined &&
-            JSON.stringify(body.conclusion) !== JSON.stringify(existing.conclusion);
-          const semanticChanged = promptChanged || conclusionChanged;
-          const invalidate = promptChanged && !conclusionChanged && !body.status && existing.status === 'done';
-          // Editing a question cannot manufacture a worker request or an answer.
-          const asked = existing.pendingQuestion;
-          if (body.pendingQuestion) {
-            const { question, options, askedAt } = body.pendingQuestion;
-            body.pendingQuestion = {
-              question, options, askedAt, runId: asked?.runId ?? null, answeredAt: asked?.answeredAt,
-              answer: question === asked?.question ? asked?.answer : undefined,
-            };
-          } else if (body.pendingQuestion === undefined && asked?.answeredAt && conclusionChanged) {
-            // The recorded answer no longer says what was decided.
-            body.pendingQuestion = { ...asked, answer: undefined };
+          if (body.prompt !== undefined) {
+            if (typeof body.prompt !== 'string') return sendError(res, 400, 'prompt must be a string');
+            patch.prompt = body.prompt;
           }
-          const updated = store.updatePoint(pointId, {
-            ...body,
-            lockedByHuman: body.lockedByHuman ?? (promptChanged ? true : undefined),
-            ...(invalidate && outdatedPatch(existing, '节点指令已更新')),
-            bumpVersion: semanticChanged,
-          })!;
+          if (body.lockedByHuman !== undefined) {
+            if (typeof body.lockedByHuman !== 'boolean') return sendError(res, 400, 'lockedByHuman must be a boolean');
+            patch.lockedByHuman = body.lockedByHuman;
+          }
+          if (body.harness !== undefined) {
+            if (!isHarness(body.harness)) return sendError(res, 400, 'Invalid harness');
+            patch.harness = body.harness;
+          }
+          if (body.model !== undefined) {
+            if (body.model !== null && typeof body.model !== 'string') {
+              return sendError(res, 400, 'model must be a string or null');
+            }
+            patch.model = body.model;
+          }
+          if (body.effort !== undefined) {
+            if (body.effort !== null && !isReasoningEffort(body.effort)) {
+              return sendError(res, 400, `effort must be one of: ${REASONING_EFFORTS.join(', ')} or null`);
+            }
+            patch.effort = body.effort;
+          }
+          if (body.status !== undefined) {
+            if (typeof body.status !== 'string' || !(POINT_STATUSES as readonly string[]).includes(body.status)) {
+              return sendError(res, 400, `status must be one of: ${POINT_STATUSES.join(', ')}`);
+            }
+            patch.status = body.status as PointStatus;
+          }
+          if (body.staleReason !== undefined) {
+            if (body.staleReason !== null && typeof body.staleReason !== 'string') {
+              return sendError(res, 400, 'staleReason must be a string or null');
+            }
+            patch.staleReason = body.staleReason;
+          }
+          if (body.taskId !== undefined) {
+            if (typeof body.taskId !== 'string' || !body.taskId.trim()) {
+              return sendError(res, 400, 'taskId must be a non-empty string');
+            }
+            patch.taskId = body.taskId.trim();
+          }
+          if (body.conclusion !== undefined) {
+            if (body.conclusion !== null && (typeof body.conclusion !== 'object' || Array.isArray(body.conclusion))) {
+              return sendError(res, 400, 'conclusion must be an object or null');
+            }
+            patch.conclusion = body.conclusion as UpdatePointInput['conclusion'];
+          }
+          if (body.pendingQuestion !== undefined) {
+            if (body.pendingQuestion !== null && (typeof body.pendingQuestion !== 'object' || Array.isArray(body.pendingQuestion))) {
+              return sendError(res, 400, 'pendingQuestion must be an object or null');
+            }
+            patch.pendingQuestion = body.pendingQuestion as UpdatePointInput['pendingQuestion'];
+          }
 
-          const reason = conclusionChanged
-            ? `上游节点「${updated.title}」结论已手动修订 (v${updated.version})`
-            : `上游节点「${updated.title}」指令变更 (v${updated.version})`;
-          const staledPointIds = semanticChanged ? propagateStale(store, pointId, reason) : [];
+          const result = store.transaction(() => {
+            const existing = store.getPoint(pointId);
+            if (!existing) return null;
+            if (patch.taskId !== undefined && patch.taskId !== existing.taskId) {
+              const conflict = activeMoveConflict(existing, runner);
+              if (conflict) throw new PointRunConflictError(conflict);
+              if (store.getTask(patch.taskId)?.goalId !== existing.goalId) {
+                throw new InvalidTargetTaskError(`Task not found in target goal: ${patch.taskId}`);
+              }
+            }
+            const promptChanged = typeof patch.prompt === 'string' && patch.prompt !== existing.prompt;
+            const conclusionChanged =
+              patch.conclusion !== undefined &&
+              JSON.stringify(patch.conclusion) !== JSON.stringify(existing.conclusion);
+            const semanticChanged = promptChanged || conclusionChanged;
+            const invalidate = promptChanged && !conclusionChanged && !patch.status && existing.status === 'done';
+            // Editing a question cannot manufacture a worker request or an answer.
+            const asked = existing.pendingQuestion;
+            let pendingQuestion = patch.pendingQuestion;
+            if (pendingQuestion) {
+              const { question, options, askedAt } = pendingQuestion;
+              pendingQuestion = {
+                question, options, askedAt, runId: asked?.runId ?? null, answeredAt: asked?.answeredAt,
+                answer: question === asked?.question ? asked?.answer : undefined,
+              };
+            } else if (pendingQuestion === undefined && asked?.answeredAt && conclusionChanged) {
+              // The recorded answer no longer says what was decided.
+              pendingQuestion = { ...asked, answer: undefined };
+            }
+            const updated = store.updatePoint(pointId, {
+              ...patch,
+              ...(pendingQuestion !== undefined && { pendingQuestion }),
+              lockedByHuman: patch.lockedByHuman ?? (promptChanged ? true : undefined),
+              ...(invalidate && outdatedPatch(existing, '节点指令已更新')),
+              bumpVersion: semanticChanged,
+            })!;
 
-          eventBus.publish({ type: 'graph.changed', goalId: existing.goalId, pointId });
-          sendJson(res, 200, { point: updated, staledPointIds });
+            const reason = conclusionChanged
+              ? `上游节点「${updated.title}」结论已手动修订 (v${updated.version})`
+              : `上游节点「${updated.title}」指令变更 (v${updated.version})`;
+            const staledPointIds = semanticChanged ? propagateStale(store, pointId, reason) : [];
+            return { goalId: existing.goalId, point: updated, staledPointIds };
+          });
+          if (!result) return sendError(res, 404, 'Point not found');
+
+          eventBus.publish({ type: 'graph.changed', goalId: result.goalId, pointId });
+          sendJson(res, 200, { point: result.point, staledPointIds: result.staledPointIds });
           return;
         }
 

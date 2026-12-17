@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
-import { once } from 'node:events';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { EventEmitter, once } from 'node:events';
+import fs, { appendFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer, ServerResponse, IncomingMessage } from 'node:http';
 import { Socket } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -3007,4 +3007,176 @@ test('a Point keeps its own effort through the API, patches, forks and migration
   assert.equal(migrated.getPoint(id)?.effort, null);
   assert.equal(migrated.updatePoint(id, { effort: 'high' })?.effort, 'high');
   migrated.close();
+});
+
+test('PATCH point validates inputs without partial writes and commits update + stale propagation atomically', async t => {
+  const { store, goalId, point, request } = apiFixture(t);
+  const a = point('Source'), b = point('Downstream', a);
+  store.updatePoint(a.id, { status: 'done', conclusion });
+  store.updatePoint(b.id, { status: 'done', conclusion });
+  const beforeA = store.getPoint(a.id)!;
+  const beforeB = store.getPoint(b.id)!;
+
+  const otherGoal = store.createGoal({ title: 'Other Goal', cwd: store.dataDir });
+  const otherTask = store.createTask({ goalId: otherGoal.id, title: 'Other Task' });
+  const sameGoalTask = store.createTask({ goalId, title: 'Second Task' });
+
+  for (const invalid of [
+    [],
+    { title: '   ' },
+    { title: 123 },
+    { prompt: 123 },
+    { lockedByHuman: 'yes' },
+    { harness: 'unknown' },
+    { model: 42 },
+    { status: 'bogus' },
+    { staleReason: 1 },
+    { taskId: '   ' },
+    { taskId: 'missing-task' },
+    { taskId: otherTask.id },
+    { conclusion: 'not-an-object' },
+    { conclusion: [] },
+    { pendingQuestion: [] },
+  ]) {
+    await request('PATCH', 'points/' + a.id, invalid as object, 400);
+  }
+  assert.deepEqual(store.getPoint(a.id), beforeA);
+  assert.deepEqual(store.getPoint(b.id), beforeB);
+
+  // Title-only rename trims whitespace, ignores client-supplied bumpVersion, and allows same-goal task moves.
+  const renamed = await request('PATCH', 'points/' + a.id, {
+    title: '  Renamed Source  ',
+    taskId: sameGoalTask.id,
+    bumpVersion: true,
+  });
+  assert.equal(renamed.point.title, 'Renamed Source');
+  assert.equal(renamed.point.taskId, sameGoalTask.id);
+  assert.equal(renamed.point.version, beforeA.version);
+  assert.deepEqual(renamed.staledPointIds, []);
+
+  // A failure during downstream stale propagation rolls back the point update in the same transaction.
+  const snapshotA = store.getPoint(a.id)!;
+  const snapshotB = store.getPoint(b.id)!;
+  const originalUpdatePoint = store.updatePoint.bind(store);
+  let calls = 0;
+  t.mock.method(store, 'updatePoint', (id: string, input: Parameters<TrifoldStore['updatePoint']>[1]) => {
+    if (++calls === 2) throw new Error('Simulated propagation failure');
+    return originalUpdatePoint(id, input);
+  });
+  await request('PATCH', 'points/' + a.id, { prompt: 'Broken mid-transaction' }, 500);
+  assert.deepEqual(store.getPoint(a.id), snapshotA);
+  assert.deepEqual(store.getPoint(b.id), snapshotB);
+});
+
+test('DELETE edge scopes graph.changed SSE notifications to the deleted edge goal', async t => {
+  const { store, goalId, point, request, eventBus } = apiFixture(t);
+  const a = point('A'), b = point('B', a);
+  const [edge] = store.listEdges(goalId);
+  const otherGoal = store.createGoal({ title: 'Other Goal', cwd: store.dataDir });
+
+  const makeSubscriber = (subscribedGoalId: string) => {
+    const frames: string[] = [];
+    const res = new ServerResponse(new IncomingMessage(new Socket()));
+    t.mock.method(res, 'write', (chunk: string) => { frames.push(chunk); return true; });
+    const unsub = eventBus.subscribe(subscribedGoalId, res);
+    t.after(unsub);
+    return frames;
+  };
+  const targetFrames = makeSubscriber(goalId);
+  const otherFrames = makeSubscriber(otherGoal.id);
+
+  await request('DELETE', 'edges/' + edge.id);
+  assert.equal(store.listEdges(goalId).length, 0);
+  assert.equal(targetFrames.length, 1);
+  const payload = JSON.parse(targetFrames[0].replace(/^data:\s*/, ''));
+  assert.equal(payload.type, 'graph.changed');
+  assert.equal(payload.goalId, goalId);
+  assert.equal(otherFrames.length, 0);
+
+  await request('DELETE', 'edges/' + edge.id, {}, 404);
+  assert.equal(targetFrames.length, 1);
+});
+
+test('static file serving enforces root containment, serves .ttf fonts, and handles read errors', async t => {
+  const { store } = fixture(t);
+  const root = mkdtempSync(join(tmpdir(), 'trifold-static-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const staticDir = join(root, 'web');
+  const siblingDir = join(root, 'web-secret');
+  mkdirSync(join(staticDir, 'assets'), { recursive: true });
+  mkdirSync(siblingDir, { recursive: true });
+  writeFileSync(join(staticDir, 'index.html'), '<!doctype html><title>Trifold</title>');
+  writeFileSync(join(staticDir, 'assets', 'font.ttf'), Buffer.from('TTFDATA'));
+  writeFileSync(join(siblingDir, 'secret.txt'), 'TOP_SECRET');
+  let hasSymlink = false;
+  try {
+    symlinkSync(join(siblingDir, 'secret.txt'), join(staticDir, 'assets', 'escape.txt'));
+    hasSymlink = true;
+  } catch { /* Unprivileged Windows accounts may disallow symlink creation. */ }
+
+  const eventBus = new TrifoldEventBus();
+  const runner = new HarnessRunner({ store, eventBus, cliPath: 'trifold', apiUrl: 'http://127.0.0.1:0' });
+  const server = createServer(createRequestHandler({ store, eventBus, runner, staticDir }));
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
+  const port = (server.address() as { port: number }).port;
+  const base = `http://127.0.0.1:${port}`;
+
+  const home = await fetch(base + '/');
+  assert.equal(home.status, 200);
+  assert.match(home.headers.get('content-type') ?? '', /^text\/html/);
+  assert.match(await home.text(), /Trifold/);
+
+  const font = await fetch(base + '/assets/font.ttf');
+  assert.equal(font.status, 200);
+  assert.equal(font.headers.get('content-type'), 'font/ttf');
+  assert.equal(await font.text(), 'TTFDATA');
+
+  const spa = await fetch(base + '/goals/g_12345678');
+  assert.equal(spa.status, 200);
+  assert.match(await spa.text(), /Trifold/);
+
+  const traversal = await fetch(base + '/..%2fweb-secret/secret.txt');
+  assert.equal(traversal.status, 403);
+  assert.doesNotMatch(await traversal.text(), /TOP_SECRET/);
+
+  const badEncoding = await fetch(base + '/%E0%A4%A');
+  assert.equal(badEncoding.status, 400);
+  await badEncoding.text();
+
+  const nulPath = await fetch(base + '/%00index.html');
+  assert.equal(nulPath.status, 400);
+  await nulPath.text();
+
+  if (hasSymlink) {
+    const escaped = await fetch(base + '/assets/escape.txt');
+    assert.equal(escaped.status, 403);
+    assert.doesNotMatch(await escaped.text(), /TOP_SECRET/);
+  }
+
+  // Filesystem stat errors return a controlled response instead of crashing the server.
+  const originalStatSync = fs.statSync;
+  const statMock = t.mock.method(fs, 'statSync', ((target: fs.PathLike, options?: fs.StatSyncOptions) => {
+    if (String(target).endsWith('too-long-segment')) {
+      throw Object.assign(new Error('ENAMETOOLONG'), { code: 'ENAMETOOLONG' });
+    }
+    return originalStatSync(target, options as never);
+  }) as unknown as typeof fs.statSync);
+  const tooLong = await fetch(base + '/assets/too-long-segment');
+  assert.equal(tooLong.status, 400);
+  assert.deepEqual(await tooLong.json(), { error: 'Invalid path' });
+  statMock.mock.restore();
+  const afterStatErr = await fetch(base + '/');
+  assert.equal(afterStatErr.status, 200);
+  assert.match(await afterStatErr.text(), /Trifold/);
+
+  // Stream read errors before headers return 500 JSON instead of crashing the server.
+  t.mock.method(fs, 'createReadStream', () => {
+    const broken = Object.assign(new EventEmitter(), { destroy() {} });
+    process.nextTick(() => broken.emit('error', Object.assign(new Error('EACCES'), { code: 'EACCES' })));
+    return broken as unknown as ReturnType<typeof fs.createReadStream>;
+  });
+  const readErr = await fetch(base + '/assets/font.ttf');
+  assert.equal(readErr.status, 500);
+  assert.deepEqual(await readErr.json(), { error: 'Failed to read static file' });
 });
