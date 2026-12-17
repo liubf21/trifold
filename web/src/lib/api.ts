@@ -42,6 +42,8 @@ export interface HealthResponse {
   dataDir: string;
   activeRunCount?: number;
   activeRunGoalIds?: string[];
+  activePlannerCount?: number;
+  launchingCount?: number;
 }
 
 export class ApiError extends Error {
