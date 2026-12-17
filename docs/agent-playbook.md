@@ -286,20 +286,35 @@ Never test against the live store or port. Use an isolated checkout for builds i
 
 ### 3.3 Safe Rebuild & Restart After Code Edits
 
-`trifold serve --watch` in a trusted development installation drains workers, planners and accepted SSH checks before backend reload. New starts and plans are refused during drain. A watch reload reconsiders only deferred automatic dispatches, which may incur charges. Recheck state after reconnecting. Watch mode neither rebuilds the UI nor provides schema rollback.
+- **`trifold serve --supervised`** (recommended for self-hosted RSI and explicit upgrades): runs under the reload supervisor **without** file watching. Reload happens only when explicitly triggered via `trifold reload --yes`, `POST /api/server/reload`, or `SIGHUP` (POSIX). Triggering reload enters drain synchronously (pausing new runs, planners, and `autoAdvance` waves without killing live workers), waits for active work to finish, verifies the new code in a candidate process, swaps the port, and hands deferred `autoAdvance` Goals and waiting auto-resumes to the new generation. If the replacement fails to load or bind, the previous generation stays active and reports `lastReloadError` on `/api/health`.
+- **`trifold serve --watch`** in a trusted development installation adds automatic backend file watching on top of the same supervisor. It neither rebuilds the UI nor provides schema rollback.
 
-**A live swap requires separate authorization. A normal startup can launch paid work in any Goal with auto-advance enabled.** Never stop or replace the host server synchronously from inside a running Point: `SIGTERM` triggers worker shutdown, killing the Point's own process group and marking its Run `interrupted` or `stopped`. With explicit authorization, a hosted Point may perform a [post-exit live swap](#restarting-the-host-server-from-a-hosted-point) via a detached handoff instead.
+**A live swap requires separate authorization. A normal startup can launch paid work in any Goal with auto-advance enabled.** Never stop or replace the host server synchronously from inside a running Point: `SIGTERM` triggers worker shutdown, killing the Point's own process group and marking its Run `interrupted` or `stopped`. With explicit authorization, a hosted Point may trigger a supervised reload (`trifold reload --yes`) or, on an unsupervised server, perform a [post-exit live swap](#restarting-the-host-server-from-a-hosted-point) via a detached handoff.
 
 1. Drain all Goals using the [server-wide health check](http-api.md#server-and-event-stream), not a single Goal's `status`.
 2. Run `npm run typecheck && npm test && npm run build:web`, the full browser gate for Web changes and `npm run test:pack` for packaging or launch changes.
 3. Smoke-test the isolated build: check health and the rebuilt UI, then use `create-goal` and `graph`. Stop the test instance and clean up its store.
-4. Recheck that `activeRunCount`, `activePlannerCount` and `launchingCount` are all zero. Send `SIGTERM` to the intended server, wait for port release and restart the matching installation with the same settings. Recheck health and `trifold graph --goal "$goal"` for unexpected failures or interrupted Runs.
+4. For a supervised server (`reloadable: true`), apply the verified checkout/build and run `trifold reload --yes --wait` (from outside a Point) to verify the new generation binds cleanly. For an unsupervised server, recheck that `activeRunCount`, `activePlannerCount` and `launchingCount` are all zero, send `SIGTERM` to the intended server, wait for port release and restart the matching installation with the same settings. Recheck health and `trifold graph --goal "$goal"` for unexpected failures or interrupted Runs.
 
 Shutdown stops workers; forced termination can leave child processes. After a crash, orphaned Runs become `interrupted` and Points may be `failed`. Check for stray writers before retrying.
 
 #### Restarting the host server from a hosted Point
 
-Self-hosted RSI requires a Point to be able to hand off a verified rebuild and restart without killing itself mid-turn. Follow this post-exit swap contract:
+Self-hosted RSI requires a Point to hand off a verified rebuild and restart without killing itself mid-turn.
+
+##### Preferred path: supervised server (`reloadable: true`)
+
+Check `GET /api/health` first. When `reloadable === true` (started with `trifold serve --supervised` or `--watch`, **not** while editing the live checkout under `--watch`):
+
+1. **Obtain explicit human authorization** for the reload. Never trigger a self-reload from an automatic retry or unattended resume turn without fresh confirmation.
+2. **Verify first in an isolated worktree** (per §3.2): build, test and smoke-check the exact target revision before touching the live checkout.
+3. **Update the live checkout only when idle besides this Point:** confirm `GET /api/health` reports `ok: true`, `reloadable: true`, `activeRunCount === 1`, `activePlannerCount === 0`, `launchingCount === 0` (and clean working tree on the expected `old_rev`). Advance the live checkout and run `npm ci` / `npm run build:web` if needed; if any step fails, restore `old_rev` and abort before requesting reload.
+4. **Schedule the reload and exit:** run `node "$TRIFOLD_CLI" reload --yes --json` (or `POST /api/server/reload`) — **never** pass `--wait` from inside a running Point (it is refused because waiting deadlocks drain). The server enters drain synchronously before replying `202`, so you do **not** need to disable `autoAdvance` on any Goal: when this Point exits, downstream work is deferred to the new generation instead of racing on the old process, and the supervisor forks the new server from its own clean environment.
+5. **Exit immediately** and report the target/previous revisions and post-reload checks (`GET /api/health` confirming `generation` incremented and `reloading: false`, plus a browser hard-refresh if Web assets changed).
+
+##### Fallback path: unsupervised server (`reloadable: false`)
+
+When the host server was started without `--supervised`, follow this post-exit swap contract:
 
 1. **Confirm authorization, `autoAdvance` state, and scope.** Obtain explicit human authorization for the swap. List every Goal with `autoAdvance: true` via `GET /api/goals`, **above all this Point's own Goal**, and ask the human to turn `autoAdvance` off for the swap (or explicitly authorize turning it off before handoff). Leaving `autoAdvance` on in this Goal can launch ready downstream work right after this Point exits—before the helper sees zero—and restarting can resume interrupted Runs and dispatch ready work in any Goal where `autoAdvance` remains enabled. Never trigger a self-restart from an automatic retry or unattended resume turn without fresh confirmation. **Do not use this procedure with `trifold serve --watch`**: watch mode reloads backend changes on its own and changes the server PID when files update; stop watch mode from outside or let the human restart it. If the worker's sandbox blocks loopback access or signaling the host process, stop and give the human the exact restart commands rather than bypassing sandbox limits.
 2. **Verify first in an isolated worktree.** Build, test and smoke-check the exact target revision in a **separate worktree** before starting any handoff (per §3.2). Never edit, switch branches or build inside the live server's checkout while workers, planners or launches are active.

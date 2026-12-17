@@ -154,10 +154,14 @@ interface RouterDeps {
   eventBus: EventBusLike & {
     subscribe(goalId: string | null, res: http.ServerResponse): () => void;
   };
-  runner: Pick<HarnessRunner, keyof HarnessRunnerLike | 'selectWave' | 'isLaunching' | 'getActivePlannerCount' | 'getLaunchingCount'>;
+  runner: Pick<
+    HarnessRunner,
+    keyof HarnessRunnerLike | 'selectWave' | 'isLaunching' | 'getActivePlannerCount' | 'getLaunchingCount' | 'isReloading' | 'beginDrain'
+  >;
   staticDir: string;
   apiUrl?: string;
   cliPath?: string;
+  reload?: { readonly generation: number; request: () => void; lastError?: () => string | null };
   pickDirectory?: (initialPath?: string) => Promise<PickDirectoryResult>;
   listSshHosts?: () => SshHostEntry[];
   testSsh?: (remote: GoalRemoteConfig) => Promise<SshTestResult>;
@@ -387,10 +391,38 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           const goalId = store.getRun(id)?.goalId;
           if (goalId) activeRunGoalIds.add(goalId);
         }
+        const lastReloadError = deps.reload?.lastError?.() ?? null;
         sendJson(res, 200, {
           ok: true, harnesses, settings, dataDir: store.dataDir,
           activeRunCount: liveRunIds.length,
           activeRunGoalIds: [...activeRunGoalIds].sort(),
+          activePlannerCount: runner.getActivePlannerCount(),
+          launchingCount: runner.getLaunchingCount(),
+          reloadable: Boolean(deps.reload),
+          reloading: runner.isReloading(),
+          ...(deps.reload && { generation: deps.reload.generation }),
+          ...(lastReloadError && { lastReloadError }),
+        });
+        return;
+      }
+
+      // POST /api/server/reload — drain active work and reload under the supervisor
+      if (method === 'POST' && pathname === '/api/server/reload') {
+        if (!deps.reload) {
+          return sendError(
+            res, 501,
+            'Graceful reload requires supervised mode. Start Trifold with `trifold serve --supervised` (or `--watch`).',
+          );
+        }
+        const alreadyDraining = runner.beginDrain();
+        deps.reload.request();
+        const liveRunIds = runner.getLiveRunIds();
+        sendJson(res, 202, {
+          ok: true,
+          status: 'draining',
+          alreadyDraining,
+          generation: deps.reload.generation,
+          activeRunCount: liveRunIds.length,
           activePlannerCount: runner.getActivePlannerCount(),
           launchingCount: runner.getLaunchingCount(),
         });

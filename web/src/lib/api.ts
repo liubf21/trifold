@@ -44,6 +44,10 @@ export interface HealthResponse {
   activeRunGoalIds?: string[];
   activePlannerCount?: number;
   launchingCount?: number;
+  reloadable?: boolean;
+  reloading?: boolean;
+  generation?: number;
+  lastReloadError?: string;
 }
 
 export class ApiError extends Error {

@@ -16,7 +16,19 @@ const REPO_ROOT = path.resolve(import.meta.dirname, '../..');
 const STATIC_DIR = path.join(REPO_ROOT, 'dist/web');
 const CLI_PATH = path.join(REPO_ROOT, 'bin/trifold.mjs');
 
-type ServerOptions = { port?: number | string; host?: string; dataDir?: string; seed?: boolean; /** Check unattended Goals on start (default true). */ recover?: boolean };
+export type ReloadControl = {
+  readonly generation: number;
+  request: () => void;
+  lastError?: () => string | null;
+};
+
+type ServerOptions = {
+  port?: number | string; host?: string; dataDir?: string; seed?: boolean;
+  /** Check unattended Goals on start (default true). */
+  recover?: boolean;
+  /** Supervisor hook for graceful drain-and-reload (`--supervised` / `--watch`). */
+  reload?: ReloadControl;
+};
 
 export function startServer(options: ServerOptions = {}) {
   const rawPort = options.port ?? PORT;
@@ -46,7 +58,7 @@ export function startServer(options: ServerOptions = {}) {
   }
 
   const app = {
-    ...runtime, server, runner, staticDir: STATIC_DIR, port, host,
+    ...runtime, server, runner, staticDir: STATIC_DIR, port, host, reload: options.reload,
     get apiUrl() { return apiUrl(); },
   };
   server.on('request', createRequestHandler(app));
