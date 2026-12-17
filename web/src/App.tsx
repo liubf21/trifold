@@ -1,5 +1,5 @@
 import { isActiveHumanGate } from '../../shared/human-gate.ts';
-import { displayTasks, goalLabel, showEnglishStarter, starterPoint } from './lib/starter.ts';
+import { displayTasks, goalDescription, goalLabel, showEnglishStarter, starterPoint } from './lib/starter.ts';
 import { language, subscribeLanguage, tr } from './lib/i18n.ts';
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, useLayoutEffect } from 'react';
 import { flushSync } from 'react-dom';
@@ -1117,26 +1117,11 @@ export function App() {
                   <strong>{goalLabel(selectedGoal)}</strong>
                   {selectedGoal.archived && <p>{tr('已归档')}</p>}
                   {livePointCount > 0 && <p>{livePointCount} {tr('运行中')}</p>}
-                  {selectedGoal.remote ? (
-                    <p>
-                      <button
-                        type="button"
-                        className="tf-btn tf-btn-sm tf-mono tf-goal-info-ssh"
-                        aria-label={tr('查看 SSH 会话')}
-                        title={remoteInfo}
-                        onClick={() => {
-                          goalInfoRef.current?.hidePopover?.();
-                          setImportMode('remote');
-                        }}
-                      >
-                        SSH · {selectedGoal.remote.sshTarget}:{selectedGoal.remote.remoteCwd}
-                      </button>
-                    </p>
-                  ) : selectedGoal.cwd ? (
-                    <p className="tf-mono">{selectedGoal.cwd}</p>
-                  ) : null}
-                  {selectedGoal.description && (
-                    <p className="tf-goal-info-desc">{selectedGoal.description}</p>
+                  {(remoteInfo || selectedGoal.cwd) && (
+                    <p className="tf-mono">{remoteInfo || selectedGoal.cwd}</p>
+                  )}
+                  {goalDescription(selectedGoal) && (
+                    <p className="tf-goal-info-desc">{goalDescription(selectedGoal)}</p>
                   )}
                   <div className="tf-goal-info-actions">
                     <button
@@ -1157,6 +1142,19 @@ export function App() {
                       <FileText size={14} aria-hidden="true" />
                       <span>{tr('背景')}</span>
                     </button>
+                    {selectedGoal.remote && (
+                      <button
+                        type="button"
+                        className="tf-btn"
+                        aria-label={tr('查看 SSH 会话')}
+                        onClick={() => {
+                          goalInfoRef.current?.hidePopover?.();
+                          setImportMode('remote');
+                        }}
+                      >
+                        {tr('查看 SSH 会话')}
+                      </button>
+                    )}
                   </div>
                   <UsagePanel usage={ledger && ledger.usage} runs={goalRuns} />
                 </div>

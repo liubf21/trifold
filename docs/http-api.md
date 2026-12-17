@@ -144,7 +144,7 @@ Trifold does not edit SSH configuration or replay remote commands. Batch indepen
 
 ## SSH session browsing and snapshots
 
-In an SSH Goal, open the SSH badge in the top bar or the SSH Sessions tab in the session import dialog. Use Preview for read-only browsing, or Import Snapshot to copy one transcript into the selected Task as a local Point. No background synchronization, agent launch, model call or remote service is involved. A snapshot can contain sensitive prompts, tool output and reasoning. Only import content you trust and may retain locally.
+In an SSH Goal, open the Goal details dropdown in the top bar (or the SSH Sessions tab in the session import dialog). Use Preview for read-only browsing, or Import Snapshot to copy one transcript into the selected Task as a local Point. No background synchronization, agent launch, model call or remote service is involved. A snapshot can contain sensitive prompts, tool output and reasoning. Only import content you trust and may retain locally.
 
 The SSH account needs `node` on its non-interactive PATH (use Node 24). Each request runs a one-shot reader via BatchMode SSH with a 30-second timeout. It scans Codex `$CODEX_HOME/sessions` (default `~/.codex/sessions`) and Antigravity `~/.gemini/antigravity/brain` JSONL transcripts only. A discoverable session must declare the **same resolved directory** as the current Goal's remote workspace in its first 256 KiB. Child directories, unknown workspaces, database-only metadata, and compressed archives are not included.
 

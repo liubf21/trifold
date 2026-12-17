@@ -857,7 +857,7 @@ function createPageChecks(fixture, width, height) {
     await click(newGoalForm + ' button[type="submit"]', '创建');
     await audit('remote ssh goal created', () => !$(newGoalForm) &&
       !!$(nav + ' [aria-label="远端 SSH 目标"]') &&
-      (mobile || !!find('.tf-topbar', 'SSH · devbox:/srv/repo')));
+      (mobile || !!find('.tf-topbar', 'devbox:/srv/repo')));
     await openSidebar();
     await click(action('新建目标'));
     await click(newGoalForm + ' [role="tab"]', '远端 SSH');
@@ -882,7 +882,11 @@ function createPageChecks(fixture, width, height) {
     } else {
       await click('.tf-topbar [popovertarget]');
       await frame();
-      await click('.tf-goal-info [aria-label="查看 SSH 会话"]');
+      const detail = $('.tf-goal-info:popover-open');
+      check(detail?.innerText.includes('devbox:/srv/repo') && detail.innerText.includes('本地暂存目录：') &&
+        detail.scrollWidth <= detail.clientWidth + 1, 'SSH popover missing remote/local paths or overflows');
+      checkTarget($('.tf-goal-info:popover-open [aria-label="查看 SSH 会话"]'));
+      await click('.tf-goal-info:popover-open [aria-label="查看 SSH 会话"]');
     }
     await audit('SSH list', () => !!find('.tf-import-row', 'Inspect remote changes'));
     check(!find('.tf-import-row', 'Design the alpha pipeline'), 'local results leaked into SSH tab');
@@ -2217,7 +2221,11 @@ function createPageChecks(fixture, width, height) {
     await click(nav + ' form button[type="submit"]', 'Save');
     await wait(() => !!$(action('Edit task Main task')), 'saved task');
     await closeSidebar();
-    checkTarget($('.tf-topbar button[aria-label="Goal background"]'));
+    await click('.tf-topbar [popovertarget]');
+    await frame();
+    checkTarget($('.tf-goal-info:popover-open button[aria-label="Goal background"]'));
+    await click('.tf-topbar [popovertarget]');
+    await frame();
     checkTarget(find('.tf-lane button', 'Write the first step'));
     await click('.tf-lane button', 'Write the first step');
     await audit('first step form', () => !!$('#cp-task'));

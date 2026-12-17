@@ -272,16 +272,6 @@ pre,
   margin-top: 10px;
 }
 
-.tf-goal-info-ssh {
-  max-width: 100%;
-  min-height: 32px;
-  height: auto;
-  padding: 6px 10px;
-  white-space: normal;
-  text-align: left;
-  overflow-wrap: anywhere;
-}
-
 .tf-ledger {
   min-width: 0;
   color: var(--color-body);
