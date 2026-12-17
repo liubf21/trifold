@@ -620,7 +620,10 @@ async function archiveTask(argv: string[], archived: boolean) {
   if (positionals.length !== 1) {
     throw new CliError(`Usage: trifold ${archived ? 'archive' : 'restore'}-task <taskId>`, EXIT.usage);
   }
-  const result = await request<{ task: Task }>(`tasks/${id(positionals[0])}`, { archived }, undefined, PATCH);
+  const body: { archived: boolean; callerPointId?: string; runId?: string } = { archived };
+  if (process.env.TRIFOLD_POINT_ID) body.callerPointId = process.env.TRIFOLD_POINT_ID;
+  if (process.env.TRIFOLD_RUN_ID) body.runId = process.env.TRIFOLD_RUN_ID;
+  const result = await request<{ task: Task }>(`tasks/${id(positionals[0])}`, body, undefined, PATCH);
   if (values.json) return printJson(result);
   console.log(`${archived ? 'Archived' : 'Restored'} ${result.task.title} (${result.task.id}).`);
 }
@@ -741,12 +744,17 @@ const commands: Record<string, (argv: string[]) => Promise<void>> = {
   'create-goal': createGoal, apply, edit, unlink, move, fork, delete: remove, settings,
 };
 
+const WORKER_ALLOWED = new Set(['status', 'reload', 'archive-task', 'restore-task']);
+
 /** Runs a command meant for the person or agent operating Trifold. Returns false for any other command. */
 export async function runOperatorCommand(name: string, argv: string[]): Promise<boolean> {
   if (!Object.hasOwn(commands, name)) return false;
   try {
-    if ((process.env.TRIFOLD_POINT_ID || process.env.TRIFOLD_RUN_ID) && name !== 'status' && name !== 'reload') {
-      throw new CliError(`${name} is for operators. Workers use spawn-point, link, ask-human and commit.`, EXIT.usage);
+    if ((process.env.TRIFOLD_POINT_ID || process.env.TRIFOLD_RUN_ID) && !WORKER_ALLOWED.has(name)) {
+      throw new CliError(
+        `${name} is for operators. Workers use status, reload, spawn-point, link, archive-task, restore-task, ask-human and commit.`,
+        EXIT.usage,
+      );
     }
     await commands[name](argv);
   } catch (error) {

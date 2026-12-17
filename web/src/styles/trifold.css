@@ -674,9 +674,24 @@ pre {
   background: var(--color-surface-hover);
 }
 
+.tf-global-row-body {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+
+.tf-global-row-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 8px;
+  min-width: 0;
+}
+
 .tf-global-row .tf-clamp-2 {
   color: var(--color-muted);
   font-size: var(--text-caption);
+  overflow-wrap: anywhere;
 }
 
 .tf-ledger {

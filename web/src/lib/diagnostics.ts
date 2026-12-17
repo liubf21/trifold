@@ -46,6 +46,8 @@ const explanations = new Map([
   ['AI 整理失败，请重试或改用按目录整理（0 Token）。', 'AI grouping failed. Try again or group by folder without AI.'],
   ['Agent 派生新节点 (spawn-point)', 'Agent spawned a point (spawn-point)'],
   ['Agent 添加依赖边 (link)', 'Agent added a dependency (link)'],
+  ['Agent 归档任务泳道 (archive-task)', 'Agent archived a task (archive-task)'],
+  ['Agent 恢复任务泳道 (restore-task)', 'Agent restored a task (restore-task)'],
   ['Agent 提交节点结论 (commit)', 'Agent submitted a result (commit)'],
   ['发起人类拍板请求 (ask-human)', 'Decision requested (ask-human)'],
   ['节点指令已更新', 'Brief changed'],

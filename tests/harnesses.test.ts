@@ -1548,12 +1548,15 @@ finish();
       assert.equal(finalA.conclusion?.source, source);
       assert.equal(finalA.sessionVersion, run.pointVersion);
       assert.match(finalA.staleReason ?? '', scope === 'goal' ? /目标描述已变更/ : /任务描述已变更/);
+      assert.deepEqual(finalA.staleCodes, [scope === 'goal' ? 'goal_description_changed' : 'task_description_changed']);
       assert.equal(store.getPoint(b)?.status, 'pending');
       assert.deepEqual(store.listRunsForPoint(b), []);
       assert.ok(!getReadyPoints(store.listPoints(goalId), store.listEdges(goalId), true).some(p => p.id === b));
 
+      // Even if display text is replaced/translated, structured staleCodes still trigger refresh.
+      const withEnglishCopy = store.updatePoint(a, { staleReason: 'Changed mid-run (EN)' })!;
       const resumed = planPointContext({
-        goal: store.getGoal(goalId)!, task: store.getTask(taskId)!, point: finalA,
+        goal: store.getGoal(goalId)!, task: store.getTask(taskId)!, point: withEnglishCopy,
         allPoints: store.listPoints(goalId), edges: store.listEdges(goalId),
         previousRuns: store.listRunsForPoint(a), apiUrl, cliPath: 'trifold', mode: 'resume',
       });
@@ -2111,15 +2114,41 @@ test('ready runs honor slots and stopping restores stale state', async t => {
   writeFileSync(bin, '#!/usr/bin/env node\nsetInterval(() => {}, 5000);', { mode: 0o755 });
   const { point } = store.createPoint({ goalId, taskId, title: 'A', prompt: 'test' });
   const other = store.createPoint({ goalId, taskId, title: 'B', prompt: 'other' }).point;
-  store.updatePoint(point.id, { status: 'stale', staleReason: 'changed' });
+  store.updatePoint(point.id, { status: 'stale', staleReason: 'changed', staleCodes: ['goal_description_changed'] });
   const { startedRuns, skippedPointIds } = await runner.runReadyPoints({ goalId, includeStale: true, maxConcurrency: 1 });
   const stopped = await runner.stopPointRun(point.id);
   assert.equal(startedRuns.length, 1);
   assert.deepEqual(skippedPointIds, [other.id]);
   assert.equal(stopped?.status, 'stale');
   assert.equal(stopped?.staleReason, 'changed');
+  assert.deepEqual(stopped?.staleCodes, ['goal_description_changed']);
   assert.equal(store.getRun(startedRuns[0].id)?.status, 'stopped');
   assert.deepEqual(runner.getLiveRunIds(), []);
+});
+
+test('failed resume preserves prior staleCodes so the next retry still refreshes context', async t => {
+  const { goalId, taskId, store, bin, runner, completed } = fixture(t);
+  store.updateGoal(goalId, { description: 'REVISED_AFTER_STALE' });
+  const { point } = store.createPoint({ goalId, taskId, title: 'Retry', prompt: 'work' });
+  store.updatePointRuntime(point.id, {
+    status: 'stale', nativeSessionId: 'sess-fail-1', sessionVersion: point.version,
+    staleReason: '目标描述已变更', staleCodes: ['goal_description_changed'],
+  });
+  writeFileSync(bin, '#!/usr/bin/env node\nconsole.error("429 rate limit"); process.exit(1);\n', { mode: 0o755 });
+
+  await runner.startPointRun({ pointId: point.id, mode: 'resume' });
+  await completed;
+  const failed = store.getPoint(point.id)!;
+  assert.equal(failed.status, 'failed');
+  assert.deepEqual(failed.staleCodes, ['goal_description_changed']);
+  assert.equal(failed.staleReason, '目标描述已变更');
+
+  const nextPlan = planPointContext({
+    goal: store.getGoal(goalId)!, task: store.getTask(taskId)!, point: failed,
+    allPoints: store.listPoints(goalId), edges: store.listEdges(goalId),
+    previousRuns: store.listRunsForPoint(point.id), apiUrl: 'http://localhost', cliPath: 'trifold', mode: 'resume',
+  });
+  assert.ok(nextPlan.compiledPrompt.includes('REVISED_AFTER_STALE'));
 });
 
 test('planner uses read-only ephemeral sandbox, retries without --ephemeral on older Codex, and rejects unsupported ops', async t => {
@@ -4099,6 +4128,101 @@ test('Task archive CLI sets and restores only the named task without a Goal or w
   await assert.rejects(cli('archive-task', taskId, other.id), /archive-task <taskId>/);
   await assert.rejects(cli('restore-task', 't_missing'), /trifold: Task not found/);
   assert.equal(store.getTask(taskId)?.archived, false);
+});
+
+test('Workers can archive and restore tasks only within their active Goal with graph_op audit', async t => {
+  const { store, goalId, run, callerPointId, apiUrl, bus } = await graphWorkerFixture(t);
+  const target = store.createTask({ goalId, title: 'Merged PR #11' });
+  const otherGoal = store.createGoal({ title: 'Other Goal', cwd: store.dataDir });
+  const foreignTask = store.createTask({ goalId: otherGoal.id, title: 'Foreign' });
+  const workerEnv = {
+    TRIFOLD_API_URL: apiUrl,
+    TRIFOLD_GOAL_ID: goalId,
+    TRIFOLD_POINT_ID: callerPointId,
+    TRIFOLD_RUN_ID: run.id,
+  };
+  const cli = (args: string[], env: NodeJS.ProcessEnv = workerEnv) =>
+    promisify(execFile)(process.execPath, ['bin/trifold.mjs', ...args], { env });
+
+  const archived = JSON.parse((await cli(['archive-task', target.id, '--json'])).stdout);
+  assert.equal(archived.task.archived, true);
+  assert.equal(store.getTask(target.id)?.archived, true);
+
+  // Repeating archive on an already-archived task is idempotent and adds no duplicate audit event.
+  await cli(['archive-task', target.id, '--json']);
+
+  const restored = JSON.parse((await cli(['restore-task', target.id, '--json'])).stdout);
+  assert.equal(restored.task.archived, false);
+  assert.equal(store.getTask(target.id)?.archived, false);
+
+  // MCP tool path forwards worker identity and audits the same way.
+  const { callTool } = await import(new URL('../bin/trifold.mjs', import.meta.url).href);
+  const prevEnv = {
+    TRIFOLD_API_URL: process.env.TRIFOLD_API_URL,
+    TRIFOLD_POINT_ID: process.env.TRIFOLD_POINT_ID,
+    TRIFOLD_RUN_ID: process.env.TRIFOLD_RUN_ID,
+  };
+  Object.assign(process.env, { TRIFOLD_API_URL: apiUrl, TRIFOLD_POINT_ID: callerPointId, TRIFOLD_RUN_ID: run.id });
+  t.after(() => {
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+  const mcpArchived = await callTool('trifold_archive_task', { taskId: target.id });
+  assert.equal(mcpArchived.task.archived, true);
+
+  const ops = bus.readSessionEvents(run.eventsPath).filter(e => e.kind === 'graph_op');
+  assert.deepEqual(ops.map(e => [e.title, e.text]), [
+    ['Agent 归档任务泳道 (archive-task)', `Merged PR #11 (${target.id})`],
+    ['Agent 恢复任务泳道 (restore-task)', `Merged PR #11 (${target.id})`],
+    ['Agent 归档任务泳道 (archive-task)', `Merged PR #11 (${target.id})`],
+  ]);
+
+  // Cross-goal task archive is rejected (409 -> exit code 4).
+  await assert.rejects(cli(['archive-task', foreignTask.id]), { code: 4 });
+  assert.equal(store.getTask(foreignTask.id)?.archived, false);
+
+  // Missing runId when callerPointId is set is rejected (400).
+  await assert.rejects(cli(['restore-task', target.id], { TRIFOLD_API_URL: apiUrl, TRIFOLD_POINT_ID: callerPointId }), /runId is required/);
+
+  // Workers cannot edit title or description via PATCH /api/tasks/:taskId.
+  const editRes = await fetch(`${apiUrl}/api/tasks/${target.id}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title: 'Renamed', archived: false, callerPointId, runId: run.id }),
+  });
+  assert.equal(editRes.status, 400);
+  assert.equal(store.getTask(target.id)?.title, 'Merged PR #11');
+  assert.equal(store.getTask(target.id)?.archived, true);
+
+  // Under autoAdvance, workers cannot archive an active Task with a failed Point that pauses the Goal (409 -> exit code 4).
+  const failedTask = store.createTask({ goalId, title: 'Failed Lane' });
+  const failedPoint = store.createPoint({ goalId, taskId: failedTask.id, title: 'Broken', prompt: 'Broken' }).point.id;
+  store.updatePoint(failedPoint, { status: 'failed' });
+  const gatedTask = store.createTask({ goalId, title: 'Gated Lane' });
+  const gatedPoint = store.createPoint({ goalId, taskId: gatedTask.id, title: 'Old Gate', prompt: 'Old Gate' }).point.id;
+  store.updatePoint(gatedPoint, { status: 'needs_human' });
+
+  store.updateGoal(goalId, { autoAdvance: true });
+  const opsBeforeFailureGuard = bus.readSessionEvents(run.eventsPath).filter(e => e.kind === 'graph_op').length;
+  await assert.rejects(cli(['archive-task', failedTask.id]), { code: 4 });
+  assert.equal(store.getTask(failedTask.id)?.archived, false);
+  assert.equal(bus.readSessionEvents(run.eventsPath).filter(e => e.kind === 'graph_op').length, opsBeforeFailureGuard);
+
+  // Even under autoAdvance, workers can still archive a Task with a superseded gate, and operators can archive the failed Task.
+  assert.equal(JSON.parse((await cli(['archive-task', gatedTask.id, '--json'])).stdout).task.archived, true);
+  assert.equal(JSON.parse((await cli(['archive-task', failedTask.id, '--json'], { TRIFOLD_API_URL: apiUrl })).stdout).task.archived, true);
+  assert.equal(JSON.parse((await cli(['restore-task', failedTask.id, '--json'])).stdout).task.archived, false);
+
+  // With autoAdvance off, workers can archive a failed Task too.
+  store.updateGoal(goalId, { autoAdvance: false });
+  assert.equal(JSON.parse((await cli(['archive-task', failedTask.id, '--json'])).stdout).task.archived, true);
+
+  // Ended run is rejected (409 -> exit code 4).
+  store.updateRun(run.id, { status: 'done' });
+  await assert.rejects(cli(['restore-task', target.id]), { code: 4 });
+  assert.equal(store.getTask(target.id)?.archived, true);
 });
 
 for (const automatic of [false, true]) {

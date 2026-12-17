@@ -10,9 +10,9 @@ import type {
   UpdateGoalInput, UpdatePointInput, UpdateTaskInput,
 } from '../../../shared/interfaces.ts';
 import {
-  AUTO_SPAWNS, isAutoSpawnLimit, isHarness, isReasoningEffort, PERMISSION_MODES, REASONING_EFFORTS, SESSION_EVENT_KINDS,
+  AUTO_SPAWNS, isAutoSpawnLimit, isHarness, isReasoningEffort, isStaleCode, PERMISSION_MODES, REASONING_EFFORTS, SESSION_EVENT_KINDS,
   type Edge, type Point, type GoalRemoteConfig, type HarnessKind, type OrganizedGoalDraft, type ReasoningEffort,
-  type Run, type SessionEvent, type SessionEventKind, type SshHostEntry, type SshTestResult,
+  type Run, type SessionEvent, type SessionEventKind, type SshHostEntry, type SshTestResult, type StaleCode,
 } from '../../../shared/types.ts';
 import { isActiveHumanGate } from '../../../shared/human-gate.ts';
 import { planPointContext } from '../core/context-compiler.ts';
@@ -650,12 +650,12 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
               body.archived = false;
             }
             const goal = store.updateGoal(goalId, body)!;
-            const goalReasons: string[] = [];
-            if (goal.description !== existing.description) goalReasons.push(GOAL_DESCRIPTION_CHANGED);
-            if (goal.cwd !== existing.cwd) goalReasons.push(GOAL_CWD_CHANGED);
-            if (!sameGoalRemote(goal.remote, existing.remote)) goalReasons.push(GOAL_REMOTE_CHANGED);
-            const staledPointIds = goalReasons.length
-              ? propagateGoalStale(store, goalId, goalReasons.join('；'))
+            const goalChanges: StaleCode[] = [];
+            if (goal.description !== existing.description) goalChanges.push(GOAL_DESCRIPTION_CHANGED);
+            if (goal.cwd !== existing.cwd) goalChanges.push(GOAL_CWD_CHANGED);
+            if (!sameGoalRemote(goal.remote, existing.remote)) goalChanges.push(GOAL_REMOTE_CHANGED);
+            const staledPointIds = goalChanges.length
+              ? propagateGoalStale(store, goalId, goalChanges)
               : [];
             return { goal, staledPointIds };
           });
@@ -909,7 +909,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
         const existing = store.getTask(taskId);
         if (!existing) return sendError(res, 404, 'Task not found');
         if (method === 'PATCH') {
-          const body = await readJsonBody<{ title?: unknown; description?: unknown; archived?: unknown }>(req);
+          const body = await readJsonBody<{ title?: unknown; description?: unknown; archived?: unknown } & GraphCaller>(req);
           const patch: UpdateTaskInput = {};
           if (body.archived !== undefined) {
             if (typeof body.archived !== 'boolean') return sendError(res, 400, 'archived must be a boolean');
@@ -930,15 +930,29 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           const result = store.transaction(() => {
             const current = store.getTask(taskId);
             if (!current) return null;
+            const run = graphWorkerRun(store, current.goalId, req, body);
+            if (run && (body.title !== undefined || body.description !== undefined)) {
+              throw new InvalidRequestError('Workers may only archive or restore a task');
+            }
+            if (run && patch.archived && !current.archived && store.getGoal(current.goalId)?.autoAdvance &&
+                store.listPoints(current.goalId).some(p => p.taskId === taskId && p.status === 'failed')) {
+              throw new WorkerConflictError('This Task has a failed Point that pauses the Goal. A person must archive it');
+            }
             const task = store.updateTask(taskId, patch)!;
             const staledPointIds = task.description !== current.description
               ? propagateTaskStale(store, current.goalId, taskId, TASK_DESCRIPTION_CHANGED)
               : [];
-            return { task, staledPointIds };
+            return { task, staledPointIds, run, archivedChanged: patch.archived !== undefined && task.archived !== current.archived };
           });
           if (!result) return sendError(res, 404, 'Task not found');
+          if (result.run && result.archivedChanged) {
+            publishGraphOp(result.run, {
+              title: result.task.archived ? 'Agent 归档任务泳道 (archive-task)' : 'Agent 恢复任务泳道 (restore-task)',
+              text: `${result.task.title} (${result.task.id})`,
+            });
+          }
           eventBus.publish({ type: 'graph.changed', goalId: existing.goalId });
-          sendJson(res, 200, result);
+          sendJson(res, 200, { task: result.task, staledPointIds: result.staledPointIds });
           return;
         }
         if (method === 'DELETE') {
@@ -977,6 +991,9 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           if (!existing) return sendError(res, 404, 'Point not found');
           if (body.lockedByHuman !== undefined && typeof body.lockedByHuman !== 'boolean') {
             return sendError(res, 400, 'lockedByHuman must be a boolean');
+          }
+          if (body.staleCodes !== undefined && (!Array.isArray(body.staleCodes) || !body.staleCodes.every(isStaleCode))) {
+            return sendError(res, 400, 'staleCodes must be an array of valid stale codes');
           }
           if (body.taskId !== undefined && body.taskId !== existing.taskId) {
             const conflict = activeMoveConflict(existing, runner);
@@ -1109,6 +1126,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
               status: body.rerunPoint ? 'pending' : drift ? 'stale' : 'done',
               // A rerun still has to tell the resumed session what changed while it waited.
               staleReason: body.rerunPoint ? existing.staleReason : drift,
+              staleCodes: body.rerunPoint || drift ? existing.staleCodes : [],
               conclusion: {
                 summary: decide(existing.conclusion?.summary),
                 artifacts: existing.conclusion?.artifacts ?? [],

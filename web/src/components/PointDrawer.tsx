@@ -32,7 +32,7 @@ import {
   Unlock,
   X,
 } from 'lucide-react';
-import { HARNESSES, supportsSeparateEffort } from '../../../shared/types.ts';
+import { archivedTaskIds, HARNESSES, supportsSeparateEffort } from '../../../shared/types.ts';
 import type {
   CrossReadRecord,
   Edge,
@@ -365,15 +365,19 @@ export function PointDrawer({
     const ancestors = walk(parents);
     const directUpstream = new Set(upstreamEdges.map((e) => e.fromPointId));
     const directDownstream = new Set(downstreamEdges.map((e) => e.toPointId));
+    const archivedTasks = archivedTaskIds(tasks);
     return {
       availableUpstreamPoints: allPoints.filter(
-        (p) => !descendants.has(p.id) && !directUpstream.has(p.id),
+        (p) => !archivedTasks.has(p.taskId) && !descendants.has(p.id) && !directUpstream.has(p.id),
       ),
       availableDownstreamPoints: allPoints.filter(
-        (p) => !ancestors.has(p.id) && !directDownstream.has(p.id),
+        (p) => !archivedTasks.has(p.taskId) && !ancestors.has(p.id) && !directDownstream.has(p.id),
       ),
     };
-  }, [allPoints, edges, upstreamEdges, downstreamEdges, point.id]);
+  }, [allPoints, tasks, edges, upstreamEdges, downstreamEdges, point.id]);
+  const linkCandidates =
+    linkDirection === 'upstream' ? availableUpstreamPoints : availableDownstreamPoints;
+  const effectivePeerId = linkCandidates.some((p) => p.id === selectedPeerId) ? selectedPeerId : '';
 
   const harnessInfo = harnesses.find((h) => h.kind === point.harness);
   const modelOptions = harnessInfo?.models ?? [];
@@ -442,13 +446,13 @@ export function PointDrawer({
 
   const handleAddEdge = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedPeerId || addingEdge) return;
+    if (!effectivePeerId || addingEdge) return;
     setAddingEdge(true);
     try {
       await onCreateEdge(
         linkDirection === 'upstream'
-          ? { fromPointId: selectedPeerId, toPointId: point.id }
-          : { fromPointId: point.id, toPointId: selectedPeerId },
+          ? { fromPointId: effectivePeerId, toPointId: point.id }
+          : { fromPointId: point.id, toPointId: effectivePeerId },
       );
       setSelectedPeerId('');
       setLinkDirection(null);
@@ -1146,8 +1150,8 @@ export function PointDrawer({
                       <select
                         className="tf-select"
                         autoFocus
-                        value={selectedPeerId}
-                        title={pointsById.get(selectedPeerId)?.title}
+                        value={effectivePeerId}
+                        title={pointsById.get(effectivePeerId)?.title}
                         onChange={(e) => setSelectedPeerId(e.target.value)}
                         aria-label={up ? tr('选择上游探索点') : tr('选择下游探索点')}
                       >
@@ -1155,7 +1159,7 @@ export function PointDrawer({
                         {candidates.map((p) => <option key={p.id} value={p.id}>{p.title}</option>)}
                       </select>
                       <button type="button" className="tf-btn tf-btn-ghost" onClick={() => setLinkDirection(null)}>{tr('取消')}</button>
-                      <button type="submit" className="tf-btn" disabled={!selectedPeerId || addingEdge}>
+                      <button type="submit" className="tf-btn" disabled={!effectivePeerId || addingEdge}>
                         {addingEdge ? tr('关联…') : tr('关联')}
                       </button>
                     </form>
@@ -1278,7 +1282,8 @@ function MovePointBar({
   const crossGoal = goalId !== point.goalId;
   const destinations = goals.filter((g) => !g.archived || g.id === point.goalId);
   const goal = destinations.find((g) => g.id === goalId);
-  const options = crossGoal ? goal && remoteTasks && displayTasks(goal, remoteTasks) : tasks;
+  const options = (crossGoal ? goal && remoteTasks && displayTasks(goal, remoteTasks) : tasks)
+    ?.filter((t) => !t.archived);
   const task = options?.find((t) => t.id === taskId) ?? options?.[0];
 
   useEffect(() => {
