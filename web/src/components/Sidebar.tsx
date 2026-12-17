@@ -82,36 +82,27 @@ interface SidebarProps {
   onOpenSettings: (tab: SettingsTab) => void;
 }
 
-export function TrifoldLogo({ size = 20 }: { size?: number }) {
+// Geometry mirrors web/src/trifold.svg (used for the browser favicon); rendered inline so
+// fill="currentColor" follows in-app light/dark theme toggling across all browsers.
+export function TrifoldLogo({
+  size = 20,
+  style,
+}: {
+  size?: number;
+  style?: React.CSSProperties;
+}) {
   return (
     <svg
       width={size}
       height={size}
       viewBox="0 0 24 24"
-      fill="none"
+      fill="currentColor"
       aria-hidden="true"
-      style={{ flexShrink: 0 }}
+      style={{ flexShrink: 0, ...style }}
     >
-      <path
-        d="M3 5.5L9 3v15.5L3 21V5.5Z"
-        stroke="currentColor"
-        strokeWidth="1.75"
-        strokeLinejoin="round"
-      />
-      <path
-        d="M9 3l6 2.5V21l-6-2.5V3Z"
-        fill="currentColor"
-        fillOpacity="0.1"
-        stroke="currentColor"
-        strokeWidth="1.75"
-        strokeLinejoin="round"
-      />
-      <path
-        d="M15 5.5L21 3v15.5L15 21V5.5Z"
-        stroke="currentColor"
-        strokeWidth="1.75"
-        strokeLinejoin="round"
-      />
+      <path d="M0 1H24A7 7 0 0 1 17 8H7Z" />
+      <path d="M0 4L6 10V16A6 6 0 0 1 0 10Z" />
+      <path d="M8 10H17V23A9 9 0 0 1 8 14Z" />
     </svg>
   );
 }
@@ -485,13 +476,13 @@ export function Sidebar({
             flexShrink: 0,
           }}
         >
-          <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
-            <TrifoldLogo size={20} />
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <TrifoldLogo style={{ transform: 'translateY(1px)' }} />
             <span
               style={{
                 fontWeight: 600,
-                fontSize: '0.9375rem',
-                letterSpacing: '-0.02em',
+                fontSize: 'var(--text-lead)',
+                letterSpacing: '-0.035em',
               }}
             >
               Trifold
