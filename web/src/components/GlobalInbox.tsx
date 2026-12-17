@@ -1,14 +1,15 @@
-import { isActiveHumanGate } from '../../../shared/human-gate.ts';
 import { ArrowRight, RefreshCw } from 'lucide-react';
 import { useEffect, useMemo, useState, type RefObject } from 'react';
 import type { Goal, GoalGraphSnapshot, Point } from '../../../shared/types.ts';
-import { fetchGoalGraph, getErrorMessage } from '../lib/api.ts';
+import { fetchGoalGraph, formatRelativeTime, getErrorMessage } from '../lib/api.ts';
 import { failureMessage } from '../lib/diagnostics.ts';
+import { selectGlobalInboxPoints, sortGlobalInboxSections } from '../lib/global-inbox.ts';
 import { language, tr } from '../lib/i18n.ts';
 import { computeStaleBlastRadius, getStatusPresentation, isPointLive, unfinishedInputs } from '../lib/layout.ts';
 import { displayTasks, goalLabel, showEnglishStarter, starterPoint } from '../lib/starter.ts';
 import type { AnswerPoint } from './DecisionForm.tsx';
 import { NeedsHumanCard } from './InboxView.tsx';
+import { markdownPreview } from './MarkdownView.tsx';
 
 export interface DecisionScope {
   goal: Goal;
@@ -16,17 +17,21 @@ export interface DecisionScope {
   downstreamCount: number;
 }
 
-// Keep only actionable rows, not every Goal's compiled prompts and run history.
+// Keep actionable rows and recent unarchived completion frontiers, not full history.
 function projectInbox({ goal, points, tasks, edges, runsByPoint, liveRunIds }: GoalGraphSnapshot) {
   const titles = new Map(displayTasks(goal, tasks).map(t => [
     t.id, t.archived ? t.title + ' · ' + tr('已归档') : t.title,
   ]));
   const all = showEnglishStarter(goal) ? points.map(starterPoint) : points;
   const byId = new Map(all.map(p => [p.id, p]));
-  return all.filter(p => p.status === 'running' || isActiveHumanGate(p, byId, edges) || p.status === 'failed')
-    .map(point => ({
-      point, task: titles.get(point.taskId), live: isPointLive(point, liveRunIds),
-      failure: point.status === 'failed' ? failureMessage(runsByPoint[point.id]?.[0]).split('\n')[0] : null,
+  return selectGlobalInboxPoints({ points: all, tasks, edges, runsByPoint })
+    .map(({ point, doneAt }) => ({
+      point, task: titles.get(point.taskId), live: isPointLive(point, liveRunIds), doneAt,
+      detail: point.status === 'failed'
+        ? failureMessage(runsByPoint[point.id]?.[0]).split('\n')[0]
+        : point.status === 'done'
+          ? markdownPreview(point.conclusion?.summary || point.conclusion?.highlights.at(-1) || '') || null
+          : null,
       decision: point.status === 'needs_human' ? {
         goal, unfinished: unfinishedInputs(point.id, edges, byId),
         downstreamCount: computeStaleBlastRadius(point.id, edges).size,
@@ -95,22 +100,25 @@ export function GlobalInbox({ goals, current, refreshRef, onOpen, onAnswer }: {
     goal, rows: goal.id === current?.goal.id ? selected : groups.get(goal.id),
   }));
   const loading = sections.some(s => !s.rows);
-  const nonempty = sections.filter(({ rows }) => rows && ('error' in rows || rows.length));
+  const nonempty = sortGlobalInboxSections(
+    sections.filter((s): s is { goal: Goal; rows: Group } => Boolean(s.rows && ('error' in s.rows || s.rows.length))),
+  );
   const items = sections.flatMap(({ rows }) => Array.isArray(rows) ? rows : []);
   return (
     <div className="tf-inbox-view">
       <div className="tf-global-inbox">
         <h2>{tr('全局指挥台')} · {tr('{0} 个未归档目标', active.length)}</h2>
         {items.length > 0 && <div className="tf-global-counts">
-          {(['running', 'needs_human', 'failed'] as const).map(key => {
+          {(['running', 'needs_human', 'failed', 'done'] as const).map(key => {
             const count = items.filter(({ point, live }) => point.status === key && (key !== 'running' || live)).length;
             const status = getStatusPresentation(key, true);
-            return <span key={key} className={`tf-badge ${status.badgeClass}`}>{status.label} {count}</span>;
+            const label = key === 'done' ? tr('最近完成') : status.label;
+            return <span key={key} className={`tf-badge ${status.badgeClass}`}>{label} {count}</span>;
           })}
         </div>}
         {loading && <span role="status">{tr('正在汇总目标…')}</span>}
-        {!loading && !nonempty.length && <p>{tr('没有运行中、待拍板或失败的探索点。')}</p>}
-        {nonempty.map(({ goal, rows }) => rows && (
+        {!loading && !nonempty.length && <p>{tr('没有运行中、待拍板、失败或最近 24 小时完成的探索点。')}</p>}
+        {nonempty.map(({ goal, rows }) => (
           <section key={goal.id} aria-label={goalLabel(goal)}>
             <h3>{goalLabel(goal)}</h3>
             {'error' in rows ? (
@@ -119,19 +127,23 @@ export function GlobalInbox({ goals, current, refreshRef, onOpen, onAnswer }: {
                   <RefreshCw size={13} />{tr('重试')}
                 </button>
               </div>
-            ) : rows.map(({ point, task, live, failure, decision }) => {
+            ) : rows.map(({ point, task, live, doneAt, detail, decision }) => {
               const status = getStatusPresentation(point.status, live);
               if (decision) return <NeedsHumanCard key={point.id} point={point} taskTitle={task}
                 downstreamCount={decision.downstreamCount} onOpenDetail={() => onOpen(point)}
                 onAnswer={(id, body) => onAnswer(decision, id, body)} />;
               return (
-                <button className="tf-global-row" key={point.id} onClick={() => onOpen(point)}>
+                <button className="tf-global-row" data-status={point.status} key={point.id} onClick={() => onOpen(point)}>
                   <span className={`tf-badge ${status.badgeClass}`}>
                     <span className={`tf-dot ${status.dotClass}`} />{status.label}
                   </span>
-                  <span>
-                    <b>{point.title}</b> {task && <small>{task}</small>}
-                    {failure && <span className="tf-clamp-2">{failure}</span>}
+                  <span className="tf-global-row-body">
+                    <span className="tf-global-row-head">
+                      <b>{point.title}</b>
+                      {task && <small>{task}</small>}
+                      {doneAt && <small className="tf-tabular">{formatRelativeTime(doneAt)}</small>}
+                    </span>
+                    {detail && <span className="tf-clamp-2">{detail}</span>}
                   </span>
                   <ArrowRight size={15} />
                 </button>

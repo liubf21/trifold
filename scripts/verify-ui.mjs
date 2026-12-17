@@ -1771,6 +1771,96 @@ function createPageChecks(fixture, width, height) {
     await wait(() => cards() === fixture.count, 'graph');
   });
 
+  scenarios.set('global inbox', async () => {
+    await view('全局');
+    await audit('global inbox recent completions', () =>
+      !!find('.tf-global-counts', '最近完成 2')
+      && !!find('.tf-global-row[data-status="done"]', fixture.session.title)
+      && !!find('.tf-global-row[data-status="done"]', fixture.rich.title));
+    const section = $('section[aria-label="Portfolio risk review"]');
+    check(!!section, 'global inbox main goal section');
+    const items = [...section.querySelectorAll('form, .tf-global-row')];
+    const firstDone = items.findIndex(el => el.dataset.status === 'done');
+    const lastActive = items.reduce((max, el, i) => (el.dataset.status !== 'done' ? i : max), -1);
+    check(firstDone > lastActive && lastActive >= 0, `done rows must appear after active rows (lastActive=${lastActive}, firstDone=${firstDone})`);
+    check(!!find('.tf-global-row[data-status="done"]', 'Trials complete'), 'done row must show conclusion preview');
+
+    // Completing a downstream point hides its done upstream so only the latest frontier stays,
+    // and a completion-only Goal stays below Goals with active items.
+    const created = await fetch(`/api/goals/${fixture.session.goalId}/points`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        taskId: fixture.session.taskId,
+        title: 'Publish simulation verdict',
+        prompt: 'Summarize the final simulation verdict.',
+        dependsOn: [fixture.session.id],
+      }),
+    }).then(r => r.json());
+    const targetDone = await fetch(`/api/goals/${fixture.target.id}/points`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        taskId: fixture.destination.id,
+        title: 'Release notes drafted',
+        prompt: 'Draft release notes.',
+      }),
+    }).then(r => r.json());
+    const nextId = created.point.id;
+    const targetDoneId = targetDone.point.id;
+    try {
+      await Promise.all([
+        fetch(`/api/points/${nextId}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            status: 'done',
+            conclusion: {
+              summary: 'Simulation verdict published cleanly.',
+              highlights: [],
+              artifacts: [],
+              source: 'human_edit',
+              updatedAt: new Date().toISOString(),
+            },
+          }),
+        }),
+        fetch(`/api/points/${targetDoneId}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            status: 'done',
+            conclusion: {
+              summary: 'Release notes ready for review.',
+              highlights: [],
+              artifacts: [],
+              source: 'human_edit',
+              updatedAt: new Date().toISOString(),
+            },
+          }),
+        }),
+      ]);
+      await wait(() =>
+        !!find('.tf-global-row[data-status="done"]', 'Publish simulation verdict')
+        && !find('.tf-global-row[data-status="done"]', fixture.session.title)
+        && !!find('.tf-global-row[data-status="done"]', 'Release notes drafted'),
+      'downstream completion supersedes upstream and done-only goal appears in global inbox');
+      const goalHeaders = all('.tf-global-inbox section > h3').map(el => el.textContent?.trim());
+      check(
+        goalHeaders.indexOf('Portfolio risk review') < goalHeaders.indexOf(fixture.target.title),
+        `active goal must precede completion-only goal: ${JSON.stringify(goalHeaders)}`,
+      );
+      await click('.tf-global-row[data-status="done"]', 'Publish simulation verdict');
+      await wait(() => !!find('.tf-drawer', 'Simulation verdict published cleanly.'), 'clicking done row opens its drawer');
+      await closeDrawer();
+    } finally {
+      await Promise.all([
+        fetch(`/api/points/${nextId}`, { method: 'DELETE' }),
+        fetch(`/api/points/${targetDoneId}`, { method: 'DELETE' }),
+      ]);
+    }
+    await wait(() => cards() === fixture.count, 'graph restored after global inbox check');
+  });
+
   scenarios.set('decision asked again', async () => {
     const { fetch } = window;
     const answers = [];
