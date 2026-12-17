@@ -253,6 +253,17 @@ export class TrifoldStore implements StoreLike {
     }
     if (!goalColumns.has('remote')) this.db.exec('ALTER TABLE goals ADD COLUMN remote TEXT');
     if (goalColumns.has('version')) this.db.exec('ALTER TABLE goals DROP COLUMN version');
+    // Legacy databases stored pinned as a bare 1 flag; assign distinct pin ranks preserving current order.
+    if (this.db.prepare('SELECT 1 FROM goals WHERE pinned > 0 GROUP BY pinned HAVING COUNT(*) > 1 LIMIT 1').get()) {
+      this.db.exec(`
+        WITH ranked AS (
+          SELECT id, ROW_NUMBER() OVER (ORDER BY pinned ASC, updatedAt DESC, rowid DESC) AS rank
+          FROM goals WHERE pinned > 0
+        )
+        UPDATE goals SET pinned = (SELECT rank FROM ranked WHERE ranked.id = goals.id)
+        WHERE pinned > 0
+      `);
+    }
     const pointColumns = this.columns('points');
     if (!pointColumns.has('effort')) this.db.exec('ALTER TABLE points ADD COLUMN effort TEXT');
     if (!pointColumns.has('spawnedByRunId')) this.db.exec('ALTER TABLE points ADD COLUMN spawnedByRunId TEXT');
@@ -456,6 +467,10 @@ export class TrifoldStore implements StoreLike {
     for (const name of columns) {
       const value = input[name];
       if (value === undefined) continue;
+      if (table === 'goals' && name === 'pinned' && value) {
+        fields.push('pinned = CASE WHEN pinned > 0 THEN pinned ELSE COALESCE((SELECT MAX(pinned) FROM goals WHERE pinned > 0), 0) + 1 END');
+        continue;
+      }
       if (name === 'lockedByHuman' || goalFlags.some(key => key === name)) {
         fields.push(name === 'lockedByHuman' ? 'locked_by_human = ?' : name + ' = ?');
         values.push(Number(value));
@@ -560,7 +575,7 @@ export class TrifoldStore implements StoreLike {
   }
 
   listGoals(): Goal[] {
-    return this.all('SELECT * FROM goals ORDER BY archived ASC, pinned DESC, updatedAt DESC, rowid DESC');
+    return this.all('SELECT * FROM goals ORDER BY archived ASC, (pinned > 0) DESC, pinned ASC, updatedAt DESC, rowid DESC');
   }
 
   getGoal(key: string): Goal | null {

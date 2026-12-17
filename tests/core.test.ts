@@ -1446,18 +1446,62 @@ test('Goal flags default off and PATCH accepts only booleans without partial wri
   }
 });
 
-test('listGoals puts pinned Goals first and archived Goals last, then sorts by recency', t => {
+test('listGoals puts pinned Goals first in fixed pin order and archived Goals last, then sorts by recency', t => {
   t.mock.timers.enable({ apis: ['Date'] });
   const { store, goalId } = fixture(t);
-  const pinned = store.createGoal({ title: 'Backlog' });
+  const pinnedA = store.createGoal({ title: 'Backlog A' });
+  const pinnedB = store.createGoal({ title: 'Backlog B' });
   const older = store.createGoal({ title: 'Older' });
   const archived = store.createGoal({ title: 'Previous release' });
-  store.updateGoal(pinned.id, { pinned: true });
+
+  // Pinning within the same millisecond still preserves pin order, not creation order.
+  store.updateGoal(pinnedB.id, { pinned: true });
+  store.updateGoal(pinnedA.id, { pinned: true });
+  t.mock.timers.tick(1000);
+  // Editing or toggling autoAdvance on a later-pinned Goal must not move it ahead of earlier-pinned Goals.
+  store.updateGoal(pinnedA.id, { autoAdvance: true, title: 'Backlog A edited' });
+  // Re-sending pinned: true on an already-pinned Goal must keep its existing position.
+  store.updateGoal(pinnedB.id, { pinned: true });
   t.mock.timers.tick(1000);
   store.updateGoal(goalId, { title: 'Recently edited' });
   t.mock.timers.tick(1000);
   store.updateGoal(archived.id, { archived: true });
-  assert.deepEqual(store.listGoals().map(g => g.id), [pinned.id, goalId, older.id, archived.id]);
+  assert.deepEqual(store.listGoals().map(g => g.id), [pinnedB.id, pinnedA.id, goalId, older.id, archived.id]);
+  assert.deepEqual(store.listGoals().slice(0, 2).map(g => g.pinned), [true, true]);
+
+  // Unpinning and re-pinning appends the Goal to the end of the pinned list.
+  store.updateGoal(pinnedB.id, { pinned: false });
+  store.updateGoal(pinnedB.id, { pinned: true });
+  assert.deepEqual(store.listGoals().map(g => g.id), [pinnedA.id, pinnedB.id, goalId, older.id, archived.id]);
+});
+
+test('startup migration assigns distinct pin ranks to legacy tied pinned=1 Goals', t => {
+  t.mock.timers.enable({ apis: ['Date'] });
+  const { store, goalId } = fixture(t);
+  const second = store.createGoal({ title: 'Second' });
+  const third = store.createGoal({ title: 'Third' });
+  t.mock.timers.tick(1000);
+  store.updateGoal(second.id, { title: 'Second newer' });
+  t.mock.timers.tick(1000);
+  store.updateGoal(third.id, { title: 'Third newest' });
+  // Simulate a legacy database where every pinned Goal stored pinned = 1.
+  const db = new DatabaseSync(join(store.dataDir, 'trifold.sqlite'));
+  db.exec(`UPDATE goals SET pinned = 1 WHERE id IN ('${goalId}', '${second.id}', '${third.id}')`);
+  db.close();
+  store.close();
+
+  const migrated = new TrifoldStore(store.dataDir);
+  t.after(() => migrated.close());
+  // Existing display order (updatedAt DESC) is preserved on upgrade.
+  assert.deepEqual(migrated.listGoals().map(g => g.id), [third.id, second.id, goalId]);
+  // Subsequent edits to an older pinned Goal no longer jump it to the top.
+  t.mock.timers.tick(1000);
+  migrated.updateGoal(goalId, { autoAdvance: true });
+  assert.deepEqual(migrated.listGoals().map(g => g.id), [third.id, second.id, goalId]);
+  // Newly pinned Goals append after migrated pinned Goals.
+  const fourth = migrated.createGoal({ title: 'Fourth' });
+  migrated.updateGoal(fourth.id, { pinned: true });
+  assert.deepEqual(migrated.listGoals().map(g => g.id), [third.id, second.id, goalId, fourth.id]);
 });
 
 test('Goal PATCH enforces archive conflicts and pinning restores without enabling autoAdvance', async t => {
