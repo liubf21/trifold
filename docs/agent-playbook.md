@@ -116,7 +116,7 @@ Use trusted configurations. Workers load local settings and can use the network.
 
 - **Claude Code:** limited workers require macOS, a verified CLI version of at least 2.1.314 and compatible merged settings. Outside-write grants or unverified limits block launch. The sandbox covers shell and built-in file tools, not hooks or MCP servers. See [platform setup](../CONTRIBUTING.md#claude-code-on-linux-and-windows).
 - **Codex:** limited workers use workspace write with network access, no extra writable roots and no approval prompts. Fork and resume reuse native history.
-- **AGY:** a model with a tier suffix keeps its effort unless explicitly overridden for one Run. In limited mode use the six worker commands individually with `BypassSandbox` as instructed; the sandbox blocks loopback. Do not enable blanket permission bypass.
+- **AGY:** a model with a tier suffix keeps its effort unless explicitly overridden for one Run. In limited mode use the allowed worker commands individually with `BypassSandbox` as instructed; the sandbox blocks loopback. Do not enable blanket permission bypass.
 
 On Windows, prefer a native executable or a standard npm shim. Custom batch launchers cannot safely forward some arguments (including multiline prompts) or start in UNC directories. For AGY, use the native binary or a standard npm shim.
 
@@ -268,7 +268,7 @@ The card reports the conclusion and event count. Index searches signals (220-cha
 
 ### 2.4 MCP Stdio Server Contract
 
-`trifold mcp` speaks newline-delimited JSON-RPC 2.0 on stdio. Configure the same server and worker environment. The [registry](../bin/trifold.mjs) exposes only `trifold_graph`, `trifold_read_session`, `trifold_spawn_point`, `trifold_link_points`, `trifold_ask_human` and `trifold_commit`. Discover arguments with `tools/list`. Use native arrays and camelCase keys such as `effort`, not delimited CLI strings. Operator commands are not MCP tools.
+`trifold mcp` speaks newline-delimited JSON-RPC 2.0 on stdio. Configure the same server and worker environment. The [registry](../bin/trifold.mjs) exposes only `trifold_graph`, `trifold_read_session`, `trifold_spawn_point`, `trifold_link_points`, `trifold_archive_task`, `trifold_restore_task`, `trifold_ask_human` and `trifold_commit`. Discover arguments with `tools/list`. Use native arrays and camelCase keys such as `effort`, not delimited CLI strings. Other operator commands are not MCP tools.
 
 ### 2.5 Worker Completion & Lock Rules
 

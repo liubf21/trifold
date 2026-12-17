@@ -59,7 +59,8 @@ Inspect with `graph [--goal <goalId>]`. Change the graph only when authorized:
 
 - `spawn-point --task <taskId> --title '...' --prompt '...' [--harness claude|codex|agy|dsh|cursor] [--effort <level>] [--depends-on id1,id2] [--insert-before id3,id4]` creates a Point and both sets of edges atomically. The new Point depends on the first list and becomes a prerequisite of the second. Existing edges stay intact. Omit effort for DSH and Cursor.
 - `link <fromPointId> <toPointId>` makes **to** depend on **from**. Avoid duplicate edges and cycles. A link consumes no spawn quota.
+- `archive-task <taskId>` and `restore-task <taskId>` hide or restore a Task within the current Goal without deleting history or stopping live runs. They consume no spawn quota.
 
-Both commands forward the injected Point and Run IDs. Never strip or replace them. A stale Run conflict (HTTP 409) means stop. For a review fix, make the fix depend on the current review, then insert a single delta review after both and before the human gate. Finish wiring the graph before completing the review.
+These commands forward the injected Point and Run IDs. Never strip or replace them. A stale Run conflict (HTTP 409) means stop. For a review fix, make the fix depend on the current review, then insert a single delta review after both and before the human gate. Finish wiring the graph before completing the review.
 
 Use the Goal’s `maxAutoSpawns` from `graph` (0–200, new Goals copy the configured default, initially 20). All current worker-created Points count, even after completion. On `Auto-spawn limit reached` (HTTP 409), use `ask-human --question 'The spawn limit is reached. How should we handle the remaining work?'` and stop. Do not retry, raise the limit yourself, or bypass it with a manual request.

@@ -91,6 +91,12 @@ export const tools = [
   tool('link_points', 'Link points: toPoint builds on fromPoint.', {
     goalId: string, fromPointId: string, toPointId: string,
   }, ['fromPointId', 'toPointId']),
+  tool('archive_task', 'Hide a task in the current goal without deleting history or stopping live runs.', {
+    taskId: string,
+  }, ['taskId']),
+  tool('restore_task', 'Restore an archived task in the current goal.', {
+    taskId: string,
+  }, ['taskId']),
   tool('ask_human', 'Pause the calling point for a human decision.', { question: string, options: strings }, ['question']),
   tool('commit', 'Commit a conclusion for the calling point.', {
     summary: string, artifacts: strings, highlights: strings,
@@ -135,6 +141,13 @@ export async function callTool(name, args = {}) {
       if (filters.eventIndex !== undefined) params.set('level', 'slice');
       if (caller) params.set('callerPointId', caller);
       return request(`points/${id(pointId)}/session?${params}`);
+    }
+    case 'trifold_archive_task':
+    case 'trifold_restore_task': {
+      const body = { archived: name === 'trifold_archive_task' };
+      if (caller) body.callerPointId = caller;
+      if (process.env.TRIFOLD_RUN_ID) body.runId = process.env.TRIFOLD_RUN_ID;
+      return request(`tasks/${id(args.taskId)}`, body, undefined, { method: 'PATCH' });
     }
     case 'trifold_commit':
     case 'trifold_ask_human': {

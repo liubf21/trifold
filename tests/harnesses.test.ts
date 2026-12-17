@@ -4101,6 +4101,78 @@ test('Task archive CLI sets and restores only the named task without a Goal or w
   assert.equal(store.getTask(taskId)?.archived, false);
 });
 
+test('Workers can archive and restore tasks only within their active Goal with graph_op audit', async t => {
+  const { store, goalId, run, callerPointId, apiUrl, bus } = await graphWorkerFixture(t);
+  const target = store.createTask({ goalId, title: 'Merged PR #11' });
+  const otherGoal = store.createGoal({ title: 'Other Goal', cwd: store.dataDir });
+  const foreignTask = store.createTask({ goalId: otherGoal.id, title: 'Foreign' });
+  const workerEnv = {
+    TRIFOLD_API_URL: apiUrl,
+    TRIFOLD_GOAL_ID: goalId,
+    TRIFOLD_POINT_ID: callerPointId,
+    TRIFOLD_RUN_ID: run.id,
+  };
+  const cli = (args: string[], env: NodeJS.ProcessEnv = workerEnv) =>
+    promisify(execFile)(process.execPath, ['bin/trifold.mjs', ...args], { env });
+
+  const archived = JSON.parse((await cli(['archive-task', target.id, '--json'])).stdout);
+  assert.equal(archived.task.archived, true);
+  assert.equal(store.getTask(target.id)?.archived, true);
+
+  // Repeating archive on an already-archived task is idempotent and adds no duplicate audit event.
+  await cli(['archive-task', target.id, '--json']);
+
+  const restored = JSON.parse((await cli(['restore-task', target.id, '--json'])).stdout);
+  assert.equal(restored.task.archived, false);
+  assert.equal(store.getTask(target.id)?.archived, false);
+
+  // MCP tool path forwards worker identity and audits the same way.
+  const { callTool } = await import(new URL('../bin/trifold.mjs', import.meta.url).href);
+  const prevEnv = {
+    TRIFOLD_API_URL: process.env.TRIFOLD_API_URL,
+    TRIFOLD_POINT_ID: process.env.TRIFOLD_POINT_ID,
+    TRIFOLD_RUN_ID: process.env.TRIFOLD_RUN_ID,
+  };
+  Object.assign(process.env, { TRIFOLD_API_URL: apiUrl, TRIFOLD_POINT_ID: callerPointId, TRIFOLD_RUN_ID: run.id });
+  t.after(() => {
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+  const mcpArchived = await callTool('trifold_archive_task', { taskId: target.id });
+  assert.equal(mcpArchived.task.archived, true);
+
+  const ops = bus.readSessionEvents(run.eventsPath).filter(e => e.kind === 'graph_op');
+  assert.deepEqual(ops.map(e => [e.title, e.text]), [
+    ['Agent 归档任务泳道 (archive-task)', `Merged PR #11 (${target.id})`],
+    ['Agent 恢复任务泳道 (restore-task)', `Merged PR #11 (${target.id})`],
+    ['Agent 归档任务泳道 (archive-task)', `Merged PR #11 (${target.id})`],
+  ]);
+
+  // Cross-goal task archive is rejected (409 -> exit code 4).
+  await assert.rejects(cli(['archive-task', foreignTask.id]), { code: 4 });
+  assert.equal(store.getTask(foreignTask.id)?.archived, false);
+
+  // Missing runId when callerPointId is set is rejected (400).
+  await assert.rejects(cli(['restore-task', target.id], { TRIFOLD_API_URL: apiUrl, TRIFOLD_POINT_ID: callerPointId }), /runId is required/);
+
+  // Workers cannot edit title or description via PATCH /api/tasks/:taskId.
+  const editRes = await fetch(`${apiUrl}/api/tasks/${target.id}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title: 'Renamed', archived: false, callerPointId, runId: run.id }),
+  });
+  assert.equal(editRes.status, 400);
+  assert.equal(store.getTask(target.id)?.title, 'Merged PR #11');
+  assert.equal(store.getTask(target.id)?.archived, true);
+
+  // Ended run is rejected (409 -> exit code 4).
+  store.updateRun(run.id, { status: 'done' });
+  await assert.rejects(cli(['restore-task', target.id]), { code: 4 });
+  assert.equal(store.getTask(target.id)?.archived, true);
+});
+
 for (const automatic of [false, true]) {
   test('Task archive filters ' + (automatic ? 'autoAdvance' : 'run-ready') + ' without erasing dependencies', async t => {
     const { store, goalId, taskId, create, bin, runner, completed } = fixture(t);
