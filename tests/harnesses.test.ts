@@ -1849,6 +1849,60 @@ send({event:'result',result:{status:'SUCCESS',response:'Step 1\\nStep 2\\n'}});
   assert.deepEqual(unflushed.messages, ['Step 1\n', 'Step 2\n']);
   assert.equal(unflushed.point.conclusion?.summary, 'Step 1\nStep 2');
 
+  // Trailing tool calls (and blank steps) after a multi-part answer keep the complete answer intact.
+  const trailingTool = await runCase(`
+const send = v => console.log(JSON.stringify(v));
+send({event:'init', conversation_id:'agy-trailing-tool', init:{}});
+send({event:'step_update',step_update:{step_index:1,state:'DONE',step_type:'agent_response',text_delta:'Release blocked.\\n'}});
+send({event:'step_update',step_update:{step_index:2,state:'DONE',step_type:'agent_response',text_delta:'Tests passed.\\n'}});
+send({event:'step_update',step_update:{step_index:3,state:'DONE',step_type:'tool',tool_info:{name:'run_command',output:'cleaned'}}});
+send({event:'step_update',step_update:{step_index:4,state:'DONE',step_type:'agent_response',text_delta:'   \\n'}});
+send({event:'result',result:{status:'SUCCESS',response:'Release blocked.\\nTests passed.\\n'}});
+`);
+  assert.deepEqual(trailingTool.messages, ['Release blocked.\n', 'Tests passed.\n', '   \n']);
+  assert.equal(trailingTool.point.conclusion?.summary, 'Release blocked.\nTests passed.');
+
+  // Earlier pre-tool progress is still dropped when a multi-part final answer is followed by a trailing tool.
+  const preAndTrailingTool = await runCase(`
+const send = v => console.log(JSON.stringify(v));
+send({event:'init', conversation_id:'agy-pre-trailing-tool', init:{}});
+send({event:'step_update',step_update:{step_index:1,state:'DONE',step_type:'agent_response',text_delta:'Checking...\\n'}});
+send({event:'step_update',step_update:{step_index:2,state:'DONE',step_type:'tool',tool_info:{name:'read_file',output:'ok'}}});
+send({event:'step_update',step_update:{step_index:3,state:'DONE',step_type:'agent_response',text_delta:'Release blocked.\\n'}});
+send({event:'step_update',step_update:{step_index:4,state:'DONE',step_type:'agent_response',text_delta:'Tests passed.\\n'}});
+send({event:'step_update',step_update:{step_index:5,state:'DONE',step_type:'tool',tool_info:{name:'run_command',output:'cleaned'}}});
+send({event:'result',result:{status:'SUCCESS',response:'Checking...\\nRelease blocked.\\nTests passed.\\n'}});
+`);
+  assert.deepEqual(preAndTrailingTool.messages, ['Checking...\n', 'Release blocked.\n', 'Tests passed.\n']);
+  assert.equal(preAndTrailingTool.point.conclusion?.summary, 'Release blocked.\nTests passed.');
+
+  // Interleaved AGY trailing tool starting before an earlier response step finishes flushing preserves both parts.
+  const interleavedDone = await runCase(`
+const send = v => console.log(JSON.stringify(v));
+send({event:'init', conversation_id:'agy-interleaved-done', init:{}});
+send({event:'step_update',step_update:{step_index:1,state:'DONE',step_type:'agent_response',text_delta:'Release blocked.\\n'}});
+send({event:'step_update',step_update:{step_index:2,state:'ACTIVE',step_type:'agent_response',text_delta:'Tests passed.\\n'}});
+send({event:'step_update',step_update:{step_index:3,state:'ACTIVE',step_type:'tool',tool_info:{name:'run_command',parameters:{cmd:'cleanup'}}}});
+send({event:'step_update',step_update:{step_index:2,state:'DONE',step_type:'agent_response',text_delta:''}});
+send({event:'step_update',step_update:{step_index:3,state:'DONE',step_type:'tool',tool_info:{name:'run_command',output:'ok'}}});
+send({event:'result',result:{status:'SUCCESS',response:'Release blocked.\\nTests passed.\\n'}});
+`);
+  assert.deepEqual(interleavedDone.messages, ['Release blocked.\n', 'Tests passed.\n']);
+  assert.equal(interleavedDone.point.conclusion?.summary, 'Release blocked.\nTests passed.');
+
+  // Same interleaved sequence where step 2 remains pending until flushed by the terminal result frame.
+  const interleavedPending = await runCase(`
+const send = v => console.log(JSON.stringify(v));
+send({event:'init', conversation_id:'agy-interleaved-pending', init:{}});
+send({event:'step_update',step_update:{step_index:1,state:'DONE',step_type:'agent_response',text_delta:'Release blocked.\\n'}});
+send({event:'step_update',step_update:{step_index:2,state:'ACTIVE',step_type:'agent_response',text_delta:'Tests passed.\\n'}});
+send({event:'step_update',step_update:{step_index:3,state:'ACTIVE',step_type:'tool',tool_info:{name:'run_command',parameters:{cmd:'cleanup'}}}});
+send({event:'step_update',step_update:{step_index:3,state:'DONE',step_type:'tool',tool_info:{name:'run_command',output:'ok'}}});
+send({event:'result',result:{status:'SUCCESS',response:'Release blocked.\\nTests passed.\\n'}});
+`);
+  assert.deepEqual(interleavedPending.messages, ['Release blocked.\n', 'Tests passed.\n']);
+  assert.equal(interleavedPending.point.conclusion?.summary, 'Release blocked.\nTests passed.');
+
   // Planner responses split across multiple response steps must keep the complete JSON object.
   writePortableNodeStub(bin, `
 const send = v => console.log(JSON.stringify(v));
@@ -1858,6 +1912,19 @@ send({event:'step_update',step_update:{step_index:2,state:'DONE',step_type:'agen
 send({event:'result',result:{status:'SUCCESS',response:'{"summary":"ok","ops":[]}'}});
 `);
   assert.deepEqual(await runner.planGraph({ goalId, instruction: 'split json', harness: 'agy' }), {
+    summary: 'ok', ops: [], plannerHarness: 'agy',
+  });
+
+  // Planner runs keep the full terminal response even when a read-only tool and trailing prose follow the JSON.
+  writePortableNodeStub(bin, `
+const send = v => console.log(JSON.stringify(v));
+send({event:'init', conversation_id:'agy-plan-tool', init:{}});
+send({event:'step_update',step_update:{step_index:1,state:'DONE',step_type:'agent_response',text_delta:'{"summary":"ok","ops":[]}\\n'}});
+send({event:'step_update',step_update:{step_index:2,state:'DONE',step_type:'tool',tool_info:{name:'read_file',output:'ok'}}});
+send({event:'step_update',step_update:{step_index:3,state:'DONE',step_type:'agent_response',text_delta:'The plan is ready.\\n'}});
+send({event:'result',result:{status:'SUCCESS',response:'{"summary":"ok","ops":[]}\\nThe plan is ready.\\n'}});
+`);
+  assert.deepEqual(await runner.planGraph({ goalId, instruction: 'json before tool', harness: 'agy' }), {
     summary: 'ok', ops: [], plannerHarness: 'agy',
   });
 
@@ -1986,6 +2053,38 @@ emit({type:'result', subtype:'success', is_error:false, result:${JSON.stringify(
   assert.equal(concat.run.status, 'done', concat.run.error ?? '');
   assert.deepEqual(concat.messages, ['Checking\n', 'Done\n']);
   assert.equal(concat.point.conclusion?.summary, 'Done');
+
+  // Cursor multi-part answer followed by a trailing tool keeps both parts in conclusion.
+  writePortableNodeStub(bin, `
+const args = process.argv.slice(2);
+if (args[0] === '--help') { console.log('Cursor Agent --print --output-format stream-json --sandbox --mode --resume'); process.exit(0); }
+const emit = row => console.log(JSON.stringify({ session_id: 'chat-trailing', ...row }));
+emit({type:'system', subtype:'init'});
+emit({type:'assistant', message:{content:[{type:'text',text:'Release blocked.\\n'}]}});
+emit({type:'assistant', message:{content:[{type:'text',text:'Tests passed.\\n'}]}});
+emit({type:'tool_call', subtype:'started', tool_call:{shellToolCall:{args:{command:'rm -f tmp'}}}});
+emit({type:'tool_call', subtype:'completed', tool_call:{shellToolCall:{result:{success:{stdout:'ok'}}}}});
+emit({type:'result', subtype:'success', is_error:false, result:'Release blocked.\\nTests passed.\\n'});
+`);
+  const trailingPointId = create('Cursor trailing tool');
+  const trailingDone = new Promise<void>(resolve => {
+    const publish = bus.publish.bind(bus);
+    bus.publish = event => {
+      publish(event);
+      if (event.type === 'run.completed' && event.pointId === trailingPointId) {
+        bus.publish = publish;
+        resolve();
+      }
+    };
+  });
+  const { run: trailingRun } = await runner.startPointRun({ pointId: trailingPointId, harness: 'cursor' });
+  await trailingDone;
+  assert.equal(store.getRun(trailingRun.id)?.status, 'done');
+  assert.deepEqual(
+    bus.readSessionEvents(trailingRun.eventsPath).filter(e => e.kind === 'message').map(e => e.text),
+    ['Release blocked.\n', 'Tests passed.\n'],
+  );
+  assert.equal(store.getPoint(trailingPointId)?.conclusion?.summary, 'Release blocked.\nTests passed.');
 
   const empty = await runCase('');
   assert.equal(empty.run.status, 'failed');

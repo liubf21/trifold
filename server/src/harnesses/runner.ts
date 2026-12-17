@@ -372,7 +372,7 @@ function matchJoined(parts: string[], target: string): '' | '\n' | '\n\n' | null
 }
 
 function stream(args: Invocation, markFirstEvent: () => void) {
-  const pending = new Map<number, Event>();
+  const pending = new Map<number, { event: Event; newTurn: boolean }>();
   const result: Result = { message: '' };
   const trackMessages = args.harness !== 'codex';
   const messages: string[] = [];
@@ -385,19 +385,20 @@ function stream(args: Invocation, markFirstEvent: () => void) {
   const requiresFinal = args.harness === 'dsh' || args.harness === 'cursor';
   let finalMessage: string | undefined;
 
-  function emit(e: Event) {
+  function emit(e: Event, newTurn?: boolean) {
     if (e.kind === 'message') {
+      const nonBlank = Boolean(e.text.trim());
       if (trackMessages) {
-        if (turnEnded) {
+        const startsTurn = newTurn ?? turnEnded;
+        if (startsTurn && nonBlank) {
           turnStart = messages.length;
-          turnEnded = false;
+          if (newTurn === undefined) turnEnded = false;
         }
         messages.push(e.text);
       }
-      if (e.text.trim()) result.message = e.text;
+      if (nonBlank) result.message = e.text;
     } else if (trackMessages && (e.kind === 'tool_call' || e.kind === 'tool_result')) {
-      turnStart = messages.length;
-      turnEnded = false;
+      turnEnded = true;
     }
     if (e.kind === 'error') lastError = e.text;
     args.onEvent?.(e);
@@ -415,7 +416,9 @@ function stream(args: Invocation, markFirstEvent: () => void) {
     }
     const allJoin = matchJoined(messages, trimmed);
     if (allJoin !== null) {
-      if (turn.length) {
+      if (args.planning) {
+        result.message = text;
+      } else if (turn.length) {
         const joined = allJoin === ''
           ? turn.join('')
           : turn.map(part => part.trim()).filter(Boolean).join(allJoin);
@@ -427,10 +430,11 @@ function stream(args: Invocation, markFirstEvent: () => void) {
   }
 
   function flush(index: number) {
-    const e = pending.get(index);
-    if (e) {
+    const entry = pending.get(index);
+    if (entry) {
       pending.delete(index);
-      emit({ ...e, status: e.status === 'error' ? 'error' : 'ok' });
+      const { event: e, newTurn } = entry;
+      emit({ ...e, status: e.status === 'error' ? 'error' : 'ok' }, newTurn);
     }
   }
 
@@ -475,9 +479,17 @@ function stream(args: Invocation, markFirstEvent: () => void) {
     if (frame.step) {
       const { index, done } = frame.step;
       const e = frame.events[0];
-      const previous = pending.get(index);
-      if (e && previous) previous.text += e.text;
-      else if (e) pending.set(index, e);
+      let entry = pending.get(index);
+      const wasBlank = !entry?.event.text.trim();
+      if (e && entry) entry.event.text += e.text;
+      else if (e) {
+        entry = { event: e, newTurn: false };
+        pending.set(index, entry);
+      }
+      if (trackMessages && wasBlank && entry?.event.kind === 'message' && turnEnded && entry.event.text.trim()) {
+        entry.newTurn = true;
+        turnEnded = false;
+      }
       if (done) flush(index);
       return;
     }
