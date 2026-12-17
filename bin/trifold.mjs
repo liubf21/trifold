@@ -36,10 +36,10 @@ const usage = `Usage: trifold [--host <host>] [--port <port>] [--data-dir <dir>]
   status [--goal <id>] [--json]  Show what is running and what needs you
   wait --goal <id> [--after <cursor>] [--timeout <seconds>] [--json]
        Block until a decision, a failure, or a finished or idle Goal needs you
-  answer <pointId> --question-id <id> --text '...' [--rerun | --no-rerun] [--force] [--json]
+  answer <pointId> --question-id <id> --text '...' [--rerun | --no-rerun] [--json]
        Pass on a decision the user made
   run <pointId> [--mode auto|fresh|resume] [--harness <kind>] [--model <id>] [--effort <level>]
-                [--extra '...'] [--force] [--yes]  Start or rerun one Point
+                [--extra '...'] [--yes]  Start or rerun one Point
   run-ready --goal <id> [--include-stale] [--max 3] [--yes]  Start the Points whose inputs are done
   auto <goalId> on|off [--yes]  Start every later Point automatically, or stop doing so
   stop <pointId>  Stop a live run
