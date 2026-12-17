@@ -341,8 +341,8 @@ async function inspectLanguage(browserDefault) {
   if (picker?.value !== 'auto' || document.documentElement.lang !== browserDefault) {
     throw new Error('Expected browser language: ' + browserDefault);
   }
-  const mobile = innerWidth <= 900;
-  if (mobile) {
+  const overlayNav = innerWidth < 1440;
+  if (overlayNav) {
     $('.tf-topbar .tf-mobile-only').click();
     await wait(() => Math.abs($('.tf-sidebar').getBoundingClientRect().left) < 0.5);
     // With reduced motion, inherited visibility can settle after the sidebar reaches x=0.
@@ -352,7 +352,7 @@ async function inspectLanguage(browserDefault) {
   if (document.elementFromPoint(icon.x + icon.width / 2, icon.y + icon.height / 2) !== picker) {
     throw new Error('The language icon must open the picker directly');
   }
-  if (mobile) {
+  if (overlayNav) {
     $('.tf-sidebar .tf-mobile-only').click();
     await wait(() => $('.tf-sidebar').getBoundingClientRect().right <= 0);
   }
@@ -364,11 +364,8 @@ async function inspectLanguage(browserDefault) {
   await choose('en', 'en');
   if (!$('[aria-label="New goal"]') || !$('.tf-next-step').innerText.includes('Make a choice') ||
       /\p{Script=Han}/u.test($('.tf-main').innerText)) throw new Error('Starter not in English');
-  const details = $('.tf-topbar [popovertarget]');
-  details.click();
-  const background = $('.tf-goal-info:popover-open .tf-goal-info-desc')?.innerText;
+  const background = $('.tf-goal-title').title.split('\n')[1];
   if (!background || /\p{Script=Han}/u.test(background)) throw new Error('Starter background not in English');
-  details.click();
   $('.tf-next-step button').click();
   await wait(() => $('.tf-drawer')?.innerText.includes('Complete multiple tasks'));
   if (/\p{Script=Han}/u.test($('.tf-drawer').innerText) || $('#drawer-prompt').checkVisibility()) {
@@ -388,7 +385,7 @@ async function inspectLanguage(browserDefault) {
     throw new Error('The starter must prioritize saving the decision, not running AI');
   }
   save.click();
-  await wait(() => $('.tf-commandbar-wrap').innerText.includes('Run ready (2)'));
+  await wait(() => $('.tf-graph-actions').textContent.includes('Run ready (2)'));
   await wait(() => [...document.querySelectorAll('.tf-toast')].some(el => el.innerText.includes('Auto-advance is off')));
   if (/\p{Script=Han}/u.test($('.tf-main').innerText)) throw new Error('Untranslated starter decision');
   await choose('zh-CN', 'zh-CN');
@@ -462,7 +459,7 @@ function createPageChecks(fixture, width, height) {
     for (const el of all('.tf-btn:not(.tf-node-card), .tf-import button')) {
       if (!visible(el)) continue;
       const height = el.getBoundingClientRect().height;
-      if (height > 36 || getComputedStyle(el).whiteSpace !== 'nowrap' ||
+      if (height > 44 || getComputedStyle(el).whiteSpace !== 'nowrap' ||
           el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1) {
         check(false, `${describe(el)} height=${height}, scroll=${el.scrollWidth}x${el.scrollHeight}, client=${el.clientWidth}x${el.clientHeight}`);
       }
@@ -492,13 +489,14 @@ function createPageChecks(fixture, width, height) {
   const action = label => `${nav} button[aria-label="${label}"]`;
   const modal = '.tf-modal-backdrop';
   const mobile = width <= 900;
+  const overlayNav = width < 1440;
   async function openSidebar() {
-    if (!mobile || $(nav).dataset.open === 'true') return;
+    if (!overlayNav || $(nav).dataset.open === 'true') return;
     await click('.tf-topbar .tf-mobile-only');
     await wait(() => Math.abs($(nav).getBoundingClientRect().left) < 0.5, 'mobile sidebar open');
   }
   async function closeSidebar() {
-    if (!mobile) return;
+    if (!overlayNav) return;
     if ($(nav).dataset.open === 'true') await click(nav + ' .tf-mobile-only');
     await wait(() => $(nav).getBoundingClientRect().right <= 0, 'mobile sidebar closed');
   }
@@ -517,11 +515,12 @@ function createPageChecks(fixture, width, height) {
       // A broken panel should not prevent auditing unrelated views.
       $(modal + ' [aria-label="关闭窗口"]')?.click();
       $('[aria-label="关闭探索点面板"]')?.click();
-      if (mobile) $('[aria-label="关闭侧边栏"]')?.click();
+      if (overlayNav) $('[aria-label="关闭侧边栏"]')?.click();
       await frame();
     }
   }
   const cards = () => all('.tf-node-card').length;
+  const settled = () => Promise.all($('.tf-canvas-viewport > div').getAnimations().map(a => a.finished));
   async function reachable(el) {
     el.scrollIntoView({ block: 'center', inline: 'nearest' });
     await frame();
@@ -531,18 +530,21 @@ function createPageChecks(fixture, width, height) {
     check(hit && width > 6 && height >= 24 && !el.disabled,
       `${describe(el)} unreachable at x=${left}..${right}, y=${top}..${bottom}`);
   }
-  const toggle = '[aria-label="切换适读视图与全景概览"]';
+  const fitAll = ['.tf-canvas-tools button', '适配'];
+  const reset = ['.tf-canvas-tools button', '重置'];
   function zoom() {
     const card = $('.tf-node-card');
     return Number((100 * card.getBoundingClientRect().width / card.offsetWidth).toFixed(2));
   }
   scenarios.set('canvas', async () => {
+    await audit('initial graph', () => cards() === fixture.count && !!find(...fitAll) && !!find(...reset));
+    check(innerWidth === width && innerHeight === height, `unexpected viewport ${innerWidth}x${innerHeight}`);
     const initial = zoom();
     check(initial >= 85, `canvas zoom=${initial}% (expected >=85%)`);
-    await click(toggle);
+    await click(...fitAll);
     await audit('overview');
     check(zoom() < initial, `canvas zoom=${zoom}% after overview, initial=${initial}%`);
-    await click(toggle);
+    await click(...reset);
     await audit('readable graph');
     check(zoom() >= 85, `canvas zoom=${zoom}% after restoring readable mode`);
   });
@@ -573,11 +575,7 @@ function createPageChecks(fixture, width, height) {
     await visit(fixture.target.title);
     check(transform() === second, `expected ${second}, got ${transform()}`);
     await visit(main);
-    await click(toggle);
-    // Even a sub-frame CSS transition can leave the previous card width on the first frame.
-    await wait(() => !$('.tf-canvas-viewport > div').getAnimations()
-      .some(animation => animation.transitionProperty === 'transform'), 'canvas fit transition');
-    if (zoom() < 85) await click(toggle);
+    await click(...reset);
     check(transform() === initial, `manual fit did not restore ${initial}, got ${transform()}`);
   });
 
@@ -603,6 +601,8 @@ function createPageChecks(fixture, width, height) {
         `${nav} ${describe(button)} rect=${JSON.stringify(pos)}, sidebar=${JSON.stringify(bounds)}, scroll=${button.scrollWidth}x${button.scrollHeight}`);
     }
     await click(cancel);
+    // Row actions show on hover, and for the keyboard on focus.
+    $(trash)?.focus();
     await wait(() => !$(confirm) && !$(cancel) && visible($(trash)) && selectedGoal() === selected, 'goal deletion cancelled');
     await closeSidebar();
   });
@@ -668,13 +668,36 @@ function createPageChecks(fixture, width, height) {
 
   scenarios.set('sidebar', async () => {
     await openSidebar();
-    const picker = action('在文件管理器中选择工作目录');
-    for (const [name, placeholder] of [['新建目标', '目标标题（必填）'], ['编辑目标', '目标标题']]) {
-      await click(action(name));
-      await audit(name, () => !!$(`.tf-sidebar input[placeholder="${placeholder}"]`));
-      check(visible($(picker)), `Missing ${picker}`);
-      await click('.tf-sidebar form button', '取消');
-    }
+    const { confirm } = window;
+    let asked = 0;
+    let leave = false;
+    window.confirm = () => { asked++; return leave; };
+    try {
+      for (const [name, heading] of [['新建目标', '新建目标'], ['编辑目标', '目标设置']]) {
+        const form = modal + `[aria-label="${heading}"] form`;
+        const title = form + ' #goal-title';
+        leave = false;
+        await click(action(name));
+        await audit(name, () => visible($(title)));
+        check(document.activeElement === $(title), name + ' should start in the name field');
+        check(visible($(form + ' [aria-label="在文件管理器中选择工作目录"]')), name + ': missing folder picker');
+        const box = $(form).getBoundingClientRect();
+        check(Math.abs(box.left + box.right - innerWidth) <= 2 && Math.abs(box.top + box.bottom - innerHeight) <= 2,
+          name + ' is not centred: ' + JSON.stringify(box));
+        // Untouched, it closes at once. With changes it asks, and staying keeps them.
+        await click(form + ' button', '取消');
+        await wait(() => !$(form), name + ' closed');
+        check(asked === 0, name + ' asked about changes nobody made');
+        await click(action(name));
+        setVal($(title), 'Draft name');
+        await click(form + ' button', '取消');
+        check(asked === 1 && $(title)?.value === 'Draft name', name + ' dropped unsaved changes');
+        leave = true;
+        await click(form + ' button', '取消');
+        await wait(() => !$(form), name + ' discarded');
+        asked = 0;
+      }
+    } finally { window.confirm = confirm; }
     await click(action('取消置顶'));
     await audit('unpinned', () => !!$(action('置顶')));
     await click(action('置顶'));
@@ -697,13 +720,13 @@ function createPageChecks(fixture, width, height) {
     check(visible(settingsBtn) && visible(importBtn), 'bottom-left settings and import buttons should be visible');
     const sRect = settingsBtn.getBoundingClientRect();
     const iRect = importBtn.getBoundingClientRect();
-    check(Math.abs(sRect.top - iRect.top) <= 1 && sRect.right <= iRect.left,
-      `settings button should sit to the left of import button: settings=${JSON.stringify(sRect)}, import=${JSON.stringify(iRect)}`);
+    check(Math.abs(sRect.left - iRect.left) <= 1 && sRect.top >= iRect.bottom,
+      `settings button should sit below the import button: settings=${JSON.stringify(sRect)}, import=${JSON.stringify(iRect)}`);
     await closeSidebar();
   });
 
   scenarios.set('permission changes while creating a point', async () => {
-    await click('.tf-commandbar-wrap button', '新建点');
+    await click('.tf-viewbar button', '新建点');
     const picker = $('#cp-harness');
     check(picker?.options.length === 1 && picker.value === 'codex',
       `only Codex is ready; found ${picker?.options.length} choices`);
@@ -735,7 +758,7 @@ function createPageChecks(fixture, width, height) {
   });
   scenarios.set('settings & auto-spawn quota', checkSettings);
   scenarios.set('modals', async () => {
-    await click('.tf-commandbar-wrap button', '新建点');
+    await click('.tf-viewbar button', '新建点');
     const cp = modal + '[aria-label="新建探索点"]';
     await audit('create point', () => !!$(cp + ' .tf-modal') && !!$(cp + ' #cp-task option[value="__new__"]'));
     check([...$('#cp-harness').options].map(o => o.value).join(',') === 'agy,claude,codex,cursor,dsh',
@@ -768,12 +791,12 @@ function createPageChecks(fixture, width, height) {
       !!find('.tf-drawer', '下游') && !!find('.tf-drawer', fixture.spawned.title));
     check($('.tf-drawer [aria-label="切换执行器"]')?.value === 'dsh' &&
       !!$('.tf-drawer [aria-label="选择模型"]:disabled'), 'DSH Point should retain its profile-managed model');
-    choose('.tf-drawer select[aria-label="关联方向"]', 'downstream');
+    await click('.tf-drawer button[aria-label="添加下游探索点"]');
     await audit('drawer downstream picker', () => !!$('.tf-drawer select[aria-label="选择下游探索点"]'));
     choose('.tf-drawer select[aria-label="选择下游探索点"]', fixture.interrupted.id);
     await click('.tf-drawer form button[type="submit"]', '关联');
     await audit('drawer downstream added', () => !!find('.tf-drawer', fixture.interrupted.title));
-    await click('.tf-drawer button[aria-label="续接新探索点"]');
+    await click('.tf-point-actions button', '新建下一步');
     const contModal = modal + '[aria-label="续接探索点"]';
     await audit('continue modal from drawer', () => !!$(contModal + ' .tf-modal') &&
       $('#cp-harness')?.value === 'dsh' && !!find(contModal, '承接 · Temporary check') && !!find(contModal + ' [role="tab"]', '前置 (1)') &&
@@ -819,15 +842,17 @@ function createPageChecks(fixture, width, height) {
     await click(delConfirm);
     await audit('task deleted', () => !$(action('删除任务 Renamed lane')) && cards() === fixture.count);
     await click(action('新建目标'));
-    const newGoalForm = '.tf-sidebar section[aria-label="目标列表"] form';
+    const newGoalForm = '.tf-goal-form';
+    const { confirm } = window;
+    window.confirm = () => true; // Leaving a dialog with changes asks first.
     await audit('new goal ssh tab', () => !!$(newGoalForm + ' [role="tablist"][aria-label="工作区类型"]'));
     await click(newGoalForm + ' [role="tab"]', '远端 SSH');
     await audit('new goal ssh inputs', () => !!$(newGoalForm + ' select[aria-label="SSH 目标"]') &&
       !!$(newGoalForm + ' input[aria-label="远端目录"]'));
-    setVal($(newGoalForm + ' input[placeholder="目标标题（必填）"]'), 'Remote SSH Box');
+    setVal($(newGoalForm + ' #goal-title'), 'Remote SSH Box');
     choose(newGoalForm + ' select[aria-label="SSH 目标"]', 'devbox');
     const directory = () => $(newGoalForm + ' input[aria-label="远端目录"]');
-    const browse = action('浏览远端目录');
+    const browse = newGoalForm + ' [aria-label="浏览远端目录"]';
     await click(browse);
     await audit('browse SSH home', () => !!find(newGoalForm + ' button', 'repo/'));
     await click(newGoalForm + ' button', 'repo/');
@@ -880,18 +905,20 @@ function createPageChecks(fixture, width, height) {
     await audit('SSH suggestions isolated by target', () => !directory().list?.options.length &&
       !find(newGoalForm + ' button', '选择此目录'));
     await click(newGoalForm + ' button', '取消');
+    window.confirm = confirm;
     if (mobile) {
       await click('.tf-sidebar button', '导入本地会话');
       await closeSidebar();
       await click('.tf-import-header button[role="tab"]', 'SSH 会话');
     } else {
+      await closeSidebar();
       await click('.tf-topbar [popovertarget]');
       await frame();
-      const detail = $('.tf-goal-info:popover-open');
-      check(detail?.innerText.includes('devbox:/srv/repo') && detail.innerText.includes('本地暂存目录：') &&
+      const detail = $('#tf-usage-info:popover-open');
+      check(detail?.innerText.includes('devbox') && detail.innerText.includes('/srv/repo') && detail.innerText.includes('本地暂存目录') &&
         detail.scrollWidth <= detail.clientWidth + 1, 'SSH popover missing remote/local paths or overflows');
-      checkTarget($('.tf-goal-info:popover-open [aria-label="查看 SSH 会话"]'));
-      await click('.tf-goal-info:popover-open [aria-label="查看 SSH 会话"]');
+      checkTarget(find('#tf-usage-info:popover-open button', '查看 SSH 会话'));
+      await click('#tf-usage-info:popover-open button', '查看 SSH 会话');
     }
     await audit('SSH list', () => !!find('.tf-import-row', 'Inspect remote changes'));
     check(!find('.tf-import-row', 'Design the alpha pipeline'), 'local results leaked into SSH tab');
@@ -918,16 +945,22 @@ function createPageChecks(fixture, width, height) {
     await closeSidebar();
     await click('.tf-import-header button[role="tab"]', '导入到当前目标');
     await audit('import session', () => !!$('#import-target-task') && !!find('.tf-import-row', 'Design the alpha pipeline'));
-    check(all('.tf-import-filters [role="tablist"] button').map(b => b.textContent).join(',') === '全部,AGY,Claude,Codex,Cursor,DSH',
+    const source = '.tf-import-filters select[aria-label="按执行器筛选"]';
+    check([...$(source).options].map(o => o.textContent).join(',') === '来源：全部,AGY,Claude,Codex,Cursor,DSH',
       'local import filters should list all harnesses in alphabetical order');
+    const searchBox = $('.tf-import-search input');
+    const hintWidth = document.createElement('canvas').getContext('2d');
+    hintWidth.font = getComputedStyle(searchBox).font;
+    check(searchBox.clientWidth - 42 >= hintWidth.measureText(searchBox.placeholder).width,
+      `the search hint needs more than ${searchBox.clientWidth}px`);
     check(all('.tf-import-row button:enabled').length === 5, 'expected five unimported single-session actions by default');
     check(!find('.tf-import-row', 'Previously imported simulation'), 'single import should hide already-imported sessions by default');
     check(!find('.tf-import-row', '仅元数据'), 'metadata-only records should not clutter selectable session rows');
-    await click('.tf-import-filters button', 'Cursor');
+    choose(source, 'cursor');
     await audit('cursor import filter', () => all('.tf-import-row').length === 1 && !!find('.tf-import-row', 'Inspect Cursor rollout'));
-    await click('.tf-import-filters button', 'DSH');
+    choose(source, 'dsh');
     await audit('dsh import filter', () => all('.tf-import-row').length === 1 && !!find('.tf-import-row', 'Inspect DSH transcript'));
-    await click('.tf-import-filters button', '全部');
+    choose(source, 'all');
     await audit('all import filter restored', () => all('.tf-import-row button:enabled').length === 5);
     await click('.tf-import-filters input[type="checkbox"]');
     await audit('single show previous imports', () => all('.tf-import-row button:enabled').length === 5 &&
@@ -978,7 +1011,7 @@ function createPageChecks(fixture, width, height) {
     }
     try {
       await drawer(fixture.rich);
-      await click('.tf-drawer button[aria-label="续接新探索点"]');
+      await click('.tf-point-actions button', '新建下一步');
       const input = $('#cp-prompt');
       setVal(input, 'Offline draft');
       choose(cp + ' [aria-label="模型"]', 'sample');
@@ -1021,7 +1054,7 @@ function createPageChecks(fixture, width, height) {
       await wait(() => $(dialog + ' [aria-label="重新检测执行器"]:enabled'), 'planner-only health refreshed');
       await click(dialog + ' [aria-label="关闭窗口"]');
       await closeSidebar();
-      setVal($('.tf-command-form input'), 'Plan read-only');
+      setVal($('.tf-command-form textarea'), 'Plan read-only');
       await frame();
       check($('.tf-command-form select').value === '' && $('.tf-command-form button[type="submit"]').disabled,
         'an unavailable planner must not silently switch to another tool');
@@ -1030,11 +1063,11 @@ function createPageChecks(fixture, width, height) {
       check($('.tf-command-form select').value === 'claude' && !$('.tf-command-form select').disabled &&
         !$('.tf-command-form button[type="submit"]').disabled && find('.tf-graph-actions button', '运行就绪步骤').disabled,
         'planner-ready harness should keep read-only planning enabled when only workers are restricted');
-      setVal($('.tf-command-form input'), '');
+      setVal($('.tf-command-form textarea'), '');
       await goal(main);
       await wait(() => cards() === fixture.count, 'back to main goal');
       await drawer(fixture.rich);
-      await click('.tf-drawer button[aria-label="续接新探索点"]');
+      await click('.tf-point-actions button', '新建下一步');
       setVal($('#cp-prompt'), 'Reassigned continuation');
       await recheck(['agy']);
       await audit('only replacement ready', () => $('#cp-harness')?.value === '' &&
@@ -1052,7 +1085,7 @@ function createPageChecks(fixture, width, height) {
       await click('[aria-label="删除探索点"]');
       await click('[aria-label="确认删除探索点"] button', '确认删除');
       await wait(() => !$('.tf-drawer') && cards() === fixture.count, 'removed reassigned continuation');
-      await click('.tf-commandbar-wrap button', '新建点');
+      await click('.tf-viewbar button', '新建点');
       setVal($('#cp-title'), 'Unavailable default');
       await audit('unavailable default requires selection', () => $('#cp-harness')?.value === '' &&
         !!$('#cp-harness option[value="agy"]') && $(modal + ' button[type="submit"]')?.disabled);
@@ -1087,8 +1120,8 @@ function createPageChecks(fixture, width, height) {
     };
     await openSidebar();
     const summaryBar = nav + ' button.tf-harness-summary[aria-haspopup="dialog"]';
-    check(visible($(summaryBar)) && !!find(summaryBar, 'Codex') && !!find(summaryBar, '1/5'),
-      `expected single-row harness summary showing Codex and 1/5, got ${$(summaryBar)?.textContent}`);
+    check(visible($(summaryBar)) && !!find(summaryBar, '执行器') && !!find(summaryBar, '1/5 就绪') && $(summaryBar).title.includes('Codex'),
+      `expected a harness row saying 1/5 ready, with names on hover, got ${$(summaryBar)?.textContent}`);
     await click(summaryBar);
     await audit('local harness diagnostics', () => visible($(refresh)) && !!find(section, '本地执行器'));
     checkDiagnostics();
@@ -1105,23 +1138,27 @@ function createPageChecks(fixture, width, height) {
     check(!$(dialog + ' [aria-label="默认思考强度"]'), 'the harness tab should not show run settings');
     await click(dialog + ' [aria-label="关闭窗口"]');
     await openSidebar();
-    check(!!find(summaryBar, 'Codex · AGY +3') && !!find(summaryBar, '5/5'),
-      `expected refreshed harness summary showing Codex · AGY +3 and 5/5, got ${$(summaryBar)?.textContent}`);
+    check(!!find(summaryBar, '5/5 就绪') && $(summaryBar).title.includes('AGY'),
+      `expected a refreshed harness row saying 5/5 ready, got ${$(summaryBar)?.textContent}`);
     await click('.tf-sidebar button[aria-label="打开设置"]');
     const inputSelector = dialog + ' input[aria-label="Agent 自动派生上限"]';
     const permGroup = dialog + ' [aria-label="执行权限"]';
     await audit('settings modal', () => !!$(dialog + ' .tf-modal') && !!$(dialog + ' [aria-label="默认思考强度"]') &&
       !!$(permGroup) && find(permGroup + ' button', '工作区沙盒')?.getAttribute('aria-pressed') === 'true' &&
       $(inputSelector)?.value === '20' && !!find(dialog, '已派生 1 / 20') &&
-      !!find(dialog + ' [aria-label="默认思考强度"] button', 'max') && !!find(dialog, '实际强度'));
+      !!find(dialog + ' [aria-label="默认思考强度"] button', 'max'));
+    check(!$(dialog + ' .tf-settings-model-row'), 'the run page should only link to the model list');
+    await click(dialog + ' .tf-settings-link', '默认模型');
+    await audit('default models', () => !!find(dialog, '实际强度') && !!$(dialog + ' .tf-settings-model-row'));
+    await click(dialog + ' [role="tab"]', '运行设置');
     const defaults = dialog + ' [aria-label="默认执行器"]';
     check($(defaults)?.value === 'codex', 'default harness should not follow alphabetical order');
     choose(defaults, 'cursor');
     await audit('default harness changed', () => $(defaults + ':enabled')?.value === 'cursor' &&
-      !!find(summaryBar, 'Cursor · AGY +3') && $('.tf-command-form select').value === 'cursor');
+      $('.tf-command-form select').value === 'cursor');
     await click(dialog + ' [aria-label="关闭窗口"]');
     await closeSidebar();
-    await click('.tf-commandbar-wrap button', '新建点');
+    await click('.tf-viewbar button', '新建点');
     await audit('custom default for creation', () => $('#cp-harness')?.value === 'cursor');
     await click(modal + ' button', '取消');
     await openSidebar();
@@ -1129,6 +1166,8 @@ function createPageChecks(fixture, width, height) {
     choose(defaults, 'codex');
     await audit('default harness restored', () => $(defaults + ':enabled')?.value === 'codex' &&
       $('.tf-command-form select').value === 'codex');
+    await click(dialog + ' .tf-settings-link', '默认模型');
+    await audit('default models again', () => !!$(dialog + ' .tf-settings-model-row'));
     const modelRows = all(dialog + ' .tf-settings-model-row');
     check(modelRows.map(row => row.firstElementChild.textContent).join(',') === 'AGY,Claude,Codex,Cursor,DSH' &&
       !!$(dialog + ' [aria-label="DSH 默认模型"]:disabled') &&
@@ -1136,6 +1175,7 @@ function createPageChecks(fixture, width, height) {
       modelRows[0].textContent.endsWith('max') && modelRows[2].textContent.endsWith('medium') && !$(section) &&
       modelRows.every((row, index) => !index || row.getBoundingClientRect().top >= modelRows[index - 1].getBoundingClientRect().bottom),
       'each harness should have its own model row in alphabetical order with the effort it really uses');
+    await click(dialog + ' [role="tab"]', '运行设置');
     await click(permGroup + ' button', '完全权限');
     await audit('permission mode full-access', () =>
       find(permGroup + ' button', '完全权限')?.getAttribute('aria-pressed') === 'true' &&
@@ -1161,6 +1201,7 @@ function createPageChecks(fixture, width, height) {
   }
 
   scenarios.set('spawn lineage', async () => {
+    await settled(); // The last panel may still be gliding shut.
     const card = find('.tf-node-card', fixture.spawned.title);
     const badge = card.querySelector('.tf-badge-spawned');
     const bounds = card.getBoundingClientRect();
@@ -1170,13 +1211,33 @@ function createPageChecks(fixture, width, height) {
       rect.top >= bounds.top && rect.bottom <= bounds.bottom &&
       card.scrollWidth <= card.clientWidth + 1 && card.scrollHeight <= card.clientHeight + 1,
       `.tf-badge-spawned rect=${JSON.stringify(rect)}, card=${JSON.stringify(bounds)}`);
-    const transformBefore = $('.tf-canvas-viewport > div')?.style.transform;
+    // Opening a panel may only pan to uncover the card it belongs to, and closing it undoes that pan.
+    const inside = () => {
+      const box = card.getBoundingClientRect();
+      const pane = $('.tf-canvas-viewport').getBoundingClientRect();
+      return box.left >= pane.left && box.right <= pane.right && box.top >= pane.top && box.bottom <= pane.bottom;
+    };
+    const moved = () => {
+      const box = card.getBoundingClientRect();
+      return Math.max(Math.abs(box.left - bounds.left), Math.abs(box.top - bounds.top));
+    };
     await drawer(fixture.spawned);
-    const afterOpen = card.getBoundingClientRect();
-    const transformAfterOpen = $('.tf-canvas-viewport > div')?.style.transform;
-    check(transformBefore === transformAfterOpen &&
-      Math.abs(afterOpen.left - bounds.left) <= 0.5 && Math.abs(afterOpen.top - bounds.top) <= 0.5,
-      `clicking a card jumped the canvas: before=${transformBefore} (${bounds.left},${bounds.top}), after=${transformAfterOpen} (${afterOpen.left},${afterOpen.top})`);
+    await settled();
+    if (!mobile) {
+      check(inside(), `the panel covers its own card: ${JSON.stringify(card.getBoundingClientRect())}`);
+      // No further than it takes: 16px from the sides, 64px above the zoom controls.
+      const pane = $('.tf-canvas-viewport').getBoundingClientRect();
+      const need = (start, end, min, max) => start < min ? min - start : Math.min(0, max - end);
+      const box = card.getBoundingClientRect();
+      const dx = need(bounds.left, bounds.right, pane.left + 16, pane.right - 16);
+      const dy = need(bounds.top, bounds.bottom, pane.top + 16, pane.bottom - 64);
+      check(Math.abs(box.left - bounds.left - dx) <= 1 && Math.abs(box.top - bounds.top - dy) <= 1,
+        `opening panned by ${box.left - bounds.left},${box.top - bounds.top}, expected ${dx},${dy}`);
+    } else check(moved() <= 0.5, `opening a full-width panel moved the canvas by ${moved()}px`);
+    await closeDrawer();
+    await settled();
+    check(moved() <= 0.5, `closing the panel left the canvas ${moved()}px away`);
+    await drawer(fixture.spawned);
     await click('.tf-spawn-lineage button', fixture.rich.title);
     await audit('lineage parent', () => drawerShows(fixture.rich) && !!find('.tf-drawer [aria-selected="true"]', '详情'));
     await click('.tf-drawer [role="tab"]', 'Session');
@@ -1186,11 +1247,6 @@ function createPageChecks(fixture, width, height) {
     await audit('spawn event target', () => drawerShows(fixture.spawned) && !!$('.tf-spawn-lineage button'));
     await closeDrawer();
     await audit('drawer closed without jump', () => !$('.tf-drawer'));
-    const afterClose = card.getBoundingClientRect();
-    const transformAfterClose = $('.tf-canvas-viewport > div')?.style.transform;
-    check(transformBefore === transformAfterClose &&
-      Math.abs(afterClose.left - bounds.left) <= 0.5 && Math.abs(afterClose.top - bounds.top) <= 0.5,
-      `closing drawer jumped the canvas: before=${transformBefore} (${bounds.left},${bounds.top}), after=${transformAfterClose} (${afterClose.left},${afterClose.top})`);
   });
 
   const resume = scope => {
@@ -1231,7 +1287,8 @@ function createPageChecks(fixture, width, height) {
           checkFit(model, model.selectedOptions);
           checkFit($('.tf-drawer select[aria-label="切换执行器"], .tf-drawer select[aria-label="Switch harness"]'));
           checkFit($('.tf-drawer select[aria-label="下次运行模式"], .tf-drawer select[aria-label="Next run mode"]'));
-          checkFit($('.tf-drawer select[aria-label="关联方向"], .tf-drawer select[aria-label="Link direction"]'));
+          const effort = $('.tf-drawer select.tf-point-effort');
+          if (effort) checkFit(effort);
         }
       } finally {
         choose('.tf-language', 'zh-CN');
@@ -1347,9 +1404,9 @@ function createPageChecks(fixture, width, height) {
       await refresh();
       await audit('committed before exit', () => !!find('.tf-node-card[data-status="done"]', fixture.session.title));
       check(!find(actions, '停止') && !find(actions + ':enabled', '重跑'), 'committed point still offers Stop or rerun');
-      await click('.tf-topbar [role="tab"]', '列表');
+      await click('.tf-viewbar [role="tab"]', '列表');
       check(!find('tbody tr', fixture.session.title).textContent.includes('停止'), 'list still offers Stop');
-      await click('.tf-topbar [role="tab"]', '图谱');
+      await click('.tf-viewbar [role="tab"]', '图谱');
       phase = 'delay';
       await refresh();
       await wait(() => phase === 'idle', 'old graph in flight');
@@ -1369,8 +1426,7 @@ function createPageChecks(fixture, width, height) {
       '.tf-drawer: missing question or option');
     await click(decision + ' button', 'Approve');
     await audit('decision selected', () => $(decision + ' textarea')?.value === 'Approve');
-    const run = $('.tf-point-actions button[aria-label="重跑"]');
-    check(!run.classList.contains('tf-btn-primary') &&
+    check(!find('.tf-point-actions button', '重跑') && !find('.tf-point-actions button', '运行') &&
       $(decision + ' button[type="submit"].tf-btn-primary')?.textContent === '确认并继续执行',
       'answering a worker question should prioritize continuing the worker');
     const { fetch, confirm } = window;
@@ -1403,10 +1459,6 @@ function createPageChecks(fixture, width, height) {
       return Response.json({ point: { status: 'done' }, staledPointIds: [] });
     };
     try {
-      run.click();
-      await frame();
-      check(run.disabled && !warning && !requests.length && $(decision + ' textarea').value === 'Approve',
-        'direct Run must not bypass the decision');
       setVal($('#drawer-prompt'), 'Unsaved changes');
       await wait(() => !!find(decision, '请先撤销'), 'explain dirty prompt');
       check(all(decision + ' button').every(button => button.disabled), 'do not save edited instructions with an answer');
@@ -1429,7 +1481,7 @@ function createPageChecks(fixture, width, height) {
       check($(decision + ' button[type="submit"]').disabled &&
         !!find(decision, '请等当前运行结束'), 'do not start a second run while the worker exits');
       await click('.tf-point-actions button', '停止');
-      await wait(() => !!find('.tf-point-actions button:disabled', '重跑') && !$(decision + ' button[type="submit"]').disabled, 'stopped gate');
+      await wait(() => !find('.tf-point-actions button', '停止') && !$(decision + ' button[type="submit"]').disabled, 'stopped gate');
       check(!$(decision + ' button[type="submit"]').disabled &&
         $(decision + ' textarea').value === 'Approve', 'enable continuation without losing the draft after exit');
       check(requests[2]?.url === `/api/points/${fixture.gate.id}/answer` && requests[2].rerunPoint &&
@@ -1559,7 +1611,7 @@ function createPageChecks(fixture, width, height) {
     await closeDrawer();
   });
 
-  const view = name => click('.tf-topbar [role="tab"]', name);
+  const view = name => click('.tf-viewbar [role="tab"]', name);
   scenarios.set('task archive', async () => {
     const archive = 'button[aria-label="归档命题「Release checks」"]';
     const restore = 'button[aria-label="恢复命题「Release checks」"]';
@@ -1649,10 +1701,10 @@ function createPageChecks(fixture, width, height) {
       checkPreviews(rows);
       const future = find(rows, 'Keep monitoring?');
       check(future?.textContent.includes('尚未轮到拍板') && !future.querySelector('button'), 'future gate must wait in the list');
-      check(find('.tf-workspace-body button', '待拍板')?.textContent === '待拍板3', 'list should count only due gates');
-      await click('.tf-workspace-body button', '待拍板');
+      check(find('.tf-list-filters button', '待拍板')?.textContent === '待拍板3', 'list should count only due gates');
+      await click('.tf-list-filters button', '待拍板');
       await audit('due gates', () => all(rows).length === 3 && !find(rows, 'Keep monitoring?'));
-      await click('.tf-workspace-body button', '全部');
+      await click('.tf-list-filters button', '全部');
       await wait(() => all(rows).length === fixture.count, 'all points');
       warning = '';
       find(rows, fixture.gate.title).querySelector('button').click();
@@ -1696,12 +1748,11 @@ function createPageChecks(fixture, width, height) {
   });
 
   scenarios.set('auto-advance pause', async () => {
-    const button = '.tf-commandbar-wrap button';
+    const button = '.tf-graph-actions button';
     const notice = '.tf-commandbar-wrap [role="status"]';
     check(!$(notice), 'pause notice shown while auto-advance is off');
     await click(button, '自动推进');
     await audit('auto-advance paused', () => !!find(notice, '2 个点执行失败') && !find(notice, '待拍板'));
-    await click('.tf-planner-toggle');
     await reachable($(notice + ' button'));
     await click(notice + ' button', '去处理');
     await audit('paused in inbox', () => !!$('section[aria-label="执行失败"]'));
@@ -1709,7 +1760,6 @@ function createPageChecks(fixture, width, height) {
     if ($('.tf-drawer')) await closeDrawer();
     check(!!find(notice, '自动推进已暂停') && !find(notice + ' button', '去处理'), 'redundant inbox action');
     await view('图谱');
-    await click('.tf-planner-toggle');
     await click(button, '自动推进');
     await wait(() => !$(notice), 'pause notice cleared');
   });
@@ -1736,7 +1786,7 @@ function createPageChecks(fixture, width, height) {
 
   scenarios.set('gate not due yet', async () => {
     check(!!find('.tf-node-card[data-status="pending"]', '尚未轮到拍板'), 'future gate is not marked on the graph');
-    check(find('.tf-topbar [role="tab"]', '待拍板')?.textContent === '待拍板7', 'badge should count three due gates, two stale and two failed points');
+    check(find('.tf-viewbar [role="tab"]', '待拍板')?.textContent === '待拍板7', 'badge should count three due gates, two stale and two failed points');
     await drawer({ title: 'Monitor' });
     await audit('future gate drawer', () => !!find('.tf-drawer', '等待前置完成：Publish'));
     check(!$('.tf-drawer textarea[placeholder="输入决策答复…"]'), 'future gate offers an answer');
@@ -1746,10 +1796,11 @@ function createPageChecks(fixture, width, height) {
     await wait(() => $('section[aria-label="待人工拍板"]'), 'decisions');
     check(all('section[aria-label="待人工拍板"] form').length === 3 && !find('.tf-workspace-body form', 'Keep monitoring?'),
       'Review should list only the gates that are due');
-    await view('全局');
+    await openSidebar();
+    await click(nav + ' button', '全局指挥台');
     await wait(() => !!find('form', 'Approve the revised risk budget?'), 'global worker question');
     check(!find('form', 'Keep monitoring?'), 'global inbox must hide the future decision');
-    await view('图谱');
+    await goal($(nav + ' button[title="Portfolio risk review"]').title);
     await wait(() => cards() === fixture.count, 'graph');
   });
 
@@ -1839,6 +1890,41 @@ function createPageChecks(fixture, width, height) {
     } finally { Object.assign(window, { confirm, fetch }); }
   });
 
+  scenarios.set('planner draft and keys', async () => {
+    const { fetch } = window;
+    let plans = 0;
+    window.fetch = (url, init) => /\/plan$/.test(url) ? (plans++, new Promise(() => {})) : fetch(url, init);
+    const input = () => $('.tf-command-form textarea');
+    const enter = init => input().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, ...init }));
+    const main = $(nav + ' button[aria-current="true"]').title;
+    try {
+      setVal(input(), 'Keep me');
+      await goal(fixture.target.title);
+      await wait(() => input() && !input().disabled, 'composer of the other goal');
+      check(input().value === '', 'a plan draft leaked into another goal');
+      setVal(input(), 'Other goal');
+      await goal(main);
+      await audit('draft after goal switch', () => cards() === fixture.count && input()?.value === 'Keep me');
+      // Choosing a word in an input method: the second is Safari, which has already ended the composition.
+      enter({ isComposing: true });
+      enter({ keyCode: 229 });
+      enter({ shiftKey: true });
+      await frame();
+      check(plans === 0, 'confirming a word or adding a line submitted the plan');
+      setVal(input(), '');
+      // A wheel over the fixed parts of the panel scrolls it once, and not at all over the body itself.
+      await drawer(fixture.rich);
+      const body = $('.tf-drawer-body');
+      $('.tf-point-actions').dispatchEvent(new WheelEvent('wheel', { deltaY: 30, bubbles: true }));
+      await frame();
+      check(body.scrollTop === 30, `wheel over the panel buttons scrolled ${body.scrollTop}px, expected 30`);
+      $('#drawer-prompt').dispatchEvent(new WheelEvent('wheel', { deltaY: 30, bubbles: true }));
+      await frame();
+      check(body.scrollTop === 30, 'the panel scrolls twice for a wheel over the prompt');
+      await closeDrawer();
+    } finally { window.fetch = fetch; }
+  });
+
   scenarios.set('plan preview after goal switch', async () => {
     const { fetch } = window;
     const reply = Promise.withResolvers();
@@ -1854,9 +1940,8 @@ function createPageChecks(fixture, width, height) {
     const preview = '[aria-label="图谱改动预览"]';
     const main = $(nav + ' button[aria-current="true"]').title;
     try {
-      const input = $('.tf-command-form input');
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, 'Split');
-      input.dispatchEvent(new Event('input', { bubbles: true }));
+      const input = $('.tf-command-form textarea');
+      setVal(input, 'Split');
       await click('.tf-command-form button', '生成改动预览');
       await goal(fixture.target.title);
       reply.resolve(Response.json({
@@ -1867,10 +1952,8 @@ function createPageChecks(fixture, width, height) {
       check(!$(preview), 'preview leaked into another goal');
       await goal(main);
       await audit('preview restored', () => !!find(preview, 'Planned task') && cards() === fixture.count);
-      await click('.tf-planner-toggle');
       await reachable($(preview + ' .tf-btn-primary'));
       await reachable(find(preview + ' button', '取消'));
-      await click('.tf-planner-toggle');
       await click(preview + ' button', '应用改动');
       await wait(() => !$(preview), 'preview applied');
       check(applied.length === 1 && applied[0] === '/api/goals/' + fixture.session.goalId + '/apply-patch',
@@ -1909,18 +1992,19 @@ function createPageChecks(fixture, width, height) {
   });
 
   scenarios.set('responsive workspace', async () => {
-    const planner = '.tf-planner-toggle';
     const bar = '.tf-commandbar-wrap';
     const sidebar = '.tf-sidebar-toggle';
-    const transform = () => $('.tf-canvas-viewport > div').style.transform;
-    const initial = transform();
-    const input = $('.tf-command-form input');
+    const at = () => $('.tf-node-card').getBoundingClientRect();
+    const initial = at();
+    // The canvas resizes with the panels around it. The cards must not move on screen.
+    const still = () => Math.abs(at().left - initial.left) <= 0.5 && Math.abs(at().top - initial.top) <= 0.5;
+    const input = $('.tf-command-form textarea');
     setVal(input, 'Keep this unsubmitted draft');
     choose('.tf-command-form select', 'claude');
     await frame();
     async function split(name, button) {
       await audit(name, () => !!$('.tf-drawer'));
-      const panel = $('.tf-workspace-body').firstElementChild;
+      const panel = $('.tf-view');
       const drawer = $('.tf-drawer').getBoundingClientRect();
       const overlap = Math.max(0, panel.getBoundingClientRect().right - drawer.left);
       check(!overlap, `${name}: drawer overlaps by ${overlap}px, visible width ${drawer.left - panel.getBoundingClientRect().left}`);
@@ -1942,20 +2026,20 @@ function createPageChecks(fixture, width, height) {
         for (const lang of ['zh-CN', 'en']) {
           choose('.tf-language', lang);
           await audit('workspace ' + theme + ' ' + lang, () => document.documentElement.lang === lang);
-          const expanded = $(bar).offsetHeight;
-          await reachable($(planner));
-          await click(planner);
-          const collapsed = $(bar).offsetHeight;
-          check(!visible(input) && $(planner).getAttribute('aria-expanded') === 'false' &&
-            transform() === initial, 'planner collapse hid the wrong controls or moved canvas');
-          if (mobile) check(expanded - collapsed >= 70, `planner height ${expanded} → ${collapsed}`);
+          // The planner is the composer under the view: always there, and typing in it grows it upwards.
+          await reachable(input);
+          const composer = $(bar).getBoundingClientRect();
+          check(Math.abs(composer.bottom - innerHeight) <= 1 && composer.top >= $('.tf-canvas').getBoundingClientRect().bottom - 1 &&
+            composer.height <= 140 && still(), `composer ${composer.top}..${composer.bottom}, height ${composer.height}`);
+          setVal(input, 'One\nTwo\nThree\nFour');
+          await frame();
+          check($(bar).offsetHeight > composer.height && still(), 'a longer plan did not grow the composer, or moved the canvas');
+          setVal(input, 'Keep this unsubmitted draft');
+          await frame();
           for (const button of all('.tf-graph-actions button:not(:disabled)')) await reachable(button);
-          const tabs = all('.tf-topbar [role="tab"]');
+          const tabs = all('.tf-viewbar [role="tab"]');
           for (const tab of tabs) await reachable(tab);
           const title = $('.tf-goal-title span').offsetWidth;
-          check(!$('.tf-topbar-heading .tf-goal-usage') && !$('.tf-topbar-heading .tf-goal-cwd') &&
-            !$('.tf-topbar-heading > button[aria-label="目标背景"]'),
-            'topbar should keep background, directory and token details inside the goal popover');
           if (mobile) check(title >= 140, `phone title ${title}px`);
           const info = $('.tf-topbar [popovertarget]');
           if (info) {
@@ -1965,22 +2049,22 @@ function createPageChecks(fixture, width, height) {
             const detail = $(':popover-open');
             check(detail?.innerText.includes('Portfolio risk review') && detail.innerText.includes('/workspace/risk') &&
               detail.innerText.includes((1234567).toLocaleString()) && detail.innerText.includes((555555).toLocaleString()) &&
-              visible(detail?.querySelector('button[aria-label="目标背景"], button[aria-label="Goal background"]')) &&
+              visible($('.tf-topbar button[aria-label="目标设置"], .tf-topbar button[aria-label="Goal settings"]')) &&
               detail.scrollWidth <= detail.clientWidth + 1, 'missing full goal, directory, background or token details');
             info.click();
           } else check(false, 'missing goal details');
-          const results = [theme, lang, 'title=' + title, 'planner=' + expanded + '→' + collapsed];
+          const results = [theme, lang, 'title=' + title, 'composer=' + Math.round(composer.height)];
           const close = () => click(lang === 'en' ? '[aria-label="Close point panel"]' : '[aria-label="关闭探索点面板"]');
-          if (!mobile) {
+          if (!overlayNav) {
             await reachable($(sidebar));
             await click(sidebar);
-            check(!visible($(nav)) && transform() === initial && $(sidebar).getAttribute('aria-expanded') === 'false',
+            check(!visible($(nav)) && still() && $(sidebar).getAttribute('aria-expanded') === 'false',
               'collapsed sidebar still visible or changed viewport');
             await reachable($(sidebar));
             await click(sidebar);
-            check(visible($(nav)) && transform() === initial, 'sidebar did not restore with original viewport');
+            check(visible($(nav)) && still(), 'sidebar did not restore with original viewport');
           }
-          tabs[2].click();
+          tabs[1].click();
           await audit('compact list', () => !!$('tbody tr'));
           const row = find('tbody tr', fixture.session.title);
           row.focus();
@@ -1991,16 +2075,18 @@ function createPageChecks(fixture, width, height) {
             check(!visible(row), 'list actions exposed beneath mobile drawer');
           } else {
             results.push('list=' + await split('list split', row.querySelector('button')));
-            await click(sidebar);
-            results.push('wide=' + await split('list split', row.querySelector('button')));
-            await click(sidebar);
+            if (!overlayNav) {
+              await click(sidebar);
+              results.push('wide=' + await split('list split', row.querySelector('button')));
+              await click(sidebar);
+            }
           }
           await close();
           const run = row.querySelector('button');
           await reachable(run);
           check(run.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })),
             'the row intercepted keyboard activation of the run button');
-          tabs[1].click();
+          tabs[2].click();
           await audit('compact inbox', () => !!$('article'));
           const [open, rerun] = all(`article[aria-label="${fixture.stale.title}"] button`);
           await reachable(open);
@@ -2016,9 +2102,8 @@ function createPageChecks(fixture, width, height) {
           await reachable(rerun);
           tabs[0].click();
           await wait(() => !!cards(), 'return to graph');
-          await click(planner);
           check(visible(input) && input.value === 'Keep this unsubmitted draft' &&
-            $('.tf-command-form select').value === 'claude' && transform() === initial, 'lost draft, harness or canvas position');
+            $('.tf-command-form select').value === 'claude' && still(), 'lost draft, harness or canvas position');
           layout.push(results.join(' '));
         }
         choose('.tf-language', 'zh-CN');
@@ -2041,7 +2126,7 @@ function createPageChecks(fixture, width, height) {
     const initial = $(toolbar).getBoundingClientRect();
     function checkToolbar() {
       const rect = $(toolbar).getBoundingClientRect();
-      check(rect.height <= 36 && rect.height === initial.height && rect.top === initial.top,
+      check(rect.height <= 68 && rect.height === initial.height && rect.top === initial.top,
         `${toolbar} top/height=${rect.top}/${rect.height}, initial=${initial.top}/${initial.height}`);
       for (const button of all(toolbar + ' button, ' + toolbar + ' select')) {
         const pos = button.getBoundingClientRect();
@@ -2096,19 +2181,13 @@ function createPageChecks(fixture, width, height) {
       return original(path, init);
     };
     try {
-      const form = nav + ' form:has(textarea[aria-label="目标背景"])';
-      if (!mobile) await click('.tf-sidebar-toggle');
-      const info = $('.tf-topbar [popovertarget]');
-      check(visible(info), 'missing goal info popover trigger');
-      if (!info) return;
-      info.click();
-      await frame();
-      const entry = $('.tf-goal-info:popover-open button[aria-label="目标背景"]');
-      check(visible(entry), 'missing goal background action inside goal popover');
+      const form = '.tf-goal-form';
+      const entry = $('.tf-topbar button[aria-label="目标设置"]');
+      check(visible(entry), 'missing goal settings next to the goal name');
       if (!entry) return;
       checkTarget(entry);
       entry.click();
-      await audit('topbar background editor', () => !$('.tf-goal-info:popover-open') && !!$(form) && Math.abs($(nav).getBoundingClientRect().left) < 1);
+      await audit('topbar background editor', () => visible($(form)));
       const input = $(form + ' textarea');
       check(input.value === before.goal.description && document.activeElement === input, 'did not focus original background');
       setVal(input, 'Changed notes');
@@ -2117,23 +2196,28 @@ function createPageChecks(fixture, width, height) {
       check(done.length > 0 && warnings[0].includes(done.length + ' 个已完成') && warnings[0].includes('2 个进行中的人工提问') &&
         warnings[0].includes('过期') && !writes.length && input.isConnected && input.value === 'Changed notes',
         'decline lost draft or wrote: ' + warnings[0]);
+      accept = true;
       await click(form + ' button', '取消');
+      accept = false;
+      warnings.length = 1;
       await openSidebar();
       await click(action('编辑目标'));
       check($(form + ' textarea').value === before.goal.description && !writes.length, 'cancel wrote the background');
+      await click(form + ' button', '取消');
       choose('.tf-language', 'en');
       await frame();
-      const editor = nav + ' textarea[aria-label="Goal background"]';
+      await click(action('Edit goal'));
+      const editor = form + ' textarea[aria-label="Goal background"]';
       setVal($(editor), 'Reviewed notes');
       accept = true;
-      await click(nav + ' form button[type="submit"]', 'Save');
+      await click(form + ' button[type="submit"]', 'Save');
       await audit('background saved', () => !$(editor) &&
         done.every(p => !!find('.tf-node-card[data-status="stale"]', p.title)));
       check(warnings.length === 2 && warnings[1].includes(String(done.length)) && warnings[1].includes('Open questions: 2') &&
         /stale/i.test(warnings[1]) && writes.length === 1 && writes[0].description === 'Reviewed notes' && Object.keys(writes[0]).length === 1,
-        'sidebar bypassed confirmation or wrote unrelated fields: ' + JSON.stringify({ warnings, writes }));
+        'the dialog bypassed confirmation or wrote unrelated fields: ' + JSON.stringify({ warnings, writes }));
       await click(action('Edit goal'));
-      await click(nav + ' form button[type="submit"]', 'Save');
+      await click(form + ' button[type="submit"]', 'Save');
       await wait(() => !$(editor), 'unchanged save');
       check(warnings.length === 2 && writes.length === 1, 'unchanged save should not prompt or write');
     } finally {
@@ -2198,10 +2282,10 @@ function createPageChecks(fixture, width, height) {
   scenarios.set('first step in a real new goal', async () => {
     await openSidebar();
     await click(action('新建目标'));
-    const form = nav + ' section[aria-label="目标列表"] form';
+    const form = '.tf-goal-form';
     await click(form + ' [role="tab"]', '本地目录');
-    setVal($(form + ' input[placeholder="目标标题（必填）"]'), 'Weekly update');
-    const cwd = $(form + ' input[placeholder="工作目录（必填）"]');
+    setVal($(form + ' #goal-title'), 'Weekly update');
+    const cwd = $(form + ' input[aria-label="工作目录"]');
     setVal(cwd, '   ');
     await frame();
     check(cwd.required && $(form + ' button[type="submit"]').disabled, 'blank working directory must block creation');
@@ -2226,11 +2310,7 @@ function createPageChecks(fixture, width, height) {
     await click(nav + ' form button[type="submit"]', 'Save');
     await wait(() => !!$(action('Edit task Main task')), 'saved task');
     await closeSidebar();
-    await click('.tf-topbar [popovertarget]');
-    await frame();
-    checkTarget($('.tf-goal-info:popover-open button[aria-label="Goal background"]'));
-    await click('.tf-topbar [popovertarget]');
-    await frame();
+    checkTarget($('.tf-topbar button[aria-label="Goal settings"]'));
     checkTarget(find('.tf-lane button', 'Write the first step'));
     await click('.tf-lane button', 'Write the first step');
     await audit('first step form', () => !!$('#cp-task'));
@@ -2375,12 +2455,212 @@ function createPageChecks(fixture, width, height) {
     await audit('single imports done', () => !$(modal) && cards() === 3);
   });
   async function run(names) {
-    await audit('initial graph', () => cards() === fixture.count && !!$(toggle));
+    await audit('initial graph', () => cards() === fixture.count && !!find(...fitAll));
     check(innerWidth === width && innerHeight === height, `unexpected viewport ${innerWidth}x${innerHeight}`);
     for (const name of names) await scenario(name, scenarios.get(name));
     return { problems, states, layout };
   }
   return { names: [...scenarios.keys()], run };
+}
+
+/** Drive one page across both breakpoints: what a fixed-size audit cannot see. Expects the fixture goal at 1440x900. */
+async function verifyResize(send, report) {
+  const evaluate = async body => {
+    const { result, exceptionDetails } = await send('Runtime.evaluate', {
+      expression: `(async () => { ${body} })()`, awaitPromise: true, returnByValue: true,
+    });
+    if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
+    return result.value;
+  };
+  const size = async (width, height = 900) => {
+    await send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
+    await sleep(250);
+  };
+  const key = async (key, code, text, modifiers = 0) => {
+    for (const type of ['keyDown', 'keyUp']) {
+      await send('Input.dispatchKeyEvent', { type, key, code: key, modifiers, windowsVirtualKeyCode: code, ...(type === 'keyDown' && text && { text }) });
+    }
+    await sleep(350);
+  };
+  await evaluate(`
+    window.card = id => document.querySelector('.tf-node-card[data-point-id="' + id + '"]');
+    window.look = id => {
+      const c = card(id).getBoundingClientRect(), v = document.querySelector('.tf-canvas-viewport').getBoundingClientRect();
+      return { x: c.left, y: c.top, inside: c.left >= v.left && c.right <= v.right && c.top >= v.top && c.bottom <= v.bottom,
+        inert: document.querySelector('.tf-canvas').inert };
+    };
+    for (const end = Date.now() + 5000; !document.querySelector('.tf-node-card') && Date.now() < end;) await new Promise(r => setTimeout(r, 50));`);
+  const ids = await evaluate(`return [...document.querySelectorAll('.tf-node-card')]
+    .sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left).map(c => c.dataset.pointId)`);
+  const look = id => evaluate(`return look('${id}')`);
+  const open = async id => { await evaluate(`card('${id}').click()`); await sleep(350); };
+  const close = async () => { await evaluate(`document.querySelector('.tf-drawer [aria-label="关闭探索点面板"], .tf-drawer [aria-label="Close point panel"]').click()`); await sleep(350); };
+  const wheel = (x, y) => evaluate(`document.querySelector('.tf-canvas-viewport').dispatchEvent(new WheelEvent('wheel', { deltaX: ${x}, deltaY: ${y} }));
+    await new Promise(r => setTimeout(r, 100))`);
+  const near = (a, b) => Math.hypot(a.x - b.x, a.y - b.y) <= 1;
+  const same = (a, b, what) => near(a, b) || report(`${what}: card went from ${Math.round(a.x)},${Math.round(a.y)} to ${Math.round(b.x)},${Math.round(b.y)}`);
+  const last = ids.at(-1);
+
+  // The docked sidebar may push the graph right, but crossing back must undo it.
+  await size(1439);
+  await evaluate(`[...document.querySelectorAll('.tf-canvas-tools button')].find(b => /重置|Reset/.test(b.textContent)).click(); await new Promise(r => setTimeout(r, 100))`);
+  const before = await look(ids[0]);
+  await size(1440);
+  await size(1439);
+  same(before, await look(ids[0]), 'resizing 1439 → 1440 → 1439');
+
+  await size(1080);
+  const closed = await look(last);
+  await open(last);
+  const docked = await look(last);
+  if (!docked.inside) report('1080: the panel covers its own card');
+  await size(1180);
+  same(docked, await look(last), 'widening the window moved a card that was already visible');
+  for (const width of [1080, 1079, 901, 1079, 1080]) {
+    await size(width);
+    const { inside, inert } = await look(last);
+    if (width >= 1080 ? !inside || inert : !inert) report(`${width}: selected card visible=${inside}, canvas inert=${inert}`);
+  }
+  await close();
+  same(closed, await look(last), 'closing after crossing 1080 twice');
+
+  // Moving on to a visible card keeps the pan, also across a visit to another view.
+  await open(last);
+  const other = await evaluate(`return [...document.querySelectorAll('.tf-node-card')].map(c => c.dataset.pointId).find(id => id !== '${last}' && look(id).inside)`);
+  if (other) {
+    const kept = await look(other);
+    await open(other);
+    const tab = i => evaluate(`document.querySelectorAll('.tf-viewbar [role="tab"]')[${i}].click(); await new Promise(r => setTimeout(r, 400))`);
+    await tab(1);
+    await tab(0);
+    same(kept, await look(other), 'returning from the list');
+  } else report('no second visible card to move on to');
+  await close();
+
+  // Tab scrolls a clipped card into view natively. Opening and closing it must not lose it.
+  await wheel(-900, 0);
+  await evaluate(`card('${ids[0]}').focus({ preventScroll: true }); card('${last}').focus()`);
+  await sleep(200);
+  const focused = await look(last);
+  if (!focused.inside) report('focus did not bring an off-screen card into view');
+  await key('Enter', 13, '\r');
+  if (!await evaluate(`return !!document.activeElement.closest('.tf-drawer')`)) report('Enter on a card did not open its panel and move focus there');
+  if (!(await look(last)).inside) report('opening a card reached by keyboard hides it');
+  await key('Escape', 27);
+  if (!await evaluate(`return !document.querySelector('.tf-drawer') && document.activeElement === card('${last}')`)) {
+    report('Escape did not close the panel and give focus back to the card');
+  }
+  same(focused, await look(last), 'closing a card reached by keyboard');
+
+  // Tab and Shift+Tab walk the whole graph, whichever side the next card is on.
+  for (const [modifiers, name] of [[0, 'Tab'], [8, 'Shift+Tab']]) {
+    for (let i = 0; i < ids.length * 2 + 4; i++) {
+      await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Tab', code: 'Tab', modifiers, windowsVirtualKeyCode: 9 });
+      await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Tab', code: 'Tab', modifiers, windowsVirtualKeyCode: 9 });
+      await sleep(60);
+      const id = await evaluate(`return document.activeElement.dataset.pointId ?? null`);
+      if (id && !(await look(id)).inside) { report(`${name} focused a card outside the canvas`); break; }
+    }
+  }
+
+  // Showing the sidebar again must not cover a first column that sits at the left edge.
+  const toggle = selector => evaluate(`document.querySelector('${selector}').click(); await new Promise(r => setTimeout(r, 250))`);
+  await size(1440);
+  await toggle('.tf-sidebar-toggle');
+  // The keyboard walk above can end with this card above or below the pane.
+  await evaluate(`[...document.querySelectorAll('.tf-canvas-tools button')].find(b => /重置|Reset/.test(b.textContent)).click(); await new Promise(r => setTimeout(r, 300))`);
+  // Which rows are on screen depends on the point that needs attention, so take the leftmost card that is.
+  const left = await evaluate(`return ${JSON.stringify(ids)}.filter(id => look(id).inside).sort((a, b) => look(a).x - look(b).x)[0] ?? null`);
+  if (!left) report('no card on screen after resetting the view');
+  const { x } = await look(left ?? ids[0]);
+  await wheel(x - 20, 0);
+  await toggle('.tf-sidebar-toggle');
+  if (left && !(await look(left)).inside) report('expanding the sidebar covers the first column');
+
+  // 1600 → 1072 swaps a 528px panel beside the canvas for one above it, and the canvas keeps its size.
+  await toggle('.tf-sidebar-toggle');
+  await size(1600);
+  await open(ids[0]);
+  await size(1072);
+  if (!(await look(ids[0])).inert) report('canvas stays focusable after 1600 → 1072');
+
+  // 适配 means "keep showing the whole graph": it follows the pane until the reader pans or zooms.
+  const cutOff = () => evaluate(`const pane = document.querySelector('.tf-canvas-viewport').getBoundingClientRect();
+    const cards = [...document.querySelectorAll('.tf-node-card')];
+    return ${ids.length} - cards.length + cards.filter(c => { const b = c.getBoundingClientRect();
+      return b.left < pane.left || b.right > pane.right || b.top < pane.top || b.bottom > pane.bottom; }).length`);
+  const zoomed = () => evaluate(`return document.querySelector('.tf-zoom').textContent`);
+  const tool = pattern => evaluate(`[...document.querySelectorAll('.tf-canvas-tools button')]
+    .find(b => ${pattern}.test(b.textContent + b.ariaLabel)).click(); await new Promise(r => setTimeout(r, 350))`);
+  await close();
+  await size(1440);
+  await tool('/适配|Fit/');
+  if (await cutOff()) report('fitting does not show every card');
+  const whole = await zoomed();
+  await open(last);
+  if (await cutOff()) report('opening a panel after fitting hides part of the graph');
+  await close();
+  if (await zoomed() !== whole) report(`closing the panel left the fitted graph at ${await zoomed()}, was ${whole}`);
+
+  // Looking at the list in between, and changing the window, must not end it.
+  await evaluate(`document.querySelectorAll('.tf-viewbar [role="tab"]')[1].click(); await new Promise(r => setTimeout(r, 300));
+    document.querySelectorAll('.tf-viewbar [role="tab"]')[0].click(); await new Promise(r => setTimeout(r, 300))`);
+  await open(last);
+  if (await cutOff()) report('a fitted graph is cut off after a visit to the list');
+  for (const width of [1080, 1300, 1440]) {
+    await size(width);
+    if (await cutOff()) report(`a fitted graph is cut off at ${width}`);
+  }
+  await size(1440, 480);
+  if (await cutOff()) report('a fitted graph is cut off in a short window');
+  await size(1440);
+  await close();
+
+  // A pan by hand ends it, also when the next change of size comes right after.
+  await wheel(60, 40);
+  const panned = await look(ids[0]);
+  await size(1500);
+  same(panned, await look(ids[0]), 'resizing after panning a fitted graph');
+  await size(1440);
+  await tool('/适配|Fit/');
+
+  // No wheel, however long, leaves an empty canvas, and fitting always brings everything back.
+  for (const [x, y] of [[0, 9000], [0, -9000], [9000, 0], [-9000, 0]]) {
+    await wheel(x, y);
+    const left = await evaluate(`const pane = document.querySelector('.tf-canvas-viewport').getBoundingClientRect();
+      return [...document.querySelectorAll('.tf-lane')].some(c => { const b = c.getBoundingClientRect();
+        return b.right > pane.left && b.left < pane.right && b.bottom > pane.top && b.top < pane.bottom; })`);
+    if (!left) report(`wheel ${x},${y} left an empty canvas`);
+    await sleep(150);
+    await tool('/适配|Fit/');
+    if (await cutOff()) report(`fitting after wheel ${x},${y} did not bring the graph back`);
+    await sleep(150);
+  }
+
+  // Zooming in keeps the selected card on screen.
+  await open(ids[0]);
+  for (let i = 0; i < 4; i++) {
+    await tool('/放大|Zoom in/');
+    if (!(await look(ids[0])).inside) { report('zooming in pushed the selected card out of view'); break; }
+  }
+  await tool('/重置|Reset/');
+  await size(1072);
+
+  // A card deleted elsewhere takes its panel with it. The graph must be usable again.
+  await close();
+  const added = await evaluate(`
+    const post = (url, method, body) => fetch(url, { method, headers: { 'content-type': 'application/json' }, body: body && JSON.stringify(body) });
+    const { goals } = await (await fetch('/api/goals')).json();
+    const goal = goals.find(g => g.pinned);
+    const { tasks } = await (await fetch('/api/goals/' + goal.id + '/graph')).json();
+    const { point } = await (await post('/api/goals/' + goal.id + '/points', 'POST', { taskId: tasks[0].id, title: 'Removed elsewhere', prompt: 'x' })).json();
+    for (const end = Date.now() + 5000; !card(point.id) && Date.now() < end;) await new Promise(r => setTimeout(r, 50));
+    card(point.id).click();
+    await new Promise(r => setTimeout(r, 300));
+    await post('/api/points/' + point.id, 'DELETE');
+    for (const end = Date.now() + 5000; card(point.id) && Date.now() < end;) await new Promise(r => setTimeout(r, 50));
+    return { gone: !card(point.id), drawer: !!document.querySelector('.tf-drawer'), inert: document.querySelector('.tf-canvas').inert };`);
+  if (!added.gone || added.drawer || added.inert) report('graph unusable after its selected card was deleted elsewhere: ' + JSON.stringify(added));
 }
 
 async function verifyViewport({ send, navigate }, home, width, height, report) {
@@ -2471,6 +2751,12 @@ fi
     // The remaining scenarios require the Chinese override to survive reload.
     await send('Emulation.setUserAgentOverride', { userAgent, acceptLanguage: 'en-US' });
     await navigate(url);
+    if (width === 1440) {
+      await verifyResize(send, message => report('resize: ' + message));
+      await send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
+      await navigate('about:blank');
+      await navigate(url);
+    }
     const { result, exceptionDetails } = await send('Runtime.evaluate', {
       expression: `(${createPageChecks})(${JSON.stringify(fixture)}, ${width}, ${height}).run(${JSON.stringify(selected)})`,
       awaitPromise: true, returnByValue: true,

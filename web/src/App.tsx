@@ -2,20 +2,18 @@ import { isActiveHumanGate } from '../../shared/human-gate.ts';
 import { displayTasks, goalDescription, goalLabel, showEnglishStarter, starterPoint } from './lib/starter.ts';
 import { language, subscribeLanguage, tr } from './lib/i18n.ts';
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, useLayoutEffect } from 'react';
-import { flushSync } from 'react-dom';
 import {
   AlertCircle,
-  ChevronDown,
-  FileText,
-  Globe,
+  ChartNoAxesColumn,
   Inbox,
   List,
   Loader2,
   Menu,
-  Network,
   PanelLeftClose,
   PanelLeftOpen,
   Plus,
+  SlidersHorizontal,
+  Workflow,
   X,
 } from 'lucide-react';
 import type { UpdateGoalInput, UpdateTaskInput } from '../../shared/interfaces.ts';
@@ -67,10 +65,14 @@ import {
 import { TaskArchive } from './components/TaskArchive.tsx';
 import { getReadyPoints } from '../../shared/ready-points.ts';
 import { projectTasks, getHarnessShortName, harnessStatusLabel, isPointLive, unfinishedInputs } from './lib/layout.ts';
-import { Sidebar, TrifoldLogo, type GoalEditor } from './components/Sidebar.tsx';
-import { CommandBar } from './components/CommandBar.tsx';
+import type { ViewportTransform } from './lib/viewport.ts';
+import { GoalModal } from './components/GoalModal.tsx';
+import { PathField } from './components/PathField.tsx';
+import { Sidebar, TrifoldLogo } from './components/Sidebar.tsx';
+import { shortPath } from './lib/path.ts';
+import { CommandBar, RunActions, type PlanDraft } from './components/CommandBar.tsx';
 import type { AnswerPoint } from './components/DecisionForm.tsx';
-import { GraphCanvas, type ViewportTransform } from './components/GraphCanvas.tsx';
+import { GraphCanvas } from './components/GraphCanvas.tsx';
 import { GlobalInbox, type DecisionScope } from './components/GlobalInbox.tsx';
 import { InboxView } from './components/InboxView.tsx';
 import { ListView } from './components/ListView.tsx';
@@ -140,6 +142,8 @@ export function App() {
   const [activeView, setActiveView] = useState<ViewMode>('graph');
   const refreshInbox = useRef<((id?: string) => void) | null>(null);
   const jumpTarget = useRef<Point | null>(null);
+  // Kept here because the composer goes away while another Goal loads.
+  const [planDrafts, setPlanDrafts] = useState<Record<string, PlanDraft>>({});
   const viewports = useRef(new Map<string, ViewportTransform>());
   const [selectedPointId, setSelectedPointId] = useState<string | null>(null);
   const [drawerInitialTab, setDrawerInitialTab] = useState<
@@ -152,8 +156,8 @@ export function App() {
 
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const goalEditor = useRef<GoalEditor>(null);
-  const goalInfoRef = useRef<HTMLDivElement>(null);
+  // Closed until asked for, except where an empty Goal needs somewhere to start.
+  const [goalModal, setGoalModal] = useState<{ goal?: Goal; focusBackground?: boolean } | null>(null);
   const [createPointModal, setCreatePointModal] = useState<{
     open: boolean;
     taskId?: string | null;
@@ -394,12 +398,22 @@ export function App() {
     wasReconnecting.current = sseState.reconnecting;
   }, [sseState, selectedGoalId, scheduleGoalsRefresh, scheduleSilentRefresh]);
 
+
+  const lastSelected = useRef<string | null>(null);
+  useEffect(() => {
+    // Closing the panel drops focus to the body. Put it back on the card or row that opened it.
+    if (!selectedPointId && lastSelected.current && document.activeElement === document.body) {
+      document.querySelector<HTMLElement>(`[data-point-id="${CSS.escape(lastSelected.current)}"]`)?.focus({ preventScroll: true });
+    }
+    lastSelected.current = selectedPointId;
+  }, [selectedPointId]);
+
   // Keyboard Escape handler (closes modals first, then drawer, then preview)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
-      if (document.querySelector('.tf-goal-info:popover-open')) return;
-      if (importMode) return; // The native dialog handles Escape and guards in-flight writes.
+      if (document.querySelector(':popover-open')) return;
+      if (importMode || goalModal) return; // The native dialog handles Escape and guards in-flight writes.
       if (settingsTab) {
         setSettingsTab(null);
         return;
@@ -419,7 +433,7 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [importMode, settingsTab, createPointModal.open, selectedPointId, previewPlan]);
+  }, [importMode, goalModal, settingsTab, createPointModal.open, selectedPointId, previewPlan]);
 
   // Derived graph collections
   const starter = showEnglishStarter(snapshot?.goal);
@@ -1029,7 +1043,6 @@ export function App() {
   return (
     <div className="tf-shell" data-sidebar-collapsed={sidebarCollapsed}>
       <Sidebar
-        ref={goalEditor}
         open={sidebarOpen}
         onCloseMobile={() => setSidebarOpen(false)}
         theme={theme}
@@ -1043,7 +1056,10 @@ export function App() {
           if (activeView === 'global') setActiveView('graph');
           setSelectedGoalId(id);
         }}
-        onCreateGoal={handleCreateGoal}
+        globalOpen={activeView === 'global'}
+        onOpenGlobal={() => { setSelectedPointId(null); setSidebarOpen(false); setActiveView('global'); }}
+        onNewGoal={() => setGoalModal({})}
+        onEditGoal={(goal) => setGoalModal({ goal })}
         onUpdateGoal={handleUpdateGoal}
         onDeleteGoal={handleDeleteGoal}
         tasks={activeTasks}
@@ -1095,7 +1111,9 @@ export function App() {
               <Menu size={18} />
             </button>
 
-            {selectedGoal ? (
+            {activeView === 'global' ? (
+              <h1 className="tf-goal-title">{tr('全局指挥台')}</h1>
+            ) : selectedGoal ? (
               <>
                 <h1
                   className="tf-clamp-1"
@@ -1106,70 +1124,65 @@ export function App() {
                     letterSpacing: '-0.02em',
                   }}
                 >
-                  <button className="tf-goal-title" type="button" popoverTarget="tf-goal-info"
-                    title={tr('目标详情与用量')}>
+                  <span className="tf-goal-title" title={[goalLabel(selectedGoal), goalDescription(selectedGoal)].filter(Boolean).join('\n')}>
                     <span className="tf-clamp-1">{goalLabel(selectedGoal)}</span>
-                    <ChevronDown size={14} aria-hidden="true" />
-                  </button>
+                  </span>
                 </h1>
-                <div
-                  id="tf-goal-info"
-                  ref={goalInfoRef}
-                  className="tf-goal-info"
-                  popover="auto"
-                  key={selectedGoal.id}
-                >
-                  <strong>{goalLabel(selectedGoal)}</strong>
-                  {selectedGoal.archived && <p>{tr('已归档')}</p>}
-                  {livePointCount > 0 && <p>{livePointCount} {tr('运行中')}</p>}
-                  {(remoteInfo || selectedGoal.cwd) && (
-                    <p className="tf-mono">{remoteInfo || selectedGoal.cwd}</p>
-                  )}
-                  {goalDescription(selectedGoal) && (
-                    <p className="tf-goal-info-desc">{goalDescription(selectedGoal)}</p>
-                  )}
-                  <div className="tf-goal-info-actions">
-                    <button
-                      type="button"
-                      className="tf-btn"
-                      aria-label={tr('目标背景')}
-                      title={tr('目标背景')}
-                      onClick={() => {
-                        goalInfoRef.current?.hidePopover?.();
-                        // A previously opened editor can still be mounted in a hidden sidebar.
-                        flushSync(() => {
-                          setSidebarCollapsed(false);
-                          setSidebarOpen(true);
-                        });
-                        goalEditor.current?.focusBackground(selectedGoal);
-                      }}
-                    >
-                      <FileText size={14} aria-hidden="true" />
-                      <span>{tr('背景')}</span>
-                    </button>
-                    {selectedGoal.remote && (
-                      <button
-                        type="button"
-                        className="tf-btn"
-                        aria-label={tr('查看 SSH 会话')}
-                        onClick={() => {
-                          goalInfoRef.current?.hidePopover?.();
-                          setImportMode('remote');
-                        }}
-                      >
-                        {tr('查看 SSH 会话')}
-                      </button>
-                    )}
-                  </div>
-                  <UsagePanel usage={ledger && ledger.usage} runs={goalRuns} />
-                </div>
                 {selectedGoal.archived && <span className="tf-badge">{tr('已归档')}</span>}
+                {selectedGoal.remote ? (
+                  <button
+                    type="button"
+                    className="tf-badge tf-mono tf-goal-cwd"
+                    onClick={() => setImportMode('remote')}
+                    aria-label={tr('查看 SSH 会话')}
+                    title={remoteInfo}
+                    style={{ maxWidth: 280, flexShrink: 1, minWidth: 0, cursor: 'pointer' }}
+                  >
+                    <span className="tf-clamp-1">
+                      SSH · {selectedGoal.remote.sshTarget}:{selectedGoal.remote.remoteCwd}
+                    </span>
+                  </button>
+                ) : selectedGoal.cwd ? (
+                  <span className="tf-clamp-1 tf-goal-cwd" title={selectedGoal.cwd}>
+                    {shortPath(selectedGoal.cwd)}
+                  </span>
+                ) : null}
                 {livePointCount > 0 && (
                   <span className="tf-badge tf-badge-running tf-tabular">
                     <span className="tf-dot tf-dot-running-live" />
                     <span>{livePointCount} {tr('运行中')}</span>
                   </span>
                 )}
+                <div className="tf-goal-tools">
+                  <button type="button" className="tf-btn tf-btn-ghost" popoverTarget="tf-usage-info"
+                    aria-label={tr('目标用量')} title={tr('目标用量')}>
+                    <ChartNoAxesColumn size={16} aria-hidden="true" />
+                    <span>{tr('目标用量')}</span>
+                  </button>
+                  <button type="button" className="tf-btn tf-btn-ghost" aria-haspopup="dialog"
+                    aria-label={tr('目标设置')} title={tr('目标的名称、背景和工作目录')}
+                    onClick={() => setGoalModal({ goal: selectedGoal, focusBackground: true })}>
+                    <SlidersHorizontal size={16} aria-hidden="true" />
+                    <span>{tr('目标设置')}</span>
+                  </button>
+                </div>
+                <div id="tf-usage-info" className="tf-popover" popover="auto" key={selectedGoal.id}>
+                  <strong>{tr('目标用量')}</strong>
+                  <p>{tr('「{0}」里所有探索点、全部运行的累计，共 {1} 次运行。', goalLabel(selectedGoal), goalRuns.length)}</p>
+                  <UsagePanel usage={ledger && ledger.usage} runs={goalRuns} />
+                  {selectedGoal.remote && (
+                    <>
+                      <PathField label={`SSH · ${selectedGoal.remote.sshTarget}`} path={selectedGoal.remote.remoteCwd} />
+                      <button type="button" className="tf-btn" popoverTarget="tf-usage-info" popoverTargetAction="hide"
+                        onClick={() => setImportMode('remote')}>
+                        {tr('查看 SSH 会话')}
+                      </button>
+                    </>
+                  )}
+                  {selectedGoal.cwd && (
+                    <PathField label={selectedGoal.remote ? tr('本地暂存目录') : tr('工作目录')} path={selectedGoal.cwd} />
+                  )}
+                </div>
               </>
             ) : (
               <span
@@ -1183,114 +1196,7 @@ export function App() {
               </span>
             )}
           </div>
-
-          {/* View Switcher — Attention Inbox badge stays quiet/hidden when count === 0 */}
-          {selectedGoal && (
-            <div className="tf-segmented" role="tablist" aria-label={tr('视图切换')}>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={activeView === 'graph'}
-                className="tf-segmented-item"
-                data-active={activeView === 'graph' ? 'true' : 'false'}
-                onClick={() => setActiveView('graph')}
-              >
-                <Network size={14} />
-                <span>{tr('图谱')}</span>
-              </button>
-
-              <button
-                type="button"
-                role="tab"
-                aria-selected={activeView === 'inbox'}
-                className="tf-segmented-item"
-                data-active={activeView === 'inbox' ? 'true' : 'false'}
-                onClick={() => setActiveView('inbox')}
-              >
-                <Inbox size={14} />
-                <span>{tr('待拍板')}</span>
-                {attentionCount > 0 && (
-                  <span
-                    className="tf-mono tf-tabular"
-                    style={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      minWidth: 18,
-                      height: 18,
-                      padding: '0 5px',
-                      borderRadius: 9999,
-                      fontSize: 'var(--text-caption)',
-                      fontWeight: 600,
-                      background: 'var(--color-warning)',
-                      color: '#171717',
-                    }}
-                  >
-                    {attentionCount}
-                  </span>
-                )}
-              </button>
-
-              <button
-                type="button"
-                role="tab"
-                aria-selected={activeView === 'list'}
-                className="tf-segmented-item"
-                data-active={activeView === 'list' ? 'true' : 'false'}
-                onClick={() => setActiveView('list')}
-              >
-                <List size={14} />
-                <span>{tr('列表')}</span>
-              </button>
-              <button type="button" role="tab" className="tf-segmented-item"
-                aria-selected={activeView === 'global'} data-active={activeView === 'global'}
-                title={tr('全局指挥台')}
-                onClick={() => { setSelectedPointId(null); setActiveView('global'); }}>
-                <Globe size={14} />
-                <span>{tr('全局')}</span>
-              </button>
-            </div>
-          )}
         </header>
-
-        {/* Natural-Language Command Bar (only when a Goal is active) */}
-        {selectedGoal && (
-          <CommandBar
-            disabled={snapshot?.goal.id !== selectedGoalId}
-            goal={selectedGoal}
-            onToggleAutoAdvance={(autoAdvance) => handleUpdateGoal(selectedGoal.id, { autoAdvance })}
-            harnesses={healthError ? [] : health?.harnesses}
-            defaultHarness={health?.settings?.defaultHarness}
-            readyPointIds={readyPointIds}
-            onOpenPoint={handleSelectPoint}
-            onOpenHarnesses={() => setSettingsTab('harnesses')}
-            staleCount={staleCount}
-            activePoints={activePoints}
-            pointsById={pointsById}
-            edges={edges}
-            previewPlan={previewPlan}
-            planning={planning}
-            applyingPreview={applyingPreview}
-            runningReady={runningReady}
-            onPlan={handlePlan}
-            onApplyPreview={handleApplyPreview}
-            onDismissPreview={() => setPreview(null)}
-            onOpenInbox={activeView === 'inbox' ? undefined : () => {
-              const blocker = activePoints.find(p => p.status === 'failed');
-              setActiveView('inbox');
-              if (blocker) handleSelectPoint(blocker.id);
-            }}
-            onOpenCreatePoint={() =>
-              setCreatePointModal({ open: true, taskId: focusedTaskId })
-            }
-            onRunReady={handleRunReady}
-          />
-        )}
-
-        {activeView !== 'global' && selectedGoal && snapshot?.goal.id === selectedGoal.id && (
-          <TaskArchive key={selectedGoal.id} groups={archivedTasks}
-            onRestore={id => handleArchiveTask(id, false)} onSelect={handleSelectPoint} />
-        )}
 
         {/* Main Workspace Body */}
         <div className="tf-workspace-body" data-view={activeView}>
@@ -1371,10 +1277,47 @@ export function App() {
             </div>
           ) : (
             <RunProgressProvider key={selectedGoalId} ref={recordProgress} snapshot={snapshot} connected={sseState.connected}>
+              <div className="tf-view">
+              <div className="tf-viewbar">
+                <div className="tf-viewtabs" role="tablist" aria-label={tr('视图切换')}>
+                  {([
+                    ['graph', Workflow, '图谱'],
+                    ['list', List, '列表'],
+                    ['inbox', Inbox, '待拍板'],
+                  ] as const).map(([view, Icon, label]) => (
+                    <button key={view} type="button" role="tab" className="tf-viewtab" data-view={view}
+                      aria-selected={activeView === view} onClick={() => setActiveView(view)}>
+                      <Icon size={16} aria-hidden="true" />
+                      <span>{tr(label)}</span>
+                      {view === 'inbox' && attentionCount > 0 && <b className="tf-tabular">{attentionCount}</b>}
+                    </button>
+                  ))}
+                </div>
+                <RunActions
+                  disabled={snapshot?.goal.id !== selectedGoalId}
+                  goal={selectedGoal}
+                  onToggleAutoAdvance={(autoAdvance) => handleUpdateGoal(selectedGoal.id, { autoAdvance })}
+                  harnesses={healthError ? [] : health?.harnesses}
+                  readyPointIds={readyPointIds}
+                  staleCount={staleCount}
+                  runningReady={runningReady}
+                  onRunReady={handleRunReady}
+                >
+                  <button type="button" className="tf-btn tf-btn-primary"
+                    disabled={snapshot?.goal.id !== selectedGoalId}
+                    onClick={() => setCreatePointModal({ open: true, taskId: focusedTaskId })}>
+                    <Plus size={16} />
+                    <span>{tr('新建点')}</span>
+                  </button>
+                </RunActions>
+              </div>
+              <TaskArchive key={selectedGoal.id} groups={archivedTasks}
+                onRestore={id => handleArchiveTask(id, false)} onSelect={handleSelectPoint} />
               {activeView === 'graph' && snapshot?.goal.id === selectedGoal.id && (
                 <GraphCanvas
                   key={snapshot.goal.id}
                   goalId={snapshot.goal.id}
+                  harnesses={health?.harnesses}
                   viewports={viewports}
                   pointsById={pointsById}
                   archivedInputs={archivedInputs}
@@ -1410,6 +1353,7 @@ export function App() {
                   runsByPoint={runsByPoint}
                   onAnswerPoint={handleAnswerPoint}
                   unfinishedInputTitles={unfinishedInputTitles}
+                  selectedPointId={selectedPointId}
                   onRunPoint={handleRunPoint}
                   onRunAllStale={() => handleRunReady(true)}
                   onSelectPoint={(id, tab) => handleSelectPoint(id, tab)}
@@ -1436,6 +1380,33 @@ export function App() {
                   onStopPoint={handleStopPoint}
                 />
               )}
+
+              <CommandBar
+                draft={planDrafts[selectedGoal.id] ?? { instruction: '' }}
+                onDraftChange={(draft) => setPlanDrafts(all => ({ ...all, [selectedGoal.id]: draft }))}
+                disabled={snapshot?.goal.id !== selectedGoalId}
+                goal={selectedGoal}
+                harnesses={healthError ? [] : health?.harnesses}
+                readyPointIds={readyPointIds}
+                onOpenPoint={handleSelectPoint}
+                onOpenHarnesses={() => setSettingsTab('harnesses')}
+                pointsById={pointsById}
+                edges={edges}
+                previewPlan={previewPlan}
+                planning={planning}
+                applyingPreview={applyingPreview}
+                onPlan={handlePlan}
+                onApplyPreview={handleApplyPreview}
+                onDismissPreview={() => setPreview(null)}
+                defaultHarness={health?.settings?.defaultHarness}
+                activePoints={activePoints}
+                onOpenInbox={activeView === 'inbox' ? undefined : () => {
+                  const blocker = activePoints.find(p => p.status === 'failed');
+                  setActiveView('inbox');
+                  if (blocker) handleSelectPoint(blocker.id);
+                }}
+              />
+              </div>
 
               {/* Right Point Microscope Drawer — Opens cleanly on selection */}
               {selectedPoint && (
@@ -1513,6 +1484,17 @@ export function App() {
             onCreate={handleCreatePoint}
           />
         </div>
+      )}
+
+      {goalModal && (
+        <GoalModal
+          {...goalModal}
+          goals={goals}
+          fullAccess={health?.settings?.permissionMode === 'full-access'}
+          onClose={() => setGoalModal(null)}
+          onCreate={handleCreateGoal}
+          onUpdate={handleUpdateGoal}
+        />
       )}
 
       {importMode && (

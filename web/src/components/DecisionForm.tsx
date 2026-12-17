@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { Loader2 } from 'lucide-react';
 import type { Point } from '../../../shared/types.ts';
 import { diagnostic } from '../lib/diagnostics.ts';
@@ -15,6 +15,9 @@ export function decisionKey(point: Point) {
   return JSON.stringify([point.id, q?.runId, q?.askedAt]);
 }
 
+// The review board and the point panel show the same question in turn. What was typed in one continues in the other.
+const drafts = new Map<string, { text: string; reviewedId?: string }>();
+
 export function DecisionForm({
   point, downstreamCount, onAnswer, disabled = false, children,
 }: {
@@ -24,9 +27,15 @@ export function DecisionForm({
   disabled?: boolean;
   children: ReactNode;
 }) {
-  const [draft, updateDraft] = useState('');
-  const [reviewedId, setReviewedId] = useState(point.questionId);
+  const draftKey = decisionKey(point);
+  const saved = drafts.get(draftKey);
+  const [draft, updateDraft] = useState(saved?.text ?? '');
+  const [reviewedId, setReviewedId] = useState(saved?.reviewedId ?? point.questionId);
   const changed = Boolean(draft) && reviewedId !== point.questionId;
+  useEffect(() => {
+    if (draft) drafts.set(draftKey, { text: draft, reviewedId });
+    else drafts.delete(draftKey);
+  }, [draftKey, draft, reviewedId]);
   function setDraft(value: string) {
     if (!draft) setReviewedId(point.questionId);
     updateDraft(value);
@@ -42,7 +51,11 @@ export function DecisionForm({
     if (!point.questionId || !answer || busy || (run && waitingForExit)) return;
     setSubmitting(run ? 'run' : 'save');
     try {
-      if (await onAnswer(point.id, { answer, rerunPoint: run, questionId: point.questionId })) setDraft('');
+      if (await onAnswer(point.id, { answer, rerunPoint: run, questionId: point.questionId })) {
+        // The form is often gone by now, so do not leave this to its next render.
+        drafts.delete(draftKey);
+        setDraft('');
+      }
     } finally {
       setSubmitting(null);
     }

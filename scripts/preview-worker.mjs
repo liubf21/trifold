@@ -1,0 +1,66 @@
+#!/usr/bin/env node
+// Stands in for a CLI in scripts/preview-ui.mjs. It speaks the real Codex and AGY stream formats, so the server starts,
+// parses, stops and records it like any worker. It calls no model and touches no file.
+import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+
+const args = process.argv.slice(2);
+const codex = args[0] === 'exec';
+const prompt = codex ? readFileSync(0, 'utf8') : args.join('\n');
+const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+const send = row => console.log(JSON.stringify(row));
+const session = codex && args[1] === 'resume' ? args.at(-2) : randomUUID();
+
+let answer = '';
+function say(text) {
+  answer = text;
+  if (codex) send({ type: 'item.completed', item: { type: 'agent_message', text } });
+}
+function finish() {
+  const usage = { input_tokens: 1800 + prompt.length, cached_input_tokens: 900, output_tokens: 240 };
+  if (codex) send({ type: 'turn.completed', usage });
+  else send({ event: 'result', conversation_id: session, result: { status: 'SUCCESS', response: answer, usage } });
+}
+
+if (codex) send({ type: 'thread.started', thread_id: session });
+else send({ event: 'init', conversation_id: session, init: { model: 'sample-agy' } });
+
+if (prompt.includes('Propose a minimal graph patch only.')) {
+  const { tasks, points } = JSON.parse(prompt.split('\nGraph: ')[1].split('\nInstruction: ')[0]);
+  const instruction = prompt.split('\nInstruction: ')[1].trim();
+  await wait(1200);
+  const draft = points.find(p => !p.lockedByHuman && p.status === 'pending');
+  say(instruction.includes('[失败]') ? 'This is not a plan.' : JSON.stringify({
+    summary: `[合成规划] ${instruction}`,
+    ops: tasks.length === 0 ? [] : [
+      { op: 'create_point', tempId: 'n1', taskId: tasks[0].id, title: '核查：' + instruction.slice(0, 16), prompt: instruction,
+        ...(points[0] && { dependsOn: [points[0].id] }) },
+      { op: 'create_point', taskId: tasks[0].id, title: '汇总核查结果', prompt: '用三句话总结核查结果。', dependsOn: ['n1'] },
+      ...(draft ? [{ op: 'update_point', pointId: draft.id, prompt: draft.prompt + ' 同时说明依据。' }] : []),
+    ],
+  }));
+  finish();
+} else {
+  await wait(700);
+  if (codex) {
+    send({ type: 'item.completed', item: { type: 'reasoning', text: '先确认要求，再核对材料。' } });
+    const command = { type: 'command_execution', command: 'ls reports', aggregated_output: '', status: 'in_progress' };
+    send({ type: 'item.started', item: command });
+    await wait(prompt.includes('[慢]') ? 60_000 : 1800);
+    send({ type: 'item.completed', item: { ...command, aggregated_output: 'interviews.csv\n', exit_code: 0, status: 'completed' } });
+  } else await wait(1500);
+  if (prompt.includes('[失败]')) {
+    const error = { message: '合成执行器：按要求模拟一次失败。' };
+    if (codex) send({ type: 'turn.failed', error });
+    else send({ event: 'error', conversation_id: session, error });
+    process.exitCode = 1;
+  } else if (prompt.includes('[提问]') && !prompt.includes('拍板决定：')) {
+    execFileSync(process.execPath, [process.env.TRIFOLD_CLI, 'ask-human', '--question', '两种写法都可行，用哪一种？', '--options', '简短版|详细版']);
+    say('已提出问题，等待决定。');
+    finish();
+  } else {
+    say('合成结论：已按要求完成，依据来自 reports/interviews.csv。');
+    finish();
+  }
+}

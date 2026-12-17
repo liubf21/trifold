@@ -1,3 +1,4 @@
+import { shortPath } from '../lib/path.ts';
 import { tr } from '../lib/i18n.ts';
 import { useEffect, useRef, useState } from 'react';
 import { ArrowLeft, ChevronDown, ChevronRight, Download, Folder, Loader2, RefreshCw, Search, Sparkles, X } from 'lucide-react';
@@ -66,7 +67,7 @@ function SessionInfo({ session, single }: { session: NativeSessionSummary; singl
           </span>
         )}
       </span>
-      {single && cwd && <span className="tf-clamp-1 tf-import-meta tf-mono" title={cwd}>{cwd}</span>}
+      {single && cwd && <span className="tf-clamp-1 tf-import-meta tf-mono" title={cwd}>{shortPath(cwd)}</span>}
     </span>
   );
 }
@@ -105,7 +106,7 @@ function SessionGroup({ cwd, sessions, selected, expanded, onToggleExpand, onCha
           {expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
           <Folder size={14} />
           <strong className="tf-clamp-1 tf-import-group-name" title={name}>{name}</strong>
-          {cwd && <span className="tf-import-meta tf-mono tf-clamp-1 tf-import-group-path" title={cwd}>{cwd}</span>}
+          {cwd && <span className="tf-import-meta tf-mono tf-clamp-1 tf-import-group-path" title={cwd}>{shortPath(cwd)}</span>}
           {count > 0 && <span className="tf-import-pill">{tr('已选')} {count}</span>}
           <span className="tf-import-meta">{tr('{0} 条', sessions.length)}</span>
         </button>
@@ -263,7 +264,7 @@ export function ImportSessionModal({
   const canOrganize = !busy && !loading && selected.size > 0;
   const heading = remote ? tr('远端会话') : !batch ? tr('导入本机原生 Session') : editing ? tr('编辑预览') : tr('选择历史会话');
   return (
-    <dialog className="tf-modal-backdrop tf-import-dialog" ref={dialog} aria-label={tr('导入原生 Session')}
+    <dialog className="tf-modal-backdrop tf-dialog" ref={dialog} aria-label={tr('导入原生 Session')}
       onCancel={e => { e.preventDefault(); if (!writing) onClose(); }}
       onClick={e => { if (e.target === e.currentTarget && !writing) onClose(); }}>
       <div className="tf-modal tf-import" aria-busy={!!busy}>
@@ -285,20 +286,22 @@ export function ImportSessionModal({
         {!editing && (
           <>
             <fieldset className="tf-import-filters" disabled={!!busy}>
-              <div className="tf-segmented" role="tablist" aria-label={tr('按执行器筛选')}>
-                {(['all', ...HARNESSES] as const).filter(kind => !remote || kind === 'all' || kind === 'codex' || kind === 'agy').map(kind => (
-                  <button key={kind} type="button" role="tab" className="tf-segmented-item"
-                    aria-selected={filter === kind} data-active={filter === kind}
-                    onClick={() => { setFilter(kind); setError(''); }}>
-                    {kind === 'all' ? tr('全部') : getHarnessShortName(kind)}
-                  </button>
-                ))}
-              </div>
               <label className="tf-import-search">
                 <Search size={14} />
                 <input className="tf-input" type="search" value={query} placeholder={tr('搜索标题、摘要或目录')}
                   aria-label={tr('搜索标题、摘要或目录')} onChange={e => setQuery(e.target.value)} />
               </label>
+              <select className="tf-select tf-import-source" aria-label={tr('按执行器筛选')} value={filter}
+                onChange={e => { setFilter(e.target.value as HarnessKind | 'all'); setError(''); }}>
+                <option value="all">{tr('来源：全部')}</option>
+                {HARNESSES.filter(kind => !remote || kind === 'codex' || kind === 'agy').map(kind => (
+                  <option key={kind} value={kind}>{getHarnessShortName(kind)}</option>
+                ))}
+              </select>
+              <button className="tf-icon-btn" disabled={loading} aria-label={remote ? tr('刷新远端会话列表') : tr('刷新本地会话列表')} title={tr('刷新')}
+                onClick={() => { setRefresh(n => n + 1); setError(''); }}>
+                <RefreshCw size={14} className={loading ? 'animate-spin' : ''} />
+              </button>
               {!remote && <label className="tf-import-line">
                 <input type="checkbox" checked={hideImported} onChange={e => setHideImported(e.target.checked)} />
                 {importedTotal > 0 ? tr('隐藏已导入 ({0})', importedTotal) : tr('隐藏已导入')}
@@ -321,10 +324,6 @@ export function ImportSessionModal({
                   )}
                 </label>
               )}
-              <button className="tf-icon-btn" disabled={loading} aria-label={remote ? tr('刷新远端会话列表') : tr('刷新本地会话列表')} title={tr('刷新')}
-                onClick={() => { setRefresh(n => n + 1); setError(''); }}>
-                <RefreshCw size={14} className={loading ? 'animate-spin' : ''} />
-              </button>
             </fieldset>
             {remote && goal ? (
               <RemoteSessions key={JSON.stringify([refresh, filter, search])} goalId={goal.id} source={`${remote.sshTarget}:${remote.remoteCwd}`}

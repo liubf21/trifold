@@ -28,6 +28,7 @@ interface InboxViewProps {
   runsByPoint: Record<string, Run[]>;
   onAnswerPoint: AnswerPoint;
   unfinishedInputTitles: (pointId: string) => string[];
+  selectedPointId: string | null;
   onRunPoint: (pointId: string, options?: { mode: 'fresh' | 'resume' }) => Promise<void>;
   onRunAllStale: () => Promise<void>;
   onSelectPoint: (pointId: string, tab?: 'overview' | 'session') => void;
@@ -42,6 +43,7 @@ export function InboxView({
   runsByPoint,
   onAnswerPoint,
   unfinishedInputTitles,
+  selectedPointId,
   onRunPoint,
   onRunAllStale,
   onSelectPoint,
@@ -148,6 +150,7 @@ export function InboxView({
                   point={point}
                   taskTitle={taskMap.get(point.taskId)?.title}
                   downstreamCount={computeStaleBlastRadius(point.id, edges).size}
+                  open={point.id === selectedPointId}
                   onAnswer={onAnswerPoint}
                   onOpenDetail={() => onSelectPoint(point.id, 'overview')}
                 />
@@ -472,22 +475,19 @@ export function NeedsHumanCard({
   point,
   taskTitle,
   downstreamCount,
+  open,
   onAnswer,
   onOpenDetail,
 }: {
   point: Point;
   taskTitle?: string;
   downstreamCount: number;
+  /** Its panel is open, and that is where the question is answered. */
+  open?: boolean;
   onAnswer: AnswerPoint;
   onOpenDetail: () => void;
 }) {
-  return (
-    <DecisionForm
-      key={decisionKey(point)}
-      point={point}
-      downstreamCount={downstreamCount}
-      onAnswer={onAnswer}
-    >
+  const heading = (
       <div
         style={{
           display: 'flex',
@@ -517,6 +517,7 @@ export function NeedsHumanCard({
           </span>
         </div>
 
+        {!open && (
         <button
           type="button"
           className="tf-btn tf-btn-sm tf-btn-ghost"
@@ -524,7 +525,26 @@ export function NeedsHumanCard({
         >
           {tr('打开详情')}
         </button>
+        )}
       </div>
+  );
+  if (open) {
+    return (
+      <div className="tf-point-decision" data-current="true">
+        {heading}
+        <div>{point.pendingQuestion?.question || tr('请确认本步骤的决定。')}</div>
+        <span className="tf-status" style={{ color: 'var(--color-accent)' }}>{tr('已在右侧打开，请在那里回答')}<ArrowRight size={14} /></span>
+      </div>
+    );
+  }
+  return (
+    <DecisionForm
+      key={decisionKey(point)}
+      point={point}
+      downstreamCount={downstreamCount}
+      onAnswer={onAnswer}
+    >
+      {heading}
     </DecisionForm>
   );
 }

@@ -1,6 +1,6 @@
 import { tr, type Message } from '../lib/i18n.ts';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Minus, Plus, RefreshCw, X } from 'lucide-react';
+import { ChevronRight, Minus, Plus, RefreshCw, X } from 'lucide-react';
 import {
   AUTO_SPAWNS,
   HARNESSES,
@@ -26,7 +26,7 @@ const PERMISSION_MODE_META: Record<PermissionMode, { label: Message; title: Mess
   },
 };
 
-export type SettingsTab = 'run' | 'harnesses';
+export type SettingsTab = 'run' | 'models' | 'harnesses';
 
 interface SettingsModalProps {
   /** The open tab, or null when the dialog is closed. */
@@ -80,6 +80,10 @@ export function SettingsModal({
   const defaultModels = health?.settings?.defaultModels ?? {};
   const effortLevels = REASONING_EFFORTS.filter(level => level !== 'max' || defaultEffort === level ||
     harnesses.some(({ info }) => info?.available && info.efforts.includes(level)));
+  const chosenModels = harnesses.flatMap(({ kind, label, info }) => {
+    const model = defaultModels[kind];
+    return model ? `${label} ${info?.modelLabels?.[model] ?? model}` : [];
+  });
   const permissionMode: PermissionMode = health?.settings?.permissionMode ?? 'workspace-write';
   const goalDisabled = !goal || goal.archived || savingLimit;
 
@@ -221,7 +225,7 @@ export function SettingsModal({
             {tr('设置')}
           </h2>
           <div className="tf-segmented" role="tablist" aria-label={tr('设置分类')}>
-            {([['run', tr('运行设置')], ['harnesses', tr('本地执行器 {0}/{1}', harnesses.filter(h => h.info?.available).length, harnesses.length)]] as const).map(([key, label]) => (
+            {([['run', tr('运行设置')], ['models', tr('默认模型')], ['harnesses', tr('本地执行器 {0}/{1}', harnesses.filter(h => h.info?.available).length, harnesses.length)]] as const).map(([key, label]) => (
               <button key={key} type="button" role="tab" className="tf-segmented-item"
                 data-active={tab === key} aria-selected={tab === key} onClick={() => onTabChange(key)}>
                 {label}
@@ -241,10 +245,10 @@ export function SettingsModal({
         {/* Body */}
         <div
           style={{
-            padding: '8px 18px',
+            padding: '14px 20px 18px',
             display: 'flex',
             flexDirection: 'column',
-            gap: 10,
+            gap: 16,
             overflowY: 'auto',
           }}
         >
@@ -302,7 +306,7 @@ export function SettingsModal({
 
           {tab === 'run' && <section
             className="tf-settings-section"
-            style={{ gap: 8 }}
+            style={{ gap: 18 }}
             aria-label={tr('全局默认配置')}
           >
             <form className="tf-settings-field" onSubmit={e => {
@@ -421,51 +425,62 @@ export function SettingsModal({
               </div>
             </div>
 
-            <div className="tf-settings-field">
-              <div className="tf-settings-label-row">
-                <span className="tf-settings-label">{tr('默认模型')}</span>
-                <span style={{ fontSize: 'var(--text-caption)', color: 'var(--color-muted)' }}>{tr('实际强度')}</span>
-              </div>
-              {harnesses.map(({ kind, label, info }) => {
-                const models = info?.models ?? [];
-                const current = defaultModels[kind] ?? '';
-                return (
-                  <div key={kind} className="tf-settings-model-row">
-                    <span className="tf-clamp-1" title={label}>{label}</span>
-                    <select
-                      className="tf-select tf-mono"
-                      aria-label={tr('{0} 默认模型', label)}
-                      disabled={settingsBusy || (!models.length && !current)}
-                      value={current}
-                      onChange={(e) => void handleSaveSettings({ defaultModels: { [kind]: e.target.value || null } })}
-                    >
-                      <option value="">{kind === 'dsh' ? tr('由 dsh 配置') : tr('自动（CLI 默认）')}</option>
-                      {models.map((m) => (
-                        <option key={m} value={m}>
-                          {info?.modelLabels?.[m] ?? m}
-                        </option>
-                      ))}
-                      {current && !models.includes(current) && (
-                        <option value={current}>{current}</option>
+            <button type="button" className="tf-settings-link" onClick={() => onTabChange('models')}>
+              <span className="tf-settings-label">{tr('默认模型')}</span>
+              <span className="tf-clamp-1">{chosenModels.length ? chosenModels.join(tr('，')) : tr('都由各执行器自己决定')}</span>
+              <ChevronRight size={16} aria-hidden="true" />
+            </button>
+          </section>}
+
+          {/* Its own page: the list grows with every harness, and one scrollbar is enough. */}
+          {tab === 'models' && <section className="tf-settings-section" style={{ gap: 4 }} aria-label={tr('默认模型')}>
+            {[harnesses.filter(h => h.info?.available), harnesses.filter(h => !h.info?.available)].map((group, index) => group.length > 0 && (
+              <div key={index} className="tf-settings-models">
+                <div className="tf-settings-label-row">
+                  <span className="tf-settings-heading">{index ? tr('未就绪') : tr('就绪')}</span>
+                  {!index && <span className="tf-settings-heading">{tr('实际强度')}</span>}
+                </div>
+                {group.map(({ kind, label, info }) => {
+                  const models = info?.models ?? [];
+                  const current = defaultModels[kind] ?? '';
+                  return (
+                    <div key={kind} className="tf-settings-model-row">
+                      <span className="tf-clamp-1" title={label}>{label}</span>
+                      <select
+                        className="tf-select tf-mono"
+                        aria-label={tr('{0} 默认模型', label)}
+                        disabled={settingsBusy || (!models.length && !current)}
+                        value={current}
+                        onChange={(e) => void handleSaveSettings({ defaultModels: { [kind]: e.target.value || null } })}
+                      >
+                        <option value="">{kind === 'dsh' ? tr('由 dsh 配置') : tr('自动（CLI 默认）')}</option>
+                        {models.map((m) => (
+                          <option key={m} value={m}>
+                            {info?.modelLabels?.[m] ?? m}
+                          </option>
+                        ))}
+                        {current && !models.includes(current) && (
+                          <option value={current}>{current}</option>
+                        )}
+                      </select>
+                      {info && !info.available ? (
+                        <button type="button" className="tf-btn tf-btn-sm" aria-label={tr('{0} {1}，查看原因', label, harnessStatusLabel(info))} onClick={() => onTabChange('harnesses')}>
+                          {harnessStatusLabel(info)}
+                        </button>
+                      ) : (
+                        <span className="tf-mono">{kind === 'dsh' ? tr('随配置') : info?.defaultEffort ?? '—'}</span>
                       )}
-                    </select>
-                    {info && !info.available ? (
-                      <button type="button" className="tf-btn tf-btn-sm" aria-label={tr('{0} {1}，查看原因', label, harnessStatusLabel(info))} onClick={() => onTabChange('harnesses')}>
-                        {harnessStatusLabel(info)}
-                      </button>
-                    ) : (
-                      <span className="tf-mono">{kind === 'dsh' ? tr('随配置') : info?.defaultEffort ?? '—'}</span>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
+                    </div>
+                  );
+                })}
+              </div>
+            ))}
           </section>}
 
           {tab === 'run' && goal && (
             <section
               className="tf-settings-section"
-              style={{ gap: 8, paddingTop: 10, borderTop: '1px solid var(--color-border)' }}
+              style={{ gap: 10, paddingTop: 16, borderTop: '1px solid var(--color-border)' }}
               aria-label={tr('当前目标配置')}
             >
               <div className="tf-settings-label-row">
@@ -561,13 +576,7 @@ export function SettingsModal({
             gap: 10,
           }}
         >
-          <span
-            className="tf-mono tf-clamp-1"
-            title={health?.dataDir}
-            style={{ fontSize: 'var(--text-caption)', color: 'var(--color-muted)', minWidth: 0 }}
-          >
-            {health?.dataDir ?? ''}
-          </span>
+          <span style={{ fontSize: 'var(--text-caption)', color: 'var(--color-muted)' }}>{tr('改动会立即保存')}</span>
           <button type="button" className="tf-btn tf-btn-sm" onClick={handleClose}>
             {tr('完成')}
           </button>

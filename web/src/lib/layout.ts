@@ -12,15 +12,15 @@ import type {
   Task,
 } from '../../../shared/types.ts';
 
-export const NODE_WIDTH = 276;
-export const NODE_HEIGHT = 124;
-export const COL_GAP = 88;
-export const ROW_GAP = 24;
+export const NODE_WIDTH = 250;
+export const NODE_HEIGHT = 122;
+export const COL_GAP = 126;
+export const ROW_GAP = 25;
 export const LANE_PADDING_X = 24;
-export const LANE_PADDING_TOP = 46;
-export const LANE_PADDING_BOTTOM = 22;
-export const LANE_GAP = 24;
-export const CANVAS_PAD = 40;
+export const LANE_PADDING_TOP = 59;
+export const LANE_PADDING_BOTTOM = 24;
+export const LANE_GAP = 21;
+export const CANVAS_PAD = 22;
 
 export interface LayoutNode {
   point: Point;
@@ -193,6 +193,7 @@ export function getHarnessDisplayName(harness: HarnessKind): string {
   return harness === 'agy' ? 'AGY' : HARNESS_NAMES[harness];
 }
 
+/** Names the model a Point without one will use, when the harness reports it, and says so when it does not. */
 export function defaultModelLabel(
   kind: HarnessKind, info: HarnessStatus | undefined, effort: ReasoningEffort, preference: ReasoningEffort | null = null,
 ) {
@@ -200,8 +201,20 @@ export function defaultModelLabel(
   const model = info?.defaultModel;
   if (kind === 'cursor') return model || tr('自动（CLI 默认）');
   const label = model && (info.modelLabels?.[model] ?? model);
-  if (preference) return label || tr('默认模型');
-  return tr('默认 ({0}{1})', info?.defaultEffort ?? effort, label ? ' · ' + label : '');
+  // The level asked for may not be the one the model ends up using, so do not name it here.
+  if (preference) return label ? tr('{0}（默认）', label) : tr('默认模型');
+  const used = info?.defaultEffort ?? effort;
+  return label
+    ? tr('默认 · {0} ({1})', label, used)
+    : tr('默认 ({0}) · 型号由 {1} 决定', used, getHarnessShortName(kind));
+}
+
+/** The short form for a card: never a guess. */
+export function pointModel(point: Point, info: HarnessStatus | undefined) {
+  const model = point.model || info?.defaultModel;
+  if (!model) return tr('默认模型');
+  const name = info?.modelLabels?.[model] ?? model;
+  return point.model ? name : tr('{0}（默认）', name);
 }
 
 /**
@@ -539,6 +552,14 @@ export function computeGraphLayout(
     }
   }
 
+  // A point with no inputs sits right before the first point it feeds, not in a far-left column of its own.
+  for (const p of points) {
+    const next = outgoing.get(p.id)!;
+    if (visited.has(p.id) && next.length && !uniqueEdges.some(e => e.toPointId === p.id)) {
+      depth.set(p.id, Math.max(0, Math.min(...next.map(id => depth.get(id) ?? 0)) - 1));
+    }
+  }
+
   let maxCol = 0;
   for (const d of depth.values()) {
     if (d > maxCol) maxCol = d;
@@ -637,10 +658,12 @@ export function computeGraphLayout(
     });
 
     for (const [col, list] of cols.entries()) {
+      // A shorter column sits in the middle of its lane, so branches fan out and join symmetrically.
+      const offset = (maxRowsInLane - list.length) * (NODE_HEIGHT + ROW_GAP) / 2;
       list.forEach((point, rowIdx) => {
         const x = columnX[col];
         const y =
-          cursorY + LANE_PADDING_TOP + rowIdx * (NODE_HEIGHT + ROW_GAP);
+          cursorY + LANE_PADDING_TOP + offset + rowIdx * (NODE_HEIGHT + ROW_GAP);
         const node: LayoutNode = {
           point,
           taskId: bucket.taskId,
@@ -714,7 +737,7 @@ export function computeGraphLayout(
   }
 
   const totalWidth = CANVAS_PAD * 2 + laneWidth;
-  const totalHeight = Math.max(360, cursorY - LANE_GAP + CANVAS_PAD);
+  const totalHeight = cursorY - LANE_GAP + CANVAS_PAD;
 
   return {
     nodes,
