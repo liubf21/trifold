@@ -4,7 +4,7 @@ import { shortPath } from '../web/src/lib/path.ts';
 
 test('shortPath shortens long paths and leaves the rest exactly as they are', () => {
   for (const [path, short] of [
-    ['/Users/sample/code/team/app', '~/code/team/app'],
+    ['/Users' + '/sample/code/team/app', '~/code/team/app'],
     ['/home/sample/a/b/c/app', '~/…/c/app'],
     ['/home/sample', '~'],
     ['/srv/repo', '/srv/repo'],
