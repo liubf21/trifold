@@ -795,6 +795,9 @@ function createPageChecks(fixture, width, height) {
     await audit('continued point created', () => !$(contModal) && cards() === fixture.count + 2 &&
       $('.tf-drawer')?.getAttribute('aria-label') === '探索点详情：Follow-up after rich' &&
       !!find('.tf-drawer', '前置') && !!find('.tf-drawer', fixture.rich.title));
+    // Delete from the Session tab to ensure SSE graph.changed does not trigger a 404 session refetch.
+    await click('.tf-drawer [role="tab"]', 'Session');
+    await wait(() => !!$('.tf-timeline'), 'continued point session tab ready');
     await click('[aria-label="删除探索点"]');
     await click('[aria-label="确认删除探索点"] button', '确认删除');
     await audit('continued point deleted', () => !$('.tf-drawer') && cards() === fixture.count + 1);
@@ -815,9 +818,16 @@ function createPageChecks(fixture, width, height) {
       dRect.right <= cRect.left, `task delete confirmation wrapped: del=${JSON.stringify(dRect)}, cancel=${JSON.stringify(cRect)}`);
     await click(delCancel);
     await audit('task delete cancelled', () => !$(delConfirm) && !!$(action('删除任务 Renamed lane')));
+    if (!mobile) {
+      await click('.tf-node-card', 'Temporary check');
+      await wait(() => $('.tf-drawer')?.getAttribute('aria-label') === '探索点详情：Temporary check',
+        'open point in task before deleting task');
+      await click('.tf-drawer [role="tab"]', 'Session');
+      await wait(() => !!$('.tf-timeline'), 'task point session tab ready');
+    }
     await click(action('删除任务 Renamed lane'));
     await click(delConfirm);
-    await audit('task deleted', () => !$(action('删除任务 Renamed lane')) && cards() === fixture.count);
+    await audit('task deleted', () => !$(action('删除任务 Renamed lane')) && !$('.tf-drawer') && cards() === fixture.count);
     await click(action('新建目标'));
     const newGoalForm = '.tf-sidebar section[aria-label="目标列表"] form';
     await audit('new goal ssh tab', () => !!$(newGoalForm + ' [role="tablist"][aria-label="工作区类型"]'));
