@@ -6,9 +6,20 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { bind, startServer } from './index.ts';
 
 type Options = NonNullable<Parameters<typeof startServer>[0]>;
-type WatchOptions = Options & { reloadTimeoutMs?: number };
-type Command = { type: 'prepare' | 'drain' | 'release' } | { type: 'bind'; options: Options; goals?: string[] };
+type WatchOptions = Options & {
+  reloadTimeoutMs?: number;
+  /** Watch backend files for automatic reloads (default true). Set false for `--supervised` explicit-only reloads. */
+  watch?: boolean;
+};
+type Command =
+  | { type: 'prepare' | 'release' }
+  | { type: 'drain'; reason?: string }
+  | { type: 'bind'; options: Options; goals?: string[]; generation?: number; reloadError?: string | null };
 type Reply = { url?: string; goals?: string[] };
+type ChildEvent = { event: 'reload' };
+
+const isChildEvent = (message: unknown): message is ChildEvent =>
+  Boolean(message && typeof message === 'object' && 'event' in message);
 
 const isMain = import.meta.main ?? (() => {
   try { return Boolean(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(import.meta.filename); }
@@ -18,19 +29,35 @@ const isMain = import.meta.main ?? (() => {
 // Each generation has its own module cache. Loading a candidate must not open the store or reconcile Runs.
 if (isMain) {
   let app: ReturnType<typeof startServer> | undefined;
+  let currentGeneration = 1;
+  let lastReloadError: string | null = null;
   process.on('disconnect', () => process.kill(process.pid, 'SIGTERM'));
   process.on('message', async (command: Command) => {
     if (command.type === 'prepare') {
       await import(new URL('../../bin/trifold.mjs', import.meta.url).href);
       process.send!({});
     } else if (command.type === 'bind') {
+      if (command.generation !== undefined) currentGeneration = command.generation;
+      if (command.reloadError !== undefined) lastReloadError = command.reloadError;
       // A reload checks only the Goals the old process hands over; a first start checks every unattended one.
-      app ??= startServer({ ...command.options, recover: !command.goals });
+      app ??= startServer({
+        ...command.options,
+        recover: !command.goals,
+        reload: {
+          get generation() { return currentGeneration; },
+          request() {
+            lastReloadError = null;
+            process.send!({ event: 'reload' });
+          },
+          lastError: () => lastReloadError,
+        },
+      });
       const url = app.server.listening ? app.apiUrl : await bind(app, Number(command.options.port ?? app.port));
       app.runner.resumeAfterReload(command.goals ?? app.runner.getDeferredGoalIds());
       process.send!({ url });
     } else if (command.type === 'drain') {
-      console.log('[trifold] backend changed; draining workers and planners');
+      lastReloadError = null;
+      console.log(`[trifold] ${command.reason ?? 'backend changed'}; draining workers and planners`);
       await app!.runner.drainForReload();
       process.send!({});
     } else {
@@ -49,20 +76,42 @@ if (isMain) {
 
 // Only one outstanding request per child. A drain has no deadline: only explicit shutdown may stop live work.
 async function request(child: ChildProcess, command: Command, timeoutMs = 10000): Promise<Reply> {
-  const controller = new AbortController();
-  const exited = () => controller.abort();
-  child.once('exit', exited);
-  const timeout = command.type === 'prepare' || command.type === 'bind'
-    ? setTimeout(() => controller.abort(new Error(`${command.type} timed out`)), timeoutMs)
-    : undefined;
-  try {
-    const reply = once(child, 'message', { signal: controller.signal });
-    child.send(command);
-    return (await reply)[0];
-  } finally {
-    clearTimeout(timeout);
-    child.off('exit', exited);
-  }
+  return new Promise<Reply>((resolve, reject) => {
+    const cleanup = () => {
+      clearTimeout(timeout);
+      child.off('message', onMessage);
+      child.off('exit', onExit);
+      child.off('error', onError);
+    };
+    const onMessage = (message: unknown) => {
+      if (isChildEvent(message)) return;
+      cleanup();
+      resolve(message as Reply);
+    };
+    const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
+      cleanup();
+      reject(new Error(`${command.type} failed: replacement exited (${signal ?? code ?? 'unknown'})`));
+    };
+    const onError = (error: Error) => {
+      cleanup();
+      reject(error);
+    };
+    const timeout = command.type === 'prepare' || command.type === 'bind'
+      ? setTimeout(() => {
+        cleanup();
+        reject(new Error(`${command.type} timed out`));
+      }, timeoutMs)
+      : undefined;
+    child.on('message', onMessage);
+    child.once('exit', onExit);
+    child.once('error', onError);
+    try {
+      child.send(command);
+    } catch (error) {
+      cleanup();
+      reject(error);
+    }
+  });
 }
 
 async function stopChild(child: ChildProcess) {
@@ -77,10 +126,24 @@ async function stopChild(child: ChildProcess) {
 }
 
 export async function listen(options: WatchOptions) {
-  const { reloadTimeoutMs = 10000, ...serverOptions } = options;
+  const { reloadTimeoutMs = 10000, watch: watchFiles = true, ...serverOptions } = options;
   let current = fork(import.meta.filename);
   let candidate: ChildProcess | undefined;
   let stopping = false;
+  let generation = 1;
+  let revision = 0;
+  let busy = false;
+  let pendingReason = 'reload requested';
+  let pendingDebounceMs = 25;
+
+  function triggerReload(reason: string, debounceMs: number) {
+    if (stopping) return;
+    revision++;
+    pendingReason = reason;
+    pendingDebounceMs = debounceMs;
+    if (!busy) void reload().catch(error => console.error('[trifold] reload error', error));
+  }
+
   for (const signal of ['SIGTERM', 'SIGINT'] as const) {
     process.on(signal, () => {
       if (stopping) return;
@@ -89,14 +152,23 @@ export async function listen(options: WatchOptions) {
       current.kill(signal);
     });
   }
-  const supervise = (child: ChildProcess) => child.once('exit', code => {
-    if (current !== child) return;
-    candidate?.kill();
-    process.exit(code ?? 1);
-  });
+  if (process.platform !== 'win32') {
+    process.on('SIGHUP', () => triggerReload('SIGHUP received', 25));
+  }
+  const supervise = (child: ChildProcess) => {
+    child.once('exit', code => {
+      if (current !== child) return;
+      candidate?.kill();
+      process.exit(code ?? 1);
+    });
+    child.on('message', (message: unknown) => {
+      if (current !== child || !isChildEvent(message) || message.event !== 'reload') return;
+      triggerReload('reload requested', 25);
+    });
+  };
   let url: string | undefined;
   try {
-    ({ url } = await request(current, { type: 'bind', options: serverOptions }, reloadTimeoutMs));
+    ({ url } = await request(current, { type: 'bind', options: serverOptions, generation }, reloadTimeoutMs));
   } catch (error) {
     await stopChild(current);
     throw error;
@@ -104,16 +176,14 @@ export async function listen(options: WatchOptions) {
   supervise(current);
   // Preserve even an OS-assigned port so SSE, MCP and external clients reconnect to the same URL.
   const fixed = { ...serverOptions, port: Number(new URL(url!).port) || 80 };
-  let revision = 0;
-  let busy = false;
 
   async function reload() {
     busy = true;
     try {
-      await request(current, { type: 'drain' });
+      await request(current, { type: 'drain', reason: pendingReason });
       while (!stopping) {
         const seen = revision;
-        await delay(250);
+        await delay(pendingDebounceMs);
         if (seen !== revision || stopping) continue;
         candidate = fork(import.meta.filename);
         try {
@@ -123,7 +193,9 @@ export async function listen(options: WatchOptions) {
             continue;
           }
           const { goals } = await request(current, { type: 'release' });
-          await request(candidate, { type: 'bind', options: fixed, goals }, reloadTimeoutMs);
+          const nextGeneration = generation + 1;
+          await request(candidate, { type: 'bind', options: fixed, goals, generation: nextGeneration }, reloadTimeoutMs);
+          generation = nextGeneration;
           const previous = current;
           current = candidate;
           supervise(current);
@@ -131,26 +203,28 @@ export async function listen(options: WatchOptions) {
         } catch (error) {
           await stopChild(candidate);
           if (stopping) return;
+          const reloadError = error instanceof Error ? error.message : String(error);
           console.error('[trifold] reload failed; retaining previous server', error);
-          await request(current, { type: 'bind', options: fixed }, reloadTimeoutMs);
+          await request(current, { type: 'bind', options: fixed, generation, reloadError }, reloadTimeoutMs);
         } finally {
           candidate = undefined;
         }
         if (seen === revision) break;
-        await request(current, { type: 'drain' });
+        await request(current, { type: 'drain', reason: pendingReason });
       }
     } finally {
       busy = false;
     }
   }
 
-  const root = join(import.meta.dirname, '../..');
-  for (const directory of ['server/src', 'shared', 'bin']) {
-    watch(join(root, directory), { recursive: true }, (_, name) => {
-      if (name && (directory === 'bin' ? name !== 'trifold.mjs' : extname(name) !== extname(import.meta.filename))) return;
-      revision++;
-      if (!busy && !stopping) void reload().catch(error => console.error('[trifold] reload error', error));
-    }).on('error', error => console.error('[trifold] watch failed for', directory, error));
+  if (watchFiles) {
+    const root = join(import.meta.dirname, '../..');
+    for (const directory of ['server/src', 'shared', 'bin']) {
+      watch(join(root, directory), { recursive: true }, (_, name) => {
+        if (name && (directory === 'bin' ? name !== 'trifold.mjs' : extname(name) !== extname(import.meta.filename))) return;
+        triggerReload('backend changed', 250);
+      }).on('error', error => console.error('[trifold] watch failed for', directory, error));
+    }
   }
   return url;
 }

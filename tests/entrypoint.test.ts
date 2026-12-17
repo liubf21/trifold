@@ -235,3 +235,152 @@ test('serve --watch handles missing import.meta.main and recovers when a replace
       await exited;
     }
   });
+
+test('serve --supervised reloads explicitly from a hosted Point without breaking auto-advance, rolls back bad code and handles SIGHUP',
+  { timeout: 35000 }, async t => {
+    const { cwd, env } = fixture(t);
+    const db = new TrifoldStore(env.TRIFOLD_DATA_DIR);
+    const seed = (title: string) => {
+      const goalId = db.createGoal({ title, cwd }).id;
+      const taskId = db.createTask({ goalId, title }).id;
+      return { goalId, taskId, title, prompt: title };
+    };
+    const goal = seed('hosted-reload');
+    const a = db.createPoint(goal).point.id;
+    const b = db.createPoint({ ...goal, title: 'downstream', dependsOn: [a] }).point.id;
+    const idle = db.createPoint(seed('unrelated')).point.id;
+    const stub = join(cwd, 'agent.cjs');
+    writeFileSync(stub, `#!/usr/bin/env node
+const fs = require('node:fs');
+const { spawnSync } = require('node:child_process');
+if (process.argv[2] !== 'exec' || process.argv.includes('--help')) process.exit();
+const tag = process.env.TRIFOLD_POINT_ID || 'worker';
+fs.writeFileSync(tag, String(process.ppid));
+if (fs.existsSync(tag + '.request-reload')) {
+  const blocked = spawnSync(process.execPath, [process.env.TRIFOLD_CLI, 'reload', '--yes', '--wait'], { encoding: 'utf8' });
+  const scheduled = spawnSync(process.execPath, [process.env.TRIFOLD_CLI, 'reload', '--yes', '--json'], { encoding: 'utf8' });
+  fs.writeFileSync(tag + '.reload-result', JSON.stringify({
+    blockedStatus: blocked.status,
+    blockedErr: blocked.stderr,
+    status: scheduled.status,
+    stdout: scheduled.stdout,
+    stderr: scheduled.stderr,
+  }));
+}
+const timer = setInterval(() => {
+  if (!fs.existsSync(tag + '.finish')) return;
+  clearInterval(timer);
+  console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'ok' } }));
+}, 20);
+`, { mode: 0o755 });
+    const baseEnv = {
+      HOME: cwd, PATH: process.env.PATH, TRIFOLD_DATA_DIR: env.TRIFOLD_DATA_DIR,
+      TRIFOLD_HOST: '127.0.0.1', TRIFOLD_PORT: '0',
+      ...Object.fromEntries(HARNESSES.map(kind => ['TRIFOLD_' + kind.toUpperCase() + '_BIN', stub])),
+    };
+    const child = spawn(process.execPath, ['bin/trifold.mjs', 'serve', '--supervised'], { cwd, env: baseEnv });
+    const exited = once(child, 'exit');
+    let log = '';
+    for (const stream of [child.stdout, child.stderr]) stream.on('data', chunk => { log += chunk; });
+    const until = async (check: () => boolean) => {
+      for (let i = 0; i < 400 && child.exitCode === null; i++) {
+        if (check()) return;
+        await delay(25);
+      }
+      assert.fail(log);
+    };
+    try {
+      await until(() => /listening on http:.*\n/.test(log));
+      const url = log.match(/listening on (http:\/\/\S+)/)![1];
+      const cli = (...args: string[]) => spawnSync(process.execPath, ['bin/trifold.mjs', ...args], {
+        cwd, env: { ...baseEnv, TRIFOLD_API_URL: url }, encoding: 'utf8', timeout: 15000,
+      });
+
+      const initial = await (await fetch(url + '/api/health')).json();
+      assert.equal(initial.reloadable, true);
+      assert.equal(initial.reloading, false);
+      assert.equal(initial.generation, 1);
+
+      // Editing a backend file must NOT trigger a reload in --supervised mode (unlike --watch).
+      appendFileSync(join(cwd, 'shared/types.ts'), '\n// supervised edit\n');
+      await delay(350);
+      assert.equal((await (await fetch(url + '/api/health')).json()).generation, 1);
+      assert.ok(!log.includes('draining'));
+
+      // Preview exits 3 and does not start draining.
+      const preview = cli('reload', '--json');
+      assert.equal(preview.status, 3, preview.stderr);
+      const previewJson = JSON.parse(preview.stdout);
+      assert.equal(previewJson.preview, true);
+      assert.equal(previewJson.generation, 1);
+      assert.equal((await (await fetch(url + '/api/health')).json()).reloading, false);
+
+      // Enable auto-advance on both Goals, then run Point A which calls `trifold reload --yes` before exiting.
+      for (const { id } of db.listGoals()) db.updateGoal(id, { autoAdvance: true });
+      writeFileSync(join(cwd, a + '.request-reload'), '');
+      const post = (path: string, body = {}) => fetch(url + '/api/' + path, { method: 'POST', body: JSON.stringify(body) });
+      assert.equal((await post('points/' + a + '/run')).status, 200);
+      await until(() => existsSync(join(cwd, a + '.reload-result')));
+      const workerResult = JSON.parse(readFileSync(join(cwd, a + '.reload-result'), 'utf8'));
+      assert.equal(workerResult.blockedStatus, 2);
+      assert.match(workerResult.blockedErr, /Cannot use --wait from inside a running Point/);
+      assert.equal(workerResult.status, 0, workerResult.stderr);
+      assert.equal(JSON.parse(workerResult.stdout).status, 'draining');
+
+      // Drain started synchronously before the 202 response: health reports reloading and new starts get 409.
+      const draining = await (await fetch(url + '/api/health')).json();
+      assert.equal(draining.reloading, true);
+      assert.equal((await post('points/' + idle + '/run')).status, 409);
+
+      // Exiting A finishes drain, swaps to generation 2, and hands off deferred auto-advance to run B on the new generation.
+      writeFileSync(join(cwd, a + '.finish'), '');
+      await until(() => existsSync(join(cwd, b)));
+      assert.equal(db.getPoint(a)?.status, 'done');
+      assert.notEqual(readFileSync(join(cwd, a), 'utf8'), readFileSync(join(cwd, b), 'utf8'));
+      assert.equal(db.listRunsForPoint(idle).length, 0);
+      const gen2 = await (await fetch(url + '/api/health')).json();
+      assert.equal(gen2.generation, 2);
+      assert.equal(gen2.reloading, false);
+
+      writeFileSync(join(cwd, b + '.finish'), '');
+      await until(() => db.getPoint(b)?.status === 'done');
+
+      // Bad backend code fails prepare, retains generation 2, records lastReloadError, and exits 1 for --wait.
+      const entry = join(cwd, 'server/src/index.ts');
+      const original = readFileSync(entry, 'utf8');
+      appendFileSync(entry, '\nthis is not valid syntax\n');
+      const failedReload = cli('reload', '--yes', '--wait', '--timeout', '15', '--json');
+      assert.equal(failedReload.status, 1, failedReload.stdout);
+      assert.match(failedReload.stderr, /Reload failed; previous server retained/);
+      const retained = await (await fetch(url + '/api/health')).json();
+      assert.equal(retained.generation, 2);
+      assert.equal(retained.reloading, false);
+      assert.ok(retained.lastReloadError);
+
+      // Restoring valid code and running `trifold reload --yes --wait` advances to generation 3 and clears lastReloadError.
+      writeFileSync(entry, original);
+      const waited = cli('reload', '--yes', '--wait', '--timeout', '15', '--json');
+      assert.equal(waited.status, 0, waited.stderr);
+      assert.equal(JSON.parse(waited.stdout).generation, 3);
+      const gen3 = await (await fetch(url + '/api/health')).json();
+      assert.equal(gen3.generation, 3);
+      assert.equal(gen3.reloading, false);
+      assert.equal(gen3.lastReloadError, undefined);
+
+      // SIGHUP triggers an explicit reload on POSIX without needing HTTP.
+      if (process.platform !== 'win32') {
+        child.kill('SIGHUP');
+        await until(() => log.split('listening on ' + url).length === 5);
+        const gen4 = await (await fetch(url + '/api/health')).json();
+        assert.equal(gen4.generation, 4);
+        assert.equal(gen4.reloading, false);
+      }
+
+      child.kill();
+      assert.equal((await exited)[0], 0, log);
+    } finally {
+      child.kill();
+      await exited;
+      db.close();
+    }
+  });

@@ -3009,6 +3009,73 @@ test('a Point keeps its own effort through the API, patches, forks and migration
   migrated.close();
 });
 
+test('POST /api/server/reload returns 501 without supervision, drains synchronously when supervised, and refuses shutdown', async t => {
+  const { request, runner, store, eventBus } = apiFixture(t);
+  const unsupervised = await request('GET', 'health');
+  assert.equal(unsupervised.reloadable, false);
+  assert.equal(unsupervised.reloading, false);
+  assert.equal(unsupervised.generation, undefined);
+  const notSupported = await request('POST', 'server/reload', {}, 501);
+  assert.match(notSupported.error, /--supervised/);
+
+  let requested = 0;
+  let lastError: string | null = 'previous error';
+  const supervisedHandle = createRequestHandler({
+    store, eventBus, runner, staticDir: store.dataDir,
+    reload: {
+      generation: 2,
+      request() { requested++; lastError = null; },
+      lastError: () => lastError,
+    },
+  });
+  const callSupervised = async (method: string, path: string, status = 200) => {
+    const req = new IncomingMessage(new Socket());
+    req.method = method;
+    req.url = '/api/' + path;
+    req.push(Buffer.from('{}'));
+    req.push(null);
+    const res = new ServerResponse(req);
+    const end = t.mock.method(res, 'end', () => res);
+    await supervisedHandle(req, res);
+    const json = JSON.parse(String(end.mock.calls[0].arguments[0]));
+    assert.equal(res.statusCode, status, JSON.stringify(json));
+    return json;
+  };
+  const before = await callSupervised('GET', 'health');
+  assert.equal(before.reloadable, true);
+  assert.equal(before.reloading, false);
+  assert.equal(before.generation, 2);
+  assert.equal(before.lastReloadError, 'previous error');
+
+  const first = await callSupervised('POST', 'server/reload', 202);
+  assert.equal(first.status, 'draining');
+  assert.equal(first.alreadyDraining, false);
+  assert.equal(first.generation, 2);
+  assert.equal(requested, 1);
+  assert.equal(runner.isReloading(), true);
+  const second = await callSupervised('POST', 'server/reload', 202);
+  assert.equal(second.alreadyDraining, true);
+  assert.equal(requested, 2);
+
+  await runner.shutdown();
+  const closing = await callSupervised('POST', 'server/reload', 409);
+  assert.match(closing.error, /shutting down/i);
+});
+
+test('trifold reload CLI rejects unsupervised servers with exit 4 and validates flags', async t => {
+  const { handle } = apiFixture(t);
+  const url = await serveApi(t, handle);
+  const env = { ...process.env, TRIFOLD_API_URL: url };
+  await assert.rejects(
+    promisify(execFile)(process.execPath, ['bin/trifold.mjs', 'reload'], { env }),
+    (err: { code?: number; stderr?: string }) => err.code === 4 && /--supervised/.test(err.stderr ?? ''),
+  );
+  await assert.rejects(
+    promisify(execFile)(process.execPath, ['bin/trifold.mjs', 'reload', '--timeout', '5'], { env }),
+    (err: { code?: number; stderr?: string }) => err.code === 2 && /--timeout requires --wait/.test(err.stderr ?? ''),
+  );
+});
+
 test('PATCH point validates inputs without partial writes and commits update + stale propagation atomically', async t => {
   const { store, goalId, point, request } = apiFixture(t);
   const a = point('Source'), b = point('Downstream', a);
