@@ -795,29 +795,47 @@ function createPageChecks(fixture, width, height) {
     await audit('continued point created', () => !$(contModal) && cards() === fixture.count + 2 &&
       $('.tf-drawer')?.getAttribute('aria-label') === '探索点详情：Follow-up after rich' &&
       !!find('.tf-drawer', '前置') && !!find('.tf-drawer', fixture.rich.title));
-    await click('[aria-label="删除探索点"]');
-    await click('[aria-label="确认删除探索点"] button', '确认删除');
-    await audit('continued point deleted', () => !$('.tf-drawer') && cards() === fixture.count + 1);
-    await openSidebar();
-    await click(action('编辑任务 Temp lane'));
-    await audit('edit task inline', () => !!$('.tf-sidebar input[placeholder="任务名称"]'));
-    setVal($('.tf-sidebar input[placeholder="任务名称"]'), 'Renamed lane');
-    setVal($('.tf-sidebar input[placeholder="任务描述（可选）"]'), 'Updated scope');
-    await click('.tf-sidebar form button[type="submit"]', '保存');
-    await audit('task renamed', () => !!$(action('编辑任务 Renamed lane')) && !!$(action('删除任务 Renamed lane')));
-    await click(action('删除任务 Renamed lane'));
-    const delConfirm = '.tf-sidebar section[aria-label="任务列表"] button.tf-btn-danger';
-    const delCancel = action('取消删除任务');
-    await audit('task delete confirm', () => visible($(delConfirm)) && visible($(delCancel)));
-    const dRect = $(delConfirm).getBoundingClientRect();
-    const cRect = $(delCancel).getBoundingClientRect();
-    check(getComputedStyle($(delConfirm)).whiteSpace === 'nowrap' && Math.abs(dRect.top - cRect.top) <= 1 &&
-      dRect.right <= cRect.left, `task delete confirmation wrapped: del=${JSON.stringify(dRect)}, cancel=${JSON.stringify(cRect)}`);
-    await click(delCancel);
-    await audit('task delete cancelled', () => !$(delConfirm) && !!$(action('删除任务 Renamed lane')));
-    await click(action('删除任务 Renamed lane'));
-    await click(delConfirm);
-    await audit('task deleted', () => !$(action('删除任务 Renamed lane')) && cards() === fixture.count);
+    // Hold DELETE responses briefly so SSE graph.changed arrives first and exercises the 404 guards.
+    const realFetch = window.fetch;
+    window.fetch = async (url, init) => {
+      const response = await realFetch(url, init);
+      if (init?.method === 'DELETE') await new Promise(done => setTimeout(done, 300));
+      return response;
+    };
+    try {
+      await click('.tf-drawer [role="tab"]', 'Session');
+      await wait(() => !!$('.tf-timeline'), 'continued point session tab ready');
+      await click('[aria-label="删除探索点"]');
+      await click('[aria-label="确认删除探索点"] button', '确认删除');
+      await audit('continued point deleted', () => !$('.tf-drawer') && cards() === fixture.count + 1);
+      await openSidebar();
+      await click(action('编辑任务 Temp lane'));
+      await audit('edit task inline', () => !!$('.tf-sidebar input[placeholder="任务名称"]'));
+      setVal($('.tf-sidebar input[placeholder="任务名称"]'), 'Renamed lane');
+      setVal($('.tf-sidebar input[placeholder="任务描述（可选）"]'), 'Updated scope');
+      await click('.tf-sidebar form button[type="submit"]', '保存');
+      await audit('task renamed', () => !!$(action('编辑任务 Renamed lane')) && !!$(action('删除任务 Renamed lane')));
+      await click(action('删除任务 Renamed lane'));
+      const delConfirm = '.tf-sidebar section[aria-label="任务列表"] button.tf-btn-danger';
+      const delCancel = action('取消删除任务');
+      await audit('task delete confirm', () => visible($(delConfirm)) && visible($(delCancel)));
+      const dRect = $(delConfirm).getBoundingClientRect();
+      const cRect = $(delCancel).getBoundingClientRect();
+      check(getComputedStyle($(delConfirm)).whiteSpace === 'nowrap' && Math.abs(dRect.top - cRect.top) <= 1 &&
+        dRect.right <= cRect.left, `task delete confirmation wrapped: del=${JSON.stringify(dRect)}, cancel=${JSON.stringify(cRect)}`);
+      await click(delCancel);
+      await audit('task delete cancelled', () => !$(delConfirm) && !!$(action('删除任务 Renamed lane')));
+      if (!mobile) {
+        await click('.tf-node-card', 'Temporary check');
+        await wait(() => $('.tf-drawer')?.getAttribute('aria-label') === '探索点详情：Temporary check',
+          'open point in task before deleting task');
+        await click('.tf-drawer [role="tab"]', 'Session');
+        await wait(() => !!$('.tf-timeline'), 'task point session tab ready');
+      }
+      await click(action('删除任务 Renamed lane'));
+      await click(delConfirm);
+      await audit('task deleted', () => !$(action('删除任务 Renamed lane')) && !$('.tf-drawer') && cards() === fixture.count);
+    } finally { window.fetch = realFetch; }
     await click(action('新建目标'));
     const newGoalForm = '.tf-sidebar section[aria-label="目标列表"] form';
     await audit('new goal ssh tab', () => !!$(newGoalForm + ' [role="tablist"][aria-label="工作区类型"]'));
