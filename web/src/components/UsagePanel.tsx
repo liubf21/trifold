@@ -8,8 +8,8 @@ export const formatCost = (usd: number) => `≈$${usd < 1 ? usd.toFixed(4) : usd
 export const SESSION_STRATEGY_LABEL: Record<SessionStrategy | 'unknown', Message> = {
   fork_upstream: '分叉继承',
   append_upstream: '同线程续接',
-  resume_self: '续跑本点',
-  fresh: '新会话',
+  resume_self: '续跑探索点',
+  fresh: '洁净新会话',
   unknown: '未知',
 };
 

@@ -8,7 +8,8 @@ import {
   type Run,
 } from '../../../shared/types.ts';
 
-export const RECENT_DONE_WINDOW_MS = 24 * 60 * 60 * 1000;
+export const RECENT_DONE_WINDOW_MS = 60 * 60 * 1000;
+export const RECENT_DONE_PREVIEW_LIMIT = 3;
 
 export interface GlobalInboxEntry {
   point: Point;
@@ -60,7 +61,9 @@ function isSupersedingChild(
 /**
  * Select actionable items plus recently completed unarchived frontier points.
  * A completed point is hidden once any unarchived downstream point has progressed
- * past it (running, done, failed, or an active human gate), keeping only the latest frontier.
+ * past it (running, done, failed, or an active human gate), keeping every frontier
+ * completion within `windowMs`; `GlobalInbox` shows the newest
+ * `RECENT_DONE_PREVIEW_LIMIT` and collapses the rest.
  */
 export function selectGlobalInboxPoints(
   snapshot: Pick<GoalGraphSnapshot, 'points' | 'tasks' | 'edges' | 'runsByPoint'>,

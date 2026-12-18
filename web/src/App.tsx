@@ -1,6 +1,6 @@
 import { isActiveHumanGate } from '../../shared/human-gate.ts';
 import { displayTasks, goalDescription, goalLabel, showEnglishStarter, starterPoint } from './lib/starter.ts';
-import { language, subscribeLanguage, tr } from './lib/i18n.ts';
+import { language, languagePreference, subscribeLanguage, tr } from './lib/i18n.ts';
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, useLayoutEffect } from 'react';
 import {
   AlertCircle,
@@ -68,14 +68,13 @@ import { TaskArchive } from './components/TaskArchive.tsx';
 import { getReadyPoints } from '../../shared/ready-points.ts';
 import { confirmAction } from './lib/confirm.ts';
 import { projectTasks, getHarnessShortName, harnessStatusLabel, isPointLive, unfinishedInputs } from './lib/layout.ts';
-import type { ViewportTransform } from './lib/viewport.ts';
 import { GoalModal } from './components/GoalModal.tsx';
 import { PathField } from './components/PathField.tsx';
 import { Sidebar, TrifoldLogo } from './components/Sidebar.tsx';
 import { shortPath } from './lib/path.ts';
 import { CommandBar, RunActions, type PlanDraft } from './components/CommandBar.tsx';
 import type { AnswerPoint } from './components/DecisionForm.tsx';
-import { GraphCanvas } from './components/GraphCanvas.tsx';
+import { GraphCanvas, type SavedViewport } from './components/GraphCanvas.tsx';
 import { GlobalInbox, type DecisionScope } from './components/GlobalInbox.tsx';
 import { InboxView } from './components/InboxView.tsx';
 import { ListView } from './components/ListView.tsx';
@@ -96,8 +95,17 @@ interface ToastItem {
 
 const STORAGE_THEME_KEY = 'trifold-theme';
 
+const compactDesktop = matchMedia('(1200px <= width < 1440px)');
+
+function subscribeCompactDesktop(notify: () => void) {
+  compactDesktop.addEventListener('change', notify);
+  return () => compactDesktop.removeEventListener('change', notify);
+}
+
 export function App() {
   const locale = useSyncExternalStore(subscribeLanguage, language);
+  // "Follow the browser" and the language it resolves to look the same above; the selectors still differ.
+  useSyncExternalStore(subscribeLanguage, languagePreference);
   useLayoutEffect(() => {
     document.documentElement.lang = locale;
   }, [locale]);
@@ -128,6 +136,8 @@ export function App() {
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [healthError, setHealthError] = useState<string | null>(null);
   const [refreshingHealth, setRefreshingHealth] = useState(true);
+  const healthQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const healthRefreshSeqRef = useRef(0);
 
   const [goals, setGoals] = useState<Goal[]>([]);
   const [goalsLoaded, setGoalsLoaded] = useState(false);
@@ -147,7 +157,7 @@ export function App() {
   const jumpTarget = useRef<Point | null>(null);
   // Kept here because the composer goes away while another Goal loads.
   const planDrafts = useRef(new Map<string, PlanDraft>());
-  const viewports = useRef(new Map<string, ViewportTransform>());
+  const viewports = useRef(new Map<string, SavedViewport>());
   const [selectedPointId, setSelectedPointId] = useState<string | null>(null);
   const [drawerInitialTab, setDrawerInitialTab] = useState<
     'overview' | 'session'
@@ -158,7 +168,9 @@ export function App() {
   const [focusedTaskId, setFocusedTaskId] = useState<string | null>(null);
 
   const [sidebarOpen, setSidebarOpen] = useState(false);
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [sidebarHidden, setSidebarHidden] = useState(false);
+  const [sidebarPeek, setSidebarPeek] = useState<string | null>(null);
+  const compact = useSyncExternalStore(subscribeCompactDesktop, () => compactDesktop.matches);
   // Closed until asked for, except where an empty Goal needs somewhere to start.
   const [goalModal, setGoalModal] = useState<{ goal?: Goal; focusBackground?: boolean } | null>(null);
   const [createPointModal, setCreatePointModal] = useState<{
@@ -209,26 +221,38 @@ export function App() {
     [],
   );
 
+  const enqueueHealth = useCallback(<T,>(task: () => Promise<T>): Promise<T> => {
+    const run = healthQueueRef.current.then(task, task);
+    healthQueueRef.current = run.then(() => undefined, () => undefined);
+    return run;
+  }, []);
+
   const handleRefreshHealth = useCallback(async (refresh = true) => {
+    const seq = ++healthRefreshSeqRef.current;
     setRefreshingHealth(true);
-    try {
-      const next = await fetchHealth({ refresh });
-      setHealth(next);
-      setHealthError(null);
-      if (refresh) {
-        const summary = next.harnesses.map(h =>
-          `${getHarnessShortName(h.kind)} ${harnessStatusLabel(h)}`,
-        );
-        pushToast(summary.join(' · '));
+    await enqueueHealth(async () => {
+      if (seq !== healthRefreshSeqRef.current) return;
+      try {
+        const next = await fetchHealth({ refresh });
+        if (seq !== healthRefreshSeqRef.current) return;
+        setHealth(next);
+        setHealthError(null);
+        if (refresh) {
+          const summary = next.harnesses.map(h =>
+            `${getHarnessShortName(h.kind)} ${harnessStatusLabel(h)}`,
+          );
+          pushToast(summary.join(' · '));
+        }
+      } catch (err) {
+        if (seq !== healthRefreshSeqRef.current) return;
+        const message = getErrorMessage(err);
+        setHealthError(message);
+        if (refresh) pushToast(tr('重新检测失败：{0}', message), 'error');
+      } finally {
+        if (seq === healthRefreshSeqRef.current) setRefreshingHealth(false);
       }
-    } catch (err) {
-      const message = getErrorMessage(err);
-      setHealthError(message);
-      if (refresh) pushToast(tr('重新检测失败：{0}', message), 'error');
-    } finally {
-      setRefreshingHealth(false);
-    }
-  }, [pushToast]);
+    });
+  }, [enqueueHealth, pushToast]);
 
   // Initial health & goals load
   useEffect(() => {
@@ -685,7 +709,7 @@ export function App() {
     const task = tasks.find(t => t.id === taskId);
     if (!task) return;
     if (archived && points.some(p => p.taskId === taskId && (p.status !== 'done' || p.activeRunId)) &&
-      !await confirmAction(tr('归档「{0}」？', task.title), tr('归档'), tr('还有未完成的探索点。归档后不再自动推进，运行中的任务不会停止。'))) return;
+      !await confirmAction(tr('归档「{0}」？', task.title), tr('归档'), tr('还有未完成的探索点。归档后不再自动推进，运行中的探索点不会停止。'))) return;
     // handleUpdateTask reports failures via toast.
     void handleUpdateTask(taskId, { archived }).catch(() => {});
   };
@@ -907,9 +931,9 @@ export function App() {
       const res = await forkPoint(pointId);
       await refreshGraph(selectedGoalId, { silent: true });
       handleSelectPoint(res.point.id, 'overview');
-      pushToast(tr('已复制为新探索点「{0}」', res.point.title));
+      pushToast(tr('已分叉出新探索点「{0}」', res.point.title));
     } catch (err) {
-      pushToast(tr('复制失败：{0}', getErrorMessage(err)), 'error');
+      pushToast(tr('分叉失败：{0}', getErrorMessage(err)), 'error');
     }
   };
 
@@ -1064,39 +1088,46 @@ export function App() {
     const res = 'remoteKey' in data
       ? await importRemoteSession(selectedGoalId, data.remoteKey, { taskId, newTaskTitle })
       : await importNativeSession(selectedGoalId, {
-          taskId: taskId ?? (await createTask(selectedGoalId, { title: newTaskTitle || tr('导入的会话') })).task.id,
+          taskId: taskId ?? (await createTask(selectedGoalId, { title: newTaskTitle || tr('导入的原生会话') })).task.id,
           harness: data.harness, sessionId: data.sessionId, path: data.path, title: data.title,
         });
     if (currentGoalId.current !== selectedGoalId) return;
     await refreshGraph(selectedGoalId, { silent: true });
     handleSelectPoint(res.point.id, 'session');
-    pushToast(tr('已导入会话「{0}」', res.point.title));
+    pushToast(tr('已导入原生 Session「{0}」', res.point.title));
   };
 
   const handleUpdateSettings = useCallback(
-    async (body: SettingsPatch) => {
-      try {
-        const res = await updateSettings(body);
-        setHealthError(null);
-        setHealth((prev) =>
-          prev
-            ? { ...prev, settings: res.settings, harnesses: res.harnesses }
-            : { ok: true, settings: res.settings, harnesses: res.harnesses, dataDir: '' },
-        );
-        const modeLabel = res.settings.permissionMode === 'full-access' ? tr('完全权限') : tr('工作区沙盒');
-        pushToast(
-          body.permissionMode !== undefined
-            ? tr('已切换执行权限为「{0}」', modeLabel)
-            : tr('已更新默认配置'),
-        );
-      } catch (err) {
-        pushToast(tr('更新配置失败：{0}', getErrorMessage(err)), 'error');
-      }
-    },
-    [pushToast],
+    (body: SettingsPatch) =>
+      enqueueHealth(async () => {
+        try {
+          const res = await updateSettings(body);
+          setHealthError(null);
+          setHealth((prev) =>
+            prev
+              ? { ...prev, settings: res.settings, harnesses: res.harnesses }
+              : { ok: true, settings: res.settings, harnesses: res.harnesses, dataDir: '' },
+          );
+          const modeLabel = res.settings.permissionMode === 'full-access' ? tr('完全权限') : tr('工作区沙盒');
+          pushToast(
+            body.permissionMode !== undefined
+              ? tr('已切换执行权限为「{0}」', modeLabel)
+              : tr('已更新默认配置'),
+          );
+          return true;
+        } catch (err) {
+          pushToast(tr('更新配置失败：{0}', getErrorMessage(err)), 'error');
+          return false;
+        }
+      }),
+    [enqueueHealth, pushToast],
   );
 
   const selectedGoal = goals.find((g) => g.id === selectedGoalId);
+  // A peek belongs to one open panel. It never changes the browsing preference.
+  const compactPointId = compact && selectedPoint ? selectedPoint.id : null;
+  if (sidebarPeek && sidebarPeek !== compactPointId) setSidebarPeek(null);
+  const sidebarCollapsed = compactPointId ? sidebarPeek !== compactPointId : sidebarHidden;
   const sidebarAction = sidebarCollapsed ? tr('展开侧边栏') : tr('收起侧边栏');
   const remoteInfo = selectedGoal?.remote ? tr('查看 SSH 会话 · {0}:{1}\n本地暂存目录：{2}',
     selectedGoal.remote.sshTarget, selectedGoal.remote.remoteCwd, selectedGoal.cwd) : undefined;
@@ -1162,7 +1193,10 @@ export function App() {
               aria-expanded={!sidebarCollapsed}
               aria-label={sidebarAction}
               title={sidebarAction}
-              onClick={() => setSidebarCollapsed(value => !value)}
+              onClick={() => {
+                if (compactPointId) setSidebarPeek(sidebarCollapsed ? compactPointId : null);
+                else setSidebarHidden(hidden => !hidden);
+              }}
             >
               {sidebarCollapsed ? <PanelLeftOpen size={17} /> : <PanelLeftClose size={17} />}
             </button>
@@ -1281,7 +1315,7 @@ export function App() {
               }}
             >
               <Loader2 size={16} className="animate-spin" />
-              <span>{tr('正在连接 Trifold 服务…')}</span>
+              <span>{tr('正在连接 Trifold 控制面…')}</span>
             </div>
           ) : !selectedGoal ? (
             <EmptyGoalWorkspace onCreateGoal={handleCreateGoal} />
@@ -1418,6 +1452,7 @@ export function App() {
               {activeView === 'inbox' && (
                 <InboxView
                   pointsById={pointsById}
+                  autoAdvance={selectedGoal.autoAdvance}
                   tasks={activeTasks}
                   points={activePoints}
                   edges={edges}

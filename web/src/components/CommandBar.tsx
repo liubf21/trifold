@@ -88,7 +88,7 @@ export function RunActions({
         disabled={disabled || savingAutoAdvance || goal.archived || (!goal.autoAdvance && noHarness)}
         aria-pressed={goal.autoAdvance}
         onClick={() => void handleToggleAutoAdvance()}
-        title={tr('开启或重启服务均可触发计费。失败暂停推进，临时失败或中断最多自动续跑两次。待确认仅阻断下游，归档任务不自动运行。')}
+        title={tr('开启或重启服务均可触发计费。失败暂停推进，临时失败或中断最多自动续跑两次。待拍板仅阻断下游，归档任务不自动运行。')}
       >
         <span>{tr('自动推进')}</span>
         <span className="tf-switch-track" aria-hidden="true" />
@@ -117,10 +117,10 @@ export function RunActions({
           className="tf-btn"
           disabled={disabled || runningReady}
           onClick={() => void onRunReady(true)}
-          title={tr('重跑已过期的探索点和受影响的下游')}
+          title={tr('运行所有就绪的待执行点（含曾人工停止的点）和就绪的过期点，最多同时运行 3 个，可能消耗额度')}
         >
           <RotateCcw size={16} />
-          <span className="tf-tabular">{tr('重跑过期点 ({0})', staleCount)}</span>
+          <span className="tf-tabular">{tr('运行就绪点（含过期点 {0}）', staleCount)}</span>
         </button>
       )}
       {children}
@@ -478,7 +478,7 @@ function PlanOpSummary({
       const target = pointsById.get(op.pointId);
       const changes: string[] = [];
       if (op.title) changes.push(tr('标题 → {0}', op.title));
-      if (op.prompt) changes.push(tr('更新要求'));
+      if (op.prompt) changes.push(tr('更新意图与要求'));
       if (op.harness) changes.push(tr('执行器 → {0}', getHarnessShortName(op.harness)));
       if (op.model) changes.push(tr('模型 → {0}', op.model));
       return (

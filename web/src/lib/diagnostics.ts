@@ -35,9 +35,9 @@ export function terminalResumeCommand(run?: Run): string | null {
 }
 
 export function failureMessage(latestRun?: Run): string {
-  if (latestRun?.status === 'interrupted') return tr('上次执行被意外中断，请先查看会话记录确认进度。');
+  if (latestRun?.status === 'interrupted') return tr('上次执行被意外中断，请先查看轨迹确认进度。');
   const error = latestRun?.status === 'failed' && latestRun.error?.trim();
-  return error || tr('运行异常终止，请打开会话记录检查原始日志。');
+  return error || tr('运行异常终止，请打开 Session 轨迹检查原始日志。');
 }
 
 // The API returns prose, including in old runs. Match known system messages
@@ -46,6 +46,7 @@ const explanations = new Map([
   ['AI 整理失败，请重试或改用按目录整理（0 Token）。', 'AI grouping failed. Try again or group by folder without AI.'],
   ['Agent 派生新节点 (spawn-point)', 'Agent spawned a point (spawn-point)'],
   ['Agent 添加依赖边 (link)', 'Agent added a dependency (link)'],
+  ['Agent 新建任务泳道 (create-task)', 'Agent created a task (create-task)'],
   ['Agent 归档任务泳道 (archive-task)', 'Agent archived a task (archive-task)'],
   ['Agent 恢复任务泳道 (restore-task)', 'Agent restored a task (restore-task)'],
   ['Agent 提交节点结论 (commit)', 'Agent submitted a result (commit)'],
@@ -115,9 +116,7 @@ function explain(text: string) {
 
 /** The server's own words, in the terms this interface uses. Reasons saved earlier keep the old ones. */
 const WORDING = [
-  ['读取节点 Session', '跨读会话'], ['新建洁净会话', '使用新会话'], ['洁净新建', '新会话'], ['洁净新会话', '新会话'],
   ['前置依赖', '上游依赖'], ['本节点', '此探索点'], ['节点', '探索点'],
-  ['拍板', '确认'],
 ] as const;
 
 /** Titles come in 「」, after a half-width colon, or in an import warning. They stay as they were written. */

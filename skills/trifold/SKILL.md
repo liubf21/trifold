@@ -57,6 +57,7 @@ Advance `--from` by the number of events returned, not the last event index.
 
 Inspect with `graph [--goal <goalId>]`. Change the graph only when authorized:
 
+- `create-task [--goal <id>] --title '...' [--description '...']` creates an empty Task swimlane within the current Goal without starting a Run or consuming spawn quota, recorded in the Run timeline.
 - `spawn-point --task <taskId> --title '...' --prompt '...' [--harness claude|codex|agy|dsh|cursor] [--effort <level>] [--depends-on id1,id2] [--insert-before id3,id4]` creates a Point and both sets of edges atomically. The new Point depends on the first list and becomes a prerequisite of the second. Existing edges stay intact. Omit effort for DSH and Cursor.
 - `link <fromPointId> <toPointId>` makes **to** depend on **from**. Avoid duplicate edges and cycles. A link consumes no spawn quota.
 - `archive-task <taskId>` and `restore-task <taskId>` hide or restore a Task within the current Goal without deleting history or stopping live runs. They consume no spawn quota and are recorded in the Run timeline. When `autoAdvance` is on, archiving an active Task that contains a `failed` Point is refused (HTTP 409) so a worker cannot lift the Goal's failure pause; restoring an unfinished Task can start billable work under `autoAdvance`. Use them only when authorized—do not hide open gates or restore an unfinished Task archived by a person unless explicitly asked.

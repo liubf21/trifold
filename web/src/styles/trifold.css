@@ -22,6 +22,9 @@
   --color-accent-soft: #eeeeff;
   --color-card: #ffffff;
   --color-lane: #f0f1f4;
+  --color-lane-header: #e6e8ef;
+  --color-lane-header-focus: #e9eafa;
+  --color-lane-header-border: #d8dbe4;
   --color-dot: #d5d6dc;
   --color-lane-border: #dcdee5;
 
@@ -94,6 +97,9 @@
   --color-accent-soft: #272947;
   --color-card: #24252d;
   --color-lane: #191a1f;
+  --color-lane-header: #20222a;
+  --color-lane-header-focus: #23253b;
+  --color-lane-header-border: #2c2e39;
   --color-dot: #2b2e38;
   --color-lane-border: #30323d;
 
@@ -240,7 +246,7 @@ pre {
   outline: none;
 }
 
-@media (width < 1080px) {
+@media (width < 780px) {
   .tf-drawer > .tf-resize {
     display: none;
   }
@@ -525,7 +531,7 @@ pre {
 
 .tf-topbar {
   container-type: inline-size;
-  height: 63px;
+  height: var(--topbar-height, 63px);
   flex-shrink: 0;
   display: flex;
   align-items: center;
@@ -564,7 +570,7 @@ pre {
 /* Opens right at the button that asked for it. Browsers without anchors put it in the corner below the header. */
 .tf-popover {
   position: fixed;
-  inset: 63px auto auto 16px;
+  inset: var(--topbar-height, 63px) auto auto 16px;
   margin: 0;
   width: min(340px, calc(100vw - 32px));
   max-height: 75dvh;
@@ -692,6 +698,10 @@ pre {
   color: var(--color-muted);
   font-size: var(--text-caption);
   overflow-wrap: anywhere;
+}
+
+.tf-global-more {
+  justify-self: start;
 }
 
 .tf-ledger {
@@ -977,18 +987,32 @@ pre {
   }
 }
 
-/* Three panes from 1440px, two from 1080px, one below. The canvas holds its cards still while it resizes. */
-@media (width >= 1440px) {
+/* Dock navigation from 1200px. App decides whether to collapse it beside details. */
+@media (width >= 1200px) {
   .tf-shell[data-sidebar-collapsed="true"] .tf-sidebar {
     display: none;
   }
 }
 
-@media (width >= 1080px) {
+@media (width >= 780px) {
+  .tf-shell {
+    --topbar-height: 51px;
+  }
+
+  .tf-viewbar {
+    min-height: 50px;
+  }
+
+  .tf-viewtabs {
+    margin-block: 4px;
+  }
+
   .tf-workspace-body .tf-drawer {
     position: relative;
     flex: none;
-    width: min(var(--drawer-width, clamp(456px, 34vw, 528px)), 100% - 480px);
+    /* Split 380px view / 400px drawer at 780px, reaching the 480px view floor by 1000px. */
+    --view-min: clamp(380px, 50% - 20px, 480px);
+    width: min(var(--drawer-width, clamp(456px, 34vw, 528px)), 100% - var(--view-min));
     box-shadow: none;
   }
 }
@@ -1419,8 +1443,19 @@ pre {
 }
 
 .tf-dot-running-live {
+  position: relative;
   background: var(--color-running);
-  box-shadow: 0 0 0 0 rgba(0, 112, 243, 0.45);
+}
+
+.tf-dot-running-live::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: rgba(0, 112, 243, 0.45);
+  opacity: 0;
+  pointer-events: none;
+  will-change: transform, opacity;
   animation: tf-live-pulse 1.8s ease-out infinite;
 }
 
@@ -1448,13 +1483,16 @@ pre {
 
 @keyframes tf-live-pulse {
   0% {
-    box-shadow: 0 0 0 0 rgba(0, 112, 243, 0.45);
+    transform: scale(1);
+    opacity: 1;
   }
   70% {
-    box-shadow: 0 0 0 6px rgba(0, 112, 243, 0);
+    transform: scale(2.5);
+    opacity: 0;
   }
   100% {
-    box-shadow: 0 0 0 0 rgba(0, 112, 243, 0);
+    transform: scale(1);
+    opacity: 0;
   }
 }
 
@@ -1537,6 +1575,37 @@ pre {
   color: var(--color-link);
 }
 
+.tf-card-badge-row > * {
+  pointer-events: auto;
+}
+
+.tf-return-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  min-width: 0;
+  padding: 1px 7px;
+  font-size: 11px;
+  line-height: 16px;
+  background: var(--color-card);
+  border-color: var(--color-border-strong);
+  color: var(--color-muted);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+  cursor: pointer;
+  transition: opacity 160ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.tf-return-badge:hover,
+.tf-return-badge[data-active="true"] {
+  border-color: var(--color-accent);
+  color: var(--color-accent);
+}
+
+.tf-return-badge[data-dimmed="true"] {
+  opacity: 0.35;
+}
+
 /* Graph Canvas */
 .tf-canvas {
   position: relative;
@@ -1551,9 +1620,23 @@ pre {
   min-height: 0;
   position: relative;
   overflow: hidden;
-  background: radial-gradient(circle, var(--color-dot) 1.1px, transparent 1.6px) var(--color-canvas);
+  background: var(--color-canvas);
   user-select: none;
   touch-action: none;
+  cursor: grab;
+}
+
+.tf-canvas-dots {
+  position: absolute;
+  left: 0;
+  top: 0;
+  z-index: 0;
+  /* Overscan past MAX_SCALE * DOT_STEP (50.4px) so modulo transform shifts never expose an edge. */
+  width: calc(100% + 64px);
+  height: calc(100% + 64px);
+  background-image: radial-gradient(circle, var(--color-dot) 1.1px, transparent 1.6px);
+  pointer-events: none;
+  will-change: transform;
 }
 
 .tf-canvas-tools {
@@ -1597,12 +1680,11 @@ pre {
   cursor: grabbing;
 }
 
-.tf-canvas-viewport[data-panning="false"] {
-  cursor: grab;
-}
-
 .tf-lane {
+  --lane-header-bg: var(--color-lane-header);
   position: absolute;
+  display: flex;
+  flex-direction: column;
   border-radius: var(--radius-panel);
   border: 1px solid var(--color-lane-border);
   background: var(--color-lane);
@@ -1611,22 +1693,33 @@ pre {
 
 .tf-lane-header {
   display: flex;
+  flex-shrink: 0;
   align-items: center;
   gap: 10px;
-  height: 54px;
+  height: 44px;
   padding: 0 14px 0 20px;
+  border-bottom: 1px solid var(--color-lane-header-border);
+  border-radius: calc(var(--radius-panel) - 1px) calc(var(--radius-panel) - 1px) 0 0;
+  background: var(--lane-header-bg);
+  color: var(--color-ink);
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+/* Keep only header content above the edge SVG so cross-lane curves in empty column gutters stay unbroken. */
+.tf-lane-header > * {
+  position: relative;
+  z-index: 3;
+  background: var(--lane-header-bg);
+  transition: background-color 140ms ease;
 }
 
 .tf-lane-header > svg {
   flex-shrink: 0;
   color: var(--color-muted);
+  transition: color 140ms ease, background-color 140ms ease;
 }
 
 .tf-lane-title {
-  /* Edges run over the box but not through its name. */
-  position: relative;
-  z-index: 3;
-  background: var(--color-lane);
   margin-left: 2px;
   font-size: var(--text-lead);
   font-weight: 500;
@@ -1643,16 +1736,25 @@ pre {
   flex-shrink: 1000;
 }
 
-.tf-lane-header {
-  color: var(--color-ink);
-}
-
 .tf-lane-header .tf-icon-btn + .tf-icon-btn {
   margin-left: -8px;
 }
 
+.tf-lane-header .tf-icon-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--color-ink) 7%, transparent);
+}
+
 .tf-lane[data-focused="true"] {
+  --lane-header-bg: var(--color-lane-header-focus);
   border-color: var(--color-accent);
+}
+
+.tf-lane[data-focused="true"] .tf-lane-header {
+  border-bottom-color: color-mix(in srgb, var(--color-accent) 28%, var(--color-lane-border));
+}
+
+.tf-lane[data-focused="true"] .tf-lane-header > svg {
+  color: var(--color-accent);
 }
 
 .tf-run-progress {
@@ -2131,6 +2233,7 @@ pre {
 .tf-point-actions {
   flex-shrink: 0;
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
   padding: 10px 20px;
   border-top: 1px solid var(--color-border);
@@ -2233,6 +2336,18 @@ pre {
   margin: 0;
   max-height: none;
   overflow: visible;
+}
+
+/* Grow with long replies instead of staying at two rows, and never shrink when a long question fills a capped card. */
+.tf-point-decision .tf-textarea {
+  flex-shrink: 0;
+  field-sizing: content;
+  min-height: 68px;
+  max-height: min(420px, 50dvh);
+}
+
+.tf-drawer > .tf-point-decision .tf-textarea {
+  max-height: min(240px, 30dvh);
 }
 
 .tf-decision-question {
@@ -3179,7 +3294,7 @@ pre.tf-raw {
   cursor: pointer;
 }
 
-.tf-import .tf-import-group-toggle > svg {
+.tf-import .tf-import-group-toggle > :is(svg, .tf-import-pill) {
   flex-shrink: 0;
 }
 
@@ -3203,8 +3318,11 @@ pre.tf-raw {
 }
 
 .tf-import-group .tf-import-row {
-  cursor: pointer;
   padding-left: 31px;
+}
+
+.tf-import-group label.tf-import-row {
+  cursor: pointer;
 }
 
 .tf-import-group .tf-import-row:hover,
@@ -3487,7 +3605,7 @@ pre.tf-raw {
   display: none;
 }
 
-@media (width < 1440px) {
+@media (width < 1200px) {
   .tf-topbar .tf-sidebar-toggle {
     display: none;
   }
@@ -3522,7 +3640,7 @@ pre.tf-raw {
   }
 }
 
-@media (width < 1080px) {
+@media (width < 780px) {
   .tf-drawer {
     width: 100%;
   }
