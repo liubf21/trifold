@@ -724,7 +724,7 @@ function createPageChecks(fixture, width, height) {
     await audit('unarchived', () => !!find('.tf-sidebar button', '已归档 (1)') && !!$(target));
     check(!find('.tf-sidebar button', '默认思考强度'), 'sidebar top should not show an inline effort accordion');
     const settingsBtn = $('.tf-sidebar button[aria-label="打开设置"]');
-    const importBtn = find('.tf-sidebar button', '导入本地会话');
+    const importBtn = find('.tf-sidebar button', '导入原生 Session');
     check(visible(settingsBtn) && visible(importBtn), 'bottom-left settings and import buttons should be visible');
     const sRect = settingsBtn.getBoundingClientRect();
     const iRect = importBtn.getBoundingClientRect();
@@ -808,8 +808,8 @@ function createPageChecks(fixture, width, height) {
     choose('.tf-drawer select[aria-label="选择下游探索点"]', fixture.interrupted.id);
     await click('.tf-drawer form button[type="submit"]', '关联');
     await audit('drawer downstream added', () => !!find('.tf-drawer', fixture.interrupted.title));
-    await click('.tf-point-actions button', '新建下一步');
-    const contModal = modal + '[aria-label="新建下一步"]';
+    await click('.tf-point-actions button', '续接');
+    const contModal = modal + '[aria-label="续接探索点"]';
     await audit('continue modal from drawer', () => !!$(contModal + ' .tf-modal') &&
       $('#cp-harness')?.value === 'dsh' && !!find(contModal, '上游 · Temporary check') && !!find(contModal + ' [role="tab"]', '上游 (1)') &&
       !!find(contModal + ' button[type="submit"]', '仅创建'));
@@ -819,7 +819,7 @@ function createPageChecks(fixture, width, height) {
     await click('.tf-node-card', fixture.rich.title);
     await wait(() => $('.tf-drawer')?.getAttribute('aria-label') === '探索点详情：' + fixture.rich.title,
       'select rich point for canvas continue');
-    const canvasContinueBtn = `.tf-node-continue-btn[aria-label="在「${fixture.rich.title}」之后新建探索点"]`;
+    const canvasContinueBtn = `.tf-node-continue-btn[aria-label="在「${fixture.rich.title}」后续接探索点"]`;
     await wait(() => visible($(canvasContinueBtn)), 'canvas continue + handle should appear for selected node');
     await click(canvasContinueBtn);
     await audit('continue modal from canvas', () => !!$(contModal + ' .tf-modal') &&
@@ -840,7 +840,7 @@ function createPageChecks(fixture, width, height) {
       return response;
     };
     try {
-      await click('.tf-drawer [role="tab"]', '会话记录');
+      await click('.tf-drawer [role="tab"]', '轨迹');
       await wait(() => !!$('.tf-timeline'), 'continued point session tab ready');
       await click('[aria-label="删除探索点"]');
       await click('[aria-label="确认删除探索点"] button', '确认删除');
@@ -866,7 +866,7 @@ function createPageChecks(fixture, width, height) {
         await click('.tf-node-card', 'Temporary check');
         await wait(() => $('.tf-drawer')?.getAttribute('aria-label') === '探索点详情：Temporary check',
           'open point in task before deleting task');
-        await click('.tf-drawer [role="tab"]', '会话记录');
+        await click('.tf-drawer [role="tab"]', '轨迹');
         await wait(() => !!$('.tf-timeline'), 'task point session tab ready');
       }
       await click(action('删除任务 Renamed lane'));
@@ -939,7 +939,7 @@ function createPageChecks(fixture, width, height) {
     await click(newGoalForm + ' button', '取消');
     window.confirm = confirm;
     if (mobile) {
-      await click('.tf-sidebar button', '导入本地会话');
+      await click('.tf-sidebar button', '导入原生 Session');
       await closeSidebar();
       await click('.tf-import-header button[role="tab"]', 'SSH 会话');
     } else {
@@ -973,7 +973,7 @@ function createPageChecks(fixture, width, height) {
       await click('.tf-sidebar section[aria-label="目标列表"] button.tf-btn-danger', '删除');
       await audit('remote ssh goal deleted', () => !$(nav + ' [aria-label="远端 SSH 目标"]') && cards() === fixture.count);
     } finally { window.fetch = fetch; }
-    await click('.tf-sidebar button', '导入本地会话');
+    await click('.tf-sidebar button', '导入原生 Session');
     await closeSidebar();
     await click('.tf-import-header button[role="tab"]', '导入到当前目标');
     await audit('import session', () => !!$('#import-target-task') && !!find('.tf-import-row', 'Design the alpha pipeline'));
@@ -1008,7 +1008,7 @@ function createPageChecks(fixture, width, height) {
   scenarios.set('continuation after health changes', async () => {
     const { fetch } = window;
     const dialog = modal + '[aria-label="设置"]';
-    const cp = modal + '[aria-label="新建下一步"]';
+    const cp = modal + '[aria-label="续接探索点"]';
     const shortcut = () => $('#cp-prompt').dispatchEvent(new KeyboardEvent('keydown',
       { key: 'Enter', ctrlKey: true, bubbles: true, cancelable: true }));
     const created = [];
@@ -1043,7 +1043,7 @@ function createPageChecks(fixture, width, height) {
     }
     try {
       await drawer(fixture.rich);
-      await click('.tf-point-actions button', '新建下一步');
+      await click('.tf-point-actions button', '续接');
       const input = $('#cp-prompt');
       setVal(input, 'Offline draft');
       choose(cp + ' [aria-label="模型"]', 'sample');
@@ -1099,7 +1099,7 @@ function createPageChecks(fixture, width, height) {
       await goal(main);
       await wait(() => cards() === fixture.count, 'back to main goal');
       await drawer(fixture.rich);
-      await click('.tf-point-actions button', '新建下一步');
+      await click('.tf-point-actions button', '续接');
       setVal($('#cp-prompt'), 'Reassigned continuation');
       await recheck(['agy']);
       await audit('only replacement ready', () => $('#cp-harness')?.value === '' &&
@@ -1262,7 +1262,7 @@ function createPageChecks(fixture, width, height) {
     const limit = '.tf-goal-form #goal-limit';
     const save = '.tf-goal-form button[type="submit"]';
     await click('.tf-topbar button[aria-label="目标设置"]');
-    await audit('goal limit', () => $(limit)?.value === '20' && !!find('.tf-goal-form', '已新增 1 个'));
+    await audit('goal limit', () => $(limit)?.value === '20' && !!find('.tf-goal-form', '已派生 1 个'));
     for (const bad of ['', '201', '1.5']) {
       setVal($(limit), bad);
       await frame();
@@ -1351,7 +1351,7 @@ function createPageChecks(fixture, width, height) {
     await drawer(fixture.spawned);
     await click('.tf-spawn-lineage button', fixture.rich.title);
     await audit('lineage parent', () => drawerShows(fixture.rich) && !!find('.tf-drawer [aria-selected="true"]', '详情'));
-    await click('.tf-drawer [role="tab"]', '会话记录');
+    await click('.tf-drawer [role="tab"]', '轨迹');
     await click('.tf-event-row', 'Agent 派生新探索点');
     await audit('spawn event', () => !!find('.tf-event-actions button', fixture.spawned.title));
     await click('.tf-event-actions button', fixture.spawned.title);
@@ -1560,7 +1560,7 @@ function createPageChecks(fixture, width, height) {
     const capped = box.getBoundingClientRect();
     check(capped.height <= Math.min(420, innerHeight * 0.5) + 1 && box.scrollHeight > box.clientHeight,
       `decision textarea should cap and scroll: height=${capped.height} scroll=${box.scrollHeight}/${box.clientHeight}`);
-    await click('.tf-drawer [role="tab"]', '会话记录');
+    await click('.tf-drawer [role="tab"]', '轨迹');
     await wait(() => $(decision)?.parentElement === $('.tf-drawer'), 'decision pinned above session');
     const pinnedBox = $(decision + ' textarea');
     const pinnedCapped = pinnedBox.getBoundingClientRect();
@@ -1646,7 +1646,7 @@ function createPageChecks(fixture, width, height) {
       await click('.tf-drawer section button', '保存');
       await wait(() => savedPrompt && !find('.tf-drawer button', '撤销'), 'prompt saved');
       check($(decision + ' textarea').value === 'Deploy after checking', 'saving the prompt discarded a decision draft');
-      check(!!find(decision, '相关内容已变化') && $(decision + ' button[type="submit"]').disabled,
+      check(!!find(decision, '拍板依据已变化') && $(decision + ' button[type="submit"]').disabled,
         'draft must be reviewed against the changed context');
       await click(decision + ' button', '已重新核对');
       $(decision).requestSubmit();
@@ -1659,7 +1659,7 @@ function createPageChecks(fixture, width, height) {
 
   scenarios.set('native resume commands', async () => {
     await drawer(fixture.session);
-    await click('.tf-drawer [role="tab"]', '会话记录');
+    await click('.tf-drawer [role="tab"]', '轨迹');
     let copied;
     const clipboard = navigator.clipboard;
     clipboard.writeText = async text => { copied = text; };
@@ -1681,13 +1681,13 @@ function createPageChecks(fixture, width, height) {
 
   scenarios.set('session', async () => {
     await drawer(fixture.session);
-    await click('.tf-drawer [role="tab"]', '会话记录');
+    await click('.tf-drawer [role="tab"]', '轨迹');
     const rows = () => all('.tf-event-row').length;
     // Index intentionally excludes tool_result. Only the full trace contains the last row.
     await audit('session index', () => rows() === 200 && !!find('.tf-timeline', '200 / 204'));
-    check(!!find('.tf-run-telemetry span[title*="当前已加载的事件"]', '报错 1 次') &&
+    check(!!find('.tf-run-telemetry span[title*="当前已加载的时间线事件"]', '报错 1 次') &&
       !find('.tf-run-telemetry span', '工具'), 'Timeline errors must be scoped and visible without tool calls');
-    await click('.tf-timeline-tools button', '全部记录');
+    await click('.tf-timeline-tools button', '全部轨迹');
     const more = '加载全部（剩余 5 条）';
     await audit('session first page', () => rows() === 200 && !!find('.tf-timeline button', more));
     await click('.tf-timeline button', more);
@@ -1706,14 +1706,14 @@ function createPageChecks(fixture, width, height) {
 
   scenarios.set('session continuation', async () => {
     await drawer(fixture.session);
-    await click('.tf-drawer [role="tab"]', '会话记录');
+    await click('.tf-drawer [role="tab"]', '轨迹');
     const anchor = '.tf-resume-anchor';
     await audit('resume anchor', () => visible($(anchor)) && !!find('.tf-timeline', '200 / 204'));
     const bar = $(anchor);
     const rect = bar.getBoundingClientRect();
     const panel = $('.tf-session').getBoundingClientRect();
     const label = $(anchor + ' .tf-clamp-1');
-    const button = find(anchor + ' button', '查看更早的记录');
+    const button = find(anchor + ' button', '查看前序轨迹');
     check(label?.textContent === `延续自中断运行 ${fixture.priorRunId} · 同一会话 fixture-…`,
       `${anchor}: unexpected label ${label?.textContent}`);
     check(rect.left >= panel.left && rect.right <= panel.right && rect.top >= panel.top && rect.bottom <= panel.bottom &&
@@ -1725,11 +1725,11 @@ function createPageChecks(fixture, width, height) {
       return getComputedStyle(el).whiteSpace === 'nowrap' && el.scrollHeight <= el.clientHeight + 1 &&
         Math.abs(pos.top + pos.height / 2 - rect.top - rect.height / 2) <= 1;
     }), `${anchor}: expected visible, single-line label and button`);
-    await click(anchor + ' button', '查看更早的记录');
+    await click(anchor + ' button', '查看前序轨迹');
     await audit('prior interrupted run', () => $('[aria-label="选择运行记录"]')?.value === fixture.priorRunId &&
       !!find('.tf-event-row', 'Simulation checkpoint'));
     check(!$(anchor), `${anchor}: unexpected continuation on the first run`);
-    await click('.tf-timeline-tools button', '全部记录');
+    await click('.tf-timeline-tools button', '全部轨迹');
     await wait(() => all('.tf-event-row').length === 3, 'full prior trace');
     const prompt = $('.tf-event-row').textContent;
     check(prompt.split('指令').length === 2 && prompt.includes('Run simulation') &&
@@ -1757,7 +1757,7 @@ function createPageChecks(fixture, width, height) {
 
     // Empty replies state offers one-click switch back to 关键步骤.
     await drawer(fixture.rich);
-    await click('.tf-drawer [role="tab"]', '会话记录');
+    await click('.tf-drawer [role="tab"]', '轨迹');
     await click('.tf-timeline-tools button', '只看回复');
     await audit('replies empty state', () => !!find('.tf-reply-empty', '本次运行暂无文本回复') &&
       !!find('.tf-reply-empty button', '查看关键步骤'));
@@ -1800,8 +1800,8 @@ function createPageChecks(fixture, width, height) {
       const downOpts = all('.tf-drawer select[aria-label="选择下游探索点"] option').map(o => o.textContent);
       check(downOpts.includes(fixture.rich.title) && !downOpts.includes(fixture.session.title),
         'drawer downstream picker showed archived point: ' + JSON.stringify(downOpts));
-      await click('.tf-point-actions button', '新建下一步');
-      const contModal = '[role="dialog"][aria-label="新建下一步"]';
+      await click('.tf-point-actions button', '续接');
+      const contModal = '[role="dialog"][aria-label="续接探索点"]';
       await wait(() => !!$(contModal + ' .tf-modal'), 'continue archived point modal');
       const contLabels = all(contModal + ' label').map(el => el.textContent);
       check(contLabels.some(t => t.includes(fixture.gate.title)) &&
@@ -1898,9 +1898,9 @@ function createPageChecks(fixture, width, height) {
       await audit('list', () => all(rows).length === fixture.count);
       checkPreviews(rows);
       const future = find(rows, 'Keep monitoring?');
-      check(future?.textContent.includes('等待上游完成') && !future.querySelector('button'), 'future gate must wait in the list');
-      check(find('.tf-list-filters button', '待确认')?.textContent === '待确认3', 'list should count only due gates');
-      await click('.tf-list-filters button', '待确认');
+      check(future?.textContent.includes('尚未轮到拍板') && !future.querySelector('button'), 'future gate must wait in the list');
+      check(find('.tf-list-filters button', '待拍板')?.textContent === '待拍板3', 'list should count only due gates');
+      await click('.tf-list-filters button', '待拍板');
       await audit('due gates', () => all(rows).length === 3 && !find(rows, 'Keep monitoring?'));
       await click('.tf-list-filters button', '全部');
       await wait(() => all(rows).length === fixture.count, 'all points');
@@ -1950,7 +1950,7 @@ function createPageChecks(fixture, width, height) {
     const notice = '.tf-commandbar-wrap [role="status"]';
     check(!$(notice), 'pause notice shown while auto-advance is off');
     await click(button, '自动推进');
-    await audit('auto-advance paused', () => !!find(notice, '2 个点执行失败') && !find(notice, '待确认'));
+    await audit('auto-advance paused', () => !!find(notice, '2 个点执行失败') && !find(notice, '待拍板'));
     await reachable($(notice + ' button'));
     await click(notice + ' button', '去处理');
     await audit('paused in inbox', () => !!$('section[aria-label="执行失败"]'));
@@ -1983,7 +1983,7 @@ function createPageChecks(fixture, width, height) {
   });
 
   scenarios.set('gate not due yet', async () => {
-    check(!!find('.tf-node-card[data-status="pending"]', '等待上游完成'), 'future gate is not marked on the graph');
+    check(!!find('.tf-node-card[data-status="pending"]', '尚未轮到拍板'), 'future gate is not marked on the graph');
     check(find('.tf-viewbar [role="tab"]', '待处理')?.textContent === '待处理7', 'badge should count three due gates, two stale and two failed points');
     await drawer({ title: 'Monitor' });
     await audit('future gate drawer', () => !!find('.tf-drawer', '等待上游完成：Publish'));
@@ -1991,8 +1991,8 @@ function createPageChecks(fixture, width, height) {
     check(!find('.tf-point-actions button', '运行'), 'future gate offers a run');
     await closeDrawer();
     await view('待处理');
-    await wait(() => $('section[aria-label="待确认"]'), 'decisions');
-    check(all('section[aria-label="待确认"] form').length === 3 && !find('.tf-workspace-body form', 'Keep monitoring?'),
+    await wait(() => $('section[aria-label="待人工拍板"]'), 'decisions');
+    check(all('section[aria-label="待人工拍板"] form').length === 3 && !find('.tf-workspace-body form', 'Keep monitoring?'),
       'Review should list only the gates that are due');
     await openSidebar();
     await click(nav + ' button', '总览');
@@ -2652,7 +2652,7 @@ function createPageChecks(fixture, width, height) {
   scenarios.set('organize native sessions', async () => {
     await openSidebar();
     await audit('import launcher');
-    await click(nav + ' button', '导入本地会话');
+    await click(nav + ' button', '导入原生 Session');
     await closeSidebar();
     const rows = '.tf-import-row';
     const hidden = '.tf-import-filters input[type="checkbox"]';
@@ -2862,7 +2862,7 @@ function createPageChecks(fixture, width, height) {
   scenarios.set('continuous single import', async () => {
     await goal('Weekly update');
     await openSidebar();
-    await click(nav + ' button', '导入本地会话');
+    await click(nav + ' button', '导入原生 Session');
     await closeSidebar();
     await click('.tf-import-header button[role="tab"]', '导入到当前目标');
     await click('.tf-import-filters input[type="checkbox"]');

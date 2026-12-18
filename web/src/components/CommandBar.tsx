@@ -88,7 +88,7 @@ export function RunActions({
         disabled={disabled || savingAutoAdvance || goal.archived || (!goal.autoAdvance && noHarness)}
         aria-pressed={goal.autoAdvance}
         onClick={() => void handleToggleAutoAdvance()}
-        title={tr('开启或重启服务均可触发计费。失败暂停推进，临时失败或中断最多自动续跑两次。待确认仅阻断下游，归档任务不自动运行。')}
+        title={tr('开启或重启服务均可触发计费。失败暂停推进，临时失败或中断最多自动续跑两次。待拍板仅阻断下游，归档任务不自动运行。')}
       >
         <span>{tr('自动推进')}</span>
         <span className="tf-switch-track" aria-hidden="true" />
@@ -472,7 +472,7 @@ function PlanOpSummary({
       const target = pointsById.get(op.pointId);
       const changes: string[] = [];
       if (op.title) changes.push(tr('标题 → {0}', op.title));
-      if (op.prompt) changes.push(tr('更新要求'));
+      if (op.prompt) changes.push(tr('更新意图与要求'));
       if (op.harness) changes.push(tr('执行器 → {0}', getHarnessShortName(op.harness)));
       if (op.model) changes.push(tr('模型 → {0}', op.model));
       return (

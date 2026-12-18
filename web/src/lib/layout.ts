@@ -127,8 +127,8 @@ export function getStatusPresentation(
       };
     }
     return {
-      label: tr('状态未知'),
-      shortLabel: tr('未知'),
+      label: tr('状态未观测'),
+      shortLabel: tr('未观测'),
       dotClass: 'tf-dot-running-unobserved',
       badgeClass: '',
     };
@@ -137,15 +137,15 @@ export function getStatusPresentation(
     case 'needs_human':
       if (notDue) {
         return {
-          label: tr('等待上游完成'),
-          shortLabel: tr('等待上游完成'),
+          label: tr('尚未轮到拍板'),
+          shortLabel: tr('尚未轮到拍板'),
           dotClass: 'tf-dot-pending',
           badgeClass: '',
         };
       }
       return {
-        label: tr('待确认'),
-        shortLabel: tr('待确认'),
+        label: tr('待拍板'),
+        shortLabel: tr('待拍板'),
         dotClass: 'tf-dot-needs_human',
         badgeClass: 'tf-badge-needs_human',
       };
@@ -206,7 +206,7 @@ export function defaultModelLabel(
   const used = info?.defaultEffort ?? effort;
   return label
     ? tr('默认 · {0} ({1})', label, used)
-    : tr('默认 ({0}) · 型号由 {1} 决定', used, getHarnessShortName(kind));
+    : tr('默认 ({0}) · 模型由 {1} 决定', used, getHarnessShortName(kind));
 }
 
 /** The short form for a card: never a guess. */

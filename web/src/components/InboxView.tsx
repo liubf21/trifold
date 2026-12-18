@@ -98,7 +98,7 @@ export function InboxView({
             {tr('暂无待人工处理项')}
           </div>
           <p style={{ margin: 0, color: 'var(--color-body)' }}>
-            {tr('当前没有待确认、已过期或执行失败的探索点。')}
+            {tr('当前没有待拍板、已过期或执行失败的探索点。')}
           </p>
           <button
             type="button"
@@ -126,7 +126,7 @@ export function InboxView({
       >
         {/* 1. Needs Human Section */}
         {needsHumanPoints.length > 0 && (
-          <section aria-label={tr('待确认')}>
+          <section aria-label={tr('待人工拍板')}>
             <div
               style={{
                 display: 'flex',
@@ -137,7 +137,7 @@ export function InboxView({
             >
               <MessageSquare size={16} style={{ color: 'var(--color-warning)' }} />
               <h2 style={{ margin: 0, fontSize: 'var(--text-lead)', fontWeight: 600 }}>
-                {tr('待确认')}
+                {tr('待人工拍板')}
               </h2>
               <span className="tf-badge tf-mono tf-tabular">
                 {needsHumanPoints.length}
@@ -405,7 +405,7 @@ export function InboxView({
                         className="tf-btn tf-btn-sm"
                         onClick={() => onSelectPoint(point.id, 'session')}
                       >
-                        {tr('查看会话记录')}
+                        {tr('查看轨迹')}
                       </button>
                       <button
                         type="button"

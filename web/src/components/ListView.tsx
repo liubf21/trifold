@@ -45,7 +45,7 @@ interface ListViewProps {
 const STATUS_FILTERS: { key: 'all' | PointStatus; label: Message }[] = [
   { key: 'all', label: '全部' },
   { key: 'running', label: '运行中' },
-  { key: 'needs_human', label: '待确认' },
+  { key: 'needs_human', label: '待拍板' },
   { key: 'stale', label: '已过期' },
   { key: 'failed', label: '失败' },
   { key: 'pending', label: '待执行' },
@@ -294,7 +294,7 @@ export function ListView({
                         {tr('执行器')}
                       </th>
                       <th style={{ padding: '8px 14px', fontWeight: 500, width: 100 }}>
-                        {tr('保留 / 跨读')}
+                        {tr('锁定 / 跨读')}
                       </th>
                       <th style={{ padding: '8px 14px', fontWeight: 500, width: 92 }}>
                         {tr('依赖 / 版本')}
@@ -375,12 +375,12 @@ export function ListView({
                           <td>
                             <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                               {point.lockedByHuman && (
-                                <span className="tf-node-lock" title={tr('AI 改图时保留此要求，不影响运行')}><LockKeyhole size={14} role="img" aria-label={tr('AI 改图时保留此要求，不影响运行')} /></span>
+                                <span className="tf-node-lock" title={tr('人工已锁定：AI 规划不会改写标题和意图与要求，不影响运行')}><LockKeyhole size={14} role="img" aria-label={tr('人工已锁定')} /></span>
                               )}
                               {xCount > 0 && (
                                 <span
                                   className="tf-badge tf-badge-xread tf-mono"
-                                  title={tr('已跨读 {0} 个上游会话', xCount)}
+                                  title={tr('已跨读 {0} 个上游 Session', xCount)}
                                 >
                                   <BookOpen size={11} />
                                   {xCount}

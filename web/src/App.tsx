@@ -685,7 +685,7 @@ export function App() {
     const task = tasks.find(t => t.id === taskId);
     if (!task) return;
     if (archived && points.some(p => p.taskId === taskId && (p.status !== 'done' || p.activeRunId)) &&
-      !await confirmAction(tr('归档「{0}」？', task.title), tr('归档'), tr('还有未完成的探索点。归档后不再自动推进，运行中的任务不会停止。'))) return;
+      !await confirmAction(tr('归档「{0}」？', task.title), tr('归档'), tr('还有未完成的探索点。归档后不再自动推进，运行中的探索点不会停止。'))) return;
     // handleUpdateTask reports failures via toast.
     void handleUpdateTask(taskId, { archived }).catch(() => {});
   };
@@ -907,9 +907,9 @@ export function App() {
       const res = await forkPoint(pointId);
       await refreshGraph(selectedGoalId, { silent: true });
       handleSelectPoint(res.point.id, 'overview');
-      pushToast(tr('已复制为新探索点「{0}」', res.point.title));
+      pushToast(tr('已分叉出新探索点「{0}」', res.point.title));
     } catch (err) {
-      pushToast(tr('复制失败：{0}', getErrorMessage(err)), 'error');
+      pushToast(tr('分叉失败：{0}', getErrorMessage(err)), 'error');
     }
   };
 
@@ -1046,13 +1046,13 @@ export function App() {
     const res = 'remoteKey' in data
       ? await importRemoteSession(selectedGoalId, data.remoteKey, { taskId, newTaskTitle })
       : await importNativeSession(selectedGoalId, {
-          taskId: taskId ?? (await createTask(selectedGoalId, { title: newTaskTitle || tr('导入的会话') })).task.id,
+          taskId: taskId ?? (await createTask(selectedGoalId, { title: newTaskTitle || tr('导入的原生会话') })).task.id,
           harness: data.harness, sessionId: data.sessionId, path: data.path, title: data.title,
         });
     if (currentGoalId.current !== selectedGoalId) return;
     await refreshGraph(selectedGoalId, { silent: true });
     handleSelectPoint(res.point.id, 'session');
-    pushToast(tr('已导入会话「{0}」', res.point.title));
+    pushToast(tr('已导入原生 Session「{0}」', res.point.title));
   };
 
   const handleUpdateSettings = useCallback(
@@ -1263,7 +1263,7 @@ export function App() {
               }}
             >
               <Loader2 size={16} className="animate-spin" />
-              <span>{tr('正在连接 Trifold 服务…')}</span>
+              <span>{tr('正在连接 Trifold 控制面…')}</span>
             </div>
           ) : !selectedGoal ? (
             <EmptyGoalWorkspace onCreateGoal={handleCreateGoal} />

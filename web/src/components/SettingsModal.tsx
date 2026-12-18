@@ -34,7 +34,7 @@ const PAGES = [
   { key: 'run', icon: Play, label: '运行', hint: '新建探索点和新运行使用的默认值，改动自动保存。' },
   { key: 'harnesses', icon: Terminal, label: '执行器与模型', hint: '就绪仅表示通过本地检查，未验证登录或额度。' },
   { key: 'ui', icon: Palette, label: '界面', hint: '只影响这个浏览器。' },
-  { key: 'service', icon: Database, label: '服务与数据', hint: '这个页面连接的 Trifold 服务。' },
+  { key: 'service', icon: Database, label: '服务与数据', hint: '这个页面连接的 Trifold 控制面。' },
 ] as const satisfies readonly { key: string; icon: typeof Play; label: Message; hint: Message }[];
 
 export type SettingsTab = typeof PAGES[number]['key'];
@@ -196,8 +196,8 @@ export function SettingsModal({
                   ))}
                 </div>
               </Row>
-              <Row title={tr('探索点自动新增上限')} labelFor="settings-default-limit"
-                hint={tr('新目标里 AI 最多自动新增几个探索点，{0}–{1}，0 为禁止。现有目标在「目标设置」里调整。', AUTO_SPAWNS.min, AUTO_SPAWNS.max)}>
+              <Row title={tr('新目标默认派生上限')} labelFor="settings-default-limit"
+                hint={tr('新目标默认允许自动派生的探索点上限，{0}–{1}，设为 0 禁止。现有目标在「目标设置」中调整。', AUTO_SPAWNS.min, AUTO_SPAWNS.max)}>
                 <input id="settings-default-limit" className="tf-input tf-mono tf-stepper-input"
                   type="number" inputMode="numeric" min={AUTO_SPAWNS.min} max={AUTO_SPAWNS.max} step={1}
                   disabled={settingsBusy || defaultLimit === undefined}
@@ -329,7 +329,7 @@ export function SettingsModal({
 
           {tab === 'service' && <section aria-label={tr('服务与数据')}>
             <div className="tf-settings-group">
-              <Row title={tr('Trifold 服务')}>
+              <Row title={tr('Trifold 控制面')}>
                 <span className="tf-ready">
                   <span className={`tf-dot tf-dot-${connected ? 'done' : 'failed'}`} />
                   {connected ? tr('已连接') : tr('未连接')}

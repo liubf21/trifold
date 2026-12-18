@@ -860,13 +860,13 @@ export function GraphCanvas({
                       <span className="tf-badge tf-badge-spawned">{tr('自动派生')}</span>
                     )}
                     {xReadCount > 0 && (
-                      <span className="tf-badge tf-badge-xread tf-tabular" title={tr('已跨读 {0} 个上游会话', xReadCount)}>
+                      <span className="tf-badge tf-badge-xread tf-tabular" title={tr('已跨读 {0} 个上游 Session', xReadCount)}>
                         <BookOpen size={11} />
                         <span>{xReadCount}</span>
                       </span>
                     )}
                     {point.lockedByHuman && (
-                      <span className="tf-node-lock" title={tr('AI 改图时保留此要求，不影响运行')}><LockKeyhole size={15} role="img" aria-label={tr('AI 改图时保留此要求，不影响运行')} /></span>
+                      <span className="tf-node-lock" title={tr('人工已锁定：AI 规划不会改写标题和意图与要求，不影响运行')}><LockKeyhole size={15} role="img" aria-label={tr('人工已锁定')} /></span>
                     )}
                     <span className="tf-node-harness" title={`${getHarnessShortName(point.harness)} / ${model}`}>
                       <span className="tf-node-model tf-clamp-1">{model}</span>
@@ -897,8 +897,8 @@ export function GraphCanvas({
                   left: node.x + node.width - 10,
                   top: node.y + node.height / 2 - 11,
                 }}
-                aria-label={tr('在「{0}」之后新建探索点', point.title)}
-                title={tr('在此之后新建探索点')}
+                aria-label={tr('在「{0}」后续接探索点', point.title)}
+                title={tr('在此探索点后续接新探索点')}
                 onClick={(e) => {
                   e.stopPropagation();
                   onContinuePoint(point);
@@ -935,7 +935,7 @@ export function GraphCanvas({
           <Scan size={15} />
           <span>{tr('适配')}</span>
         </button>
-        <button type="button" className="tf-btn" onClick={() => fitView('readable')} title={tr('回到刚打开时的位置和大小')}>
+        <button type="button" className="tf-btn" onClick={() => fitView('readable')} title={tr('回到适读大小 (85%+)')}>
           {tr('重置')}
         </button>
       </div>
