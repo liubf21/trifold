@@ -2280,8 +2280,20 @@ function createPageChecks(fixture, width, height) {
         && !find('.tf-global-row[data-status="done"]', 'Recent frontier trimmed')
         && !find('.tf-global-row[data-status="done"]', 'Expired frontier hidden')
         && !!find('.tf-global-row[data-status="done"]', 'Release notes drafted')
-        && !!find('.tf-global-counts', '最近完成 4'),
-      'global inbox caps recent completions to 3 newest within 1h per goal');
+        && !!find('.tf-global-counts', '最近完成 5')
+        && !!find('button.tf-global-more', '展开其余 1 条'),
+      'global inbox shows 3 newest recent completions collapsed with true 1h total badge');
+      await click('button.tf-global-more', '展开其余 1 条');
+      await wait(() =>
+        !!find('.tf-global-row[data-status="done"]', 'Recent frontier trimmed')
+        && !find('.tf-global-row[data-status="done"]', 'Expired frontier hidden')
+        && !!find('button.tf-global-more', '收起'),
+      'expanding recent completions reveals remaining items within 1h only');
+      await click('button.tf-global-more', '收起');
+      await wait(() =>
+        !find('.tf-global-row[data-status="done"]', 'Recent frontier trimmed')
+        && !!find('button.tf-global-more', '展开其余 1 条'),
+      'collapsing recent completions hides overflow again');
       const goalHeaders = all('.tf-global-inbox section > h3').map(el => el.textContent?.trim());
       check(
         goalHeaders.indexOf('Portfolio risk review') < goalHeaders.indexOf(fixture.target.title),

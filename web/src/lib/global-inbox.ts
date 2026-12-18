@@ -9,7 +9,7 @@ import {
 } from '../../../shared/types.ts';
 
 export const RECENT_DONE_WINDOW_MS = 60 * 60 * 1000;
-export const RECENT_DONE_LIMIT_PER_GOAL = 3;
+export const RECENT_DONE_PREVIEW_LIMIT = 3;
 
 export interface GlobalInboxEntry {
   point: Point;
@@ -61,14 +61,13 @@ function isSupersedingChild(
 /**
  * Select actionable items plus recently completed unarchived frontier points.
  * A completed point is hidden once any unarchived downstream point has progressed
- * past it (running, done, failed, or an active human gate), keeping at most `maxDone`
- * newest frontier completions within `windowMs` for the Goal.
+ * past it (running, done, failed, or an active human gate), keeping only the latest
+ * frontier completions within `windowMs` for the Goal.
  */
 export function selectGlobalInboxPoints(
   snapshot: Pick<GoalGraphSnapshot, 'points' | 'tasks' | 'edges' | 'runsByPoint'>,
   now = Date.now(),
   windowMs = RECENT_DONE_WINDOW_MS,
-  maxDone = RECENT_DONE_LIMIT_PER_GOAL,
 ): GlobalInboxEntry[] {
   const { points, tasks, edges, runsByPoint } = snapshot;
   const archived = archivedTaskIds(tasks);
@@ -107,8 +106,7 @@ export function selectGlobalInboxPoints(
     return 0;
   });
 
-  let doneCount = 0;
-  return entries.filter(entry => entry.point.status !== 'done' || ++doneCount <= maxDone);
+  return entries;
 }
 
 /**

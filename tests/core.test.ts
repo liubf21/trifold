@@ -30,7 +30,7 @@ import { TrifoldEventBus } from '../server/src/core/events.ts';
 import { buildDeterministicOrganizePlan, validateOrganizePlan } from '../server/src/core/session-organizer.ts';
 import { computeGraphLayout, projectTasks } from '../web/src/lib/layout.ts';
 import {
-  isRecentDone, RECENT_DONE_LIMIT_PER_GOAL, RECENT_DONE_WINDOW_MS, selectGlobalInboxPoints, sortGlobalInboxSections,
+  isRecentDone, RECENT_DONE_PREVIEW_LIMIT, RECENT_DONE_WINDOW_MS, selectGlobalInboxPoints, sortGlobalInboxSections,
 } from '../web/src/lib/global-inbox.ts';
 
 const conclusion: PointConclusion = {
@@ -3274,7 +3274,7 @@ test('selectGlobalInboxPoints keeps recent unarchived completion frontiers and o
 
   const snapshot = store.getGoalGraphSnapshot(goal.id, [])!;
   assert.equal(RECENT_DONE_WINDOW_MS, 60 * 60 * 1000);
-  assert.equal(RECENT_DONE_LIMIT_PER_GOAL, 3);
+  assert.equal(RECENT_DONE_PREVIEW_LIMIT, 3);
   const selected = selectGlobalInboxPoints(snapshot, now, RECENT_DONE_WINDOW_MS);
   assert.deepEqual(
     selected.map(entry => `${entry.point.status}:${entry.point.title}`),
@@ -3285,30 +3285,9 @@ test('selectGlobalInboxPoints keeps recent unarchived completion frontiers and o
       'done:Before future gate',
       'done:Rerun native import',
       'done:Rerun source',
-    ],
-  );
-  const uncapped = selectGlobalInboxPoints(snapshot, now, RECENT_DONE_WINDOW_MS, Number.POSITIVE_INFINITY);
-  assert.deepEqual(
-    uncapped.map(entry => `${entry.point.status}:${entry.point.title}`),
-    [
-      'needs_human:Due gate',
-      'failed:Failed child',
-      'running:Running child',
-      'done:Before future gate',
-      'done:Rerun native import',
-      'done:Rerun source',
       'done:Active before archived',
       'done:Step 2',
       'done:Sibling done',
-    ],
-  );
-  const zeroDone = selectGlobalInboxPoints(snapshot, now, RECENT_DONE_WINDOW_MS, 0);
-  assert.deepEqual(
-    zeroDone.map(entry => `${entry.point.status}:${entry.point.title}`),
-    [
-      'needs_human:Due gate',
-      'failed:Failed child',
-      'running:Running child',
     ],
   );
 

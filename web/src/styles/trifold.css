@@ -700,6 +700,10 @@ pre {
   overflow-wrap: anywhere;
 }
 
+.tf-global-more {
+  justify-self: start;
+}
+
 .tf-ledger {
   min-width: 0;
   overflow-wrap: anywhere;
