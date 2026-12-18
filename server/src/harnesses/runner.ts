@@ -1099,6 +1099,24 @@ export class HarnessRunner implements HarnessRunnerLike {
     } else await active.finished;
   }
 
+  async waitForRunExit(pointId: string, runId: string, timeoutMs = 45_000): Promise<void> {
+    this.checkDispatch();
+    const active = this.activeProcesses.get(pointId);
+    if (!active || active.runId !== runId) return;
+    let timer: NodeJS.Timeout | undefined;
+    const timedOut = await Promise.race([
+      active.finished.then(() => false),
+      new Promise<boolean>(resolve => {
+        timer = setTimeout(() => resolve(true), timeoutMs);
+        timer.unref();
+      }),
+    ]);
+    clearTimeout(timer);
+    if (timedOut) {
+      throw new WorkerConflictError('Current run is still exiting. Retry shortly or stop it first.');
+    }
+  }
+
   async stopPointRun(pointId: string) {
     const { store } = this.options;
     clearTimeout(this.resumeTimers.get(pointId)?.timer);
