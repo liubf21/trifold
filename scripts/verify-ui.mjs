@@ -769,6 +769,10 @@ function createPageChecks(fixture, width, height) {
     await click('.tf-viewbar button', '新建点');
     const cp = modal + '[aria-label="新建探索点"]';
     await audit('create point', () => !!$(cp + ' .tf-modal') && !!$(cp + ' #cp-task option[value="__new__"]'));
+    const footerLabels = (sel) => all(sel + ' form > div:last-child button').map(b => b.textContent.trim()).join('|');
+    check(footerLabels(cp) === '取消|仅创建|创建并运行' &&
+      $(cp + ' button[type="submit"]')?.textContent.trim() === '仅创建',
+      'create modal should keep create before create-and-run with create as default submit');
     check([...$('#cp-harness').options].map(o => o.value).join(',') === 'agy,claude,codex,cursor,dsh',
       'refresh did not expose all ready harnesses in alphabetical order');
     choose(cp + ' #cp-harness', 'codex');
@@ -793,7 +797,7 @@ function createPageChecks(fixture, width, height) {
     check(!!downstream, 'create point modal should allow choosing a downstream Point');
     downstream.click();
     await audit('downstream selected in modal', () => !!find(cp + ' [role="tab"]', '下游 (1)'));
-    await click(cp + ' button[type="submit"]', '创建探索点');
+    await click(cp + ' button[type="submit"]', '仅创建');
     await audit('created point in new task', () => !$(cp) && cards() === fixture.count + 1 &&
       $('.tf-drawer')?.getAttribute('aria-label') === '探索点详情：Temporary check' &&
       !!find('.tf-drawer', '下游') && !!find('.tf-drawer', fixture.spawned.title));
@@ -808,7 +812,7 @@ function createPageChecks(fixture, width, height) {
     const contModal = modal + '[aria-label="新建下一步"]';
     await audit('continue modal from drawer', () => !!$(contModal + ' .tf-modal') &&
       $('#cp-harness')?.value === 'dsh' && !!find(contModal, '上游 · Temporary check') && !!find(contModal + ' [role="tab"]', '上游 (1)') &&
-      !!find(contModal + ' button[type="submit"]', '创建探索点'));
+      !!find(contModal + ' button[type="submit"]', '仅创建'));
     await click(contModal + ' button', '取消');
     await audit('continue modal closed', () => !$(contModal));
     await closeDrawer();
@@ -821,6 +825,8 @@ function createPageChecks(fixture, width, height) {
     await audit('continue modal from canvas', () => !!$(contModal + ' .tf-modal') &&
       !!find(contModal, `上游 · ${fixture.rich.title}`) && !!find(contModal + ' [role="tab"]', '上游 (1)') &&
       !!find(contModal + ' button', '仅创建') && !!find(contModal + ' button[type="submit"]', '创建并运行'));
+    check(footerLabels(contModal) === '取消|仅创建|创建并运行',
+      'continue modal should keep create before create-and-run');
     setVal($(contModal + ' #cp-prompt'), 'Follow-up after rich');
     await click(contModal + ' button', '仅创建');
     await audit('continued point created', () => !$(contModal) && cards() === fixture.count + 2 &&
@@ -1054,7 +1060,7 @@ function createPageChecks(fixture, width, height) {
       await audit('explicit replacement', () => !!find(cp + ' button:enabled', '创建并运行'));
       await recheck([]);
       await audit('manual only', () => !$('#cp-harness') && !!find(cp, '绑定 AGY') &&
-        !find(cp + ' button', '创建并运行') && !!find(cp + ' button:enabled', '创建探索点'));
+        !find(cp + ' button', '创建并运行') && !!find(cp + ' button:enabled', '仅创建'));
       shortcut();
       await audit('offline continuation saved', () => !$(cp) && drawerShows({ title: 'Offline draft' }));
       check(!runs.length && created.length === 1 && created[0].harness === 'agy' && !created[0].model &&
@@ -2648,7 +2654,7 @@ function createPageChecks(fixture, width, height) {
     await audit('first step form', () => !!$('#cp-task'));
     check($('#cp-task').value === task.id && $('#cp-task').selectedOptions[0].text === 'Main task', 'incorrect task in form');
     setVal($('#cp-title'), 'First note');
-    await click(modal + ' button[type="submit"]', 'Create point');
+    await click(modal + ' button[type="submit"]', 'Create without running');
     await audit('first step saved', () => cards() === 1 && !!find('.tf-drawer', 'Main task'));
     await click('[aria-label="Close point panel"]');
     check(!find('.tf-next-step', 'three steps'), 'empty guidance remained after creation');

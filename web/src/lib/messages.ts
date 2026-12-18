@@ -178,7 +178,6 @@ export const english = {
   '告诉 AI 你想完成什么，或想怎样调整计划': 'Describe your goal or a change to the plan',
   '想做什么？比如写份周报': 'What would you like to do? Try “Write a weekly update”',
   '{0} 个点执行失败': '{0} failed',
-  '创建探索点': 'Create point',
   '创建并运行': 'Create & run',
   '创建并立即运行（⌘/Ctrl+Enter）': 'Create and continue now (⌘/Ctrl+Enter)',
   '仅创建': 'Create without running',
