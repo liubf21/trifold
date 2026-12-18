@@ -669,7 +669,7 @@ export function GraphCanvas({
               {lane.pointCount === 0 && (
                 <div
                   style={{
-                    height: lane.height - 54,
+                    flex: 1,
                     display: 'flex',
                     alignItems: 'center',
                     padding: '0 24px',
