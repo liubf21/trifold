@@ -33,7 +33,7 @@ npx trifold
 
 界面默认跟随浏览器语言，点侧栏顶部 **Trifold** 旁的语言图标可切换 English / 简体中文。
 
-[**图文上手：跑完示例、新建自己的目标、排查工具离线**](./docs/getting-started.zh-CN.md) · [从源码启动](./CONTRIBUTING.md#run-a-local-checkout)
+[**图文上手：跑完示例、新建自己的目标、排查工具离线**](./docs/getting-started.zh-CN.md) · [从源码启动](./CONTRIBUTING.md#run-a-local-checkout) · [macOS 桌面版（仅限 Apple 芯片，英文说明）](./docs/desktop.md)
 
 要让 AI 规划或执行，先在本机配置 Claude Code、Codex、Antigravity (AGY)、DeepSeek Harness (DSH) 或 [Cursor Agent](docs/agent-playbook.md#cursor-agent) 中的一种。AI 规划和执行可能消耗额度；只选择可信的目录，AI 可以执行命令并修改文件。
 

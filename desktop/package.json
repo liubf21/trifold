@@ -1,0 +1,17 @@
+{
+  "name": "trifold-desktop",
+  "productName": "Trifold",
+  "private": true,
+  "type": "module",
+  "main": "main.mjs",
+  "scripts": {
+    "test": "node --test *.test.mjs",
+    "desktop:dev": "npm --prefix .. run build:web -- --logLevel warn && node dev.mjs",
+    "desktop:build": "node build.mjs",
+    "desktop:smoke": "node smoke.mjs",
+    "desktop:verify": "npm run desktop:build && npm run desktop:smoke"
+  },
+  "devDependencies": {
+    "electron": "45.8.2"
+  }
+}

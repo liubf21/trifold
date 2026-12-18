@@ -33,7 +33,7 @@ If you have no goals at startup, Trifold creates **Starter · Add a to-do featur
 
 The interface follows your browser language. Click the language icon beside **Trifold** to switch between English and 简体中文.
 
-[**Illustrated guide: finish the example, start your own project and troubleshoot setup**](./docs/getting-started.md) · [Run a checkout](./CONTRIBUTING.md#run-a-local-checkout)
+[**Illustrated guide: finish the example, start your own project and troubleshoot setup**](./docs/getting-started.md) · [Run a checkout](./CONTRIBUTING.md#run-a-local-checkout) · [Desktop app for macOS on Apple silicon](./docs/desktop.md)
 
 To plan or run work with AI, configure one local CLI: Claude Code, Codex, Antigravity (AGY), DeepSeek Harness (DSH) or [Cursor Agent](docs/agent-playbook.md#cursor-agent). AI planning and worker runs may use paid credits. Choose a trusted folder: agents can run commands and edit files.
 

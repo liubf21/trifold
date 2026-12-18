@@ -1,0 +1,14 @@
+#!/bin/sh
+# Trifold's CLI needs the bundled runtime even if a project uses an older Node.
+if [ -z "$TRIFOLD_CLI" ] || [ "$1" != "$TRIFOLD_CLI" ]; then
+  if [ -x "$TRIFOLD_SYSTEM_NODE_BIN" ] && ! [ "$TRIFOLD_SYSTEM_NODE_BIN" -ef "$0" ]; then
+    exec "$TRIFOLD_SYSTEM_NODE_BIN" "$@"
+  fi
+fi
+
+dir=${0%/*}
+app="$dir/Trifold"
+if [ ! -x "$app" ]; then
+  app="$dir/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron"
+fi
+ELECTRON_RUN_AS_NODE=1 exec "$app" "$@"

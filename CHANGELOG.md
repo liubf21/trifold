@@ -6,6 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- Build the [Trifold desktop app](./docs/desktop.md) for macOS on Apple silicon as an unsigned DMG. Desktop keeps its Goals separate from those created with `npx trifold`.
+
 ## [0.12.0] - 2026-12-19
 
 ### Added
