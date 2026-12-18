@@ -2130,11 +2130,12 @@ function createPageChecks(fixture, width, height) {
       await audit('badge click opens upstream', () => drawerShows(b1));
       await closeDrawer();
     } finally {
-      await fetch(`/api/goals/${encodeURIComponent(goal.id)}`, { method: 'DELETE' });
       await openSidebar();
       await click(nav + ' button', 'Portfolio risk review');
       await wait(() => cards() === fixture.count, 'restored fixture goal');
       await closeSidebar();
+      await fetch(`/api/goals/${encodeURIComponent(goal.id)}`, { method: 'DELETE' });
+      await frame();
     }
   });
 
