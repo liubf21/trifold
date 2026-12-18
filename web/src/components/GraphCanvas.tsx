@@ -444,9 +444,9 @@ export function GraphCanvas({
     paneRectRef.current = pane;
     if (view === UNFITTED_VIEW) return;
     const last = settled.current;
-    // The same breakpoints as trifold.css: below 1080px the panel covers the canvas, from 1440px the sidebar is docked.
+    // The same breakpoints as trifold.css: below 1080px the panel covers the canvas, from 1280px the sidebar is docked.
     const beside = matchMedia('(width >= 1080px)').matches;
-    const wide = matchMedia('(width >= 1440px)').matches;
+    const wide = matchMedia('(width >= 1280px)').matches;
     // A card deleted elsewhere stays in selectedPointId, but its panel is gone.
     const node = selectedPointId ? layout.nodesById.get(selectedPointId) : undefined;
     const selectedId = node?.point.id ?? null;

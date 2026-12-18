@@ -987,8 +987,8 @@ pre {
   }
 }
 
-/* Three panes from 1440px, two from 1080px, one below. The canvas holds its cards still while it resizes. */
-@media (width >= 1440px) {
+/* Three panes from 1280px, two from 1080px, one below. The canvas holds its cards still while it resizes. */
+@media (width >= 1280px) {
   .tf-shell[data-sidebar-collapsed="true"] .tf-sidebar {
     display: none;
   }
@@ -3588,7 +3588,7 @@ pre.tf-raw {
   display: none;
 }
 
-@media (width < 1440px) {
+@media (width < 1280px) {
   .tf-topbar .tf-sidebar-toggle {
     display: none;
   }
