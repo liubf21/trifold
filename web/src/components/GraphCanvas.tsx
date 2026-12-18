@@ -451,8 +451,20 @@ export function GraphCanvas({
     view: ViewportTransform; pushed: number; covered: boolean;
   } | null>(null);
 
+  // Tab makes the browser scroll this clipped box to the focused card. Keep one source of truth for the position.
+  const absorbScroll = useCallback(() => {
+    const el = containerRef.current;
+    if (!el || (!el.scrollLeft && !el.scrollTop)) return;
+    const { scrollLeft, scrollTop } = el;
+    cancelAnimations();
+    updateTransform(prev => ({ x: prev.x - scrollLeft, y: prev.y - scrollTop, scale: prev.scale }));
+    el.scrollTo(0, 0);
+  }, [cancelAnimations, updateTransform]);
+
   // Opening a panel, resizing the window or adding a card must not move what the reader is looking at.
   const settle = useCallback((animate = true) => {
+    // Focus can scroll the box before its scroll event arrives; count that scroll first.
+    absorbScroll();
     const el = containerRef.current;
     const pane = el?.getBoundingClientRect();
     const view = viewRef.current;
@@ -536,17 +548,7 @@ export function GraphCanvas({
       if (worldAnim) animsRef.current.push(worldAnim);
       if (dotsAnim) animsRef.current.push(dotsAnim);
     }
-  }, [goalId, viewports, layout, selectedPointId, fitFor, cancelAnimations, applyTransform]);
-
-  // Tab makes the browser scroll this clipped box to the focused card. Keep one source of truth for the position.
-  const absorbScroll = () => {
-    const el = containerRef.current;
-    if (!el || (!el.scrollLeft && !el.scrollTop)) return;
-    const { scrollLeft, scrollTop } = el;
-    cancelAnimations();
-    updateTransform(prev => ({ x: prev.x - scrollLeft, y: prev.y - scrollTop, scale: prev.scale }));
-    el.scrollTo(0, 0);
-  };
+  }, [goalId, viewports, layout, selectedPointId, fitFor, cancelAnimations, applyTransform, absorbScroll]);
 
   // The browser cannot scroll back past zero, so a card left of or above the pane needs a pan of its own.
   const revealFocused = (e: React.KeyboardEvent<HTMLDivElement>) => {

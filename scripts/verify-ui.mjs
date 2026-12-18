@@ -3213,6 +3213,13 @@ async function verifyResize(send, report, { rich, stale }) {
   }
   same(focused, await look(last), 'closing a card reached by keyboard');
 
+  // Opening a card before the focus scroll's own scroll event arrives must still count that scroll.
+  await wheel(-900, 0);
+  await evaluate(`card('${ids[0]}').focus({ preventScroll: true }); card('${last}').focus(); card('${last}').click()`);
+  await sleep(350);
+  if (!(await look(last)).inside) report('opening a card right after focus scrolled to it hides it');
+  await key('Escape', 27);
+
   // Tab and Shift+Tab walk the whole graph, whichever side the next card is on.
   for (const [modifiers, name] of [[0, 'Tab'], [8, 'Shift+Tab']]) {
     for (let i = 0; i < ids.length * 2 + 4; i++) {
