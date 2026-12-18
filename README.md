@@ -9,15 +9,30 @@
 [![MIT License](https://img.shields.io/badge/license-MIT-171717.svg)](./LICENSE)
 [![CI](https://github.com/liubf21/trifold/actions/workflows/ci.yml/badge.svg)](https://github.com/liubf21/trifold/actions/workflows/ci.yml)
 
-**Chat was built for humans taking turns. For AI agents tackling complex work, that single thread is the biggest bottleneck.**
+Trifold connects local sessions from Claude Code, Codex and other coding agents in one task graph. Each agent can check the original tool output behind an upstream result. Change a decision and Trifold flags the work that depends on it. [Watch the demo](#demo).
 
-Trifold connects local sessions from Claude Code, Codex and other AI tools in a single task graph.
+## How we used Trifold to fix Trifold
 
-In the demo below, Codex audits webhooks while Antigravity load-tests checkout. When Codex writes the migration runbook, it can read Antigravity’s session directly. You can trace `p99 = 318 ms` in the runbook back to the raw test output, too.
+Panning a graph of 94 cards felt sluggish. **We asked two agents on that very graph to find out why.**
 
-![Billing v2 demo: inspect a migration runbook, follow a cross-session read to the checkout benchmark, then revise the webhook audit](https://raw.githubusercontent.com/liubf21/trifold/main/docs/assets/trifold-demo-en.gif)
+Codex timed the `pointermove` handler in isolation: just **0.1 ms at p95**. Antigravity traced the live page in Chrome, then used Trifold’s `read-session` to check the Codex experiment. The delay came from repeatedly redrawing the canvas, not from handling the pointer events.
 
-*Billing v2 · Sample data* — Add one question to the webhook audit: “Could a retry 24 hours later charge the customer twice?” Trifold marks the audit and runbook as stale. **No need to rerun the checkout benchmark.**
+The maintainer approved a [two-file fix](https://github.com/liubf21/trifold/commit/81b67c2db021670c0c5eb03be0e70ce33a2d210f). [PR #94](https://github.com/liubf21/trifold/pull/94) changed how the graph renders without rewriting the layout algorithm.
+
+<details>
+<summary>Follow the evidence: what happened when we turned off the grid?</summary>
+
+Antigravity simulated a 50-step drag in Chrome at 12.8% zoom. These timings cover the whole drag. They come from the investigation, not a benchmark of the merged fix.
+
+| Experiment | Elapsed time |
+| --- | ---: |
+| Original canvas | 4,036 ms |
+| Hide the dot grid | 4,063 ms |
+| Keep the grid hidden and give the graph its own compositor layer | 1,251 ms |
+
+Hiding the grid alone didn’t help. The fix **kept the grid** and [moved it on a separate layer](https://github.com/liubf21/trifold/blob/81b67c2db021670c0c5eb03be0e70ce33a2d210f/web/src/styles/trifold.css#L1611-L1622). A reviewer then asked whether zooming in would blur the text. [See the screenshot comparison results](https://github.com/liubf21/trifold/pull/94#discussion_r4976293298).
+
+</details>
 
 ## Quick Start
 
@@ -61,6 +76,14 @@ trifold wait --goal "$goal" --timeout 300
 - Developing Trifold? Start with `trifold serve --supervised` for explicit graceful reloads (`trifold reload --yes`, no file watching), or `npm start -- --watch` (`trifold serve --watch`) to [reload the backend](docs/agent-playbook.md#33-safe-rebuild--restart-after-code-edits) after workers and planners finish. Use only with trusted code. Deferred auto-advance can start paid work.
 
 For regular use, `npm install -g trifold` gives you `trifold`, `trifold doctor` and `trifold install-skill`. The explicit `trifold serve` command stays headless.
+
+## Demo
+
+**Billing v2 · Sample data.** Codex writes a migration runbook using an Antigravity load test. Follow `p99 = 318 ms` back to the test output, then change the webhook audit.
+
+![Billing v2 demo: inspect a migration runbook, follow a cross-session read to the checkout benchmark, then revise the webhook audit](https://raw.githubusercontent.com/liubf21/trifold/main/docs/assets/trifold-demo-en.gif)
+
+Add one question to the webhook audit: “Could a retry 24 hours later charge the customer twice?” Trifold marks the audit and runbook as stale. **No need to rerun the checkout benchmark.**
 
 ## What we're betting on
 
