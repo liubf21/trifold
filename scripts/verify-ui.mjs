@@ -977,7 +977,9 @@ function createPageChecks(fixture, width, height) {
     await click('.tf-sidebar button', '导入原生 Session');
     await closeSidebar();
     await click('.tf-import-header button[role="tab"]', '导入到当前目标');
-    await audit('import session', () => !!$('#import-target-task') && !!find('.tf-import-row', 'Design the alpha pipeline'));
+    await audit('import session', () => !!$('#import-target-task') && all('.tf-import-group').length === 4);
+    check(all('.tf-import-row').length === 0, 'single import directory groups without a matching goal cwd should start collapsed');
+    check(!find('.tf-import-row', 'Previously imported simulation'), 'single import should hide already-imported sessions by default');
     const source = '.tf-import-filters select[aria-label="按执行器筛选"]';
     check([...$(source).options].map(o => o.textContent).join(',') === '来源：全部,AGY,Claude,Codex,Cursor,DSH',
       'local import filters should list all harnesses in alphabetical order');
@@ -986,18 +988,31 @@ function createPageChecks(fixture, width, height) {
     hintWidth.font = getComputedStyle(searchBox).font;
     check(searchBox.clientWidth - 42 >= hintWidth.measureText(searchBox.placeholder).width,
       `the search hint needs more than ${searchBox.clientWidth}px`);
-    check(all('.tf-import-row button:enabled').length === 5, 'expected five unimported single-session actions by default');
-    check(!find('.tf-import-row', 'Previously imported simulation'), 'single import should hide already-imported sessions by default');
-    check(!find('.tf-import-row', '仅元数据'), 'metadata-only records should not clutter selectable session rows');
+    // Showing already-imported sessions reveals the current goal folder pinned first and expanded by default.
+    await click('.tf-import-filters input[type="checkbox"]');
+    await audit('single current folder pinned', () => {
+      const firstGroup = all('.tf-import-group')[0];
+      return !!firstGroup?.textContent?.includes('/workspace/risk') &&
+        !!firstGroup.textContent.includes('当前目录') &&
+        all('.tf-import-row').length === 1 &&
+        Boolean(find('.tf-import-row', 'Previously imported simulation')?.querySelector('button')?.disabled);
+    });
+    await click('.tf-import-filters input[type="checkbox"]');
+    await audit('single hide previous imports restored', () => all('.tf-import-row').length === 0 && all('.tf-import-group').length === 4);
     choose(source, 'cursor');
     await audit('cursor import filter', () => all('.tf-import-row').length === 1 && !!find('.tf-import-row', 'Inspect Cursor rollout'));
     choose(source, 'dsh');
     await audit('dsh import filter', () => all('.tf-import-row').length === 1 && !!find('.tf-import-row', 'Inspect DSH transcript'));
     choose(source, 'all');
-    await audit('all import filter restored', () => all('.tf-import-row button:enabled').length === 5);
+    await audit('all import filter restored', () => all('.tf-import-group').length === 4 && all('.tf-import-row').length === 0);
+    await click('.tf-import-filters button', '全部展开');
+    await audit('single import expanded', () => all('.tf-import-row button:enabled').length === 5 && !!find('.tf-import-row', 'Design the alpha pipeline'));
+    check(!find('.tf-import-row', '仅元数据'), 'metadata-only records should not clutter selectable session rows');
     await click('.tf-import-filters input[type="checkbox"]');
     await audit('single show previous imports', () => all('.tf-import-row button:enabled').length === 5 &&
       find('.tf-import-row', 'Previously imported simulation')?.querySelector('button').disabled);
+    await click('.tf-import-filters button', '全部折叠');
+    await audit('single import collapsed', () => all('.tf-import-row').length === 0);
     await click('[aria-label="关闭窗口"]');
   });
 

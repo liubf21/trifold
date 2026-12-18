@@ -3294,7 +3294,7 @@ pre.tf-raw {
   cursor: pointer;
 }
 
-.tf-import .tf-import-group-toggle > svg {
+.tf-import .tf-import-group-toggle > :is(svg, .tf-import-pill) {
   flex-shrink: 0;
 }
 
@@ -3318,8 +3318,11 @@ pre.tf-raw {
 }
 
 .tf-import-group .tf-import-row {
-  cursor: pointer;
   padding-left: 31px;
+}
+
+.tf-import-group label.tf-import-row {
+  cursor: pointer;
 }
 
 .tf-import-group .tf-import-row:hover,

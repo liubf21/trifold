@@ -313,6 +313,7 @@ export const english = {
   '编辑预览': 'Edit preview',
   '远端会话': 'Remote sessions',
   '全选 {0}': 'Select all in {0}',
+  '当前目录': 'Current folder',
   '未识别工作目录': 'Unknown folder',
   '已导入': 'Imported',
   '已在「{0}」': 'In “{0}”',

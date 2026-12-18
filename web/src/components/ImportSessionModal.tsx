@@ -1,7 +1,7 @@
 import { HarnessIcon } from './HarnessIcon.tsx';
 import { shortPath } from '../lib/path.ts';
 import { tr } from '../lib/i18n.ts';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { ArrowLeft, ChevronDown, ChevronRight, Download, Folder, Loader2, RefreshCw, Search, Sparkles, X } from 'lucide-react';
 import { HARNESSES, REMOTE_SESSION_MAX_BYTES } from '../../../shared/types.ts';
 import type {
@@ -45,8 +45,16 @@ function importable(session: NativeSessionSummary) {
   return session.importable !== false && !session.path.endsWith('.db');
 }
 
+function normalizeCwd(cwd?: string): string {
+  const trimmed = cwd?.trim() ?? '';
+  if (!trimmed) return '';
+  if (/^[A-Za-z]:[\\/]+$/.test(trimmed)) return trimmed.slice(0, 3);
+  if (/^[\\/]+$/.test(trimmed)) return trimmed[0];
+  return trimmed.replace(/[\\/]+$/, '');
+}
+
 function SessionInfo({ session, single }: { session: NativeSessionSummary; single?: boolean }) {
-  const { title, lastSummary, sessionId, harness, updatedAt, sizeBytes, cwd, alreadyImported, importedGoalTitles } = session;
+  const { title, lastSummary, sessionId, harness, updatedAt, sizeBytes, alreadyImported, importedGoalTitles } = session;
   const snippet = lastSummary && !title.startsWith(lastSummary.slice(0, 40)) ? lastSummary : '';
   return (
     <span className="tf-import-info">
@@ -68,25 +76,28 @@ function SessionInfo({ session, single }: { session: NativeSessionSummary; singl
           </span>
         )}
       </span>
-      {single && cwd && <span className="tf-clamp-1 tf-import-meta tf-mono" title={cwd}>{shortPath(cwd)}</span>}
     </span>
   );
 }
 
-function SessionGroup({ cwd, sessions, selected, expanded, onToggleExpand, onChange }: {
+function SessionGroup({ cwd, current, sessions, selected, expanded, onToggleExpand, onChange, children }: {
   cwd: string;
+  current?: boolean;
   sessions: NativeSessionSummary[];
-  selected: Map<string, NativeSessionSummary>;
+  selected?: Map<string, NativeSessionSummary>;
   expanded: boolean;
   onToggleExpand: () => void;
-  onChange: (next: Map<string, NativeSessionSummary>) => void;
+  onChange?: (next: Map<string, NativeSessionSummary>) => void;
+  children: ReactNode;
 }) {
-  const items = sessions.filter(importable);
-  const count = items.filter(s => selected.has(s.path)).length;
-  const full = selected.size >= selectionLimit;
+  const selectable = Boolean(selected && onChange);
+  const items = selectable ? sessions.filter(importable) : [];
+  const count = selected ? items.filter(s => selected.has(s.path)).length : 0;
+  const full = selected ? selected.size >= selectionLimit : false;
   const name = cwd.split(/[\\/]/).filter(Boolean).at(-1) || cwd || tr('未识别工作目录');
 
   function toggle(rows: NativeSessionSummary[], remove: boolean) {
+    if (!selected || !onChange) return;
     const next = new Map(selected);
     for (const row of rows) {
       if (remove) next.delete(row.path);
@@ -96,30 +107,26 @@ function SessionGroup({ cwd, sessions, selected, expanded, onToggleExpand, onCha
   }
 
   return (
-    <section className="tf-import-group" data-expanded={expanded}>
+    <section className="tf-import-group" data-expanded={expanded} data-current={current || undefined}>
       <div className="tf-import-group-head">
-        <input type="checkbox" aria-label={tr('全选 {0}', name)}
-          ref={el => { if (el) el.indeterminate = count > 0 && count < items.length; }}
-          checked={count > 0 && count === items.length}
-          disabled={!items.length || (full && !count)}
-          onChange={() => toggle(items, count === items.length || full)} />
+        {selectable && (
+          <input type="checkbox" aria-label={tr('全选 {0}', name)}
+            ref={el => { if (el) el.indeterminate = count > 0 && count < items.length; }}
+            checked={count > 0 && count === items.length}
+            disabled={!items.length || (full && !count)}
+            onChange={() => toggle(items, count === items.length || full)} />
+        )}
         <button type="button" className="tf-import-group-toggle" aria-expanded={expanded} onClick={onToggleExpand}>
           {expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
           <Folder size={14} />
           <strong className="tf-clamp-1 tf-import-group-name" title={name}>{name}</strong>
+          {current && <span className="tf-import-pill">{tr('当前目录')}</span>}
           {cwd && <span className="tf-import-meta tf-mono tf-clamp-1 tf-import-group-path" title={cwd}>{shortPath(cwd)}</span>}
           {count > 0 && <span className="tf-import-pill">{tr('已选')} {count}</span>}
           <span className="tf-import-meta">{tr('{0} 条', sessions.length)}</span>
         </button>
       </div>
-      {expanded && sessions.map(s => (
-        <label key={s.path} className="tf-import-row">
-          <input type="checkbox" checked={selected.has(s.path)}
-            disabled={!importable(s) || (full && !selected.has(s.path))}
-            onChange={() => toggle([s], selected.has(s.path))} />
-          <SessionInfo session={s} />
-        </label>
-      ))}
+      {expanded && children}
     </section>
   );
 }
@@ -134,7 +141,7 @@ export function ImportSessionModal({
   const [sessions, setSessions] = useState<NativeSessionSummary[]>([]);
   const [remoteRows, setRemoteRows] = useState<RemoteSessionSummary[]>([]);
   const [selected, setSelected] = useState(new Map<string, NativeSessionSummary>());
-  const [expandAll, setExpandAll] = useState(false);
+  const [expandAll, setExpandAll] = useState<boolean | null>(null);
   const [toggledGroups, setToggledGroups] = useState(new Set<string>());
   const [refresh, setRefresh] = useState(0);
   const [loading, setLoading] = useState(true);
@@ -185,6 +192,7 @@ export function ImportSessionModal({
   }, [localFilter, remoteGoalId, refresh]);
 
   const search = query.trim().toLowerCase();
+  const currentCwd = normalizeCwd(goal?.cwd);
   const visibleSessions: NativeSessionSummary[] = [];
   const groups = new Map<string, NativeSessionSummary[]>();
   let hiddenCount = selected.size;
@@ -200,22 +208,28 @@ export function ImportSessionModal({
         importedTotal++;
         if (hideImported) continue;
       }
-      const cwd = session.cwd ?? '';
+      const cwd = normalizeCwd(session.cwd);
       if (search && ![session.title, session.firstPrompt ?? '', session.lastSummary ?? '', cwd].some(
         value => value.toLowerCase().includes(search),
       )) continue;
       visibleSessions.push(session);
-      if (batch) {
-        if (selected.has(session.path)) hiddenCount--;
-        const group = groups.get(cwd);
-        if (group) group.push(session);
-        else groups.set(cwd, [session]);
-      }
+      if (batch && selected.has(session.path)) hiddenCount--;
+      const group = groups.get(cwd);
+      if (group) group.push(session);
+      else groups.set(cwd, [session]);
     }
   }
 
-  const groupKeys = [...groups.keys()];
-  const isGroupExpanded = (key: string) => Boolean(search) || (expandAll ? !toggledGroups.has(key) : toggledGroups.has(key));
+  const groupEntries: [string, NativeSessionSummary[]][] = [];
+  if (currentCwd && groups.has(currentCwd)) groupEntries.push([currentCwd, groups.get(currentCwd)!]);
+  for (const entry of groups) {
+    if (entry[0] !== currentCwd) groupEntries.push(entry);
+  }
+  const groupKeys = groupEntries.map(([key]) => key);
+  const baseExpanded = (key: string) =>
+    expandAll !== null ? expandAll : Boolean(currentCwd && key === currentCwd) || groupKeys.length === 1;
+  const isGroupExpanded = (key: string) =>
+    Boolean(search) || (baseExpanded(key) ? !toggledGroups.has(key) : toggledGroups.has(key));
   const allExpanded = groupKeys.length > 0 && groupKeys.every(isGroupExpanded);
 
   function toggleGroup(key: string) {
@@ -307,7 +321,7 @@ export function ImportSessionModal({
                 <input type="checkbox" checked={hideImported} onChange={e => setHideImported(e.target.checked)} />
                 {importedTotal > 0 ? tr('隐藏已导入 ({0})', importedTotal) : tr('隐藏已导入')}
               </label>}
-              {batch && groupKeys.length > 1 && !search && (
+              {!remote && groupKeys.length > 1 && !search && (
                 <button type="button" className="tf-btn tf-btn-ghost tf-btn-sm" onClick={toggleAllGroups}>
                   {allExpanded ? tr('全部折叠') : tr('全部展开')}
                 </button>
@@ -343,36 +357,48 @@ export function ImportSessionModal({
                     ? tr('全部 {0} 条可导入会话均已在 Trifold 中（可取消勾选「隐藏已导入」查看）。', importedTotal)
                     : tr('没有匹配的会话，请调整搜索或筛选条件。')}
                 </div>
-              ) : batch ? (
-                <>
-                  {[...groups].map(([cwd, rows]) => (
-                    <SessionGroup
-                      key={cwd}
-                      cwd={cwd}
-                      sessions={rows}
-                      selected={selected}
-                      expanded={isGroupExpanded(cwd)}
-                      onToggleExpand={() => toggleGroup(cwd)}
-                      onChange={setSelected}
-                    />
-                  ))}
-                  {unimportableCount > 0 && (
-                    <p className="tf-import-meta" style={{ padding: '10px 8px' }}>
-                      {tr('已自动忽略')} {unimportableCount} {tr('条仅含元数据的本地记录（不含对话日志）')}
-                    </p>
-                  )}
-                </>
               ) : (
                 <>
-                  {visibleSessions.map(s => (
-                    <div className="tf-import-row" key={s.path}>
-                      <SessionInfo session={s} single />
-                      <button className="tf-btn tf-btn-sm" disabled={goal && s.importedGoalIds?.includes(goal.id)} onClick={() => importOne(s)}>
-                        {busy === 'import:' + s.path ? <Loader2 size={13} className="animate-spin" /> : <Download size={13} />}
-                        {tr('导入')}
-                      </button>
-                    </div>
-                  ))}
+                  {groupEntries.map(([cwd, rows]) => {
+                    const full = selected.size >= selectionLimit;
+                    return (
+                      <SessionGroup
+                        key={cwd}
+                        cwd={cwd}
+                        current={Boolean(currentCwd && cwd === currentCwd)}
+                        sessions={rows}
+                        selected={batch ? selected : undefined}
+                        expanded={isGroupExpanded(cwd)}
+                        onToggleExpand={() => toggleGroup(cwd)}
+                        onChange={batch ? setSelected : undefined}
+                      >
+                        {batch ? rows.map(s => {
+                          const checked = selected.has(s.path);
+                          return (
+                            <label key={s.path} className="tf-import-row">
+                              <input type="checkbox" checked={checked}
+                                disabled={!importable(s) || (full && !checked)}
+                                onChange={() => {
+                                  const next = new Map(selected);
+                                  if (checked) next.delete(s.path);
+                                  else if (next.size < selectionLimit) next.set(s.path, s);
+                                  setSelected(next);
+                                }} />
+                              <SessionInfo session={s} />
+                            </label>
+                          );
+                        }) : rows.map(s => (
+                          <div className="tf-import-row" key={s.path}>
+                            <SessionInfo session={s} single />
+                            <button className="tf-btn tf-btn-sm" disabled={goal && s.importedGoalIds?.includes(goal.id)} onClick={() => importOne(s)}>
+                              {busy === 'import:' + s.path ? <Loader2 size={13} className="animate-spin" /> : <Download size={13} />}
+                              {tr('导入')}
+                            </button>
+                          </div>
+                        ))}
+                      </SessionGroup>
+                    );
+                  })}
                   {unimportableCount > 0 && (
                     <p className="tf-import-meta" style={{ padding: '10px 8px' }}>
                       {tr('已自动忽略')} {unimportableCount} {tr('条仅含元数据的本地记录（不含对话日志）')}
