@@ -3219,12 +3219,29 @@ async function verifyResize(send, report, { rich, stale }) {
   if (!focused.inside) report('focus did not bring an off-screen card into view');
   await key('Enter', 13, '\r');
   if (!await evaluate(`return !!document.activeElement.closest('.tf-drawer')`)) report('Enter on a card did not open its panel and move focus there');
-  if (!(await look(last)).inside) report('opening a card reached by keyboard hides it');
+  if (!(await look(last)).inside) {
+    report('opening a card reached by keyboard hides it ' + JSON.stringify(await evaluate(`
+      const r = e => { const b = e?.getBoundingClientRect(); return b && [b.left, b.top, b.right, b.bottom].map(Math.round); };
+      const v = document.querySelector('.tf-canvas-viewport'), w = card('${last}')?.closest('.tf-canvas-viewport > div');
+      const now = { card: r(card('${last}')), pane: r(v), drawer: r(document.querySelector('.tf-drawer')), scroll: [v.scrollLeft, v.scrollTop],
+        transform: w?.style.transform, anims: document.getAnimations().map(a => a.playState) };
+      await new Promise(f => setTimeout(f, 1000));
+      return { ...now, later: r(card('${last}')) };`)));
+  }
   await key('Escape', 27);
   if (!await evaluate(`return !document.querySelector('.tf-drawer') && document.activeElement === card('${last}')`)) {
     report('Escape did not close the panel and give focus back to the card');
   }
   same(focused, await look(last), 'closing a card reached by keyboard');
+
+  // Opening a card before the focus scroll's own scroll event arrives must still count that scroll.
+  await wheel(-900, 0);
+  const scrolled = await evaluate(`card('${ids[0]}').focus({ preventScroll: true }); card('${last}').focus();
+    const { scrollLeft } = document.querySelector('.tf-canvas-viewport'); card('${last}').click(); return scrollLeft`);
+  await sleep(350);
+  if (!scrolled) report('focus did not scroll the canvas, so the pending-scroll check tested nothing');
+  else if (!(await look(last)).inside) report('opening a card right after focus scrolled to it hides it');
+  await key('Escape', 27);
 
   // Tab and Shift+Tab walk the whole graph, whichever side the next card is on.
   for (const [modifiers, name] of [[0, 'Tab'], [8, 'Shift+Tab']]) {

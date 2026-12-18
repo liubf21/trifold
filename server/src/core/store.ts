@@ -789,6 +789,10 @@ export class TrifoldStore implements StoreLike {
     return this.all(`SELECT ${edgeFields} FROM edges WHERE goal_id = ? ORDER BY rowid`, goalId);
   }
 
+  getEdge(key: string): Edge | null {
+    return this.one(`SELECT ${edgeFields} FROM edges WHERE id = ?`, key);
+  }
+
   createEdge(input: Parameters<StoreLike['createEdge']>[0]): Edge {
     const { goalId, fromPointId, toPointId, invalidate = true } = input;
     return this.transaction(() => {
