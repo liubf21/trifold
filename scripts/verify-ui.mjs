@@ -3107,6 +3107,234 @@ async function verifyResize(send, report) {
   if (!added.gone || added.drawer || added.inert) report('graph unusable after its selected card was deleted elsewhere: ' + JSON.stringify(added));
 }
 
+async function verifySettingsResilience(send, navigate, url, store, report) {
+  const prev = store.getSettings();
+  const check = (ok, message) => { if (!ok) report('settings resilience: ' + message); };
+  const evaluate = async (fn) => {
+    const { result, exceptionDetails } = await send('Runtime.evaluate', {
+      expression: `(${fn})()`,
+      awaitPromise: true,
+      returnByValue: true,
+    });
+    if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
+    return result.value;
+  };
+  let scriptId = null;
+  try {
+    // 1. Initial GET /api/health failure must not show workspace-write or high as selected, and must alert on the Run tab.
+    store.updateSettings({ permissionMode: 'full-access', maxAutoSpawns: 20 });
+    const added = await send('Page.addScriptToEvaluateOnNewDocument', {
+      source: `(() => {
+        const orig = window.fetch.bind(window);
+        window.fetch = (input, init) => {
+          const target = typeof input === 'string' ? input : input.url;
+          if (new URL(target, location.href).pathname === '/api/health') {
+            return Promise.resolve(new Response(JSON.stringify({ error: 'health unavailable' }), {
+              status: 503,
+              headers: { 'content-type': 'application/json' },
+            }));
+          }
+          return orig(input, init);
+        };
+      })();`,
+    });
+    scriptId = added.identifier;
+    await navigate('about:blank');
+    await navigate(url);
+    await send('Page.removeScriptToEvaluateOnNewDocument', { identifier: scriptId });
+    scriptId = null;
+    const unknown = await evaluate(async () => {
+      const $ = s => document.querySelector(s);
+      const all = s => [...document.querySelectorAll(s)];
+      const frame = () => new Promise(r => requestAnimationFrame(r));
+      const wait = async (cond, desc) => {
+        for (let i = 0; i < 300; i++) { if (cond()) return; await frame(); }
+        throw new Error('Timed out waiting for ' + desc);
+      };
+      await wait(() => !!$('.tf-sidebar button[aria-label="打开设置"]'), 'settings button');
+      $('.tf-sidebar button[aria-label="打开设置"]').click();
+      const run = '.tf-modal-backdrop[aria-label="设置"] section[aria-label="全局默认配置"]';
+      await wait(() => !!$(run + ' [role="alert"]'), 'run tab health alert');
+      const alert = $(run + ' [role="alert"]');
+      const perms = all(run + ' [aria-label="执行权限"] button').map(b => ({
+        text: b.textContent.trim(),
+        pressed: b.getAttribute('aria-pressed'),
+        disabled: b.disabled,
+      }));
+      const efforts = all(run + ' [aria-label="默认思考强度"] button').map(b => ({
+        text: b.textContent.trim(),
+        pressed: b.getAttribute('aria-pressed'),
+        active: b.dataset.active,
+        disabled: b.disabled,
+      }));
+      const harness = $(run + ' [aria-label="默认执行器"]');
+      const limit = $(run + ' #settings-default-limit');
+      return {
+        alertText: alert.textContent.trim(),
+        alertTitle: alert.title,
+        perms,
+        efforts,
+        harnessDisabled: harness?.disabled,
+        harnessValue: harness?.value,
+        limitDisabled: limit?.disabled,
+        limitValue: limit?.value,
+        warning: !!$(run + ' .tf-settings-warning'),
+      };
+    });
+    check(unknown.alertText.includes('检测失败') && unknown.alertTitle === 'health unavailable',
+      'expected run tab health alert, got ' + JSON.stringify(unknown));
+    check(unknown.perms.length === 2 && unknown.perms.every(p => p.pressed === 'false' && p.disabled),
+      'unknown permission mode must stay unselected and disabled: ' + JSON.stringify(unknown.perms));
+    check(unknown.efforts.length > 0 && unknown.efforts.every(e => e.pressed === 'false' && e.active === 'false' && e.disabled),
+      'unknown default effort must stay unselected and disabled: ' + JSON.stringify(unknown.efforts));
+    check(unknown.harnessDisabled && unknown.harnessValue === '' && unknown.limitDisabled && unknown.limitValue === '' && !unknown.warning,
+      'unknown harness/limit controls should be disabled and empty without warning: ' + JSON.stringify(unknown));
+
+    // 2. Auto-save serialization, revert before response, health refresh ordering, and retry after failure.
+    store.updateSettings({ permissionMode: 'workspace-write', maxAutoSpawns: 20 });
+    await navigate('about:blank');
+    await navigate(url);
+    await send('Page.bringToFront');
+    const race = await evaluate(async () => {
+      const $ = s => document.querySelector(s);
+      const all = s => [...document.querySelectorAll(s)];
+      const find = (s, t) => all(s).find(el => el.textContent.includes(t));
+      const frame = () => new Promise(r => requestAnimationFrame(r));
+      const issues = [];
+      const requests = [];
+      const assert = (ok, msg) => { if (!ok) issues.push(msg); };
+      const wait = async (cond, desc) => {
+        for (let i = 0; i < 300; i++) { if (cond()) return; await frame(); }
+        throw new Error(`Timed out waiting for ${desc}; active=${document.activeElement?.id}; hasFocus=${document.hasFocus()}; issues=${JSON.stringify(issues)}; reqs=${JSON.stringify(requests.map(r => ({ m: r.method, p: r.path, b: r.body })))}`);
+      };
+      const setVal = (el, value) => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, value);
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+      };
+      await wait(() => !!$('.tf-sidebar button[aria-label="打开设置"]'), 'settings button');
+      $('.tf-sidebar button[aria-label="打开设置"]').click();
+      const dialog = '.tf-modal-backdrop[aria-label="设置"]';
+      const limitSel = dialog + ' #settings-default-limit';
+      const permBtn = (label) => find(dialog + ' [aria-label="执行权限"] button', label);
+      await wait(() => $(limitSel + ':enabled')?.value === '20', 'initial limit 20');
+
+      const origFetch = window.fetch.bind(window);
+      window.fetch = (input, init) => {
+        const parsed = new URL(typeof input === 'string' ? input : input.url, location.href);
+        const method = (init?.method ?? 'GET').toUpperCase();
+        const isPatch = method === 'PATCH' && parsed.pathname === '/api/settings';
+        const isRefresh = method === 'GET' && parsed.pathname === '/api/health' && parsed.searchParams.get('refresh') === 'true';
+        if (!isPatch && !isRefresh) return origFetch(input, init);
+        const gate = Promise.withResolvers();
+        const req = {
+          method,
+          path: parsed.pathname + parsed.search,
+          body: typeof init?.body === 'string' ? JSON.parse(init.body) : null,
+          sendReal: async () => {
+            const res = await origFetch(input, init);
+            gate.resolve(res);
+          },
+          fail: (error) => {
+            gate.resolve(new Response(JSON.stringify({ error }), {
+              status: 500,
+              headers: { 'content-type': 'application/json' },
+            }));
+          },
+        };
+        requests.push(req);
+        return gate.promise;
+      };
+      try {
+        // 2a. Limit change (20 -> 0) + immediate full-access click are serialized; stale workspace-write never wins.
+        $(limitSel).focus();
+        setVal($(limitSel), '0');
+        await frame();
+        permBtn('完全权限').focus();
+        $(limitSel).blur();
+        permBtn('完全权限').click();
+        await wait(() => requests.length === 1, 'first PATCH (maxAutoSpawns: 0)');
+        assert(requests[0].body?.maxAutoSpawns === 0, 'expected first PATCH maxAutoSpawns=0');
+        assert($(limitSel).value === '0', 'draft should stay 0 while first PATCH is in flight');
+        await frame(); await frame();
+        assert(requests.length === 1, 'second PATCH must wait behind in-flight PATCH');
+        requests[0].sendReal();
+        await wait(() => requests.length === 2, 'second PATCH (permissionMode: full-access)');
+        assert(requests[1].body?.permissionMode === 'full-access', 'expected second PATCH permissionMode=full-access');
+        requests[1].sendReal();
+        await wait(() => permBtn('完全权限')?.getAttribute('aria-pressed') === 'true' && !permBtn('完全权限').disabled, 'full-access applied');
+        assert($(limitSel).value === '0' && permBtn('工作区沙盒')?.getAttribute('aria-pressed') === 'false',
+          'expected limit=0 and workspace-write unselected after serialized saves');
+
+        // 2b. Reverting 0 -> 20 -> 0 before the first response returns must not be skipped.
+        $(limitSel).focus();
+        setVal($(limitSel), '20');
+        await frame();
+        $(limitSel).dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+        await wait(() => requests.length === 3, 'third PATCH (maxAutoSpawns: 20)');
+        setVal($(limitSel), '0');
+        await frame();
+        $(limitSel).dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+        await frame(); await frame();
+        assert(requests.length === 3, 'revert PATCH must queue behind in-flight PATCH');
+        requests[2].sendReal();
+        await wait(() => requests.length === 4, 'fourth PATCH (revert maxAutoSpawns: 0)');
+        assert(requests[3].body?.maxAutoSpawns === 0, 'expected revert PATCH maxAutoSpawns=0');
+        assert($(limitSel).value === '0', 'input must keep reverted draft 0');
+        requests[3].sendReal();
+        await frame(); await frame();
+        assert($(limitSel).value === '0', 'input must stay 0 after revert PATCH resolves');
+
+        // 2c. Health refresh waits behind an in-flight commitLimit PATCH.
+        setVal($(limitSel), '12');
+        await frame();
+        $(limitSel).dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+        await wait(() => requests.length === 5, 'fifth PATCH (maxAutoSpawns: 12)');
+        find(dialog + ' [role="tab"]', '执行器与模型').click();
+        const refreshBtn = dialog + ' button[aria-label="重新检测执行器"]';
+        await wait(() => !!$(refreshBtn + ':enabled'), 'refresh button enabled');
+        $(refreshBtn).click();
+        await frame(); await frame();
+        assert(requests.length === 5, 'health refresh must wait behind in-flight PATCH');
+        requests[4].sendReal();
+        await wait(() => requests.length === 6, 'queued health refresh');
+        assert(requests[5].method === 'GET' && requests[5].path === '/api/health?refresh=true', 'expected queued GET /api/health?refresh=true');
+        requests[5].sendReal();
+        await wait(() => !!$(refreshBtn + ':enabled'), 'refresh button re-enabled');
+        find(dialog + ' [role="tab"]', '运行').click();
+        await wait(() => $(limitSel)?.value === '12', 'limit 12 preserved after refresh');
+
+        // 2d. Failed PATCH retains draft so user can retry cleanly.
+        $(limitSel).focus();
+        setVal($(limitSel), '7');
+        await frame();
+        $(limitSel).dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+        await wait(() => requests.length === 7, 'seventh PATCH (maxAutoSpawns: 7)');
+        requests[6].fail('simulated save error');
+        await wait(() => all('.tf-toast[data-tone="error"]').some(el => el.textContent.includes('simulated save error')), 'error toast');
+        assert($(limitSel).value === '7', 'failed PATCH must preserve draft 7');
+        $(limitSel).dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+        await wait(() => requests.length === 8, 'retry PATCH (maxAutoSpawns: 7)');
+        assert(requests[7].body?.maxAutoSpawns === 7, 'expected retry PATCH maxAutoSpawns=7');
+        await requests[7].sendReal();
+        await wait(() => all('.tf-toast').some(el => el.textContent.includes('已更新默认配置')), 'retry success toast');
+        await frame(); await frame();
+        assert($(limitSel).value === '7', 'input must show 7 after retry succeeds');
+      } finally {
+        window.fetch = origFetch;
+      }
+      return { issues, count: requests.length };
+    });
+    for (const msg of race.issues) check(false, msg);
+    check(race.count === 8, `expected 8 intercepted requests, got ${race.count}`);
+    const after = store.getSettings();
+    check(after.maxAutoSpawns === 7 && after.permissionMode === 'full-access',
+      'expected final persisted settings maxAutoSpawns=7, full-access; got ' + JSON.stringify(after));
+  } finally {
+    if (scriptId) await send('Page.removeScriptToEvaluateOnNewDocument', { identifier: scriptId }).catch(() => {});
+    store.updateSettings(prev);
+  }
+}
+
 async function verifyViewport({ send, navigate }, home, width, height, report) {
   const dataDir = join(home, 'data-' + width);
   process.env.TRIFOLD_DATA_DIR = dataDir;
@@ -3213,6 +3441,9 @@ fi
       const updated = store.getGoal(fixture.spawned.goalId);
       if (updated?.maxAutoSpawns !== 200 || updated.autoAdvance) {
         report('Auto-spawn quota was not persisted independently of autoAdvance');
+      }
+      if (width === 1440) {
+        await verifySettingsResilience(send, navigate, url, store, report);
       }
     }
     if (requested.has('Markdown and point actions')) {

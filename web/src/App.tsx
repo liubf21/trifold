@@ -128,6 +128,8 @@ export function App() {
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [healthError, setHealthError] = useState<string | null>(null);
   const [refreshingHealth, setRefreshingHealth] = useState(true);
+  const healthQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const healthRefreshSeqRef = useRef(0);
 
   const [goals, setGoals] = useState<Goal[]>([]);
   const [goalsLoaded, setGoalsLoaded] = useState(false);
@@ -209,26 +211,38 @@ export function App() {
     [],
   );
 
+  const enqueueHealth = useCallback(<T,>(task: () => Promise<T>): Promise<T> => {
+    const run = healthQueueRef.current.then(task, task);
+    healthQueueRef.current = run.then(() => undefined, () => undefined);
+    return run;
+  }, []);
+
   const handleRefreshHealth = useCallback(async (refresh = true) => {
+    const seq = ++healthRefreshSeqRef.current;
     setRefreshingHealth(true);
-    try {
-      const next = await fetchHealth({ refresh });
-      setHealth(next);
-      setHealthError(null);
-      if (refresh) {
-        const summary = next.harnesses.map(h =>
-          `${getHarnessShortName(h.kind)} ${harnessStatusLabel(h)}`,
-        );
-        pushToast(summary.join(' · '));
+    await enqueueHealth(async () => {
+      if (seq !== healthRefreshSeqRef.current) return;
+      try {
+        const next = await fetchHealth({ refresh });
+        if (seq !== healthRefreshSeqRef.current) return;
+        setHealth(next);
+        setHealthError(null);
+        if (refresh) {
+          const summary = next.harnesses.map(h =>
+            `${getHarnessShortName(h.kind)} ${harnessStatusLabel(h)}`,
+          );
+          pushToast(summary.join(' · '));
+        }
+      } catch (err) {
+        if (seq !== healthRefreshSeqRef.current) return;
+        const message = getErrorMessage(err);
+        setHealthError(message);
+        if (refresh) pushToast(tr('重新检测失败：{0}', message), 'error');
+      } finally {
+        if (seq === healthRefreshSeqRef.current) setRefreshingHealth(false);
       }
-    } catch (err) {
-      const message = getErrorMessage(err);
-      setHealthError(message);
-      if (refresh) pushToast(tr('重新检测失败：{0}', message), 'error');
-    } finally {
-      setRefreshingHealth(false);
-    }
-  }, [pushToast]);
+    });
+  }, [enqueueHealth, pushToast]);
 
   // Initial health & goals load
   useEffect(() => {
@@ -1056,26 +1070,29 @@ export function App() {
   };
 
   const handleUpdateSettings = useCallback(
-    async (body: SettingsPatch) => {
-      try {
-        const res = await updateSettings(body);
-        setHealthError(null);
-        setHealth((prev) =>
-          prev
-            ? { ...prev, settings: res.settings, harnesses: res.harnesses }
-            : { ok: true, settings: res.settings, harnesses: res.harnesses, dataDir: '' },
-        );
-        const modeLabel = res.settings.permissionMode === 'full-access' ? tr('完全权限') : tr('工作区沙盒');
-        pushToast(
-          body.permissionMode !== undefined
-            ? tr('已切换执行权限为「{0}」', modeLabel)
-            : tr('已更新默认配置'),
-        );
-      } catch (err) {
-        pushToast(tr('更新配置失败：{0}', getErrorMessage(err)), 'error');
-      }
-    },
-    [pushToast],
+    (body: SettingsPatch) =>
+      enqueueHealth(async () => {
+        try {
+          const res = await updateSettings(body);
+          setHealthError(null);
+          setHealth((prev) =>
+            prev
+              ? { ...prev, settings: res.settings, harnesses: res.harnesses }
+              : { ok: true, settings: res.settings, harnesses: res.harnesses, dataDir: '' },
+          );
+          const modeLabel = res.settings.permissionMode === 'full-access' ? tr('完全权限') : tr('工作区沙盒');
+          pushToast(
+            body.permissionMode !== undefined
+              ? tr('已切换执行权限为「{0}」', modeLabel)
+              : tr('已更新默认配置'),
+          );
+          return true;
+        } catch (err) {
+          pushToast(tr('更新配置失败：{0}', getErrorMessage(err)), 'error');
+          return false;
+        }
+      }),
+    [enqueueHealth, pushToast],
   );
 
   const selectedGoal = goals.find((g) => g.id === selectedGoalId);
