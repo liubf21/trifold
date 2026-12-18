@@ -372,10 +372,11 @@ function matchJoined(parts: string[], target: string): '' | '\n' | '\n\n' | null
 }
 
 function stream(args: Invocation, markFirstEvent: () => void) {
-  const pending = new Map<number, { event: Event; newTurn: boolean }>();
+  const pending = new Map<number, { event: Event; messageIndex?: number }>();
   const result: Result = { message: '' };
   const trackMessages = args.harness !== 'codex';
   const messages: string[] = [];
+  let lastNonBlank = -1;
   let turnStart = 0;
   let turnEnded = false;
   let sessionId: string | undefined;
@@ -385,18 +386,23 @@ function stream(args: Invocation, markFirstEvent: () => void) {
   const requiresFinal = args.harness === 'dsh' || args.harness === 'cursor';
   let finalMessage: string | undefined;
 
-  function emit(e: Event, newTurn?: boolean) {
+  function startMessage(text: string) {
+    const index = messages.push(text) - 1;
+    if (text.trim()) {
+      lastNonBlank = index;
+      if (turnEnded) turnStart = index;
+      turnEnded = false;
+    }
+    return index;
+  }
+
+  function emit(e: Event, messageIndex?: number) {
     if (e.kind === 'message') {
-      const nonBlank = Boolean(e.text.trim());
       if (trackMessages) {
-        const startsTurn = newTurn ?? turnEnded;
-        if (startsTurn && nonBlank) {
-          turnStart = messages.length;
-          if (newTurn === undefined) turnEnded = false;
-        }
-        messages.push(e.text);
-      }
-      if (nonBlank) result.message = e.text;
+        const index = messageIndex ?? startMessage(e.text);
+        if (messageIndex !== undefined) messages[index] = e.text;
+        if (index === lastNonBlank) result.message = e.text;
+      } else if (e.text.trim()) result.message = e.text;
     } else if (trackMessages && (e.kind === 'tool_call' || e.kind === 'tool_result')) {
       turnEnded = true;
     }
@@ -433,8 +439,8 @@ function stream(args: Invocation, markFirstEvent: () => void) {
     const entry = pending.get(index);
     if (entry) {
       pending.delete(index);
-      const { event: e, newTurn } = entry;
-      emit({ ...e, status: e.status === 'error' ? 'error' : 'ok' }, newTurn);
+      const { event: e, messageIndex } = entry;
+      emit({ ...e, status: e.status === 'error' ? 'error' : 'ok' }, messageIndex);
     }
   }
 
@@ -480,15 +486,15 @@ function stream(args: Invocation, markFirstEvent: () => void) {
       const { index, done } = frame.step;
       const e = frame.events[0];
       let entry = pending.get(index);
-      const wasBlank = !entry?.event.text.trim();
       if (e && entry) entry.event.text += e.text;
       else if (e) {
-        entry = { event: e, newTurn: false };
+        entry = { event: e };
         pending.set(index, entry);
       }
-      if (trackMessages && wasBlank && entry?.event.kind === 'message' && turnEnded && entry.event.text.trim()) {
-        entry.newTurn = true;
-        turnEnded = false;
+      // AGY steps can finish out of order. Reserve the position and turn on the
+      // first non-blank delta, then fill in the complete text when the step ends.
+      if (trackMessages && entry?.event.kind === 'message' && entry.messageIndex === undefined && e?.text.trim()) {
+        entry.messageIndex = startMessage(entry.event.text);
       }
       if (done) flush(index);
       return;

@@ -1771,6 +1771,7 @@ function writePortableNodeStub(bin: string, script: string) {
 
 test('runner deduplicates multi-step concatenated AGY result without dropping distinct answers', async t => {
   const { goalId, taskId, store, bus, bin, runner } = fixture(t, 'TRIFOLD_AGY_BIN');
+  isolateHome(t, store.dataDir);
   const runCase = async (script: string) => {
     writePortableNodeStub(bin, script);
     const point = store.createPoint({ goalId, taskId, title: 'AGY multi', prompt: 'Test', harness: 'agy' }).point;
@@ -1903,6 +1904,34 @@ send({event:'result',result:{status:'SUCCESS',response:'Release blocked.\\nTests
   assert.deepEqual(interleavedPending.messages, ['Release blocked.\n', 'Tests passed.\n']);
   assert.equal(interleavedPending.point.conclusion?.summary, 'Release blocked.\nTests passed.');
 
+  // A pre-tool response can finish after the post-tool answer has already been published.
+  const lateProgress = await runCase(`
+const send = v => console.log(JSON.stringify(v));
+send({event:'init', conversation_id:'agy-late-progress', init:{}});
+send({event:'step_update',step_update:{step_index:1,state:'ACTIVE',step_type:'agent_response',text_delta:'Checking...\\n'}});
+send({event:'step_update',step_update:{step_index:2,state:'DONE',step_type:'tool',tool_info:{name:'read_file',output:'ok'}}});
+send({event:'step_update',step_update:{step_index:3,state:'DONE',step_type:'agent_response',text_delta:'Final answer\\n'}});
+send({event:'step_update',step_update:{step_index:1,state:'DONE',step_type:'agent_response',text_delta:''}});
+send({event:'result',result:{status:'SUCCESS',response:'Checking...\\nFinal answer\\n'}});
+`);
+  assert.deepEqual(lateProgress.messages, ['Final answer\n', 'Checking...\n']);
+  assert.equal(lateProgress.point.conclusion?.summary, 'Final answer');
+
+  // The final answer can also contain multiple steps that finish in reverse order.
+  const reverseCompletion = await runCase(`
+const send = v => console.log(JSON.stringify(v));
+send({event:'init', conversation_id:'agy-reverse-completion', init:{}});
+send({event:'step_update',step_update:{step_index:1,state:'DONE',step_type:'agent_response',text_delta:'Checking...\\n'}});
+send({event:'step_update',step_update:{step_index:2,state:'DONE',step_type:'tool',tool_info:{name:'read_file',output:'ok'}}});
+send({event:'step_update',step_update:{step_index:3,state:'ACTIVE',step_type:'agent_response',text_delta:'Release blocked.\\n'}});
+send({event:'step_update',step_update:{step_index:4,state:'DONE',step_type:'agent_response',text_delta:'Tests passed.\\n'}});
+send({event:'step_update',step_update:{step_index:5,state:'DONE',step_type:'tool',tool_info:{name:'run_command',output:'cleaned'}}});
+send({event:'step_update',step_update:{step_index:3,state:'DONE',step_type:'agent_response',text_delta:''}});
+send({event:'result',result:{status:'SUCCESS',response:'Checking...\\nRelease blocked.\\nTests passed.\\n'}});
+`);
+  assert.deepEqual(reverseCompletion.messages, ['Checking...\n', 'Tests passed.\n', 'Release blocked.\n']);
+  assert.equal(reverseCompletion.point.conclusion?.summary, 'Release blocked.\nTests passed.');
+
   // Planner responses split across multiple response steps must keep the complete JSON object.
   writePortableNodeStub(bin, `
 const send = v => console.log(JSON.stringify(v));
@@ -1925,6 +1954,20 @@ send({event:'step_update',step_update:{step_index:3,state:'DONE',step_type:'agen
 send({event:'result',result:{status:'SUCCESS',response:'{"summary":"ok","ops":[]}\\nThe plan is ready.\\n'}});
 `);
   assert.deepEqual(await runner.planGraph({ goalId, instruction: 'json before tool', harness: 'agy' }), {
+    summary: 'ok', ops: [], plannerHarness: 'agy',
+  });
+
+  // The full terminal response is also needed when the tool separates JSON fragments.
+  writePortableNodeStub(bin, `
+const send = v => console.log(JSON.stringify(v));
+send({event:'init', conversation_id:'agy-plan-split-tool', init:{}});
+send({event:'step_update',step_update:{step_index:1,state:'ACTIVE',step_type:'agent_response',text_delta:'{"summary":"ok",'}});
+send({event:'step_update',step_update:{step_index:2,state:'DONE',step_type:'tool',tool_info:{name:'read_file',output:'ok'}}});
+send({event:'step_update',step_update:{step_index:3,state:'DONE',step_type:'agent_response',text_delta:'"ops":[]}'}});
+send({event:'step_update',step_update:{step_index:1,state:'DONE',step_type:'agent_response',text_delta:''}});
+send({event:'result',result:{status:'SUCCESS',response:'{"summary":"ok","ops":[]}'}});
+`);
+  assert.deepEqual(await runner.planGraph({ goalId, instruction: 'json across tool', harness: 'agy' }), {
     summary: 'ok', ops: [], plannerHarness: 'agy',
   });
 
