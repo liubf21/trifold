@@ -752,7 +752,7 @@ export async function runOperatorCommand(name: string, argv: string[]): Promise<
   try {
     if ((process.env.TRIFOLD_POINT_ID || process.env.TRIFOLD_RUN_ID) && !WORKER_ALLOWED.has(name)) {
       throw new CliError(
-        `${name} is for operators. Workers use status, reload, spawn-point, link, archive-task, restore-task, ask-human and commit.`,
+        `${name} is for operators. Workers use status, reload, create-task, spawn-point, link, archive-task, restore-task, ask-human and commit.`,
         EXIT.usage,
       );
     }
