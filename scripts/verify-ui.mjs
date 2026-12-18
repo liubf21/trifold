@@ -2422,6 +2422,49 @@ function createPageChecks(fixture, width, height) {
     } finally { window.fetch = fetch; }
   });
 
+  scenarios.set('concurrent goal previews', async () => {
+    const { fetch } = window;
+    const main = $(nav + ' button[aria-current="true"]').title;
+    const input = () => $('.tf-command-form textarea');
+    const preview = '.tf-plan-preview';
+    const first = Promise.withResolvers();
+    const second = Promise.withResolvers();
+    const firstUrl = '/api/goals/' + fixture.session.goalId + '/plan';
+    const secondUrl = '/api/goals/' + fixture.target.id + '/plan';
+    const requests = [];
+    window.fetch = (url, init) => {
+      if (!url.endsWith('/plan')) return fetch(url, init);
+      requests.push(url);
+      if (url === firstUrl) return first.promise;
+      if (url === secondUrl) return second.promise;
+      throw new Error('Unexpected plan destination: ' + url);
+    };
+    async function generate(title) {
+      await wait(() => input() && !input().disabled, 'composer ready');
+      setVal(input(), title);
+      await click('.tf-command-form button', '生成改动预览');
+    }
+    try {
+      await generate('First pending plan');
+      await goal(fixture.target.title);
+      await generate('Second pending plan');
+      check(JSON.stringify(requests) === JSON.stringify([firstUrl, secondUrl]), 'wrong concurrent plan destinations');
+      second.resolve(planResponse('Second arrived first'));
+      await audit('second preview arrives first', () => !!find(preview, 'Second arrived first'));
+      first.resolve(planResponse('First arrived last'));
+      await goal(main);
+      await audit('late first preview restored', () => cards() === fixture.count && !!find(preview, 'First arrived last'));
+      await click(preview + ' button', '取消');
+      setVal(input(), '');
+      await goal(fixture.target.title);
+      await audit('second preview survives late first response', () => !!find(preview, 'Second arrived first'));
+      await click(preview + ' button', '取消');
+      setVal(input(), '');
+      await goal(main);
+      await wait(() => cards() === fixture.count, 'back to main goal');
+    } finally { window.fetch = fetch; }
+  });
+
   scenarios.set('goal switch while applying preview', async () => {
     const { fetch } = window;
     const main = $(nav + ' button[aria-current="true"]').title;
