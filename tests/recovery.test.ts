@@ -114,7 +114,7 @@ function fixture(t: TestContext, delays = [40, 80]) {
     store.createPoint({ goalId, taskId, title, prompt: 'ORIGINAL BRIEF ' + title, dependsOn }).point.id;
   const steps = (pointId: string, ...list: string[]) => writeFileSync(join(dir, 'steps.' + pointId), list.join('\n'));
   const calls = (pointId?: string): Call[] => (existsSync(join(dir, 'calls.jsonl'))
-    ? readFileSync(join(dir, 'calls.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line) as Call) : [])
+    ? readFileSync(join(dir, 'calls.jsonl'), 'utf8').split('\n').slice(0, -1).map(line => JSON.parse(line) as Call) : [])
     .filter(call => !pointId || call.point === pointId);
   /** Newest first. */
   const runs = (pointId: string) => store.listRunsForPoint(pointId);
@@ -1108,7 +1108,7 @@ test('the real server dispatches unattended Goals when it starts, and schedules 
     return { child, log: () => text };
   };
   const callLog = join(dir, 'calls.jsonl');
-  const calls = () => existsSync(callLog) ? readFileSync(callLog, 'utf8').trim().split('\n').map(line => JSON.parse(line) as Call) : [];
+  const calls = () => existsSync(callLog) ? readFileSync(callLog, 'utf8').split('\n').slice(0, -1).map(line => JSON.parse(line) as Call) : [];
   const inspect = () => {
     const store = new TrifoldStore(dir);
     try { return { point: store.getPoint(pointId)!, runs: store.listRunsForPoint(pointId) }; }

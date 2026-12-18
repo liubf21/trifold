@@ -1,4 +1,4 @@
-import type { Run, SessionEventKind } from '../../../shared/types.ts';
+import type { PointConclusion, Run, SessionEventKind } from '../../../shared/types.ts';
 import { language, tr, type Message } from './i18n.ts';
 
 export const EVENT_KIND_LABEL: Record<SessionEventKind, Message> = {
@@ -12,6 +12,13 @@ export const EVENT_KIND_LABEL: Record<SessionEventKind, Message> = {
   graph_op: '图谱操作',
   error: '错误',
   usage: '用量',
+};
+
+export const SOURCE_LABEL: Record<PointConclusion['source'], Message> = {
+  agent_commit: 'AI 提交',
+  stream_extract: 'AI 回复',
+  human_edit: '人工编辑',
+  native_import: '导入',
 };
 
 export function terminalResumeCommand(run?: Run): string | null {
@@ -39,6 +46,7 @@ const explanations = new Map([
   ['AI 整理失败，请重试或改用按目录整理（0 Token）。', 'AI grouping failed. Try again or group by folder without AI.'],
   ['Agent 派生新节点 (spawn-point)', 'Agent spawned a point (spawn-point)'],
   ['Agent 添加依赖边 (link)', 'Agent added a dependency (link)'],
+  ['Agent 新建任务泳道 (create-task)', 'Agent created a task (create-task)'],
   ['Agent 归档任务泳道 (archive-task)', 'Agent archived a task (archive-task)'],
   ['Agent 恢复任务泳道 (restore-task)', 'Agent restored a task (restore-task)'],
   ['Agent 提交节点结论 (commit)', 'Agent submitted a result (commit)'],
@@ -106,8 +114,20 @@ function explain(text: string) {
       (reason ? label(reason) + '. ' : '') + 'Start a fresh session' + (inputs ? ' with summaries and on-demand reads.' : ''));
 }
 
+/** The server's own words, in the terms this interface uses. Reasons saved earlier keep the old ones. */
+const WORDING = [
+  ['前置依赖', '上游依赖'], ['本节点', '此探索点'], ['节点', '探索点'],
+] as const;
+
+/** Titles come in 「」, after a half-width colon, or in an import warning. They stay as they were written. */
+function reword(text: string) {
+  return text.split(/(「.*?」|: .*$|^已(?:忽略|补回|移除).*$)/).map((part, i) => i % 2 ? part
+    : WORDING.reduce((out, [from, to]) => out.replaceAll(from, to), part)).join('');
+}
+
 export function diagnostic(text: string): string {
-  if (language() !== 'en' || !/\p{Script=Han}/u.test(text)) return text;
+  if (language() !== 'en') return reword(text);
+  if (!/\p{Script=Han}/u.test(text)) return text;
   const translated = explain(text);
   if (translated !== text || !text.includes('；')) return translated;
   const parts = text.split('；').map(explain);

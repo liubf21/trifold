@@ -1,25 +1,24 @@
+import { HarnessIcon } from './HarnessIcon.tsx';
 import { PointEffort } from './PointEffort.tsx';
 import { decisionKey, DecisionForm, type AnswerPoint } from './DecisionForm.tsx';
-import { diagnostic, EVENT_KIND_LABEL, terminalResumeCommand } from '../lib/diagnostics.ts';
+import { diagnostic, EVENT_KIND_LABEL, SOURCE_LABEL, terminalResumeCommand } from '../lib/diagnostics.ts';
 import { displayTasks, goalLabel } from '../lib/starter.ts';
 import { language, tr, type Message } from '../lib/i18n.ts';
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   AlertCircle,
-  AlertTriangle,
   ArrowDown,
   ArrowLeft,
   ArrowRight,
   BookOpen,
   Check,
-  ChevronDown,
   ChevronRight,
   Copy,
   CornerDownRight,
   FolderInput,
   GitFork,
+  History,
   Loader2,
-  Lock,
   Pencil,
   Play,
   Plus,
@@ -28,10 +27,10 @@ import {
   Square,
   Terminal,
   Trash2,
-  Unlock,
   X,
+  LockKeyhole,
 } from 'lucide-react';
-import { archivedTaskIds, HARNESSES } from '../../../shared/types.ts';
+import { archivedTaskIds, HARNESSES, supportsSeparateEffort } from '../../../shared/types.ts';
 import type {
   CrossReadRecord,
   Edge,
@@ -61,6 +60,8 @@ import {
 import { COST_NOTE, formatCost, SESSION_STRATEGY_LABEL, UsagePanel, zeroOutput } from './UsagePanel.tsx';
 import { markdownPreview, MarkdownView } from './MarkdownView.tsx';
 import { RunProgress } from './RunProgress.tsx';
+import { ResizeHandle } from './ResizeHandle.tsx';
+import { StatusLabel } from './StatusIcon.tsx';
 import {
   computeStaleBlastRadius,
   defaultModelLabel, getHarnessDisplayName,
@@ -70,6 +71,11 @@ import {
   isPointLive,
   runningRunId,
 } from '../lib/layout.ts';
+
+export interface LiveStream {
+  subscribe: (listener: () => void) => () => void;
+  getSnapshot: () => { runId: string; text: string } | null;
+}
 
 interface PointDrawerProps {
   usage?: UsageSummary | null;
@@ -91,7 +97,7 @@ interface PointDrawerProps {
   defaultEffort?: ReasoningEffort;
   initialTab: 'overview' | 'session';
   liveEventTick: number;
-  liveText: string;
+  liveStream: LiveStream;
   jumpBackPoint: { id: string; title: string } | null;
   onJumpBack: () => void;
   onNavigatePoint: (
@@ -162,7 +168,7 @@ export function PointDrawer({
   defaultEffort = 'high',
   initialTab,
   liveEventTick,
-  liveText,
+  liveStream,
   jumpBackPoint,
   onJumpBack,
   onNavigatePoint,
@@ -179,6 +185,11 @@ export function PointDrawer({
   onDeleteEdge,
 }: PointDrawerProps) {
   const [tab, setTab] = useState<'overview' | 'session'>(initialTab);
+  const panel = useRef<HTMLElement>(null);
+  // Opening a card from the graph hands the keyboard to its panel. App gives it back on close.
+  useLayoutEffect(() => {
+    if (document.activeElement?.closest('.tf-canvas-viewport')) panel.current?.focus({ preventScroll: true });
+  }, [point.id]);
   const [timelineScope, setTimelineScope] = useState<TimelineScope>('index');
 
   // Sync tab when caller explicitly switches point with a target tab
@@ -256,8 +267,8 @@ export function PointDrawer({
   const promptEditor = (
     <textarea
       id="drawer-prompt"
-      className="tf-textarea"
-      rows={5}
+      className="tf-textarea tf-quiet"
+      rows={2}
       placeholder={tr('描述这个探索点的目标、边界要求与期望产出…')}
       value={promptDraft}
       disabled={savingPrompt}
@@ -271,16 +282,9 @@ export function PointDrawer({
   const [preview, setPreview] = useState<PointContextPlan | null>(null);
   const contextPlan = preview?.pointId === point.id && preview.requestedMode === runContextMode &&
     preview.harness === point.harness ? preview : null;
-  const showHistory = !!latestRun && nextMode === null;
-  const pendingRerun = point.status === 'stale' || point.status === 'failed' || point.status === 'pending';
-  const [showCompiledPrompt, setShowCompiledPrompt] = useState(false);
-  const [promptSource, setPromptSource] = useState<'next' | 'last' | null>(null);
-  const promptViewSource = promptSource ?? (showHistory ? 'last' : 'next');
 
   useLayoutEffect(() => {
     setNextMode(null);
-    setShowCompiledPrompt(false);
-    setPromptSource(null);
   }, [point.id, latestRun?.id]);
 
   useEffect(() => {
@@ -314,16 +318,17 @@ export function PointDrawer({
   }, [point.id, original.conclusion?.summary]);
 
   // Upstream / downstream link picker
-  const [linkDirection, setLinkDirection] = useState<'upstream' | 'downstream'>('upstream');
+  const [linkDirection, setLinkDirection] = useState<'upstream' | 'downstream' | null>(null);
   const [selectedPeerId, setSelectedPeerId] = useState('');
   const [addingEdge, setAddingEdge] = useState(false);
   useEffect(() => {
-    setLinkDirection('upstream');
+    setLinkDirection(null);
     setSelectedPeerId('');
   }, [point.id]);
 
   // Header action states
   const [actionBusy, setActionBusy] = useState<string | null>(null);
+  const answeringRef = useRef(false);
   const [headerPanel, setHeaderPanel] = useState<'move' | 'delete' | null>(null);
   useEffect(() => {
     setHeaderPanel(null);
@@ -454,15 +459,45 @@ export function PointDrawer({
           : { fromPointId: point.id, toPointId: effectivePeerId },
       );
       setSelectedPeerId('');
+      setLinkDirection(null);
     } finally {
       setAddingEdge(false);
     }
   };
 
+  // On the details tab the question scrolls with what it asks about; over a session log it stays put.
+  const decision = needsDecision && (
+    <DecisionForm
+      key={decisionKey(point)}
+      point={point}
+      downstreamCount={blastPoints.length}
+      autoAdvance={goals.find((g) => g.id === point.goalId)?.autoAdvance}
+      disabled={promptDirty || actionBusy !== null || savingPrompt}
+      onAnswer={async (id, body) => {
+        answeringRef.current = true;
+        setActionBusy('answer');
+        try {
+          return await onAnswerPoint(id, body);
+        } finally {
+          answeringRef.current = false;
+          setActionBusy(cur => (cur === 'answer' ? null : cur));
+        }
+      }}
+    >
+      <div style={{ fontWeight: 600, fontSize: 'var(--text-caption)', color: 'var(--color-stale)' }}>
+        {tr('待拍板')}
+        {promptDirty && <div>{tr('请先撤销或保存意图与要求修改再拍板。保存修改后请重新核对问题。')}</div>}
+      </div>
+    </DecisionForm>
+  );
+
   return (
     <aside
+      ref={panel}
+      tabIndex={-1}
       className="tf-drawer"
       aria-label={tr('探索点详情：{0}', point.title)}
+      onWheel={scrollPanel}
     >
       {/* Jump-Back Breadcrumb — Only appears after jumping from another point */}
       {jumpBackPoint && (
@@ -488,268 +523,46 @@ export function PointDrawer({
       )}
 
       {/* Drawer Header */}
-      <div
-        style={{
-          padding: '14px 16px 12px',
-          borderBottom: '1px solid var(--color-border)',
-          display: 'flex',
-          flexDirection: 'column',
-          gap: 10,
-          flexShrink: 0,
-        }}
-      >
-        {/* Row 1: Editable Title + Close */}
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'flex-start',
-            justifyContent: 'space-between',
-            gap: 8,
-          }}
-        >
-          <div style={{ flex: 1, minWidth: 0 }}>
-            {editingTitle ? (
-              <input
-                className="tf-input"
-                style={{ fontWeight: 600, fontSize: 'var(--text-lead)' }}
-                value={titleDraft}
-                onChange={(e) => setTitleDraft(e.target.value)}
-                onBlur={() => void commitTitle()}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    void commitTitle();
-                  } else if (e.key === 'Escape') {
-                    e.stopPropagation();
-                    setTitleDraft(original.title);
-                    setEditingTitle(false);
-                  }
-                }}
-                autoFocus
-                aria-label={tr('编辑探索点标题')}
-              />
-            ) : (
-              <button
-                type="button"
-                onClick={() => setEditingTitle(true)}
-                title={tr('点击编辑标题')}
-                style={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: 6,
-                  maxWidth: '100%',
-                  border: 'none',
-                  background: 'transparent',
-                  padding: '2px 0',
-                  textAlign: 'left',
-                  cursor: 'pointer',
-                  fontSize: 'var(--text-lead)',
-                  fontWeight: 600,
-                  color: 'var(--color-ink)',
-                }}
-              >
-                <span className="tf-clamp-2">{point.title}</span>
-                <Pencil
-                  size={13}
-                  style={{ color: 'var(--color-muted)', flexShrink: 0 }}
-                />
-              </button>
-            )}
-
-            <div
-              style={{
-                display: 'flex',
-                flexWrap: 'wrap',
-                alignItems: 'center',
-                gap: 6,
-                marginTop: 6,
+      <div className="tf-drawer-header">
+        {task && <div className="tf-drawer-task tf-clamp-1" title={task.title}>{tr('任务')} · {task.title}</div>}
+        <div className="tf-drawer-heading">
+          {editingTitle ? (
+            <input
+              className="tf-input"
+              value={titleDraft}
+              onChange={(e) => setTitleDraft(e.target.value)}
+              onBlur={() => void commitTitle()}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  void commitTitle();
+                } else if (e.key === 'Escape') {
+                  e.stopPropagation();
+                  setTitleDraft(original.title);
+                  setEditingTitle(false);
+                }
               }}
-            >
-              <span className={`tf-badge ${statusMeta.badgeClass}`}>
-                <span className={`tf-dot ${statusMeta.dotClass}`} />
-                <span>{statusMeta.label}</span>
-              </span>
-              <span className="tf-badge tf-mono tf-tabular">
-                v{point.version}
-              </span>
-              {task && (
-                <span
-                  style={{
-                    fontSize: 'var(--text-caption)',
-                    color: 'var(--color-muted)',
-                  }}
-                >
-                  {task.title}
-                </span>
-              )}
-            </div>
-          </div>
-
-          <button
-            type="button"
-            className="tf-btn tf-btn-sm tf-btn-ghost"
-            disabled={moveBlocked || actionBusy !== null}
-            aria-expanded={headerPanel === 'move'}
-            title={moveBlocked ? tr('运行中无法移动') : tr('移动到其他目标或任务')}
-            onClick={() => setHeaderPanel(headerPanel === 'move' ? null : 'move')}
-          >
-            <FolderInput size={14} />
-            {tr('移动')}
-          </button>
+              autoFocus
+              aria-label={tr('编辑探索点标题')}
+            />
+          ) : (
+            <button type="button" className="tf-drawer-title" onClick={() => setEditingTitle(true)}
+              title={`${point.title}\n${tr('点击编辑标题')}`}>
+              <span className="tf-clamp-1">{point.title}</span>
+              <Pencil size={14} aria-hidden="true" />
+            </button>
+          )}
           <button
             type="button"
             className="tf-icon-btn"
-            onClick={onClose}
-            aria-label={tr('关闭探索点面板')}
-            title={tr('关闭 (Esc)')}
+            disabled={moveBlocked || actionBusy !== null}
+            aria-expanded={headerPanel === 'move'}
+            aria-label={tr('移动')}
+            title={moveBlocked ? tr('运行中无法移动') : tr('移动到其他目标或任务')}
+            onClick={() => setHeaderPanel(headerPanel === 'move' ? null : 'move')}
           >
-            <X size={16} />
+            <FolderInput size={16} />
           </button>
-        </div>
-
-        {runningId && <RunProgress runId={runningId} />}
-
-        <div className="tf-point-config">
-          <select
-            className="tf-select tf-mono"
-            value={point.harness}
-            disabled={live}
-            onChange={(e) =>
-              void onUpdatePoint(point.id, {
-                harness: e.target.value as HarnessKind,
-                model: null,
-              })
-            }
-            aria-label={tr('切换执行器')}
-          >
-            {HARNESSES.map((kind) => (
-              <option key={kind} value={kind}>{getHarnessDisplayName(kind)}</option>
-            ))}
-          </select>
-
-          <select
-            className="tf-select tf-mono tf-point-model"
-            value={point.model ?? ''}
-            title={point.model ? modelLabel(point.model) : defaultModel}
-            disabled={live || (!modelOptions.length && !point.model)}
-            onChange={(e) =>
-              void onUpdatePoint(point.id, {
-                model: e.target.value || null,
-              })
-            }
-            aria-label={tr('选择模型')}
-          >
-            <option value="">{defaultModel}</option>
-            {modelOptions.map((m) => (
-              <option key={m} value={m}>
-                {modelLabel(m)}
-              </option>
-            ))}
-            {point.model && !modelOptions.includes(point.model) && (
-              <option value={point.model}>{modelLabel(point.model)}</option>
-            )}
-          </select>
-
-          <PointEffort
-            harness={point.harness}
-            value={point.effort}
-            disabled={live}
-            onChange={effort => void onUpdatePoint(point.id, { effort })}
-          />
-
-          {!live && (
-            <select
-              className="tf-select"
-              aria-label={tr('下次运行模式')}
-              title={tr('仅影响下次手动运行')}
-              value={runContextMode}
-              disabled={gated || actionBusy !== null || savingPrompt}
-              onChange={(e) => {
-                setNextMode(e.target.value as PointContextPlan['requestedMode']);
-                setPromptSource('next');
-              }}
-            >
-              <option value="auto">{tr('自动')}</option>
-              <option value="fresh">{tr('洁净新建')}</option>
-              <option value="resume" disabled={!point.nativeSessionId}>{tr('续跑本点')}</option>
-            </select>
-          )}
-        </div>
-
-        <div className="tf-point-actions">
-          {canStop ? (
-            <button
-              type="button"
-              className="tf-btn tf-btn-sm tf-btn-danger"
-              disabled={actionBusy !== null}
-              onClick={async () => {
-                setActionBusy('stop');
-                try {
-                  await onStopPoint(point.id);
-                } finally {
-                  setActionBusy(null);
-                }
-              }}
-            >
-              {actionBusy === 'stop' ? (
-                <Loader2 size={12} className="animate-spin" />
-              ) : (
-                <Square size={12} />
-              )}
-              <span>{tr('停止')}</span>
-            </button>
-          ) : !notDue && (
-            <button
-              type="button"
-              className={needsDecision ? 'tf-btn tf-btn-sm' : 'tf-btn tf-btn-sm tf-btn-primary'}
-              disabled={gated || live || actionBusy !== null || savingPrompt}
-              onClick={() => void handleRun(runContextMode)}
-              aria-label={actionLabel}
-              title={live ? tr('请等当前运行结束后再继续执行。') : contextPlan ? diagnostic(contextPlan.strategySummary) : undefined}
-            >
-              {actionBusy === 'run' || savingPrompt ? (
-                <Loader2 size={12} className="animate-spin" />
-              ) : (
-                <Play size={12} />
-              )}
-              <span>{actionLabel}</span>
-            </button>
-          )}
-
-          <button
-            type="button"
-            className="tf-btn tf-btn-sm"
-            disabled={actionBusy !== null}
-            onClick={() => onContinuePoint(point)}
-            title={tr('在此节点后续接新探索点')}
-            aria-label={tr('续接新探索点')}
-          >
-            <CornerDownRight size={12} />
-            <span>{tr('续接')}</span>
-          </button>
-
-          <button
-            type="button"
-            className="tf-btn tf-btn-sm"
-            disabled={actionBusy !== null}
-            onClick={async () => {
-              setActionBusy('fork');
-              try {
-                await onForkPoint(point.id);
-              } finally {
-                setActionBusy(null);
-              }
-            }}
-            title={tr('分叉为平行对比探索点')}
-          >
-            {actionBusy === 'fork' ? (
-              <Loader2 size={12} className="animate-spin" />
-            ) : (
-              <GitFork size={12} />
-            )}
-            <span>{tr('分叉')}</span>
-          </button>
-
           <button
             type="button"
             className="tf-icon-btn"
@@ -759,7 +572,23 @@ export function PointDrawer({
             aria-label={tr('删除探索点')}
             title={live ? tr('运行中无法删除') : tr('删除探索点')}
           >
-            <Trash2 size={14} />
+            <Trash2 size={16} />
+          </button>
+          <button type="button" className="tf-btn tf-btn-ghost" onClick={onClose}
+            aria-label={tr('关闭探索点面板')} title={tr('关闭 (Esc)')}>
+            <X size={16} />
+            <span>{tr('关闭')}</span>
+          </button>
+        </div>
+        {runningId && <RunProgress runId={runningId} />}
+        <div className="tf-segmented tf-drawer-tabs" role="tablist" aria-label={tr('探索点视角切换')}>
+          <button type="button" role="tab" className="tf-segmented-item" aria-selected={tab === 'overview'} data-active={tab === 'overview'} onClick={() => setTab('overview')}>
+            {tr('详情')}
+          </button>
+          <button type="button" role="tab" className="tf-segmented-item" aria-selected={tab === 'session'} data-active={tab === 'session'} onClick={() => setTab('session')}>
+            <History size={16} aria-hidden="true" />
+            <span>{tr('轨迹')}</span>
+            {runningId && <span className="tf-dot tf-dot-running-live" />}
           </button>
         </div>
       </div>
@@ -817,14 +646,7 @@ export function PointDrawer({
 
       {/* Contextual State Banners (Shown ONLY when applicable) */}
       {notDue && (
-        <div
-          style={{
-            padding: '12px 16px',
-            borderBottom: '1px solid var(--color-border)',
-            background: 'var(--color-surface-soft)',
-            flexShrink: 0,
-          }}
-        >
+        <div className="tf-notice" style={{ display: 'block' }}>
           <div style={{ fontWeight: 600, fontSize: 'var(--text-caption)' }}>
             {tr('尚未轮到拍板')}
           </div>
@@ -834,7 +656,7 @@ export function PointDrawer({
             </div>
           )}
           <div style={{ fontSize: 'var(--text-caption)', color: 'var(--color-muted)' }}>
-            {tr('等待前置完成：{0}', upstreamEdges
+            {tr('等待上游完成：{0}', upstreamEdges
               .map((e) => pointsById.get(e.fromPointId))
               .filter((p) => p?.status !== 'done')
               .map((p) => p?.title)
@@ -843,69 +665,15 @@ export function PointDrawer({
         </div>
       )}
 
-      {needsDecision && (
-        <DecisionForm
-          key={decisionKey(point)}
-          point={point}
-          downstreamCount={blastPoints.length}
-          disabled={promptDirty || actionBusy !== null || savingPrompt}
-          onAnswer={async (id, body) => {
-            setActionBusy('answer');
-            try {
-              return await onAnswerPoint(id, body);
-            } finally {
-              setActionBusy(null);
-            }
-          }}
-        >
-          <div style={{ fontWeight: 600, fontSize: 'var(--text-caption)', color: 'var(--color-stale)' }}>
-            {tr('待人工拍板')}
-            {promptDirty && <div>{tr('请先撤销或保存指令修改再拍板。保存修改后请重新核对问题。')}</div>}
-          </div>
-        </DecisionForm>
-      )}
-
-      {point.status === 'stale' && (
-        <div
-          style={{
-            padding: '10px 16px',
-            borderBottom: '1px dashed var(--color-stale)',
-            background: 'var(--color-stale-soft)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 10,
-            flexShrink: 0,
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'flex-start', gap: 8, minWidth: 0 }}>
-            <AlertTriangle
-              size={15}
-              style={{ color: 'var(--color-stale)', flexShrink: 0, marginTop: 2 }}
-            />
-            <div style={{ fontSize: 'var(--text-caption)', color: 'var(--color-ink)', lineHeight: 1.45 }}>
-              <strong>{tr('已过期：')}</strong>
-              {point.staleReason ? diagnostic(point.staleReason) : tr('上游探索点已更新，建议重新计算以同步最新上下文。')}
-            </div>
-          </div>
-        </div>
-      )}
+      {tab !== 'overview' && decision}
 
       {point.status === 'failed' && (() => {
         const interrupted = latestRun?.status === 'interrupted';
         const canResumeInterrupted = interrupted && Boolean(point.nativeSessionId);
         return (
           <div
-            style={{
-              padding: '10px 16px',
-              borderBottom: '1px solid var(--color-danger)',
-              background: 'var(--color-danger-soft)',
-              display: 'flex',
-              alignItems: 'flex-start',
-              justifyContent: 'space-between',
-              gap: 10,
-              flexShrink: 0,
-            }}
+            className="tf-notice"
+            data-tone="danger"
           >
             <div style={{ display: 'flex', alignItems: 'flex-start', gap: 8, minWidth: 0 }}>
               <AlertCircle
@@ -924,12 +692,12 @@ export function PointDrawer({
                   <>
                     <strong>{tr('上次执行被意外中断（如服务重启）：')}</strong>
                     {canResumeInterrupted
-                      ? tr('中断前的上下文与文件进度已保留，点「从断点续跑」可接着继续，无需重做。')
-                      : tr('中断时尚未生成原生会话，可直接重新运行。')}
+                      ? tr('中断前的上下文与文件进度已保留，点「从断点续跑」可接着做。')
+                      : tr('中断时尚未生成原生会话，可直接重跑。')}
                   </>
                 ) : (
                   <span className="tf-mono">
-                    {latestRun?.error || tr('上次运行失败，请切换到 Session 透视查看详细错误。')}
+                    {latestRun?.error || tr('上次运行失败，请打开轨迹查看详细错误。')}
                   </span>
                 )}
               </div>
@@ -940,7 +708,7 @@ export function PointDrawer({
                 className="tf-btn tf-btn-sm"
                 style={{ flexShrink: 0 }}
                 disabled={actionBusy !== null}
-                title={tr('稍后会自动续跑本点；取消后不会再自动启动')}
+                title={tr('稍后会自动续跑；取消后不会再自动启动')}
                 onClick={async () => {
                   setActionBusy('stop');
                   try {
@@ -978,54 +746,49 @@ export function PointDrawer({
         );
       })()}
 
-      {/* Drawer Tab Bar */}
-      <div
-        role="tablist"
-        aria-label={tr('探索点视角切换')}
-        style={{
-          display: 'flex',
-          padding: '0 16px',
-          gap: 16,
-          borderBottom: '1px solid var(--color-border)',
-          flexShrink: 0,
-        }}
-      >
-        <DrawerTabButton
-          active={tab === 'overview'}
-          onClick={() => setTab('overview')}
-        >
-          {tr('详情')}
-        </DrawerTabButton>
-        <DrawerTabButton
-          active={tab === 'session'}
-          onClick={() => setTab('session')}
-        >
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-            <span>Session</span>
-            {runningId && <span className="tf-dot tf-dot-running-live" />}
-          </span>
-        </DrawerTabButton>
-      </div>
-
       {/* Tab 1: Details */}
       {tab === 'overview' && (
-        <div
-          style={{
-            flex: 1,
-            minHeight: 0,
-            overflowY: 'auto',
-            padding: '16px',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 20,
-          }}
-        >
+        <div className="tf-drawer-body" key={point.id}>
+          {/* A person deciding needs what an agent downstream would be given. */}
+          {needsDecision && upstreamEdges.length > 0 && (
+            <section className="tf-section">
+              <span className="tf-section-title">{tr('待审阅')}</span>
+              {upstreamEdges.map(({ fromPointId }) => {
+                const input = pointsById.get(fromPointId);
+                return input && (
+                  <div key={input.id} style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: 10 }}>
+                    <button type="button" className="tf-btn tf-btn-sm tf-btn-ghost" title={tr('跳转到 {0}', input.title)}
+                      style={{ padding: 0, fontWeight: 600, color: 'var(--color-link)' }}
+                      onClick={() => onNavigatePoint(input.id, 'overview', true)}>
+                      <span className="tf-clamp-1">{input.title}</span>
+                    </button>
+                    {input.conclusion
+                      ? <ConclusionContent conclusion={input.conclusion} />
+                      : <span style={{ color: 'var(--color-muted)' }}>{tr('暂无已提交的结论')}</span>}
+                  </div>
+                );
+              })}
+            </section>
+          )}
+          {decision}
+          <div className="tf-point-status">
+            {/* The question above already says this. */}
+            {!needsDecision && <StatusLabel meta={statusMeta} />}
+            <span className="tf-point-attributes">
+              <span>{tr('版本 {0}', point.version)}</span>
+              </span>
+          </div>
+          {point.status === 'stale' && (
+            <p className="tf-point-reason">
+              {point.staleReason ? diagnostic(point.staleReason) : tr('上游探索点已更新，建议重跑以同步最新内容。')}
+            </p>
+          )}
           {point.spawnedByRunId && (
             <div className="tf-spawn-lineage">
               <GitFork size={13} aria-hidden="true" />
               {spawnParent ? (
                 <>
-                  {tr('由节点')}
+                  {tr('派生自')}
                   <button
                     type="button"
                     className="tf-btn tf-btn-sm tf-btn-ghost"
@@ -1034,15 +797,12 @@ export function PointDrawer({
                   >
                     <span className="tf-clamp-1">{spawnParent.title}</span>
                   </button>
-                  {tr('自动派生')}
                 </>
               ) : tr('由 Agent 运行自动派生')}
             </div>
           )}
-          {latestRun && <UsagePanel key={point.id} usage={usage} runs={runs} point />}
-          {latestRun?.usage && <RunTelemetry run={latestRun} latest />}
           {/* Unified Intent & Requirements + Quiet Human Lock */}
-          <section style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <section className="tf-section">
             <div
               style={{
                 display: 'flex',
@@ -1054,40 +814,18 @@ export function PointDrawer({
               <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
                 <label
                   htmlFor="drawer-prompt"
-                  style={{
-                    fontWeight: 600,
-                    fontSize: 'var(--text-caption)',
-                    color: 'var(--color-body)',
-                  }}
+                  className="tf-section-title"
                 >
                   {tr('意图与要求')}
                 </label>
-                <button
-                  type="button"
-                  className={`tf-badge ${point.lockedByHuman ? 'tf-badge-lock' : 'tf-badge-draft'}`}
-                  style={{ height: 22, padding: '0 7px' }}
-                  disabled={togglingLock || savingPrompt}
-                  onClick={() => void handleToggleLock()}
-                  title={
-                    point.lockedByHuman
-                      ? tr('人工确认内容，AI 规划不会静默覆盖；点击可解锁')
-                      : tr('AI 自动生成的草稿，规划时可更新；点击可锁定')
-                  }
-                  aria-pressed={point.lockedByHuman}
-                >
-                  {point.lockedByHuman ? (
-                    <>
-                      <Lock size={11} />
-                      <span>{tr('已锁定')}</span>
-                    </>
-                  ) : (
-                    <>
-                      <Unlock size={11} />
-                      <span>{tr('AI 草稿')}</span>
-                    </>
-                  )}
-                </button>
               </div>
+              <button type="button" className="tf-switch tf-lock-toggle" aria-pressed={point.lockedByHuman}
+                title={tr('AI 规划不会静默改写此探索点的标题和意图与要求，不影响编辑和运行。')}
+                disabled={togglingLock || savingPrompt} onClick={() => void handleToggleLock()}>
+                <LockKeyhole size={14} aria-hidden="true" />
+                <span>{tr('人工锁定')}</span>
+                <span className="tf-switch-track" aria-hidden="true" />
+              </button>
               {promptDirty && (
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                   <button
@@ -1113,28 +851,20 @@ export function PointDrawer({
               <>
                 <div>{point.prompt}</div>
                 <details>
-                  <summary>{tr('查看或编辑原始指令')}</summary>
+                  <summary>{tr('查看或编辑原始 Prompt')}</summary>
                   {promptEditor}
                 </details>
               </>
             )}
             {promptDirty && blastPoints.length > 0 && (
               <div style={{ fontSize: 'var(--text-caption)', color: 'var(--color-stale)' }}>
-                {tr('保存后会影响后续 {0} 步，已完成的结果需重新检查。', blastPoints.length)}
+                {tr('保存后会影响 {0} 个下游探索点，已完成的结果需重新检查。', blastPoints.length)}
               </div>
             )}
           </section>
 
           {/* Conclusion & Artifacts */}
-          <section
-            style={{
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 10,
-              paddingTop: 14,
-              borderTop: '1px solid var(--color-border)',
-            }}
-          >
+          <section className="tf-section">
             <div
               style={{
                 display: 'flex',
@@ -1142,9 +872,7 @@ export function PointDrawer({
                 justifyContent: 'space-between',
               }}
             >
-              <span style={{ fontWeight: 600, fontSize: 'var(--text-caption)', color: 'var(--color-body)' }}>
-                {tr('结论与产物')}
-              </span>
+              <span className="tf-section-title">{tr('当前结论')}</span>
               <button
                 type="button"
                 className="tf-btn tf-btn-sm tf-btn-ghost"
@@ -1165,7 +893,7 @@ export function PointDrawer({
                   rows={4}
                   value={conclusionDraft}
                   onChange={(e) => setConclusionDraft(e.target.value)}
-                  placeholder={tr('撰写或修正该探索点的核心结论…')}
+                  placeholder={tr('填写或修改结论…')}
                 />
                 <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
                   <button
@@ -1186,40 +914,7 @@ export function PointDrawer({
               </form>
             ) : point.conclusion ? (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                <MarkdownView text={point.conclusion.summary} />
-
-                {point.conclusion.highlights.length > 0 && (
-                  <ul
-                    style={{
-                      margin: 0,
-                      paddingLeft: 18,
-                      display: 'flex',
-                      flexDirection: 'column',
-                      gap: 4,
-                      color: 'var(--color-body)',
-                      lineHeight: 1.55,
-                    }}
-                  >
-                    {point.conclusion.highlights.map((h, i) => (
-                      <li key={i}>{h}</li>
-                    ))}
-                  </ul>
-                )}
-
-                {point.conclusion.artifacts.length > 0 && (
-                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-                    {point.conclusion.artifacts.map((art, i) => (
-                      <span
-                        key={i}
-                        className="tf-badge tf-mono"
-                        style={{ maxWidth: '100%' }}
-                        title={art}
-                      >
-                        <span className="tf-clamp-1">{art}</span>
-                      </span>
-                    ))}
-                  </div>
-                )}
+                <ConclusionContent conclusion={point.conclusion} />
 
                 <div
                   className="tf-mono"
@@ -1228,7 +923,7 @@ export function PointDrawer({
                     color: 'var(--color-muted)',
                   }}
                 >
-                  {tr('来源')} {point.conclusion.source} {tr('· 更新于')}{' '}
+                  {tr('来源：{0}', tr(SOURCE_LABEL[point.conclusion.source]))} {tr('· 更新于')}{' '}
                   {formatRelativeTime(point.conclusion.updatedAt)}
                 </div>
               </div>
@@ -1240,269 +935,230 @@ export function PointDrawer({
                 }}
               >
                 {notDue
-                  ? tr('前置完成后即可拍板。')
+                  ? tr('上游完成后即可拍板。')
                   : needsDecision
                   ? tr('请在上方回答问题，确认后会在这里显示你的决定。')
-                  : tr('点击上方「运行」，完成后在这里查看结果。')}
+                  : live ? tr('正在运行，完成后在这里显示结果。')
+                  : tr('点击下方「运行」，完成后在这里查看结果。')}
               </div>
             )}
           </section>
 
-          {(showHistory || contextPlan) && (
-            <section
-              style={{
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 10,
-                paddingTop: 14,
-                borderTop: '1px solid var(--color-border)',
-              }}
-            >
-              <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
-                <span style={{ fontWeight: 600, fontSize: 'var(--text-caption)', color: 'var(--color-body)' }}>
-                  {tr('上下文构成')}
-                </span>
-                {showHistory && (
-                  <span className="tf-badge">{tr('当前策略：')}{tr(SESSION_STRATEGY_LABEL[latestRun.sessionStrategy ?? 'unknown'])}</span>
-                )}
-                {contextPlan && (!showHistory || pendingRerun) && (
-                  <span className="tf-badge" title={diagnostic(contextPlan.strategySummary)}>
-                    {tr('下次运行策略：')}{tr(SESSION_STRATEGY_LABEL[contextPlan.sessionStrategy])}
-                  </span>
-                )}
-              </div>
+          {latestRun && (
+            <button type="button" className="tf-btn tf-open-session" onClick={() => setTab('session')}>
+              <History size={16} aria-hidden="true" />
+              <span>{tr('查看轨迹')}</span>
+            </button>
+          )}
 
-              {showHistory && !pendingRerun && contextPlan && (contextPlan.upstreams.length > 0 || contextPlan.hasSelfSyncDelta) && (
-                <div className="tf-context-reason">{tr('下次运行预览')}</div>
-              )}
-
-              {contextPlan?.fallbackReason && (
-                <div className="tf-context-reason" style={{ overflowWrap: 'anywhere' }}>
-                  <span className="tf-badge tf-badge-needs_human">{tr('下次降级为洁净新会话')}</span>{' '}
-                  {diagnostic(contextPlan.fallbackReason)}{tr('。将重新注入目标和任务要求，使用上游 L0 卡片并按需跨读。')}
-                </div>
-              )}
-
-              {contextPlan && (contextPlan.hasSelfSyncDelta || contextPlan.upstreams.some((up) => up.hasSyncDelta)) && (
-                <div>
-                  <span className="tf-badge tf-badge-xread">{tr('下次将注入人工修订增量（Sync Delta）')}</span>
-                  {contextPlan.hasSelfSyncDelta && <span className="tf-context-reason"> {tr('· 本点')}</span>}
-                </div>
-              )}
-
-              {contextPlan && contextPlan.upstreams.length > 0 && (
-                <div className="tf-context-list">
-                  {contextPlan.upstreams.map((up) => (
-                    <div key={up.pointId}>
-                      <div
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          gap: 8,
-                        }}
-                      >
-                        <button
-                          type="button"
-                          onClick={() => onNavigatePoint(up.pointId, 'overview', true)}
-                          className="tf-clamp-1"
-                          style={{
-                            border: 'none',
-                            background: 'transparent',
-                            padding: 0,
-                            cursor: 'pointer',
-                            color: 'var(--color-ink)',
-                            fontWeight: 500,
-                            fontSize: 'var(--text-caption)',
-                            textAlign: 'left',
-                            flex: 1,
-                            minWidth: 0,
-                          }}
-                          title={tr('跳转到 {0}', pointsById.get(up.pointId)?.title ?? up.title)}
-                        >
-                          {pointsById.get(up.pointId)?.title ?? up.title}
-                        </button>
-                        <span
-                          className={`tf-badge ${
-                            up.delivery === 'inherited_prefix'
-                              ? 'tf-badge-done'
-                              : up.delivery === 'card_and_read'
-                                ? 'tf-badge-xread'
-                                : ''
-                          }`}
-                          style={{ height: 20, padding: '0 6px', flexShrink: 0 }}
-                        >
-                          {up.delivery === 'inherited_prefix'
-                            ? tr(SESSION_STRATEGY_LABEL[contextPlan.sessionStrategy])
-                            : up.delivery === 'inline_text'
-                              ? tr('直接内联文本')
-                              : tr('摘要 + 按需跨读')}
-                        </span>
-                      </div>
-                      <div className="tf-context-reason">{diagnostic(up.reason)}</div>
-                      {up.hasSyncDelta && (
-                        <div className="tf-context-reason">Sync Delta · {up.syncDeltaReason ? diagnostic(up.syncDeltaReason) : tr('已同步上游修订')}</div>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              <div>
-                <button
-                  type="button"
-                  className="tf-btn tf-btn-sm tf-btn-ghost"
-                  style={{ padding: '0 6px' }}
-                  onClick={() => setShowCompiledPrompt((v) => !v)}
+          <section className="tf-section">
+            <span className="tf-section-title">{tr('运行设置')}</span>
+            <div className="tf-point-config">
+              <div className="tf-field">
+                <span>{tr('执行器')}</span>
+                <HarnessIcon kind={point.harness} />
+                <select
+                  className="tf-select tf-mono"
+                  value={point.harness}
+                  disabled={live}
+                  onChange={(e) =>
+                    void onUpdatePoint(point.id, {
+                      harness: e.target.value as HarnessKind,
+                      model: null,
+                    })
+                  }
+                  aria-label={tr('切换执行器')}
                 >
-                  {showCompiledPrompt ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                  <span>{showCompiledPrompt ? tr('收起输入 Prompt 原文') : tr('查看输入 Prompt 原文')}</span>
-                </button>
-
-                {showCompiledPrompt && (
-                  <div style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 6 }}>
-                    {latestRun && contextPlan && (
-                      <div style={{ display: 'flex', gap: 6 }}>
-                        <button
-                          type="button"
-                          className="tf-btn tf-btn-sm"
-                          style={{
-                            height: 24,
-                            background:
-                              promptViewSource === 'next' ? 'var(--color-surface-soft)' : 'transparent',
-                          }}
-                          onClick={() => setPromptSource('next')}
-                        >
-                          {tr('下次运行预编译')}
-                        </button>
-                        <button
-                          type="button"
-                          className="tf-btn tf-btn-sm"
-                          style={{
-                            height: 24,
-                            background:
-                              promptViewSource === 'last' ? 'var(--color-surface-soft)' : 'transparent',
-                          }}
-                          onClick={() => setPromptSource('last')}
-                        >
-                          {tr('上次运行实际输入')}
-                        </button>
-                      </div>
-                    )}
-                    <pre
-                      className="tf-md-pre tf-mono"
-                      style={{ maxHeight: 240, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}
-                    >
-                      {(promptViewSource === 'last' || !contextPlan) && latestRun
-                        ? latestRun.compiledPrompt
-                        : contextPlan?.compiledPrompt}
-                    </pre>
-                  </div>
-                )}
+                  {HARNESSES.map((kind) => (
+                    <option key={kind} value={kind}>{getHarnessDisplayName(kind)}</option>
+                  ))}
+                </select>
               </div>
+              <div className="tf-field">
+                <span>{tr('模型')}</span>
+                <select
+                  className="tf-select tf-mono tf-point-model"
+                  value={point.model ?? ''}
+                  title={point.model ? modelLabel(point.model) : defaultModel}
+                  disabled={live || (!modelOptions.length && !point.model)}
+                  onChange={(e) =>
+                    void onUpdatePoint(point.id, {
+                      model: e.target.value || null,
+                    })
+                  }
+                  aria-label={tr('选择模型')}
+                >
+                  <option value="">{defaultModel}</option>
+                  {modelOptions.map((m) => (
+                    <option key={m} value={m}>
+                      {modelLabel(m)}
+                    </option>
+                  ))}
+                  {point.model && !modelOptions.includes(point.model) && (
+                    <option value={point.model}>{modelLabel(point.model)}</option>
+                  )}
+                </select>
+              </div>
+              {supportsSeparateEffort(point.harness) && (
+                <div className="tf-field">
+                  <span>{tr('思考强度')}</span>
+                  <PointEffort harness={point.harness} value={point.effort} disabled={live}
+                    onChange={effort => void onUpdatePoint(point.id, { effort })} />
+                </div>
+              )}
+              {!live && (
+                <div className="tf-field">
+                  <span>{tr('下次运行模式')}</span>
+                  <select
+                    className="tf-select"
+                    aria-label={tr('下次运行模式')}
+                    title={tr('仅影响下次手动运行')}
+                    value={runContextMode}
+                    disabled={gated || actionBusy !== null || savingPrompt}
+                    onChange={(e) => setNextMode(e.target.value as PointContextPlan['requestedMode'])}
+                  >
+                    <option value="auto">{tr('自动')}</option>
+                    <option value="fresh">{tr('洁净新建')}</option>
+                    <option value="resume" disabled={!point.nativeSessionId}>{tr('续跑探索点')}</option>
+                  </select>
+                </div>
+              )}
+            </div>
+          </section>
+
+          {(latestRun || contextPlan) && (
+            <section className="tf-section">
+              <span className="tf-section-title">{tr('上下文构成')}</span>
+
+              {contextPlan && (
+                <div className="tf-context" role="group" aria-label={tr('下次运行预编译')}>
+                  <div className="tf-context-head">
+                    <span>{tr('下次运行预编译')}</span>
+                    <strong>{tr(SESSION_STRATEGY_LABEL[contextPlan.sessionStrategy])}</strong>
+                  </div>
+                  {/* Each input below gives its own reason, and a clean session needs none. */}
+                  {!contextPlan.upstreams.length && contextPlan.sessionStrategy !== 'fresh' && (
+                    <p className="tf-context-reason">{diagnostic(contextPlan.strategySummary)}</p>
+                  )}
+                  {contextPlan.fallbackReason && (
+                    <p className="tf-context-reason" data-tone="warning">
+                      <strong>{tr('下次降级为洁净新会话')}</strong>{' '}
+                      {diagnostic(contextPlan.fallbackReason)}{tr('。将重新注入目标和任务要求，使用上游 L0 卡片并按需跨读。')}
+                    </p>
+                  )}
+                  {contextPlan.hasSelfSyncDelta && (
+                    <p className="tf-context-reason" data-tone="accent">{tr('下次将注入人工修订增量（Sync Delta）')} {tr('· 当前探索点')}</p>
+                  )}
+                  {contextPlan.upstreams.length > 0 && (
+                    <ul className="tf-context-list">
+                      {contextPlan.upstreams.map((up) => {
+                        const title = pointsById.get(up.pointId)?.title ?? up.title;
+                        return (
+                          <li key={up.pointId}>
+                            <div>
+                              <button type="button" className="tf-clamp-1" title={tr('跳转到 {0}', title)}
+                                onClick={() => onNavigatePoint(up.pointId, 'overview', true)}>
+                                {title}
+                              </button>
+                              <span>
+                                {up.delivery === 'inherited_prefix'
+                                  ? tr(SESSION_STRATEGY_LABEL[contextPlan.sessionStrategy])
+                                  : up.delivery === 'inline_text' ? tr('直接内联文本') : tr('摘要 + 按需跨读')}
+                              </span>
+                            </div>
+                            <p className="tf-context-reason">{diagnostic(up.reason)}</p>
+                            {up.hasSyncDelta && (
+                              <p className="tf-context-reason" data-tone="accent">
+                                Sync Delta · {up.syncDeltaReason ? diagnostic(up.syncDeltaReason) : tr('已同步上游修订')}
+                              </p>
+                            )}
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                  <PromptText key={`next-${point.id}-${latestRun?.id}`} label={tr('查看将要发送的 Prompt')} text={contextPlan.compiledPrompt} />
+                </div>
+              )}
+
+              {latestRun && (
+                <div className="tf-context" role="group" aria-label={tr('上次运行实际输入')}>
+                  <div className="tf-context-head">
+                    <span>{tr('上次运行实际输入')}</span>
+                    <strong>{tr(SESSION_STRATEGY_LABEL[latestRun.sessionStrategy ?? 'unknown'])}</strong>
+                  </div>
+                  {latestRun.usage && <RunTelemetry run={latestRun} />}
+                  <PromptText key={`last-${latestRun.id}`} label={tr('查看实际发送的 Prompt')} text={latestRun.compiledPrompt} />
+                  <UsagePanel key={point.id} usage={usage} runs={runs} point />
+                </div>
+              )}
             </section>
           )}
 
-          {/* Upstream / Downstream Links — Single Relation, Ultra-Clean Pills */}
-          <section
-            style={{
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 10,
-              paddingTop: 14,
-              borderTop: '1px solid var(--color-border)',
-            }}
-          >
-            <span style={{ fontWeight: 600, fontSize: 'var(--text-caption)', color: 'var(--color-body)' }}>
-              {tr('上下游关联')}
-            </span>
-
-            {upstreamEdges.length === 0 && downstreamEdges.length === 0 ? (
-              <div
-                style={{
-                  fontSize: 'var(--text-caption)',
-                  color: 'var(--color-muted)',
-                }}
-              >
-                {tr('暂无关联节点')}
-              </div>
-            ) : (
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-                {upstreamEdges.map((edge) => {
-                  const peer = pointsById.get(edge.fromPointId);
-                  return (
-                    <LinkPill
-                      key={edge.id}
-                      direction="前置"
-                      peerTitle={peer?.title ?? edge.fromPointId}
-                      onJump={() => onNavigatePoint(edge.fromPointId, 'overview', true)}
-                      onDelete={() => void onDeleteEdge(edge.id)}
-                    />
-                  );
-                })}
-                {downstreamEdges.map((edge) => {
-                  const peer = pointsById.get(edge.toPointId);
-                  return (
-                    <LinkPill
-                      key={edge.id}
-                      direction="下游"
-                      peerTitle={peer?.title ?? edge.toPointId}
-                      onJump={() => onNavigatePoint(edge.toPointId, 'overview', true)}
-                      onDelete={() => void onDeleteEdge(edge.id)}
-                    />
-                  );
-                })}
-              </div>
-            )}
-
-            {(availableUpstreamPoints.length > 0 || availableDownstreamPoints.length > 0) && (
-              <form
-                onSubmit={handleAddEdge}
-                style={{ display: 'flex', alignItems: 'center', gap: 6 }}
-              >
-                <select
-                  className="tf-select"
-                  style={{ width: 'auto', flexShrink: 0, height: 30, fontSize: 'var(--text-caption)', padding: '0 6px' }}
-                  value={linkDirection}
-                  onChange={(e) => {
-                    setLinkDirection(e.target.value as 'upstream' | 'downstream');
-                    setSelectedPeerId('');
-                  }}
-                  aria-label={tr('关联方向')}
-                >
-                  <option value="upstream">{tr('前置')}</option>
-                  <option value="downstream">{tr('下游')}</option>
-                </select>
-                <select
-                  className="tf-select"
-                  style={{ flex: 1, minWidth: 0, height: 30, fontSize: 'var(--text-caption)', textOverflow: 'ellipsis' }}
-                  value={effectivePeerId}
-                  title={pointsById.get(effectivePeerId)?.title}
-                  onChange={(e) => setSelectedPeerId(e.target.value)}
-                  disabled={linkCandidates.length === 0}
-                  aria-label={linkDirection === 'upstream' ? tr('选择前置探索点') : tr('选择下游探索点')}
-                >
-                  <option value="">
-                    {linkCandidates.length === 0
-                      ? (linkDirection === 'upstream' ? tr('无可添加的前置点') : tr('无可添加的下游点'))
-                      : (linkDirection === 'upstream' ? tr('选择前置探索点…') : tr('选择下游探索点…'))}
-                  </option>
-                  {linkCandidates.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.title}
-                    </option>
-                  ))}
-                </select>
-                <button
-                  type="submit"
-                  className="tf-btn tf-btn-sm"
-                  disabled={!effectivePeerId || addingEdge}
-                >
-                  <Plus size={12} />
-                  <span>{addingEdge ? tr('关联…') : tr('关联')}</span>
-                </button>
-              </form>
-            )}
+          <section className="tf-section">
+            <span className="tf-section-title">{tr('上下游关联')}</span>
+            {(['upstream', 'downstream'] as const).map((direction) => {
+              const up = direction === 'upstream';
+              const links = up ? upstreamEdges : downstreamEdges;
+              const candidates = up ? availableUpstreamPoints : availableDownstreamPoints;
+              const adding = linkDirection === direction;
+              return (
+                <div key={direction} className="tf-links" role="group" aria-label={up ? tr('上游') : tr('下游')}>
+                  <div className="tf-links-head">
+                    <span>{up ? tr('上游') : tr('下游')}</span>
+                    <span className="tf-tabular">{links.length}</span>
+                    {candidates.length > 0 && !adding && (
+                      <button type="button" className="tf-btn tf-btn-sm tf-btn-ghost"
+                        aria-label={up ? tr('添加上游探索点') : tr('添加下游探索点')}
+                        onClick={() => { setLinkDirection(direction); setSelectedPeerId(''); }}>
+                        <Plus size={14} />
+                        <span>{tr('添加')}</span>
+                      </button>
+                    )}
+                  </div>
+                  {links.map((edge) => {
+                    const peerId = up ? edge.fromPointId : edge.toPointId;
+                    const peer = pointsById.get(peerId);
+                    const title = peer?.title ?? peerId;
+                    return (
+                      <div key={edge.id} className="tf-link-row">
+                        <button type="button" title={tr('跳转到 {0}', title)} onClick={() => onNavigatePoint(peerId, 'overview', true)}>
+                          <span className="tf-clamp-1">{title}</span>
+                          {peer && (
+                            <StatusLabel meta={getStatusPresentation(
+                              peer.status, isPointLive(peer, liveRunIds), isFutureHumanGate(peer, pointsById, edges),
+                            )} />
+                          )}
+                        </button>
+                        <button type="button" className="tf-icon-btn" onClick={() => void onDeleteEdge(edge.id)}
+                          aria-label={tr('移除与 {0} 的关联', title)} title={tr('移除关联（两个探索点都会保留）')}>
+                          <X size={14} />
+                        </button>
+                      </div>
+                    );
+                  })}
+                  {adding && (
+                    <form className="tf-link-form" onSubmit={handleAddEdge}>
+                      <select
+                        className="tf-select"
+                        autoFocus
+                        value={effectivePeerId}
+                        title={pointsById.get(effectivePeerId)?.title}
+                        onChange={(e) => setSelectedPeerId(e.target.value)}
+                        aria-label={up ? tr('选择上游探索点') : tr('选择下游探索点')}
+                      >
+                        <option value="">{up ? tr('选择上游探索点…') : tr('选择下游探索点…')}</option>
+                        {candidates.map((p) => <option key={p.id} value={p.id}>{p.title}</option>)}
+                      </select>
+                      <button type="button" className="tf-btn tf-btn-ghost" onClick={() => setLinkDirection(null)}>{tr('取消')}</button>
+                      <button type="submit" className="tf-btn" disabled={!effectivePeerId || addingEdge}>
+                        {addingEdge ? tr('关联…') : tr('关联')}
+                      </button>
+                    </form>
+                  )}
+                </div>
+              );
+            })}
           </section>
         </div>
       )}
@@ -1515,7 +1171,7 @@ export function PointDrawer({
           runs={runs}
           runningId={runningId}
           liveEventTick={liveEventTick}
-          liveText={liveText}
+          liveStream={liveStream}
           crossReads={crossReads}
           pointsById={pointsById}
           scope={timelineScope}
@@ -1523,6 +1179,82 @@ export function PointDrawer({
           onNavigatePoint={onNavigatePoint}
         />
       )}
+      {(tab === 'overview' || live) && (
+        <div className="tf-point-actions">
+          {canStop ? (
+            <button
+              type="button"
+              className="tf-btn tf-btn-danger"
+              disabled={actionBusy !== null && actionBusy !== 'answer'}
+              onClick={async () => {
+                setActionBusy('stop');
+                try {
+                  await onStopPoint(point.id);
+                } finally {
+                  setActionBusy(cur => (cur === 'stop' ? (answeringRef.current ? 'answer' : null) : cur));
+                }
+              }}
+            >
+              {actionBusy === 'stop' ? (
+                <Loader2 size={16} className="animate-spin" />
+              ) : (
+                <Square size={16} />
+              )}
+              <span>{tr('停止')}</span>
+            </button>
+          ) : !gated && (
+            <button
+              type="button"
+              className={point.status === 'done' && !promptDirty ? 'tf-btn' : 'tf-btn tf-btn-primary'}
+              disabled={live || actionBusy !== null || savingPrompt}
+              onClick={() => void handleRun(runContextMode)}
+              aria-label={actionLabel}
+              title={live ? tr('请等当前运行结束后再继续执行。') : contextPlan ? diagnostic(contextPlan.strategySummary) : undefined}
+            >
+              {actionBusy === 'run' || savingPrompt ? (
+                <Loader2 size={16} className="animate-spin" />
+              ) : (
+                <Play size={16} />
+              )}
+              <span>{actionLabel}</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            className="tf-btn"
+            disabled={actionBusy !== null}
+            onClick={async () => {
+              setActionBusy('fork');
+              try {
+                await onForkPoint(point.id);
+              } finally {
+                setActionBusy(null);
+              }
+            }}
+            title={tr('分叉为并行探索点，沿用相同的上游和意图与要求，用于对比不同方案')}
+          >
+            {actionBusy === 'fork' ? (
+              <Loader2 size={16} className="animate-spin" />
+            ) : (
+              <GitFork size={16} />
+            )}
+            <span>{tr('分叉')}</span>
+          </button>
+
+          <button
+            type="button"
+            className={point.status === 'done' && !promptDirty ? 'tf-btn tf-btn-primary' : 'tf-btn'}
+            disabled={actionBusy !== null}
+            onClick={() => onContinuePoint(point)}
+            title={tr('在此探索点后续接新探索点，并以当前结论作为输入')}
+          >
+            <CornerDownRight size={16} />
+            <span>{tr('续接')}</span>
+          </button>
+        </div>
+      )}
+      <ResizeHandle name="drawer" edge="left" min={380} max={900} label={tr('调整详情面板宽度')} />
     </aside>
   );
 }
@@ -1620,107 +1352,63 @@ function MovePointBar({
   );
 }
 
-function DrawerTabButton({
-  active,
-  onClick,
-  children,
-}: {
-  active: boolean;
-  onClick: () => void;
-  children: React.ReactNode;
-}) {
+/** What a Point concluded: the text, its highlights and the files it names. */
+function ConclusionContent({ conclusion }: { conclusion: PointConclusion }) {
   return (
-    <button
-      type="button"
-      role="tab"
-      aria-selected={active}
-      onClick={onClick}
-      style={{
-        height: 40,
-        padding: '0 2px',
-        border: 'none',
-        borderBottom: active
-          ? '2px solid var(--color-ink)'
-          : '2px solid transparent',
-        background: 'transparent',
-        color: active ? 'var(--color-ink)' : 'var(--color-muted)',
-        fontWeight: active ? 600 : 400,
-        cursor: 'pointer',
-      }}
-    >
-      {children}
-    </button>
+    <>
+      <MarkdownView text={conclusion.summary} />
+
+      {conclusion.highlights.length > 0 && (
+        <ul
+          style={{
+            margin: 0,
+            paddingLeft: 18,
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 4,
+            color: 'var(--color-body)',
+            lineHeight: 1.55,
+          }}
+        >
+          {conclusion.highlights.map((h, i) => (
+            <li key={i}>{h}</li>
+          ))}
+        </ul>
+      )}
+
+      {conclusion.artifacts.length > 0 && (
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+          {conclusion.artifacts.map((art, i) => (
+            <span
+              key={i}
+              className="tf-badge tf-mono"
+              style={{ maxWidth: '100%' }}
+              title={art}
+            >
+              <span className="tf-clamp-1">{art}</span>
+            </span>
+          ))}
+        </div>
+      )}
+    </>
   );
 }
 
-function LinkPill({
-  direction,
-  peerTitle,
-  onJump,
-  onDelete,
-}: {
-  direction: '前置' | '下游';
-  peerTitle: string;
-  onJump: () => void;
-  onDelete: () => void;
-}) {
+/** The title, notices and buttons stay put, but a wheel over them still means "scroll this panel". */
+function scrollPanel(e: React.WheelEvent<HTMLElement>) {
+  const target = e.target as HTMLElement;
+  if (target.closest('.tf-drawer-body, .tf-session')) return;
+  const own = target.closest('textarea, .tf-point-decision');
+  if (own && own.scrollHeight > own.clientHeight) return;
+  e.currentTarget.querySelector('.tf-drawer-body, .tf-session')?.scrollBy(0, e.deltaY);
+}
+
+function PromptText({ label, text }: { label: string; text: string }) {
   return (
-    <span
-      className="tf-badge"
-      style={{
-        height: 26,
-        padding: '0 6px 0 8px',
-        background: 'var(--color-surface)',
-        maxWidth: '100%',
-      }}
-    >
-      <span
-        style={{
-          fontSize: 'var(--text-caption)',
-          color: 'var(--color-muted)',
-          flexShrink: 0,
-        }}
-      >
-        {tr(direction)}
-      </span>
-      <button
-        type="button"
-        onClick={onJump}
-        className="tf-clamp-1"
-        style={{
-          border: 'none',
-          background: 'transparent',
-          padding: 0,
-          cursor: 'pointer',
-          color: 'var(--color-ink)',
-          fontWeight: 500,
-          fontSize: 'var(--text-caption)',
-          maxWidth: 180,
-          textAlign: 'left',
-        }}
-        title={tr('跳转到 {0}', peerTitle)}
-      >
-        {peerTitle}
-      </button>
-      <button
-        type="button"
-        onClick={onDelete}
-        aria-label={tr('移除与 {0} 的关联', peerTitle)}
-        title={tr('移除关联')}
-        style={{
-          border: 'none',
-          background: 'transparent',
-          padding: 0,
-          cursor: 'pointer',
-          display: 'inline-flex',
-          alignItems: 'center',
-          color: 'var(--color-muted)',
-          flexShrink: 0,
-        }}
-      >
-        <X size={12} />
-      </button>
-    </span>
+    <details className="tf-context-prompt">
+      <summary><ChevronRight size={14} aria-hidden="true" />{label}</summary>
+      <pre className="tf-mono">{text}</pre>
+    </details>
   );
 }
 
@@ -1728,9 +1416,8 @@ function isErrorEvent(event: SessionEvent) {
   return event.kind === 'error' || event.status === 'error';
 }
 
-function RunTelemetry({ run, latest, sessionEvents }: {
+function RunTelemetry({ run, sessionEvents }: {
   run: Run;
-  latest?: boolean;
   sessionEvents?: SessionEvent[];
 }) {
   const { inputTokens, outputTokens, cachedInputTokens, ttftMs, durationMs, costUsd } = run.usage ?? {};
@@ -1749,16 +1436,18 @@ function RunTelemetry({ run, latest, sessionEvents }: {
   }, [sessionEvents]);
   return (
     <div className="tf-run-telemetry tf-tabular">
-      {latest && <strong>{tr('最近运行')}</strong>}
-      <span title={rate ? tr('缓存命中率 = 缓存输入 Token / 总输入 Token') : tr('仅当缓存读取量是输入量的一部分时计算命中率')}>
-        {rate ? tr('缓存命中') : tr('缓存读取')} <b>{cachedInputTokens?.toLocaleString() ?? '—'}</b> Token{rate && ` (${rate})`}
-      </span>
-      {comparable && (
-        <span title={tr('总输入 Token − 缓存命中 Token')}>
-          {tr('新增未命中')} <b>{(inputTokens - cachedInputTokens).toLocaleString()}</b> Token
-        </span>
-      )}
-      {run.usage?.reasoningTokens !== undefined && <span>{tr('推理')} <b>{run.usage.reasoningTokens.toLocaleString()}</b> Token</span>}
+      <dl>
+        <div><dt>{tr('输入 / 输出')}</dt><dd>{inputTokens?.toLocaleString() ?? '—'} / {outputTokens?.toLocaleString() ?? '—'}</dd></div>
+        <div><dt title={rate ? tr('缓存命中率 = 缓存输入 Token / 总输入 Token') : tr('仅当缓存读取量是输入量的一部分时计算命中率')}>
+          {rate ? tr('缓存命中') : tr('缓存读取')}</dt><dd>{cachedInputTokens?.toLocaleString() ?? '—'}{rate && ` (${rate})`}</dd></div>
+        {comparable && (
+          <div><dt title={tr('总输入 Token − 缓存命中 Token')}>{tr('新增未命中')}</dt><dd>{(inputTokens - cachedInputTokens).toLocaleString()}</dd></div>
+        )}
+        <div><dt title={tr('首个 Token 延迟')}>TTFT</dt><dd>{formatDuration(ttftMs)}</dd></div>
+        <div><dt>{tr('耗时')}</dt><dd>{formatDuration(durationMs)}</dd></div>
+        {run.usage?.reasoningTokens !== undefined && <div><dt>{tr('推理')}</dt><dd>{run.usage.reasoningTokens.toLocaleString()}</dd></div>}
+        {costUsd !== undefined && <div><dt title={tr(COST_NOTE)}>{tr('费用')}</dt><dd>{formatCost(costUsd)}</dd></div>}
+      </dl>
       {zeroOutput(run) && <strong className="tf-zero-output">{tr('有输入但输出为零')}</strong>}
       {calls > 0 && (
         <span title={tr('仅统计当前已加载的时间线事件')}>{tr('工具')} <b>{calls}</b> {tr('次')}</span>
@@ -1766,19 +1455,13 @@ function RunTelemetry({ run, latest, sessionEvents }: {
       {errors > 0 && (
         <span title={tr('仅统计当前已加载的时间线事件')}>{tr('报错')} <b>{errors}</b> {tr('次')}</span>
       )}
-      <span title={tr('首个 Token 延迟')}>TTFT <b>{formatDuration(ttftMs)}</b></span>
-      <span>{tr('耗时')} <b>{formatDuration(durationMs)}</b></span>
-      {costUsd !== undefined && <span title={tr(COST_NOTE)}>{tr('费用')} <b>{formatCost(costUsd)}</b></span>}
-      {(inputTokens !== undefined || outputTokens !== undefined) && (
-        <span>in {inputTokens?.toLocaleString() ?? '—'} / out {outputTokens?.toLocaleString() ?? '—'}</span>
-      )}
     </div>
   );
 }
 
 function SessionPanel({
-  point, deleting, runs, runningId, liveEventTick, liveText, crossReads, pointsById, scope, onScopeChange, onNavigatePoint,
-}: Pick<PointDrawerProps, 'point' | 'liveEventTick' | 'liveText' | 'crossReads' | 'onNavigatePoint'> & {
+  point, deleting, runs, runningId, liveEventTick, liveStream, crossReads, pointsById, scope, onScopeChange, onNavigatePoint,
+}: Pick<PointDrawerProps, 'point' | 'liveEventTick' | 'liveStream' | 'crossReads' | 'onNavigatePoint'> & {
   deleting: boolean;
   runs: Run[];
   runningId: string | null;
@@ -1795,7 +1478,7 @@ function SessionPanel({
     ? runs.find((candidate, index) => index > runIndex && candidate.nativeSessionId === run.nativeSessionId)
     : undefined;
   const resumeLabel = priorRun && run.nativeSessionId
-    ? tr('承接自{0} {1} · 同一会话 {2}…', priorRun.status === 'interrupted' ? tr('中断运行') : tr('前序运行'), priorRun.id, run.nativeSessionId.slice(0, 8))
+    ? tr('延续自{0} {1} · 同一会话 {2}…', priorRun.status === 'interrupted' ? tr('中断运行') : tr('前序运行'), priorRun.id, run.nativeSessionId.slice(0, 8))
     : undefined;
   const [searchQuery, setSearchQuery] = useState('');
   const [query, setQuery] = useState('');
@@ -1819,6 +1502,8 @@ function SessionPanel({
     if (viewport.current) viewport.current.scrollTop = 0;
   }, [run?.id]);
 
+  const stream = useSyncExternalStore(liveStream.subscribe, liveStream.getSnapshot);
+  const liveText = stream && stream.runId === point.activeRunId ? stream.text : '';
   const showLiveText = live && run.id === runs[0].id && !query && !!liveText;
   useEffect(() => {
     if (showLiveText && follow && viewport.current) viewport.current.scrollTop = viewport.current.scrollHeight;
@@ -1867,43 +1552,9 @@ function SessionPanel({
       ref={viewport}
       onScroll={({ currentTarget: el }) => setFollow(el.scrollHeight - el.scrollTop - el.clientHeight < 48)}
     >
-      <div className="tf-session-heading">
-        {/* Run History Switcher */}
-        {runs.length > 0 && (
-          <select
-            className="tf-select tf-mono"
-            style={{
-              width: 196,
-              height: 28,
-              fontSize: 'var(--text-caption)',
-            }}
-            value={selectedRunId}
-            onChange={(e) => setSelectedRunId(e.target.value)}
-            aria-label={tr('选择运行记录')}
-          >
-            <option value="">{tr('最新运行 ({0} 次记录)', runs.length)}</option>
-            {runs.map((r, idx) => (
-              <option key={r.id} value={r.id}>
-                #{runs.length - idx} · {getHarnessShortName(r.harness)} ·{' '}
-                {r.status}
-                {r.usage?.durationMs !== undefined
-                  ? ` (${formatDuration(r.usage.durationMs)})`
-                  : ''}
-              </option>
-            ))}
-          </select>
-        )}
-        {run && (
-          <RunTelemetry
-            run={run}
-            sessionEvents={scope === 'replies' ? undefined : timeline.view?.events}
-          />
-        )}
-      </div>
       <details className="tf-session-card">
         <summary>
           {tr('L0 · 当前结论')} <span className="tf-mono">v{point.version}</span>
-          {point.lockedByHuman && <Lock size={11} aria-label={tr('已锁定')} />}
           <span className="tf-clamp-1">
             {point.conclusion ? markdownPreview(point.conclusion.summary) : tr('暂无已提交的结论')}
           </span>
@@ -1920,6 +1571,43 @@ function SessionPanel({
           </div>
         )}
       </details>
+      <div className="tf-session-heading">
+        {/* Run History Switcher */}
+        {runs.length > 0 && (
+          <select
+            className="tf-select tf-run-select"
+            value={selectedRunId}
+            onChange={(e) => setSelectedRunId(e.target.value)}
+            aria-label={tr('选择运行记录')}
+          >
+            <option value="">{tr('最新运行 ({0} 次记录)', runs.length)}</option>
+            {runs.map((r, idx) => (
+              <option key={r.id} value={r.id}>
+                #{runs.length - idx} · {getHarnessShortName(r.harness)} ·{' '}
+                {r.status}
+                {r.usage?.durationMs !== undefined
+                  ? ` (${formatDuration(r.usage.durationMs)})`
+                  : ''}
+              </option>
+            ))}
+          </select>
+        )}
+        {priorRun && (
+          <div className="tf-resume-anchor">
+            <span className="tf-clamp-1" title={resumeLabel}>{resumeLabel}</span>
+            <button type="button" className="tf-btn tf-btn-sm tf-btn-ghost" onClick={() => setSelectedRunId(priorRun.id)}>
+              <History size={16} aria-hidden="true" />
+              {tr('查看前序轨迹')}
+            </button>
+          </div>
+        )}
+        {run && (
+          <RunTelemetry
+            run={run}
+            sessionEvents={scope === 'replies' ? undefined : timeline.view?.events}
+          />
+        )}
+      </div>
       {/* Cross-Session Read Jump Pills */}
       {(outgoingCrossReads.length > 0 || incomingCrossReads.length > 0) && (
         <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
@@ -1933,7 +1621,7 @@ function SessionPanel({
             }}
           >
             <BookOpen size={12} />
-            <span>{tr('跨 Session 互读：')}</span>
+            <span>{tr('跨读：')}</span>
           </span>
           {outgoingCrossReads.map((cr) => {
             const target = pointsById.get(cr.targetPointId);
@@ -1953,7 +1641,7 @@ function SessionPanel({
                 onClick={() =>
                   onNavigatePoint(cr.targetPointId, 'session', true)
                 }
-                title={tr('点击跳转到 {0} 的 Session', targetTitle)}
+                title={tr('查看 {0} 的 Session', targetTitle)}
               >
                 <span>{target ? getHarnessShortName(target.harness) : tr('读')}</span>
                 <span className="tf-clamp-1" style={{ maxWidth: 240 }}>
@@ -1990,53 +1678,30 @@ function SessionPanel({
       )}
 
       {/* Native CLI Resume Command Copy Bar */}
-      {resumeCliCmd && (
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 8,
-            padding: '5px 8px',
-            borderRadius: 'var(--radius-tight)',
-            border: '1px solid var(--color-border)',
-            background: 'var(--color-surface)',
-          }}
-        >
-          <div
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: 6,
-              fontSize: 'var(--text-caption)',
-              color: 'var(--color-body)',
-              minWidth: 0,
-            }}
-          >
-            <Terminal size={12} style={{ flexShrink: 0, color: 'var(--color-muted)' }} />
-            <code className="tf-mono" style={{ overflowWrap: 'anywhere' }}>{resumeCliCmd}</code>
-          </div>
-          <button
-            type="button"
-            className="tf-btn tf-btn-sm tf-btn-ghost"
-            style={{ height: 22, padding: '0 6px', flexShrink: 0 }}
-            onClick={() => void handleCopyCmd()}
-          >
-            {copiedCmd ? <Check size={12} /> : <Copy size={12} />}
+      {run && resumeCliCmd && (
+        <div className="tf-resume-command">
+          <span className="tf-resume-command-label">
+            <span className="tf-resume-command-icon"><Terminal size={16} aria-hidden="true" /></span>
+            <strong>{tr('终端续接')}</strong>
+            <span>{getHarnessShortName(run.harness)} #{runs.length - runIndex}</span>
+          </span>
+          <code>{resumeCliCmd}</code>
+          <button type="button" className="tf-btn" onClick={() => void handleCopyCmd()}>
+            {copiedCmd ? <Check size={16} /> : <Copy size={16} />}
             <span>{copiedCmd ? tr('已复制') : tr('复制')}</span>
           </button>
         </div>
       )}
 
       <div className="tf-timeline-tools">
-        <div className="tf-segmented" role="group" aria-label={tr('时间线范围')}>
+        <div className="tf-segmented tf-scope" role="group" aria-label={tr('时间线范围')}>
           {TIMELINE_SCOPES.map(item => (
             <button
               key={item.id}
               type="button"
               className="tf-segmented-item"
-              data-active={scope === item.id}
               aria-pressed={scope === item.id}
+              data-active={scope === item.id}
               onClick={() => onScopeChange(item.id)}
             >
               {tr(item.label)}
@@ -2044,7 +1709,7 @@ function SessionPanel({
           ))}
         </div>
         <label className="tf-timeline-search">
-          <Search size={13} aria-hidden="true" />
+          <Search size={16} aria-hidden="true" />
           <input
             type="search"
             className="tf-input"
@@ -2054,8 +1719,9 @@ function SessionPanel({
             aria-label={tr('搜索 Session 事件')}
           />
         </label>
-        <button type="button" className="tf-icon-btn" onClick={() => setRefresh(n => n + 1)} aria-label={tr('刷新轨迹')}>
-          <RefreshCw size={13} />
+        <button type="button" className="tf-btn" onClick={() => setRefresh(n => n + 1)} aria-label={tr('刷新轨迹')}>
+          <RefreshCw size={16} />
+          <span>{tr('刷新')}</span>
         </button>
         {live && !query && !follow && (
           <button type="button" className="tf-btn tf-btn-sm" onClick={() => setFollow(true)}>
@@ -2063,28 +1729,6 @@ function SessionPanel({
           </button>
         )}
       </div>
-      {priorRun && (
-        <div
-          className="tf-resume-anchor"
-          style={{
-            display: 'flex', alignItems: 'center', gap: 8, padding: '2px 4px 2px 10px',
-            background: 'var(--color-canvas)', borderRadius: 'var(--radius-tight)',
-            color: 'var(--color-muted)', fontSize: 'var(--text-caption)',
-          }}
-        >
-          <span className="tf-clamp-1" style={{ flex: 1, minWidth: 0 }} title={resumeLabel}>
-            {resumeLabel}
-          </span>
-          <button
-            type="button"
-            className="tf-btn tf-btn-sm tf-btn-ghost"
-            style={{ flexShrink: 0 }}
-            onClick={() => setSelectedRunId(priorRun.id)}
-          >
-            {tr('查看前序轨迹')}
-          </button>
-        </div>
-      )}
       <SessionTimeline
         timeline={timeline}
         pointId={point.id}
@@ -2219,7 +1863,9 @@ function SessionTimeline({
             )}
           </div>
         ) : (
-          query ? tr('未找到匹配「{0}」的事件。', query) : tr('暂无运行事件。')
+          <div className="tf-reply-empty">
+            <span>{query ? tr('未找到匹配「{0}」的事件。', query) : tr('暂无运行事件。')}</span>
+          </div>
         )
       )}
       {view && count > 0 && (
@@ -2328,7 +1974,7 @@ function SessionReplyCard({
           </div>
         )}
         {showRaw ? (
-          !loading && !error && <pre>{JSON.stringify(current, null, 2)}</pre>
+          !loading && !error && <pre className="tf-raw">{JSON.stringify(current, null, 2)}</pre>
         ) : isUser ? (
           <div className="tf-reply-user-text">{current.text}</div>
         ) : (
@@ -2401,8 +2047,8 @@ function SessionEventRow({
   return (
     <div className="tf-event" data-tone={isError ? 'error' : isCrossRead ? 'cross-read' : undefined}>
       <button type="button" className="tf-event-row" aria-expanded={expanded} onClick={toggle}>
-        {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-        <span className="tf-mono">#{event.index}</span>
+        <ChevronRight size={14} aria-hidden="true" />
+        <span className="tf-tabular">#{event.index}</span>
         <span className={`tf-badge ${badgeClass}`}>{label}</span>
         <span className="tf-clamp-1" title={title}>
           {title && <strong>{title}</strong>}
@@ -2448,7 +2094,7 @@ function SessionEventRow({
             </div>
           )}
           {showRaw ? (
-            !loading && !error && <pre>{JSON.stringify(current, null, 2)}</pre>
+            !loading && !error && <pre className="tf-raw">{JSON.stringify(current, null, 2)}</pre>
           ) : event.kind === 'message' && !isError ? (
             <MarkdownView text={current.text} />
           ) : (

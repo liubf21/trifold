@@ -104,7 +104,7 @@ const AGY_LIMITS = JSON.stringify({
   // The sandbox blocks this machine's ports, so the Trifold commands a worker needs may run outside it. Others may not:
   // `install-skill --dir`, for example, writes to any folder.
   permissions: { allow: ['read_file(*)', 'read_url(*)',
-    ...['graph', 'read-session', 'spawn-point', 'link', 'archive-task', 'restore-task', 'ask-human', 'commit'].map(name => `command(node "$TRIFOLD_CLI" ${name})`)] },
+    ...['graph', 'read-session', 'create-task', 'spawn-point', 'link', 'archive-task', 'restore-task', 'ask-human', 'commit'].map(name => `command(node "$TRIFOLD_CLI" ${name})`)] },
 });
 
 function spawnHarness(bin: string, flags: string[], options: { cwd: string; env: NodeJS.ProcessEnv }) {
@@ -1026,6 +1026,24 @@ export class HarnessRunner implements HarnessRunnerLike {
       try { await active.finished; }
       finally { clearTimeout(timer); }
     } else await active.finished;
+  }
+
+  async waitForRunExit(pointId: string, runId: string, timeoutMs = 45_000): Promise<void> {
+    this.checkDispatch();
+    const active = this.activeProcesses.get(pointId);
+    if (!active || active.runId !== runId) return;
+    let timer: NodeJS.Timeout | undefined;
+    const timedOut = await Promise.race([
+      active.finished.then(() => false),
+      new Promise<boolean>(resolve => {
+        timer = setTimeout(() => resolve(true), timeoutMs);
+        timer.unref();
+      }),
+    ]);
+    clearTimeout(timer);
+    if (timedOut) {
+      throw new WorkerConflictError('Current run is still exiting. Retry shortly or stop it first.');
+    }
   }
 
   async stopPointRun(pointId: string) {
