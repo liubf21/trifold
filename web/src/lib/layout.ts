@@ -354,7 +354,7 @@ export function projectTasks(tasks: Task[], points: Point[], edges: Edge[]) {
   };
 }
 
-export function isFutureHumanGate(point: Point, pointsById: Map<string, Point>, edges: Edge[]): boolean {
+export function isFutureHumanGate(point: Point, pointsById: ReadonlyMap<string, Point>, edges: readonly Edge[]): boolean {
   return point.status === 'needs_human' && !isActiveHumanGate(point, pointsById, edges);
 }
 

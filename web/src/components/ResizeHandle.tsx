@@ -14,13 +14,14 @@ export function ResizeHandle({ name, edge, min, max, label }: {
   const key = `trifold-${name}-width`;
 
   const apply = (width: number | null) => {
-    const root = document.documentElement.style;
-    if (width === null) root.removeProperty(`--${name}-width`);
-    else root.setProperty(`--${name}-width`, `${Math.round(Math.min(max, Math.max(min, width)))}px`);
+    const target = ref.current?.parentElement?.style;
+    if (!target) return;
+    if (width === null) target.removeProperty(`--${name}-width`);
+    else target.setProperty(`--${name}-width`, `${Math.round(Math.min(max, Math.max(min, width)))}px`);
   };
   const save = () => {
     try {
-      const width = parseInt(document.documentElement.style.getPropertyValue(`--${name}-width`), 10);
+      const width = parseInt(ref.current?.parentElement?.style.getPropertyValue(`--${name}-width`) ?? '', 10);
       if (width) localStorage.setItem(key, String(width));
       else localStorage.removeItem(key);
     } catch {
