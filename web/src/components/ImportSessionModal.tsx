@@ -142,7 +142,7 @@ export function ImportSessionModal({
   const [remoteRows, setRemoteRows] = useState<RemoteSessionSummary[]>([]);
   const [selected, setSelected] = useState(new Map<string, NativeSessionSummary>());
   const [expandAll, setExpandAll] = useState<boolean | null>(null);
-  const [toggledGroups, setToggledGroups] = useState(new Set<string>());
+  const [expandedGroups, setExpandedGroups] = useState(new Map<string, boolean>());
   const [refresh, setRefresh] = useState(0);
   const [loading, setLoading] = useState(true);
   const [scanError, setScanError] = useState('');
@@ -229,21 +229,22 @@ export function ImportSessionModal({
   const baseExpanded = (key: string) =>
     expandAll !== null ? expandAll : Boolean(currentCwd && key === currentCwd) || groupKeys.length === 1;
   const isGroupExpanded = (key: string) =>
-    Boolean(search) || (baseExpanded(key) ? !toggledGroups.has(key) : toggledGroups.has(key));
+    Boolean(search) || (expandedGroups.get(key) ?? baseExpanded(key));
   const allExpanded = groupKeys.length > 0 && groupKeys.every(isGroupExpanded);
 
   function toggleGroup(key: string) {
-    setToggledGroups(prev => {
-      const next = new Set(prev);
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
+    if (search) return;
+    const nextExpanded = !isGroupExpanded(key);
+    setExpandedGroups(prev => {
+      const next = new Map(prev);
+      next.set(key, nextExpanded);
       return next;
     });
   }
 
   function toggleAllGroups() {
     setExpandAll(!allExpanded);
-    setToggledGroups(new Set());
+    setExpandedGroups(new Map());
   }
 
   async function run(action: Action, work: () => Promise<void>) {

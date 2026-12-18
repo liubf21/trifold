@@ -1001,6 +1001,9 @@ function createPageChecks(fixture, width, height) {
     await audit('single hide previous imports restored', () => all('.tf-import-row').length === 0 && all('.tf-import-group').length === 4);
     choose(source, 'cursor');
     await audit('cursor import filter', () => all('.tf-import-row').length === 1 && !!find('.tf-import-row', 'Inspect Cursor rollout'));
+    // Collapsing a single auto-expanded folder must remain collapsed once the filter is cleared.
+    await click('.tf-import-group-toggle', '/workspace/gamma');
+    await audit('cursor import collapsed', () => all('.tf-import-row').length === 0);
     choose(source, 'dsh');
     await audit('dsh import filter', () => all('.tf-import-row').length === 1 && !!find('.tf-import-row', 'Inspect DSH transcript'));
     choose(source, 'all');
