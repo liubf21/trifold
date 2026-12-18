@@ -9,7 +9,7 @@ export const SESSION_STRATEGY_LABEL: Record<SessionStrategy | 'unknown', Message
   fork_upstream: '分叉继承',
   append_upstream: '同线程续接',
   resume_self: '续跑本点',
-  fresh: '洁净新会话',
+  fresh: '新会话',
   unknown: '未知',
 };
 
@@ -112,7 +112,7 @@ export function UsagePanel({ usage, runs, point = false }: {
   );
   return point ? (
     <details className="tf-ledger tf-tabular">
-      <summary>{tr('本点累计')} · {title}</summary>
+      <summary>{tr('探索点累计')} · {title}</summary>
       {body}
     </details>
   ) : (

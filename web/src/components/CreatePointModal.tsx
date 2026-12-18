@@ -161,7 +161,7 @@ export function CreatePointModal({
       className="tf-modal-backdrop"
       role="dialog"
       aria-modal="true"
-      aria-label={continueFromPoint ? tr('续接探索点') : tr('新建探索点')}
+      aria-label={continueFromPoint ? tr('新建下一步') : tr('新建探索点')}
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -180,15 +180,15 @@ export function CreatePointModal({
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
             <h2 style={{ margin: 0, fontSize: 'var(--text-lead)', fontWeight: 600, flexShrink: 0 }}>
-              {continueFromPoint ? tr('续接探索点') : tr('新建探索点')}
+              {continueFromPoint ? tr('新建下一步') : tr('新建探索点')}
             </h2>
             {continueFromPoint && (
               <span
                 className="tf-badge tf-clamp-1"
-                title={tr('承接：{0}', continueFromPoint.title)}
+                title={tr('上游：{0}', continueFromPoint.title)}
                 style={{ maxWidth: 280 }}
               >
-                {tr('承接 ·')} {continueFromPoint.title}
+                {tr('上游 ·')} {continueFromPoint.title}
               </span>
             )}
           </div>
@@ -207,18 +207,15 @@ export function CreatePointModal({
           style={{
             flex: 1,
             overflowY: 'auto',
-            padding: '16px 18px',
+            padding: '20px 24px 24px',
             display: 'flex',
             flexDirection: 'column',
-            gap: 14,
+            gap: 20,
           }}
         >
           <div className="tf-create-fields">
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-              <label
-                htmlFor="cp-task"
-                style={{ fontSize: 'var(--text-caption)', color: 'var(--color-body)', fontWeight: 500 }}
-              >
+            <div className="tf-field">
+              <label htmlFor="cp-task">
                 {tr('所属任务')}
               </label>
               {tasks.length > 0 ? (
@@ -260,10 +257,10 @@ export function CreatePointModal({
               )}
             </div>
 
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+            <div className="tf-field">
               <div className="tf-settings-label-row">
                 <span>{tr('执行器与模型')}</span>
-                <button type="button" className="tf-btn tf-btn-sm" onClick={onOpenHarnesses}>
+                <button type="button" className="tf-btn tf-btn-sm tf-btn-ghost" onClick={onOpenHarnesses}>
                   {tr('本地执行器')}
                 </button>
               </div>
@@ -274,12 +271,12 @@ export function CreatePointModal({
                   {harness && tr('绑定 {0}，可稍后更改。', getHarnessDisplayName(harness))}
                 </div>
               ) : (
-                <div style={{ display: 'flex', gap: 6 }}>
+                <div style={{ display: 'flex', gap: 10 }}>
                   <select
                     id="cp-harness"
                     className="tf-select"
                     aria-label={tr('执行器')}
-                    style={{ width: harnessInfo ? 126 : '100%' }}
+                    style={{ width: harnessInfo ? '40%' : '100%' }}
                     value={harnessInfo?.kind ?? ''}
                     onChange={(e) => {
                       setChoice({ harness: e.target.value as HarnessKind, model: 'default' });
@@ -294,7 +291,7 @@ export function CreatePointModal({
                   {harnessInfo && (
                     <select
                       className="tf-select tf-mono"
-                      style={{ flex: 1, minWidth: 0, fontSize: 'var(--text-caption)' }}
+                      style={{ flex: 1, minWidth: 0 }}
                       value={validModel ? model : ''}
                       onChange={(e) => setChoice({ harness: harnessInfo.kind, model: e.target.value })}
                       disabled={!availableModels.length && validModel}
@@ -315,11 +312,8 @@ export function CreatePointModal({
             </div>
           </div>
 
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-            <label
-              htmlFor="cp-title"
-              style={{ fontSize: 'var(--text-caption)', color: 'var(--color-body)', fontWeight: 500 }}
-            >
+          <div className="tf-field">
+            <label htmlFor="cp-title">
               {tr('标题')}
             </label>
             <input
@@ -332,11 +326,8 @@ export function CreatePointModal({
             />
           </div>
 
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-            <label
-              htmlFor="cp-prompt"
-              style={{ fontSize: 'var(--text-caption)', color: 'var(--color-body)', fontWeight: 500 }}
-            >
+          <div className="tf-field">
+            <label htmlFor="cp-prompt">
               {tr('想让 AI 做什么？（标题与要求至少填一项）')}
             </label>
             <textarea
@@ -352,35 +343,18 @@ export function CreatePointModal({
 
           {/* Upstream / Downstream Links */}
           {orderedPoints.length > 0 && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: 8,
-                }}
-              >
-                <span
-                  style={{
-                    fontSize: 'var(--text-caption)',
-                    color: 'var(--color-body)',
-                    fontWeight: 500,
-                  }}
-                >
-                  {tr('上下游关联（可选）')}
-                </span>
-                <div className="tf-segmented" role="tablist" aria-label={tr('关联方向')}>
+            <div className="tf-field">
+                <span>{tr('上下游关联（可选）')}</span>
+                <div className="tf-segmented tf-link-tabs" role="tablist" aria-label={tr('关联方向')}>
                   <button
                     type="button"
                     role="tab"
                     aria-selected={linkTab === 'dependsOn'}
                     className="tf-segmented-item"
                     data-active={linkTab === 'dependsOn' ? 'true' : 'false'}
-                    style={{ height: 24, padding: '0 8px', fontSize: 'var(--text-caption)' }}
                     onClick={() => setLinkTab('dependsOn')}
                   >
-                    {tr('前置')}{dependsOn.length > 0 ? ` (${dependsOn.length})` : ''}
+                    {tr('上游')}{dependsOn.length > 0 ? ` (${dependsOn.length})` : ''}
                   </button>
                   <button
                     type="button"
@@ -388,16 +362,14 @@ export function CreatePointModal({
                     aria-selected={linkTab === 'insertBefore'}
                     className="tf-segmented-item"
                     data-active={linkTab === 'insertBefore' ? 'true' : 'false'}
-                    style={{ height: 24, padding: '0 8px', fontSize: 'var(--text-caption)' }}
                     onClick={() => setLinkTab('insertBefore')}
                   >
                     {tr('下游')}{insertBefore.length > 0 ? ` (${insertBefore.length})` : ''}
                   </button>
                 </div>
-              </div>
               <div
                 style={{
-                  maxHeight: 148,
+                  maxHeight: 190,
                   overflowY: 'auto',
                   border: '1px solid var(--color-border)',
                   borderRadius: 'var(--radius-tight)',
@@ -421,8 +393,8 @@ export function CreatePointModal({
                         display: 'flex',
                         alignItems: 'center',
                         gap: 8,
-                        padding: '5px 8px',
-                        borderRadius: 4,
+                        padding: '8px 10px',
+                        borderRadius: 6,
                         cursor: 'pointer',
                         background: checked
                           ? 'var(--color-surface-soft)'
@@ -445,7 +417,7 @@ export function CreatePointModal({
                             flexShrink: 0,
                           }}
                         >
-                          {linkTab === 'dependsOn' ? tr('已选下游') : tr('已选前置')}
+                          {linkTab === 'dependsOn' ? tr('已选下游') : tr('已选上游')}
                         </span>
                       ) : taskName ? (
                         <span
@@ -469,7 +441,7 @@ export function CreatePointModal({
         {/* Footer */}
         <div
           style={{
-            padding: '12px 18px',
+            padding: '14px 24px',
             borderTop: '1px solid var(--color-border)',
             display: 'flex',
             justifyContent: 'flex-end',
@@ -499,7 +471,7 @@ export function CreatePointModal({
                 type="submit"
                 className="tf-btn tf-btn-primary"
                 disabled={!canSubmit}
-                title={tr('创建并立即续跑（⌘/Ctrl+Enter）')}
+                title={tr('创建并立即运行（⌘/Ctrl+Enter）')}
               >
                 {submittingMode === 'run' ? (
                   <Loader2 size={14} className="animate-spin" />

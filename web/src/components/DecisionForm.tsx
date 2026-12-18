@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { Loader2 } from 'lucide-react';
 import type { Point } from '../../../shared/types.ts';
 import { diagnostic } from '../lib/diagnostics.ts';
@@ -15,6 +15,9 @@ export function decisionKey(point: Point) {
   return JSON.stringify([point.id, q?.runId, q?.askedAt]);
 }
 
+// The review board and the point panel show the same question in turn. What was typed in one continues in the other.
+const drafts = new Map<string, { text: string; reviewedId?: string }>();
+
 export function DecisionForm({
   point, downstreamCount, onAnswer, disabled = false, children,
 }: {
@@ -24,9 +27,15 @@ export function DecisionForm({
   disabled?: boolean;
   children: ReactNode;
 }) {
-  const [draft, updateDraft] = useState('');
-  const [reviewedId, setReviewedId] = useState(point.questionId);
+  const draftKey = decisionKey(point);
+  const saved = drafts.get(draftKey);
+  const [draft, updateDraft] = useState(saved?.text ?? '');
+  const [reviewedId, setReviewedId] = useState(saved?.reviewedId ?? point.questionId);
   const changed = Boolean(draft) && reviewedId !== point.questionId;
+  useEffect(() => {
+    if (draft) drafts.set(draftKey, { text: draft, reviewedId });
+    else drafts.delete(draftKey);
+  }, [draftKey, draft, reviewedId]);
   function setDraft(value: string) {
     if (!draft) setReviewedId(point.questionId);
     updateDraft(value);
@@ -42,7 +51,11 @@ export function DecisionForm({
     if (!point.questionId || !answer || busy || (run && waitingForExit)) return;
     setSubmitting(run ? 'run' : 'save');
     try {
-      if (await onAnswer(point.id, { answer, rerunPoint: run, questionId: point.questionId })) setDraft('');
+      if (await onAnswer(point.id, { answer, rerunPoint: run, questionId: point.questionId })) {
+        // The form is often gone by now, so do not leave this to its next render.
+        drafts.delete(draftKey);
+        setDraft('');
+      }
     } finally {
       setSubmitting(null);
     }
@@ -58,7 +71,7 @@ export function DecisionForm({
         onClick={primary ? undefined : () => void submit(run)}
       >
         {submitting === (run ? 'run' : 'save') && <Loader2 size={14} className="animate-spin" />}
-        <span>{run ? tr('确认并继续执行') : workerQuestion ? tr('只保存并结束本步') : tr('确认决定')}</span>
+        <span>{run ? tr('确认并继续执行') : workerQuestion ? tr('只保存，不继续运行') : tr('确认决定')}</span>
       </button>
     );
   }
@@ -73,11 +86,11 @@ export function DecisionForm({
     >
       {children}
       <div className="tf-decision-question">
-        {question?.question || tr('请确认本步骤的决定。')}
+        {question?.question || tr('请输入你的决定。')}
       </div>
       {changed && (
         <div role="alert">
-          {tr('拍板依据已变化，草稿已保留。请核对最新内容再提交。')}
+          {tr('相关内容已变化，草稿已保留。请核对最新内容再提交。')}
           <button type="button" className="tf-btn tf-btn-sm" disabled={disabled || submitting !== null}
             onClick={() => setReviewedId(point.questionId)}>{tr('已重新核对')}</button>
         </div>
@@ -126,12 +139,12 @@ export function DecisionForm({
       <div className="tf-decision-footer">
         <span>
           {downstreamCount
-            ? tr('决定将锁定，影响后续 {0} 步。', downstreamCount)
-            : tr('没有后续步骤。只保存将结束本分支。')}
+            ? tr('AI 改图时会保留这个决定。影响 {0} 个下游探索点。', downstreamCount)
+            : tr('没有下游探索点。只保存将结束本分支。')}
           {' '}
           {waitingForExit
             ? tr('请等当前运行结束后再继续执行。')
-            : tr('继续执行会在本步调用 AI，可能消耗额度。')}
+            : tr('继续执行会调用 AI，可能消耗额度。')}
         </span>
         <div className="tf-decision-buttons">
           {action(false)}

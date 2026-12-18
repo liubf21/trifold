@@ -1,3 +1,4 @@
+import { HarnessIcon } from './HarnessIcon.tsx';
 import { isActiveHumanGate } from '../../../shared/human-gate.ts';
 import { decisionKey, DecisionForm, type AnswerPoint } from './DecisionForm.tsx';
 import { diagnostic, failureMessage } from '../lib/diagnostics.ts';
@@ -28,6 +29,7 @@ interface InboxViewProps {
   runsByPoint: Record<string, Run[]>;
   onAnswerPoint: AnswerPoint;
   unfinishedInputTitles: (pointId: string) => string[];
+  selectedPointId: string | null;
   onRunPoint: (pointId: string, options?: { mode: 'fresh' | 'resume' }) => Promise<void>;
   onRunAllStale: () => Promise<void>;
   onSelectPoint: (pointId: string, tab?: 'overview' | 'session') => void;
@@ -42,6 +44,7 @@ export function InboxView({
   runsByPoint,
   onAnswerPoint,
   unfinishedInputTitles,
+  selectedPointId,
   onRunPoint,
   onRunAllStale,
   onSelectPoint,
@@ -95,7 +98,7 @@ export function InboxView({
             {tr('暂无待人工处理项')}
           </div>
           <p style={{ margin: 0, color: 'var(--color-body)' }}>
-            {tr('当前没有待拍板、已过期或执行失败的探索点。')}
+            {tr('当前没有待确认、已过期或执行失败的探索点。')}
           </p>
           <button
             type="button"
@@ -123,7 +126,7 @@ export function InboxView({
       >
         {/* 1. Needs Human Section */}
         {needsHumanPoints.length > 0 && (
-          <section aria-label={tr('待人工拍板')}>
+          <section aria-label={tr('待确认')}>
             <div
               style={{
                 display: 'flex',
@@ -134,9 +137,9 @@ export function InboxView({
             >
               <MessageSquare size={16} style={{ color: 'var(--color-warning)' }} />
               <h2 style={{ margin: 0, fontSize: 'var(--text-lead)', fontWeight: 600 }}>
-                {tr('待人工拍板')}
+                {tr('待确认')}
               </h2>
-              <span className="tf-badge tf-badge-needs_human tf-mono tf-tabular">
+              <span className="tf-badge tf-mono tf-tabular">
                 {needsHumanPoints.length}
               </span>
             </div>
@@ -148,6 +151,7 @@ export function InboxView({
                   point={point}
                   taskTitle={taskMap.get(point.taskId)?.title}
                   downstreamCount={computeStaleBlastRadius(point.id, edges).size}
+                  open={point.id === selectedPointId}
                   onAnswer={onAnswerPoint}
                   onOpenDetail={() => onSelectPoint(point.id, 'overview')}
                 />
@@ -172,9 +176,9 @@ export function InboxView({
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <AlertTriangle size={16} style={{ color: 'var(--color-stale)' }} />
                 <h2 style={{ margin: 0, fontSize: 'var(--text-lead)', fontWeight: 600 }}>
-                  {tr('已过期 · 需要重算')}
+                  {tr('已过期 · 需要重跑')}
                 </h2>
-                <span className="tf-badge tf-badge-stale tf-mono tf-tabular">
+                <span className="tf-badge tf-mono tf-tabular">
                   {stalePoints.length}
                 </span>
               </div>
@@ -182,7 +186,7 @@ export function InboxView({
               {stalePoints.length > 1 && (
                 <button
                   type="button"
-                  className="tf-btn tf-btn-sm tf-btn-stale"
+                  className="tf-btn tf-btn-sm"
                   disabled={rerunningAllStale}
                   onClick={async () => {
                     setRerunningAllStale(true);
@@ -198,7 +202,7 @@ export function InboxView({
                   ) : (
                     <RefreshCw size={13} />
                   )}
-                  <span>{tr('重算所有就绪过期点')}</span>
+                  <span>{tr('重跑所有就绪的过期点')}</span>
                 </button>
               )}
             </div>
@@ -215,17 +219,7 @@ export function InboxView({
                   <article
                     key={point.id}
                     aria-label={point.title}
-                    style={{
-                      padding: '14px 16px',
-                      borderRadius: 'var(--radius-card)',
-                      border: '1.5px dashed var(--color-stale)',
-                      background: 'var(--color-surface)',
-                      display: 'flex',
-                      alignItems: 'flex-start',
-                      justifyContent: 'space-between',
-                      gap: 16,
-                      flexWrap: 'wrap',
-                    }}
+                    className="tf-inbox-card"
                   >
                     <div
                       style={{
@@ -256,13 +250,12 @@ export function InboxView({
                           </span>
                         )}
                         <span className="tf-badge tf-mono">
-                          {getHarnessShortName(point.harness)}
+                          <HarnessIcon kind={point.harness} />{getHarnessShortName(point.harness)}
                         </span>
                       </div>
                       <div
                         style={{
                           fontSize: 'var(--text-caption)',
-                          color: 'var(--color-stale)',
                           lineHeight: 1.5,
                         }}
                       >
@@ -270,7 +263,7 @@ export function InboxView({
                       </div>
                       {unfinished.length > 0 && (
                         <div style={{ fontSize: 'var(--text-caption)', overflowWrap: 'anywhere' }}>
-                          {tr('等待前置：{0}', unfinished.join(tr('，')))}
+                          {tr('等待上游：{0}', unfinished.join(tr('，')))}
                         </div>
                       )}
                       {downstreamCount > 0 && (
@@ -280,7 +273,7 @@ export function InboxView({
                             color: 'var(--color-muted)',
                           }}
                         >
-                          {tr('影响范围：还有')} {downstreamCount} {tr('个下游点依赖此节点结论')}
+                          {tr('影响范围：还有')} {downstreamCount} {tr('个下游探索点依赖此结论')}
                         </div>
                       )}
                     </div>
@@ -295,7 +288,7 @@ export function InboxView({
                       </button>
                       <button
                         type="button"
-                        className={unfinished.length ? 'tf-btn tf-btn-sm' : 'tf-btn tf-btn-sm tf-btn-primary'}
+                        className="tf-btn tf-btn-sm"
                         disabled={busy}
                         onClick={async () => {
                           setRunningId(point.id);
@@ -336,7 +329,7 @@ export function InboxView({
               <h2 style={{ margin: 0, fontSize: 'var(--text-lead)', fontWeight: 600 }}>
                 {tr('执行失败')}
               </h2>
-              <span className="tf-badge tf-badge-failed tf-mono tf-tabular">
+              <span className="tf-badge tf-mono tf-tabular">
                 {failedPoints.length}
               </span>
             </div>
@@ -349,17 +342,7 @@ export function InboxView({
                 return (
                   <div
                     key={point.id}
-                    style={{
-                      padding: '14px 16px',
-                      borderRadius: 'var(--radius-card)',
-                      border: '1px solid var(--color-danger)',
-                      background: 'var(--color-surface)',
-                      display: 'flex',
-                      alignItems: 'flex-start',
-                      justifyContent: 'space-between',
-                      gap: 16,
-                      flexWrap: 'wrap',
-                    }}
+                    className="tf-inbox-card"
                   >
                     <div
                       style={{
@@ -390,7 +373,7 @@ export function InboxView({
                           </span>
                         )}
                         <span className="tf-badge tf-mono">
-                          {getHarnessShortName(point.harness)}
+                          <HarnessIcon kind={point.harness} />{getHarnessShortName(point.harness)}
                         </span>
                         {latestRun && (
                           <span
@@ -407,10 +390,6 @@ export function InboxView({
                       <div
                         className={latestRun?.status === 'interrupted' ? undefined : 'tf-mono'}
                         style={{
-                          padding: '8px 10px',
-                          borderRadius: 'var(--radius-tight)',
-                          background: 'var(--color-danger-soft)',
-                          color: 'var(--color-danger)',
                           fontSize: 'var(--text-caption)',
                           whiteSpace: 'pre-wrap',
                           wordBreak: 'break-word',
@@ -426,11 +405,11 @@ export function InboxView({
                         className="tf-btn tf-btn-sm"
                         onClick={() => onSelectPoint(point.id, 'session')}
                       >
-                        {tr('查看轨迹')}
+                        {tr('查看会话记录')}
                       </button>
                       <button
                         type="button"
-                        className="tf-btn tf-btn-sm tf-btn-primary"
+                        className="tf-btn tf-btn-sm"
                         disabled={busy}
                         onClick={async () => {
                           setRunningId(point.id);
@@ -472,22 +451,19 @@ export function NeedsHumanCard({
   point,
   taskTitle,
   downstreamCount,
+  open,
   onAnswer,
   onOpenDetail,
 }: {
   point: Point;
   taskTitle?: string;
   downstreamCount: number;
+  /** Its panel is open, and that is where the question is answered. */
+  open?: boolean;
   onAnswer: AnswerPoint;
   onOpenDetail: () => void;
 }) {
-  return (
-    <DecisionForm
-      key={decisionKey(point)}
-      point={point}
-      downstreamCount={downstreamCount}
-      onAnswer={onAnswer}
-    >
+  const heading = (
       <div
         style={{
           display: 'flex',
@@ -510,21 +486,38 @@ export function NeedsHumanCard({
             </span>
           )}
           <span className="tf-badge tf-mono">
-            {getHarnessShortName(point.harness)}
-          </span>
-          <span className="tf-mono" style={{ fontSize: 'var(--text-caption)', color: 'var(--color-muted)' }}>
-            v{point.version}
+            <HarnessIcon kind={point.harness} />{getHarnessShortName(point.harness)}
           </span>
         </div>
 
+        {!open && (
         <button
           type="button"
-          className="tf-btn tf-btn-sm tf-btn-ghost"
+          className="tf-btn tf-btn-sm"
           onClick={onOpenDetail}
         >
-          {tr('打开详情')}
+          {tr('查看详情')}
         </button>
+        )}
       </div>
+  );
+  if (open) {
+    return (
+      <div className="tf-point-decision">
+        {heading}
+        <div>{point.pendingQuestion?.question || tr('请输入你的决定。')}</div>
+        <span className="tf-status" style={{ color: 'var(--color-accent)' }}>{tr('已在详情面板中打开，请在面板中回答')}<ArrowRight size={14} /></span>
+      </div>
+    );
+  }
+  return (
+    <DecisionForm
+      key={decisionKey(point)}
+      point={point}
+      downstreamCount={downstreamCount}
+      onAnswer={onAnswer}
+    >
+      {heading}
     </DecisionForm>
   );
 }

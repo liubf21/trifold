@@ -1,3 +1,5 @@
+import { HarnessIcon } from './HarnessIcon.tsx';
+import { shortPath } from '../lib/path.ts';
 import { tr } from '../lib/i18n.ts';
 import { useEffect, useRef, useState } from 'react';
 import { ArrowLeft, ChevronDown, ChevronRight, Download, Folder, Loader2, RefreshCw, Search, Sparkles, X } from 'lucide-react';
@@ -49,7 +51,7 @@ function SessionInfo({ session, single }: { session: NativeSessionSummary; singl
   return (
     <span className="tf-import-info">
       <span className="tf-import-line">
-        <span className="tf-badge tf-mono">{getHarnessShortName(harness)}</span>
+        <span className="tf-badge tf-mono"><HarnessIcon kind={harness} />{getHarnessShortName(harness)}</span>
         <span className="tf-clamp-1" title={title}>{title || sessionId}</span>
       </span>
       {snippet && (
@@ -66,7 +68,7 @@ function SessionInfo({ session, single }: { session: NativeSessionSummary; singl
           </span>
         )}
       </span>
-      {single && cwd && <span className="tf-clamp-1 tf-import-meta tf-mono" title={cwd}>{cwd}</span>}
+      {single && cwd && <span className="tf-clamp-1 tf-import-meta tf-mono" title={cwd}>{shortPath(cwd)}</span>}
     </span>
   );
 }
@@ -105,7 +107,7 @@ function SessionGroup({ cwd, sessions, selected, expanded, onToggleExpand, onCha
           {expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
           <Folder size={14} />
           <strong className="tf-clamp-1 tf-import-group-name" title={name}>{name}</strong>
-          {cwd && <span className="tf-import-meta tf-mono tf-clamp-1 tf-import-group-path" title={cwd}>{cwd}</span>}
+          {cwd && <span className="tf-import-meta tf-mono tf-clamp-1 tf-import-group-path" title={cwd}>{shortPath(cwd)}</span>}
           {count > 0 && <span className="tf-import-pill">{tr('已选')} {count}</span>}
           <span className="tf-import-meta">{tr('{0} 条', sessions.length)}</span>
         </button>
@@ -140,7 +142,7 @@ export function ImportSessionModal({
   const [error, setError] = useState('');
   const [lastImport, setLastImport] = useState('');
   const [taskId, setTaskId] = useState(defaultTaskId);
-  const [newTaskTitle, setNewTaskTitle] = useState(tr('导入的原生会话'));
+  const [newTaskTitle, setNewTaskTitle] = useState(tr('导入的会话'));
   const [planner, setPlanner] = useState<HarnessKind>();
   const [preview, setPreview] = useState<Preview | null>(null);
   const [busy, setBusy] = useState<Action | null>(null);
@@ -251,7 +253,7 @@ export function ImportSessionModal({
       setLastImport('');
       await onImport({
         ...('key' in session ? { remoteKey: session.key } : sessionItem(session)), taskId: target?.id,
-        newTaskTitle: target ? undefined : newTaskTitle.trim() || tr('导入的原生会话'),
+        newTaskTitle: target ? undefined : newTaskTitle.trim() || tr('导入的会话'),
       });
       if ('key' in session) return onClose();
       setLastImport(session.title || session.sessionId);
@@ -261,9 +263,9 @@ export function ImportSessionModal({
   }
 
   const canOrganize = !busy && !loading && selected.size > 0;
-  const heading = remote ? tr('远端会话') : !batch ? tr('导入本机原生 Session') : editing ? tr('编辑预览') : tr('选择历史会话');
+  const heading = remote ? tr('远端会话') : !batch ? tr('导入本地会话') : editing ? tr('编辑预览') : tr('选择历史会话');
   return (
-    <dialog className="tf-modal-backdrop tf-import-dialog" ref={dialog} aria-label={tr('导入原生 Session')}
+    <dialog className="tf-modal-backdrop tf-dialog" ref={dialog} aria-label={tr('导入会话')}
       onCancel={e => { e.preventDefault(); if (!writing) onClose(); }}
       onClick={e => { if (e.target === e.currentTarget && !writing) onClose(); }}>
       <div className="tf-modal tf-import" aria-busy={!!busy}>
@@ -285,20 +287,22 @@ export function ImportSessionModal({
         {!editing && (
           <>
             <fieldset className="tf-import-filters" disabled={!!busy}>
-              <div className="tf-segmented" role="tablist" aria-label={tr('按执行器筛选')}>
-                {(['all', ...HARNESSES] as const).filter(kind => !remote || kind === 'all' || kind === 'codex' || kind === 'agy').map(kind => (
-                  <button key={kind} type="button" role="tab" className="tf-segmented-item"
-                    aria-selected={filter === kind} data-active={filter === kind}
-                    onClick={() => { setFilter(kind); setError(''); }}>
-                    {kind === 'all' ? tr('全部') : getHarnessShortName(kind)}
-                  </button>
-                ))}
-              </div>
               <label className="tf-import-search">
                 <Search size={14} />
                 <input className="tf-input" type="search" value={query} placeholder={tr('搜索标题、摘要或目录')}
                   aria-label={tr('搜索标题、摘要或目录')} onChange={e => setQuery(e.target.value)} />
               </label>
+              <select className="tf-select tf-import-source" aria-label={tr('按执行器筛选')} value={filter}
+                onChange={e => { setFilter(e.target.value as HarnessKind | 'all'); setError(''); }}>
+                <option value="all">{tr('来源：全部')}</option>
+                {HARNESSES.filter(kind => !remote || kind === 'codex' || kind === 'agy').map(kind => (
+                  <option key={kind} value={kind}>{getHarnessShortName(kind)}</option>
+                ))}
+              </select>
+              <button className="tf-icon-btn" disabled={loading} aria-label={remote ? tr('刷新远端会话列表') : tr('刷新本地会话列表')} title={tr('刷新')}
+                onClick={() => { setRefresh(n => n + 1); setError(''); }}>
+                <RefreshCw size={14} className={loading ? 'animate-spin' : ''} />
+              </button>
               {!remote && <label className="tf-import-line">
                 <input type="checkbox" checked={hideImported} onChange={e => setHideImported(e.target.checked)} />
                 {importedTotal > 0 ? tr('隐藏已导入 ({0})', importedTotal) : tr('隐藏已导入')}
@@ -321,10 +325,6 @@ export function ImportSessionModal({
                   )}
                 </label>
               )}
-              <button className="tf-icon-btn" disabled={loading} aria-label={remote ? tr('刷新远端会话列表') : tr('刷新本地会话列表')} title={tr('刷新')}
-                onClick={() => { setRefresh(n => n + 1); setError(''); }}>
-                <RefreshCw size={14} className={loading ? 'animate-spin' : ''} />
-              </button>
             </fieldset>
             {remote && goal ? (
               <RemoteSessions key={JSON.stringify([refresh, filter, search])} goalId={goal.id} source={`${remote.sshTarget}:${remote.remoteCwd}`}
@@ -336,7 +336,7 @@ export function ImportSessionModal({
               ) : scanError ? (
                 <div className="tf-import-error" role="alert">{tr('读取本地会话失败：')}{scanError}</div>
               ) : !sessions.length ? (
-                <div className="tf-import-empty">{tr('未发现可导入的本地原生会话。')}</div>
+                <div className="tf-import-empty">{tr('未发现可导入的本地会话。')}</div>
               ) : !visibleSessions.length ? (
                 <div className="tf-import-empty">
                   {hideImported && importedTotal > 0 && !search
@@ -388,7 +388,7 @@ export function ImportSessionModal({
         {mode === 'single' && (
           <footer className="tf-import-footer">
             <span className="tf-import-meta tf-clamp-1" role="status">
-              {lastImport ? tr('已导入原生 Session「{0}」', lastImport) : goal && goalLabel(goal)}
+              {lastImport ? tr('已导入会话「{0}」', lastImport) : goal && goalLabel(goal)}
             </span>
             <button className="tf-btn" disabled={writing} onClick={onClose}>{tr('完成')}</button>
           </footer>
@@ -663,7 +663,7 @@ function PreviewEditor({ preview, active, saving, currentGoal, selected, onRemov
         )}
         {!retained.length ? <div className="tf-import-empty">{tr('没有可导入的会话，请返回重选。')}</div>
           : cards.some((card, i) => card.moved || card.output.tasks.length !== draft[i].tasks.length) && (
-            <div className="tf-import-notice">{tr('空分组不会创建，缺少前置会话的依赖和待办会移除。')}</div>
+            <div className="tf-import-notice">{tr('空分组不会创建，缺少上游会话的依赖和待办会移除。')}</div>
           )}
         {draft.map((goal, i) => {
           const { count, edgeCount, validCwd, directories, rows, output } = cards[i];
@@ -706,7 +706,7 @@ function PreviewEditor({ preview, active, saving, currentGoal, selected, onRemov
                     const session = sessions.get(id)!;
                     return (
                       <div className="tf-import-assignment" key={id}>
-                        <span className="tf-badge tf-mono">{getHarnessShortName(session.harness)}</span>
+                        <span className="tf-badge tf-mono"><HarnessIcon kind={session.harness} />{getHarnessShortName(session.harness)}</span>
                         <span className="tf-clamp-1" title={session.title}>
                           {duplicates.has(id) && <span className="tf-import-pill">{tr('已导入')}</span>} {session.title}
                         </span>
