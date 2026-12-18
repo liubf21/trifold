@@ -93,6 +93,7 @@ const MIN_SCALE = 0.35;
 const MAX_SCALE = 1.8;
 const READABLE_MIN_SCALE = 0.85;
 const OPEN_WHOLE_SCALE = 0.6;
+const splitView = matchMedia('(width >= 540px)');
 
 interface CrossTaskReturnItem {
   edgeId: string;
@@ -444,8 +445,7 @@ export function GraphCanvas({
     paneRectRef.current = pane;
     if (view === UNFITTED_VIEW) return;
     const last = settled.current;
-    // Below 1080px the panel covers the canvas (see trifold.css).
-    const beside = matchMedia('(width >= 1080px)').matches;
+    const beside = splitView.matches;
     // A card deleted elsewhere stays in selectedPointId, but its panel is gone.
     const node = selectedPointId ? layout.nodesById.get(selectedPointId) : undefined;
     const selectedId = node?.point.id ?? null;
@@ -551,11 +551,10 @@ export function GraphCanvas({
     const observer = new ResizeObserver(settleNow);
     observer.observe(el);
     // Crossing this can leave the pane exactly as large as it was.
-    const beside = matchMedia('(width >= 1080px)');
-    beside.addEventListener('change', settleNow);
+    splitView.addEventListener('change', settleNow);
     return () => {
       observer.disconnect();
-      beside.removeEventListener('change', settleNow);
+      splitView.removeEventListener('change', settleNow);
     };
   }, [settle]);
 

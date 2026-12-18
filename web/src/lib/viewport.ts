@@ -19,7 +19,9 @@ const overflow = (start: number, length: number, min: number, max: number) =>
 
 /** The smallest pan that shows the whole card. Returns the same object when it already fits. */
 export function reveal(view: ViewportTransform, node: Box, pane: Size): ViewportTransform {
-  const dx = overflow(view.x + node.x * view.scale, node.width * view.scale, PAD, pane.width - PAD);
+  const width = node.width * view.scale;
+  const inset = width <= pane.width ? Math.min(PAD, (pane.width - width) / 2) : PAD;
+  const dx = overflow(view.x + node.x * view.scale, width, inset, pane.width - inset);
   const dy = overflow(view.y + node.y * view.scale, node.height * view.scale, PAD, pane.height - PAD_BOTTOM);
   // Half a pixel of rounding is not hidden. Without this a card just revealed can count as cut off.
   return Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5 ? { ...view, x: view.x + dx, y: view.y + dy } : view;

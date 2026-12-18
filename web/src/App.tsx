@@ -167,7 +167,8 @@ export function App() {
   const [focusedTaskId, setFocusedTaskId] = useState<string | null>(null);
 
   const [sidebarOpen, setSidebarOpen] = useState(false);
-  const [sidebarOverride, setSidebarOverride] = useState<'expanded' | 'collapsed' | null>(null);
+  const [sidebarHidden, setSidebarHidden] = useState(false);
+  const [sidebarPeek, setSidebarPeek] = useState<string | null>(null);
   const compact = useSyncExternalStore(subscribeCompactDesktop, () => compactDesktop.matches);
   // Closed until asked for, except where an empty Goal needs somewhere to start.
   const [goalModal, setGoalModal] = useState<{ goal?: Goal; focusBackground?: boolean } | null>(null);
@@ -1104,7 +1105,10 @@ export function App() {
   );
 
   const selectedGoal = goals.find((g) => g.id === selectedGoalId);
-  const sidebarCollapsed = sidebarOverride === null ? compact && !!selectedPoint : sidebarOverride === 'collapsed';
+  // A peek belongs to one open panel. It never changes the browsing preference.
+  const compactPointId = compact && selectedPoint ? selectedPoint.id : null;
+  if (sidebarPeek && sidebarPeek !== compactPointId) setSidebarPeek(null);
+  const sidebarCollapsed = compactPointId ? sidebarPeek !== compactPointId : sidebarHidden;
   const sidebarAction = sidebarCollapsed ? tr('展开侧边栏') : tr('收起侧边栏');
   const remoteInfo = selectedGoal?.remote ? tr('查看 SSH 会话 · {0}:{1}\n本地暂存目录：{2}',
     selectedGoal.remote.sshTarget, selectedGoal.remote.remoteCwd, selectedGoal.cwd) : undefined;
@@ -1170,7 +1174,10 @@ export function App() {
               aria-expanded={!sidebarCollapsed}
               aria-label={sidebarAction}
               title={sidebarAction}
-              onClick={() => setSidebarOverride(sidebarCollapsed ? 'expanded' : 'collapsed')}
+              onClick={() => {
+                if (compactPointId) setSidebarPeek(sidebarCollapsed ? compactPointId : null);
+                else setSidebarHidden(hidden => !hidden);
+              }}
             >
               {sidebarCollapsed ? <PanelLeftOpen size={17} /> : <PanelLeftClose size={17} />}
             </button>
