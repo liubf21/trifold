@@ -2273,8 +2273,11 @@ function createPageChecks(fixture, width, height) {
       await audit('preview restored', () => !!find(preview, 'Planned task') && cards() === fixture.count);
       await reachable($(preview + ' .tf-btn-primary'));
       await reachable(find(preview + ' button', '取消'));
+      setVal($('.tf-command-form textarea'), 'Newer words');
       await click(preview + ' button', '应用改动');
       await wait(() => !$(preview), 'preview applied');
+      check($('.tf-command-form textarea').value === 'Newer words', 'applying an older preview cleared a newer draft');
+      setVal($('.tf-command-form textarea'), '');
       check(applied.length === 1 && applied[0] === '/api/goals/' + fixture.session.goalId + '/apply-patch',
         'wrong preview destination: ' + applied);
     } finally { window.fetch = fetch; }

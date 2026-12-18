@@ -157,7 +157,7 @@ export const english = {
   '。处理完才会继续。': '. Resolve to resume.',
   '自动推进已暂停：': 'Auto-advance paused: ',
   '点开卡片可单独运行，或点「运行就绪点」批量开始。完成后点开卡片看结果。运行可能消耗额度。': 'Open one card to run it, or use Run ready to start a batch. Open a finished card to see its result. Runs may use credits.',
-  'AI 会先给出计划，点「应用改动」才会保存。生成预览可能消耗额度。': 'Review the plan before you apply changes. Generating a preview may use credits.',
+  'AI 会先给出计划，点「应用改动」才会保存。按 Enter 生成预览（可能消耗额度），Shift+Enter 换行。': 'Enter previews changes (may use credits); Shift+Enter adds a line. Apply to save.',
   '有探索点的执行器离线，点此切换': 'A tool is offline. Switch tools',
   '查看安装提示': 'Setup tips',
   '暂无就绪的执行器。可以先用「新建点」手写探索点。': 'No AI tools are ready. Use New point to write a step yourself.',
