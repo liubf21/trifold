@@ -144,6 +144,7 @@ export const english = {
   '上游 {0} 项': 'Inputs: {0}',
   '，': ', ',
   '上游': 'Upstream',
+  '待审阅': 'To review',
   '+ 探索点': '+ Point',
   '+ 任务': '+ Task',
   '应用后预计会将 {0} 个下游探索点标记为已过期 (stale)。': 'Downstream points likely to become stale: {0}',

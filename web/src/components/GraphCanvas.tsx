@@ -799,7 +799,7 @@ export function GraphCanvas({
           const notDue = isFutureHumanGate(point, pointsById, edges);
           const statusMeta = getStatusPresentation(point.status, live, notDue);
           const selected = selectedPointId === point.id;
-          const model = `${getHarnessShortName(point.harness)} / ${pointModel(point, harnessesByKind.get(point.harness))}`;
+          const model = pointModel(point, harnessesByKind.get(point.harness));
           const xReadCount = crossReadsByCaller.get(point.id)?.size ?? 0;
 
           const isActive = focusLineage?.activeId === point.id;
@@ -868,7 +868,7 @@ export function GraphCanvas({
                     {point.lockedByHuman && (
                       <span className="tf-node-lock" title={tr('AI 改图时保留此要求，不影响运行')}><LockKeyhole size={15} role="img" aria-label={tr('AI 改图时保留此要求，不影响运行')} /></span>
                     )}
-                    <span className="tf-node-harness" title={model}>
+                    <span className="tf-node-harness" title={`${getHarnessShortName(point.harness)} / ${model}`}>
                       <span className="tf-node-model tf-clamp-1">{model}</span>
                       <HarnessIcon kind={point.harness} />
                     </span>

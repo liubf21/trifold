@@ -12,7 +12,6 @@ import {
   ArrowRight,
   BookOpen,
   Check,
-  ChevronDown,
   ChevronRight,
   Copy,
   CornerDownRight,
@@ -465,6 +464,29 @@ export function PointDrawer({
     }
   };
 
+  // On the details tab the question scrolls with what it asks about; over a session log it stays put.
+  const decision = needsDecision && (
+    <DecisionForm
+      key={decisionKey(point)}
+      point={point}
+      downstreamCount={blastPoints.length}
+      disabled={promptDirty || actionBusy !== null || savingPrompt}
+      onAnswer={async (id, body) => {
+        setActionBusy('answer');
+        try {
+          return await onAnswerPoint(id, body);
+        } finally {
+          setActionBusy(null);
+        }
+      }}
+    >
+      <div style={{ fontWeight: 600, fontSize: 'var(--text-caption)', color: 'var(--color-stale)' }}>
+        {tr('待确认')}
+        {promptDirty && <div>{tr('请先撤销或保存对要求的修改，再确认决定。保存后请重新核对问题。')}</div>}
+      </div>
+    </DecisionForm>
+  );
+
   return (
     <aside
       ref={panel}
@@ -639,27 +661,7 @@ export function PointDrawer({
         </div>
       )}
 
-      {needsDecision && (
-        <DecisionForm
-          key={decisionKey(point)}
-          point={point}
-          downstreamCount={blastPoints.length}
-          disabled={promptDirty || actionBusy !== null || savingPrompt}
-          onAnswer={async (id, body) => {
-            setActionBusy('answer');
-            try {
-              return await onAnswerPoint(id, body);
-            } finally {
-              setActionBusy(null);
-            }
-          }}
-        >
-          <div style={{ fontWeight: 600, fontSize: 'var(--text-caption)', color: 'var(--color-stale)' }}>
-            {tr('待确认')}
-            {promptDirty && <div>{tr('请先撤销或保存对要求的修改，再确认决定。保存后请重新核对问题。')}</div>}
-          </div>
-        </DecisionForm>
-      )}
+      {tab !== 'overview' && decision}
 
       {point.status === 'failed' && (() => {
         const interrupted = latestRun?.status === 'interrupted';
@@ -743,6 +745,28 @@ export function PointDrawer({
       {/* Tab 1: Details */}
       {tab === 'overview' && (
         <div className="tf-drawer-body" key={point.id}>
+          {/* A person deciding needs what an agent downstream would be given. */}
+          {needsDecision && upstreamEdges.length > 0 && (
+            <section className="tf-section">
+              <span className="tf-section-title">{tr('待审阅')}</span>
+              {upstreamEdges.map(({ fromPointId }) => {
+                const input = pointsById.get(fromPointId);
+                return input && (
+                  <div key={input.id} style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: 10 }}>
+                    <button type="button" className="tf-btn tf-btn-sm tf-btn-ghost" title={tr('跳转到 {0}', input.title)}
+                      style={{ padding: 0, fontWeight: 600, color: 'var(--color-link)' }}
+                      onClick={() => onNavigatePoint(input.id, 'overview', true)}>
+                      <span className="tf-clamp-1">{input.title}</span>
+                    </button>
+                    {input.conclusion
+                      ? <ConclusionContent conclusion={input.conclusion} />
+                      : <span style={{ color: 'var(--color-muted)' }}>{tr('暂无已提交的结论')}</span>}
+                  </div>
+                );
+              })}
+            </section>
+          )}
+          {decision}
           <div className="tf-point-status">
             {/* The question above already says this. */}
             {!needsDecision && <StatusLabel meta={statusMeta} />}
@@ -887,40 +911,7 @@ export function PointDrawer({
               </form>
             ) : point.conclusion ? (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                <MarkdownView text={point.conclusion.summary} />
-
-                {point.conclusion.highlights.length > 0 && (
-                  <ul
-                    style={{
-                      margin: 0,
-                      paddingLeft: 18,
-                      display: 'flex',
-                      flexDirection: 'column',
-                      gap: 4,
-                      color: 'var(--color-body)',
-                      lineHeight: 1.55,
-                    }}
-                  >
-                    {point.conclusion.highlights.map((h, i) => (
-                      <li key={i}>{h}</li>
-                    ))}
-                  </ul>
-                )}
-
-                {point.conclusion.artifacts.length > 0 && (
-                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-                    {point.conclusion.artifacts.map((art, i) => (
-                      <span
-                        key={i}
-                        className="tf-badge tf-mono"
-                        style={{ maxWidth: '100%' }}
-                        title={art}
-                      >
-                        <span className="tf-clamp-1">{art}</span>
-                      </span>
-                    ))}
-                  </div>
-                )}
+                <ConclusionContent conclusion={point.conclusion} />
 
                 <div
                   className="tf-mono"
@@ -1355,6 +1346,48 @@ function MovePointBar({
       )}
       {error && <div role="alert" style={{ marginTop: 6, color: 'var(--color-danger)' }}>{error}</div>}
     </div>
+  );
+}
+
+/** What a Point concluded: the text, its highlights and the files it names. */
+function ConclusionContent({ conclusion }: { conclusion: PointConclusion }) {
+  return (
+    <>
+      <MarkdownView text={conclusion.summary} />
+
+      {conclusion.highlights.length > 0 && (
+        <ul
+          style={{
+            margin: 0,
+            paddingLeft: 18,
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 4,
+            color: 'var(--color-body)',
+            lineHeight: 1.55,
+          }}
+        >
+          {conclusion.highlights.map((h, i) => (
+            <li key={i}>{h}</li>
+          ))}
+        </ul>
+      )}
+
+      {conclusion.artifacts.length > 0 && (
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+          {conclusion.artifacts.map((art, i) => (
+            <span
+              key={i}
+              className="tf-badge tf-mono"
+              style={{ maxWidth: '100%' }}
+              title={art}
+            >
+              <span className="tf-clamp-1">{art}</span>
+            </span>
+          ))}
+        </div>
+      )}
+    </>
   );
 }
 
@@ -2011,18 +2044,16 @@ function SessionEventRow({
   return (
     <div className="tf-event" data-tone={isError ? 'error' : isCrossRead ? 'cross-read' : undefined}>
       <button type="button" className="tf-event-row" aria-expanded={expanded} onClick={toggle}>
+        <ChevronRight size={14} aria-hidden="true" />
         <span className="tf-tabular">#{event.index}</span>
-        <span className="tf-event-main">
-          <span className="tf-event-head">
-            <strong className="tf-clamp-1" title={title}>{title ?? label}</strong>
-            {title && <span className={`tf-event-kind ${badgeClass}`}>{label}</span>}
-            <time dateTime={event.timestamp}>{formatRelativeTime(event.timestamp)}</time>
-          </span>
+        <span className={`tf-badge ${badgeClass}`}>{label}</span>
+        <span className="tf-clamp-1" title={title}>
+          {title && <strong>{title}</strong>}
           {!expanded && preview && preview !== title && (
-            <span className="tf-event-preview">{event.kind === 'message' ? markdownPreview(preview) : preview}</span>
+            <> {event.kind === 'message' ? markdownPreview(preview) : preview}</>
           )}
         </span>
-        <ChevronDown size={17} aria-hidden="true" />
+        <time dateTime={event.timestamp}>{formatRelativeTime(event.timestamp)}</time>
       </button>
       {expanded && (
         <div className="tf-event-body">

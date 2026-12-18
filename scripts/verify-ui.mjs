@@ -1526,6 +1526,17 @@ function createPageChecks(fixture, width, height) {
     const decision = '.tf-drawer form:has(textarea[placeholder="输入决策答复…"])';
     check(!!find(decision, 'Approve the revised risk budget?') && !!find(decision + ' button', 'Revise'),
       '.tf-drawer: missing question or option');
+    const details = $('.tf-drawer-body');
+    check($(decision).parentElement === details, 'the question should scroll away with the details');
+    // A person at a gate reads what a downstream agent would be given.
+    const post = { method: 'POST', headers: { 'content-type': 'application/json' } };
+    const { edge } = await (await window.fetch('/api/goals/' + fixture.session.goalId + '/edges', {
+      ...post, body: JSON.stringify({ fromPointId: fixture.rich.id, toPointId: fixture.gate.id }),
+    })).json();
+    await audit('inputs to review', () => !!find('.tf-drawer-body > .tf-section:first-child button', fixture.rich.title) &&
+      !!find('.tf-drawer-body > .tf-section:first-child .tf-md', 'Position limits') && !!$(decision));
+    await window.fetch('/api/edges/' + edge.id, { method: 'DELETE' });
+    await wait(() => $(decision)?.parentElement.firstElementChild === $(decision), 'gate without inputs');
     await click(decision + ' button', 'Approve');
     await audit('decision selected', () => $(decision + ' textarea')?.value === 'Approve');
     check(!find('.tf-point-actions button', '重跑') && !find('.tf-point-actions button', '运行') &&
