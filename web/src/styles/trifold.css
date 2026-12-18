@@ -1686,6 +1686,7 @@ pre {
 .tf-node-card {
   position: absolute;
   z-index: 3;
+  contain: layout style;
   display: flex;
   flex-direction: column;
   align-items: stretch;

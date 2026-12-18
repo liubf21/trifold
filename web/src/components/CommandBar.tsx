@@ -1,6 +1,6 @@
 import { HarnessIcon } from './HarnessIcon.tsx';
 import { tr } from '../lib/i18n.ts';
-import { useState } from 'react';
+import { useState, type RefObject } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -44,8 +44,7 @@ interface CommandBarProps extends Pick<RunActionsProps, 'disabled' | 'goal' | 'h
   defaultHarness?: HarnessKind;
   /** Points of Tasks that are not archived. */
   activePoints: Point[];
-  draft: PlanDraft;
-  onDraftChange: (update: (draft: PlanDraft) => PlanDraft) => void;
+  drafts: RefObject<Map<string, PlanDraft>>;
   onOpenPoint: (pointId: string) => void;
   onOpenHarnesses: () => void;
   pointsById: Map<string, Point>;
@@ -145,12 +144,17 @@ export function CommandBar({
   onApplyPreview,
   onDismissPreview,
   onOpenInbox,
-  draft,
-  onDraftChange,
+  drafts,
 }: CommandBarProps) {
+  const [draft, setDraft] = useState<PlanDraft>(() => drafts.current.get(goal.id) ?? { instruction: '' });
+  const updateDraft = (update: (prev: PlanDraft) => PlanDraft, targetGoalId = goal.id) => {
+    const next = update(drafts.current.get(targetGoalId) ?? { instruction: '' });
+    drafts.current.set(targetGoalId, next);
+    if (targetGoalId === goal.id) setDraft(next);
+  };
   const { instruction, harness: chosenHarness } = draft;
-  const setInstruction = (instruction: string) => onDraftChange(draft => ({ ...draft, instruction }));
-  const setHarness = (harness: HarnessKind) => onDraftChange(draft => ({ ...draft, harness }));
+  const setInstruction = (instruction: string) => updateDraft(d => ({ ...d, instruction }));
+  const setHarness = (harness: HarnessKind) => updateDraft(d => ({ ...d, harness }));
   const available = harnesses?.filter(h => h.available);
   const planners = harnesses?.filter(h => h.plannerAvailable ?? h.available);
   const harness = planners?.find(h => h.kind === (chosenHarness ?? defaultHarness))?.kind;
@@ -287,8 +291,10 @@ export function CommandBar({
                 disabled={applyingPreview || previewPlan.ops.length === 0}
                 onClick={async () => {
                   // Keep the words after a failure, and whatever was typed meanwhile.
+                  const submitted = instruction;
+                  const targetGoalId = goal.id;
                   if (await onApplyPreview(previewPlan)) {
-                    onDraftChange(draft => draft.instruction === instruction ? { ...draft, instruction: '' } : draft);
+                    updateDraft(d => d.instruction === submitted ? { ...d, instruction: '' } : d, targetGoalId);
                   }
                 }}
               >

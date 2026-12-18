@@ -24,6 +24,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - The sidebar, first Goal form and browser tab share a new folded T logo that adapts to light and dark backgrounds.
 
 ### Fixed
+- Improve web workspace rendering performance after the redesign: scope sidebar/drawer resize CSS variables to their panel element instead of `:root`, cancel and skip overlapping glide animations during continuous resize, apply canvas pan/zoom transforms directly to the DOM with cached card previews and stable SVG edge ordering, isolate hover layout inside Point cards, keep planning bar drafts and live output stream updates out of root `App` state, and avoid copying `pointsById` per expanded sidebar Point row.
 - Keep the Create Point modal footer buttons in a consistent order (`Cancel`, `Create without running`, `Create & run` / `取消`、`仅创建`、`创建并运行`) across both new-point and continue entry points, while keeping the default submit button and `⌘/Ctrl+Enter` behavior unchanged.
 - Point cards name only the model when you point at them, since the logo already says which tool it is, and a long model name no longer pushes the logo outside the card.
 - Jumping from the global inbox to a Point now re-fits the graph viewport onto that Point instead of restoring a stale cached viewport, and accounts for the open right-hand Point drawer so the jumped node is never hidden behind it.

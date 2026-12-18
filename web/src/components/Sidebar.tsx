@@ -645,7 +645,7 @@ export function Sidebar({
                           {taskPoints.map(p => (
                             <li key={p.id}>
                               <button type="button" title={p.title} data-current={p.id === selectedPointId} onClick={() => onSelectPoint(p.id)}>
-                                <StatusLabel meta={getStatusPresentation(p.status, isPointLive(p, liveRunIds), isFutureHumanGate(p, new Map(pointsById), edges))} />
+                                <StatusLabel meta={getStatusPresentation(p.status, isPointLive(p, liveRunIds), isFutureHumanGate(p, pointsById, edges))} />
                                 <span className="tf-clamp-1">{p.title}</span>
                               </button>
                             </li>

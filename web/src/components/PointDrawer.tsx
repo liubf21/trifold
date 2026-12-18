@@ -4,7 +4,7 @@ import { decisionKey, DecisionForm, type AnswerPoint } from './DecisionForm.tsx'
 import { diagnostic, EVENT_KIND_LABEL, SOURCE_LABEL, terminalResumeCommand } from '../lib/diagnostics.ts';
 import { displayTasks, goalLabel } from '../lib/starter.ts';
 import { language, tr, type Message } from '../lib/i18n.ts';
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   AlertCircle,
   ArrowDown,
@@ -73,6 +73,11 @@ import {
   runningRunId,
 } from '../lib/layout.ts';
 
+export interface LiveStream {
+  subscribe: (listener: () => void) => () => void;
+  getSnapshot: () => { runId: string; text: string } | null;
+}
+
 interface PointDrawerProps {
   usage?: UsageSummary | null;
   original?: Point;
@@ -93,7 +98,7 @@ interface PointDrawerProps {
   defaultEffort?: ReasoningEffort;
   initialTab: 'overview' | 'session';
   liveEventTick: number;
-  liveText: string;
+  liveStream: LiveStream;
   jumpBackPoint: { id: string; title: string } | null;
   onJumpBack: () => void;
   onNavigatePoint: (
@@ -164,7 +169,7 @@ export function PointDrawer({
   defaultEffort = 'high',
   initialTab,
   liveEventTick,
-  liveText,
+  liveStream,
   jumpBackPoint,
   onJumpBack,
   onNavigatePoint,
@@ -1172,7 +1177,7 @@ export function PointDrawer({
           runs={runs}
           runningId={runningId}
           liveEventTick={liveEventTick}
-          liveText={liveText}
+          liveStream={liveStream}
           crossReads={crossReads}
           pointsById={pointsById}
           scope={timelineScope}
@@ -1419,8 +1424,8 @@ function RunTelemetry({ run, sessionEvents }: {
 }
 
 function SessionPanel({
-  point, deleting, runs, runningId, liveEventTick, liveText, crossReads, pointsById, scope, onScopeChange, onNavigatePoint,
-}: Pick<PointDrawerProps, 'point' | 'liveEventTick' | 'liveText' | 'crossReads' | 'onNavigatePoint'> & {
+  point, deleting, runs, runningId, liveEventTick, liveStream, crossReads, pointsById, scope, onScopeChange, onNavigatePoint,
+}: Pick<PointDrawerProps, 'point' | 'liveEventTick' | 'liveStream' | 'crossReads' | 'onNavigatePoint'> & {
   deleting: boolean;
   runs: Run[];
   runningId: string | null;
@@ -1461,6 +1466,8 @@ function SessionPanel({
     if (viewport.current) viewport.current.scrollTop = 0;
   }, [run?.id]);
 
+  const stream = useSyncExternalStore(liveStream.subscribe, liveStream.getSnapshot);
+  const liveText = stream && stream.runId === point.activeRunId ? stream.text : '';
   const showLiveText = live && run.id === runs[0].id && !query && !!liveText;
   useEffect(() => {
     if (showLiveText && follow && viewport.current) viewport.current.scrollTop = viewport.current.scrollHeight;

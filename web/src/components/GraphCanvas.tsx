@@ -8,8 +8,8 @@ import {
   useMemo,
   useRef,
   useState,
+  type ReactNode,
 } from 'react';
-import { flushSync } from 'react-dom';
 import {
   BookOpen,
   ChevronRight,
@@ -109,7 +109,11 @@ export function GraphCanvas({
 }: GraphCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const worldRef = useRef<HTMLDivElement | null>(null);
-  const [transform, setTransform] = useState(UNFITTED_VIEW);
+  const zoomRef = useRef<HTMLSpanElement | null>(null);
+  const viewRef = useRef<ViewportTransform>(UNFITTED_VIEW);
+  const paneRectRef = useRef<DOMRect | null>(null);
+  const animsRef = useRef<Animation[]>([]);
+  const [fitted, setFitted] = useState(false);
   const [panning, setPanning] = useState(false);
   const panStartRef = useRef<{
     pointerId: number;
@@ -122,9 +126,24 @@ export function GraphCanvas({
   // Coming back to a fitted graph is not picking a task again.
   const lastFocusedTaskRef = useRef<string | null>(viewports.current.get(goalId)?.whole ? focusedTaskId ?? null : null);
 
+  const empty = points.length === 0 && tasks.length === 0;
+
   const layout = useMemo(
     () => computeGraphLayout(tasks, points, edges, crossReads, archivedInputs),
     [tasks, points, edges, crossReads, archivedInputs, language()],
+  );
+
+  const previews = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const { point } of layout.nodes) {
+      map.set(point.id, pointPreview(point, runsByPoint[point.id]?.[0]));
+    }
+    return map;
+  }, [layout.nodes, runsByPoint]);
+
+  const harnessesByKind = useMemo(
+    () => new Map(harnesses?.map((h) => [h.kind, h])),
+    [harnesses],
   );
 
   // Map callerPointId -> count of distinct target points read
@@ -194,12 +213,57 @@ export function GraphCanvas({
   // A trackpad keeps sending wheel events after the fingers lift. They belong to the old view.
   const lastWheel = useRef(0);
   const ignoreWheel = useRef(false);
+  // A pan made only to uncover the selected card, and where the reader was before it.
+  const detour = useRef<{ view: ViewportTransform; home: ViewportTransform } | null>(null);
+  const cancelAnimations = useCallback(() => {
+    for (const anim of animsRef.current) anim.cancel();
+    animsRef.current = [];
+  }, []);
+  useEffect(() => cancelAnimations, [cancelAnimations]);
+
+  // Apply viewport transforms directly to the DOM so pan/zoom/resize never re-render every card.
+  const applyTransform = useCallback((next: ViewportTransform) => {
+    viewRef.current = next;
+    viewports.current.set(goalId, detour.current?.view === next ? detour.current.home : next);
+    const world = worldRef.current;
+    if (world) {
+      world.style.transform = toCss(next);
+      const far = String(next.scale < 0.8);
+      if (world.dataset.far !== far) world.dataset.far = far;
+      const tiny = String(next.scale < 0.5);
+      if (world.dataset.tiny !== tiny) world.dataset.tiny = tiny;
+    }
+    const el = containerRef.current;
+    if (el) {
+      const bg = dots(next);
+      if (el.style.backgroundSize !== bg.backgroundSize) el.style.backgroundSize = bg.backgroundSize;
+      el.style.backgroundPosition = bg.backgroundPosition;
+    }
+    const zoomEl = zoomRef.current;
+    if (zoomEl) {
+      const text = `${Math.round(next.scale * 100)}%`;
+      if (zoomEl.textContent !== text) zoomEl.textContent = text;
+    }
+  }, [goalId, viewports]);
+
+  const updateTransform = useCallback((
+    nextOrFn: ViewportTransform | ((prev: ViewportTransform) => ViewportTransform),
+  ) => {
+    const prev = viewRef.current;
+    const next = typeof nextOrFn === 'function' ? nextOrFn(prev) : nextOrFn;
+    if (next === prev) return;
+    applyTransform(next);
+    if (prev === UNFITTED_VIEW) setFitted(true);
+  }, [applyTransform]);
+
   const fitView = useCallback((mode: 'readable' | 'overview' = 'readable') => {
     const rect = containerRef.current?.getBoundingClientRect();
     if (!rect?.width || !rect.height) return;
+    paneRectRef.current = rect;
     ignoreWheel.current = true;
-    setTransform(fitFor(mode, rect));
-  }, [fitFor]);
+    cancelAnimations();
+    updateTransform(fitFor(mode, rect));
+  }, [fitFor, cancelAnimations, updateTransform]);
 
   const worldSize = useRef(layout);
   worldSize.current = layout;
@@ -208,31 +272,30 @@ export function GraphCanvas({
 
   // The canvas remounts on Goal switches. Restore before paint, fitting only on first visit.
   useLayoutEffect(() => {
-    if (transform !== UNFITTED_VIEW) {
-      viewports.current.set(goalId, detour.current?.view === transform ? detour.current.home : transform);
+    if (empty) return;
+    if (viewRef.current !== UNFITTED_VIEW) {
+      applyTransform(viewRef.current);
       return;
     }
     const saved = viewports.current.get(goalId);
     // The pane may have changed while another view was open.
-    if (saved && !saved.whole) setTransform(saved);
+    if (saved && !saved.whole) updateTransform(saved);
     else fitView(saved ? 'overview' : 'readable');
-  }, [goalId, viewports, transform, fitView]);
+  }, [goalId, empty, viewports, applyTransform, updateTransform, fitView]);
 
-  const viewRef = useRef(transform);
-  viewRef.current = transform;
-  // A pan made only to uncover the selected card, and where the reader was before it.
-  const detour = useRef<{ view: ViewportTransform; home: ViewportTransform } | null>(null);
   const settled = useRef<{
     pane: DOMRect; layout: typeof layout; selected: string | null; beside: boolean; wide: boolean;
     view: ViewportTransform; pushed: number;
   } | null>(null);
 
   // Opening a panel, resizing the window or adding a card must not move what the reader is looking at.
-  const settle = useCallback(() => {
+  const settle = useCallback((animate = true) => {
     const el = containerRef.current;
     const pane = el?.getBoundingClientRect();
     const view = viewRef.current;
-    if (!el || !pane?.width || view === UNFITTED_VIEW) return;
+    if (!el || !pane?.width) return;
+    paneRectRef.current = pane;
+    if (view === UNFITTED_VIEW) return;
     const last = settled.current;
     // The same breakpoints as trifold.css: below 1080px the panel covers the canvas, from 1440px the sidebar is docked.
     const beside = matchMedia('(width >= 1080px)').matches;
@@ -289,20 +352,24 @@ export function GraphCanvas({
     settled.current = { pane, layout, selected: selectedId, beside, wide, view: next, pushed };
     viewports.current.set(goalId, home ?? next);
     if (next === view) return;
-    setTransform(next);
-    if ((selectionChanged || next.scale !== view.scale) && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    cancelAnimations();
+    applyTransform(next);
+    if (animate && (selectionChanged || next.scale !== view.scale) && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
       const glide = { duration: 180, easing: 'ease-out' };
-      worldRef.current?.animate([{ transform: toCss(shown) }, { transform: toCss(next) }], glide);
-      el.animate([dots(shown), dots(next)], glide);
+      const worldAnim = worldRef.current?.animate([{ transform: toCss(shown) }, { transform: toCss(next) }], glide);
+      const dotsAnim = el.animate([dots(shown), dots(next)], glide);
+      if (worldAnim) animsRef.current.push(worldAnim);
+      animsRef.current.push(dotsAnim);
     }
-  }, [goalId, viewports, layout, selectedPointId, fitFor]);
+  }, [goalId, viewports, layout, selectedPointId, fitFor, cancelAnimations, applyTransform]);
 
   // Tab makes the browser scroll this clipped box to the focused card. Keep one source of truth for the position.
   const absorbScroll = () => {
     const el = containerRef.current;
     if (!el || (!el.scrollLeft && !el.scrollTop)) return;
     const { scrollLeft, scrollTop } = el;
-    flushSync(() => setTransform(prev => ({ x: prev.x - scrollLeft, y: prev.y - scrollTop, scale: prev.scale })));
+    cancelAnimations();
+    updateTransform(prev => ({ x: prev.x - scrollLeft, y: prev.y - scrollTop, scale: prev.scale }));
     el.scrollTo(0, 0);
   };
 
@@ -313,16 +380,18 @@ export function GraphCanvas({
     if (!node) return;
     absorbScroll();
     const pane = e.currentTarget.getBoundingClientRect();
-    setTransform(prev => reveal(prev, node, pane));
+    paneRectRef.current = pane;
+    updateTransform(prev => reveal(prev, node, pane));
   };
 
-  const fitted = transform !== UNFITTED_VIEW;
-  useLayoutEffect(settle, [settle, fitted]);
+  useLayoutEffect(() => {
+    settle(true);
+  }, [settle, fitted]);
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
-    // Before paint, so a resized pane never shows a frame with the cards in the wrong place.
-    const settleNow = () => flushSync(settle);
+    // Before paint, without gliding on every resize pixel.
+    const settleNow = () => settle(false);
     const observer = new ResizeObserver(settleNow);
     observer.observe(el);
     // Crossing this can leave the pane exactly as large as it was.
@@ -346,15 +415,15 @@ export function GraphCanvas({
     const el = containerRef.current;
     if (!lane || !el) return;
     const rect = el.getBoundingClientRect();
+    paneRectRef.current = rect;
+    cancelAnimations();
     // A box wider than the pane shows its start.
-    setTransform((prev) => ({
+    updateTransform((prev) => ({
       scale: prev.scale,
       x: Math.max(40, (rect.width - lane.width * prev.scale) / 2) - lane.x * prev.scale,
       y: Math.max(24, rect.height * 0.25 - lane.y * prev.scale),
     }));
-  }, [focusedTaskId]);
-
-  const empty = points.length === 0 && tasks.length === 0;
+  }, [focusedTaskId, cancelAnimations, updateTransform]);
 
   // Non-passive native wheel listener so pinch/Ctrl+wheel zooms canvas without zooming the browser page
   useEffect(() => {
@@ -365,26 +434,30 @@ export function GraphCanvas({
       ignoreWheel.current &&= e.timeStamp - lastWheel.current < 120;
       lastWheel.current = e.timeStamp;
       if (ignoreWheel.current) return;
-      const rect = el.getBoundingClientRect();
+      const rect = paneRectRef.current ?? el.getBoundingClientRect();
+      paneRectRef.current = rect;
+      cancelAnimations();
       if (e.ctrlKey || e.metaKey) {
         const pointerX = e.clientX - rect.left;
         const pointerY = e.clientY - rect.top;
         const factor = e.deltaY < 0 ? 1.09 : 0.91;
-        setTransform((prev) => inReach(zoomAt(prev, clampScale(prev.scale * factor, prev.scale), pointerX, pointerY), worldSize.current, rect));
+        updateTransform((prev) => inReach(zoomAt(prev, clampScale(prev.scale * factor, prev.scale), pointerX, pointerY), worldSize.current, rect));
       } else {
-        setTransform((prev) => inReach({ x: prev.x - e.deltaX, y: prev.y - e.deltaY, scale: prev.scale }, worldSize.current, rect));
+        updateTransform((prev) => inReach({ x: prev.x - e.deltaX, y: prev.y - e.deltaY, scale: prev.scale }, worldSize.current, rect));
       }
     };
     el.addEventListener('wheel', onWheel, { passive: false });
     return () => el.removeEventListener('wheel', onWheel);
-  }, [empty]);
+  }, [empty, cancelAnimations, updateTransform]);
 
   // Zoom around the selected card while it is on screen, otherwise around the middle.
   const zoomBy = (factor: number) => {
     const pane = containerRef.current?.getBoundingClientRect();
     if (!pane) return;
+    paneRectRef.current = pane;
+    cancelAnimations();
     const node = selectedPointId ? layout.nodesById.get(selectedPointId) : undefined;
-    setTransform((prev) => {
+    updateTransform((prev) => {
       const scale = clampScale(prev.scale * factor, prev.scale);
       if (!node || !shows(prev, node, pane)) {
         return inReach(zoomAt(prev, scale, pane.width / 2, pane.height / 2), layout, pane);
@@ -401,12 +474,14 @@ export function GraphCanvas({
     if (target.closest('button, a, input, select, textarea')) return;
     if (e.button !== 0 && e.button !== 1) return;
     e.currentTarget.setPointerCapture(e.pointerId);
+    paneRectRef.current = e.currentTarget.getBoundingClientRect();
+    cancelAnimations();
     panStartRef.current = {
       pointerId: e.pointerId,
       clientX: e.clientX,
       clientY: e.clientY,
-      originX: transform.x,
-      originY: transform.y,
+      originX: viewRef.current.x,
+      originY: viewRef.current.y,
     };
     setPanning(true);
   };
@@ -416,8 +491,9 @@ export function GraphCanvas({
     if (!start || start.pointerId !== e.pointerId) return;
     const dx = e.clientX - start.clientX;
     const dy = e.clientY - start.clientY;
-    const pane = e.currentTarget.getBoundingClientRect();
-    setTransform((prev) => inReach({ x: start.originX + dx, y: start.originY + dy, scale: prev.scale }, layout, pane));
+    const pane = paneRectRef.current ?? e.currentTarget.getBoundingClientRect();
+    paneRectRef.current = pane;
+    updateTransform((prev) => inReach({ x: start.originX + dx, y: start.originY + dy, scale: prev.scale }, layout, pane));
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -480,7 +556,6 @@ export function GraphCanvas({
     <div
       ref={containerRef}
       className="tf-canvas-viewport"
-      style={dots(transform)}
       data-panning={panning ? 'true' : 'false'}
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
@@ -493,15 +568,12 @@ export function GraphCanvas({
       {/* Transformed World Plane */}
       <div
         ref={worldRef}
-        data-far={transform.scale < 0.8}
-        data-tiny={transform.scale < 0.5}
         style={{
           position: 'absolute',
           left: 0,
           top: 0,
           width: layout.width,
           height: layout.height,
-          transform: toCss(transform),
           transformOrigin: '0 0',
         }}
       >
@@ -631,61 +703,74 @@ export function GraphCanvas({
             overflow: 'visible',
           }}
         >
-          {/* ONE crisp 1px structural cubic bezier line per linked (A, B) pair */}
-          {layout.edges
-            // Lines share trunks, so the highlighted ones go on top.
-            .toSorted((a, b) => Number(focusLineage?.highlightedEdgeIds.has(a.edge.id) ?? false) - Number(focusLineage?.highlightedEdgeIds.has(b.edge.id) ?? false))
-            .map(({ edge, path }) => {
-            const isHighlighted =
-              focusLineage?.highlightedEdgeIds.has(edge.id) ?? false;
-            const isReadEdge = focusLineage?.readEdgeIds.has(edge.id) ?? false;
-            const isBlastEdge =
-              focusLineage !== null &&
-              (edge.fromPointId === focusLineage.activeId ||
-                focusLineage.downstreamBlastIds.has(edge.fromPointId)) &&
-              focusLineage.downstreamBlastIds.has(edge.toPointId);
-            const dimmed = focusLineage !== null && !isHighlighted;
+          {/* Keep base paths in stable DOM order; draw highlighted edges on top in a separate group. */}
+          {(() => {
+            const raised: ReactNode[] = [];
+            const base = layout.edges.map(({ edge, path }) => {
+              const isHighlighted =
+                focusLineage?.highlightedEdgeIds.has(edge.id) ?? false;
+              const isReadEdge = focusLineage?.readEdgeIds.has(edge.id) ?? false;
+              const isBlastEdge =
+                focusLineage !== null &&
+                (edge.fromPointId === focusLineage.activeId ||
+                  focusLineage.downstreamBlastIds.has(edge.fromPointId)) &&
+                focusLineage.downstreamBlastIds.has(edge.toPointId);
+              const dimmed = focusLineage !== null && !isHighlighted;
+              // The steps of one Task are the main line. What a Task takes from another stays quieter until asked for.
+              const crossTask = layout.nodesById.get(edge.fromPointId)?.taskId !== layout.nodesById.get(edge.toPointId)?.taskId;
+              const baseOpacity = dimmed ? (isHoverFocus ? 0.16 : 0.42) : (crossTask ? 0.6 : 0.95);
 
-            let stroke = 'var(--color-edge)';
-            let marker = 'url(#tf-arrow-default)';
-            let strokeWidth = 1.6;
-            // The steps of one Task are the main line. What a Task takes from another stays quieter until asked for.
-            const crossTask = layout.nodesById.get(edge.fromPointId)?.taskId !== layout.nodesById.get(edge.toPointId)?.taskId;
-            let opacity = crossTask ? 0.6 : 0.95;
+              let stroke: string | null = null;
+              let marker = 'url(#tf-arrow-default)';
+              let opacity = 1;
+              if (isReadEdge) {
+                // Active card actually read this upstream node's Session
+                stroke = 'var(--color-link)';
+                marker = 'url(#tf-arrow-xread)';
+                opacity = 0.96;
+              } else if (isHoverFocus && isBlastEdge) {
+                stroke = 'var(--color-stale)';
+                marker = 'url(#tf-arrow-blast)';
+                opacity = 0.95;
+              } else if (isHighlighted) {
+                stroke = 'var(--color-accent)';
+                marker = 'url(#tf-arrow-ink)';
+              }
 
-            if (isReadEdge) {
-              // Active card actually read this upstream node's Session
-              stroke = 'var(--color-link)';
-              marker = 'url(#tf-arrow-xread)';
-              strokeWidth = 2.2;
-              opacity = 0.96;
-            } else if (isHoverFocus && isBlastEdge) {
-              stroke = 'var(--color-stale)';
-              marker = 'url(#tf-arrow-blast)';
-              strokeWidth = 2.2;
-              opacity = 0.95;
-            } else if (isHighlighted) {
-              stroke = 'var(--color-accent)';
-              marker = 'url(#tf-arrow-ink)';
-              strokeWidth = 2.2;
-              opacity = 1;
-            } else if (dimmed) {
-              opacity = isHoverFocus ? 0.16 : 0.42;
-            }
+              if (stroke !== null) {
+                raised.push(
+                  <path
+                    key={edge.id}
+                    d={path}
+                    fill="none"
+                    stroke={stroke}
+                    strokeWidth={2.2}
+                    markerEnd={marker}
+                    opacity={opacity}
+                  />,
+                );
+              }
 
+              return (
+                <path
+                  key={edge.id}
+                  d={path}
+                  fill="none"
+                  stroke="var(--color-edge)"
+                  strokeWidth={1.6}
+                  markerEnd="url(#tf-arrow-default)"
+                  opacity={stroke !== null ? 0 : baseOpacity}
+                  style={{ transition: 'opacity 160ms ease' }}
+                />
+              );
+            });
             return (
-              <path
-                key={edge.id}
-                d={path}
-                fill="none"
-                stroke={stroke}
-                strokeWidth={strokeWidth}
-                markerEnd={marker}
-                opacity={opacity}
-                style={{ transition: 'opacity 160ms ease, stroke 160ms ease, stroke-width 160ms ease' }}
-              />
+              <>
+                {base}
+                {raised.length > 0 && <g aria-hidden="true">{raised}</g>}
+              </>
             );
-          })}
+          })()}
 
           {/* Unlinked dynamic cross-reads: rendered STRICTLY while caller B is hovered or selected */}
           {focusLineage &&
@@ -714,7 +799,7 @@ export function GraphCanvas({
           const notDue = isFutureHumanGate(point, pointsById, edges);
           const statusMeta = getStatusPresentation(point.status, live, notDue);
           const selected = selectedPointId === point.id;
-          const model = pointModel(point, harnesses?.find(h => h.kind === point.harness));
+          const model = pointModel(point, harnessesByKind.get(point.harness));
           const xReadCount = crossReadsByCaller.get(point.id)?.size ?? 0;
 
           const isActive = focusLineage?.activeId === point.id;
@@ -794,7 +879,7 @@ export function GraphCanvas({
                   <ChevronRight size={16} aria-hidden="true" />
                 </span>
                 {runningId ? <RunProgress runId={runningId} /> : (
-                  <span className="tf-node-preview tf-clamp-2">{pointPreview(point, runsByPoint[point.id]?.[0])}</span>
+                  <span className="tf-node-preview tf-clamp-2">{previews.get(point.id) ?? '—'}</span>
                 )}
               </button>
 
@@ -841,7 +926,7 @@ export function GraphCanvas({
           aria-label={tr('缩小画布')} title={tr('缩小')}>
           <Minus size={15} />
         </button>
-        <span className="tf-zoom tf-tabular">{Math.round(transform.scale * 100)}%</span>
+        <span ref={zoomRef} className="tf-zoom tf-tabular">100%</span>
         <button type="button" className="tf-btn tf-btn-square" onClick={() => zoomBy(1.18)}
           aria-label={tr('放大画布')} title={tr('放大')}>
           <Plus size={15} />
