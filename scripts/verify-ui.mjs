@@ -2133,9 +2133,12 @@ function createPageChecks(fixture, width, height) {
       await openSidebar();
       await click(nav + ' button', 'Portfolio risk review');
       await wait(() => cards() === fixture.count, 'restored fixture goal');
-      await closeSidebar();
       await fetch(`/api/goals/${encodeURIComponent(goal.id)}`, { method: 'DELETE' });
-      await frame();
+      await wait(
+        () => !$(`.tf-sidebar button[title="Return badge check"]`) && cards() === fixture.count,
+        'removed temporary return-badge goal from sidebar',
+      );
+      await closeSidebar();
     }
   });
 
