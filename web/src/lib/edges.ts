@@ -18,13 +18,25 @@ export function routeEdges(links: Link[], nodes: LayoutNode[], lanes: LayoutLane
   const CLEAR = ROW_GAP / 2;
   // The part of a Task box that holds its name.
   const HEADER = LANE_PADDING_TOP - 2 * CLEAR;
-  const columns = columnX.map((x, col) => [
-    ...nodes.filter(n => n.col === col).map(n => [n.y, n.y + n.height] as const),
-    ...lanes.filter(l => l.x < x + NODE_WIDTH && l.x + l.width > x).map(l => [l.y + 2, l.y + HEADER] as const),
-  ]);
+  const columns = columnX.map((_x, col) =>
+    nodes.filter(n => n.col === col).map(n => [n.y, n.y + n.height] as const),
+  );
+  // Collect each lane header once per spanned link rather than repeating it per column.
+  const laneHeaders = lanes.map(l => ({ left: l.x, right: l.x + l.width, span: [l.y + 2, l.y + HEADER] as const }));
   const level = ({ from, to }: Link) => {
     const [y1, y2] = [middle(from), middle(to)];
-    const taken = columns.slice(from.col + 1, to.col).flat();
+    const spanStart = columnX[from.col + 1]!;
+    const spanEnd = columnX[to.col - 1]! + NODE_WIDTH;
+    const raw = [
+      ...columns.slice(from.col + 1, to.col).flat(),
+      ...laneHeaders.filter(l => l.left < spanEnd && l.right > spanStart).map(l => l.span),
+    ].sort((a, b) => a[0] - b[0]);
+    const taken: [number, number][] = [];
+    for (const [top, bottom] of raw) {
+      const prev = taken[taken.length - 1];
+      if (prev && top <= prev[1]) prev[1] = Math.max(prev[1], bottom);
+      else taken.push([top, bottom]);
+    }
     const detour = (y: number) => Math.abs(y - y1) + Math.abs(y - y2);
     return [y1, y2, ...taken.flatMap(([top, bottom]) => [top - CLEAR, bottom + CLEAR])]
       .filter(y => !taken.some(([top, bottom]) => y > top - 8 && y < bottom + 8))

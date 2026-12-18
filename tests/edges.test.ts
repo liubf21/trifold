@@ -20,6 +20,7 @@ test('no line runs behind a card it does not join', () => {
   const edges = [
     ...points.filter(p => !p.id.endsWith('-4')).map(p => link(p.id, p.id.slice(0, 3) + (Number(p.id.slice(3)) + 1))),
     link('t0-0', 't0-3'), link('t0-0', 't2-4'), link('t0-1', 't1-3'), link('t2-0', 't0-4'), link('t2-1', 't1-4'), link('t0-2', 't2-3'),
+    link('t0-3', 't1-0'), link('t2-4', 't1-0'), link('t2-2', 't0-2'), link('t0-4', 't1-1'),
   ];
   const { edges: drawn, nodes } = computeGraphLayout(tasks, points, edges, [], new Map());
   assert.equal(drawn.length, edges.length);

@@ -358,7 +358,38 @@ export function isFutureHumanGate(point: Point, pointsById: ReadonlyMap<string, 
   return point.status === 'needs_human' && !isActiveHumanGate(point, pointsById, edges);
 }
 
-/** Routes links that stay in the same column or point backward (e.g. cross-Task edges across left-aligned lanes). */
+/** Routes cross-Task links with to.col <= from.col through column gutters and the inter-lane gap so they never cross cards. */
+function buildCrossTaskReturnPath(
+  from: LayoutNode,
+  to: LayoutNode,
+  fromLane: LayoutLane,
+  toLane: LayoutLane,
+  rightGutter: number,
+  leftGutter: number,
+): string {
+  const x1 = from.x + from.width;
+  const y1 = from.y + from.height / 2;
+  const x2 = to.x;
+  const y2 = to.y + to.height / 2;
+  const gx1 = x1 + Math.min(28, rightGutter / 2);
+  const gx2 = x2 - Math.min(28, leftGutter / 2);
+  const gapY = toLane.y > fromLane.y
+    ? toLane.y - LANE_GAP / 2
+    : toLane.y + toLane.height + LANE_GAP / 2;
+  const r = 8;
+  const sy1 = gapY > y1 ? 1 : -1;
+  const sy2 = y2 > gapY ? 1 : -1;
+  return (
+    `M ${x1} ${y1}` +
+    ` L ${gx1 - r} ${y1} Q ${gx1} ${y1} ${gx1} ${y1 + sy1 * r}` +
+    ` L ${gx1} ${gapY - sy1 * r} Q ${gx1} ${gapY} ${gx1 - r} ${gapY}` +
+    ` L ${gx2 + r} ${gapY} Q ${gx2} ${gapY} ${gx2} ${gapY + sy2 * r}` +
+    ` L ${gx2} ${y2 - sy2 * r} Q ${gx2} ${y2} ${gx2 + r} ${y2}` +
+    ` L ${x2} ${y2}`
+  );
+}
+
+/** Fallback for same-Task links that stay in the same column or point backward (e.g. cycle recovery). */
 function buildEdgePath(from: LayoutNode, to: LayoutNode): string {
   const sameCol = Math.abs(from.x - to.x) < 4;
 
@@ -709,12 +740,28 @@ export function computeGraphLayout(
     const to = nodesById.get(edge.toPointId);
     return from && to ? [{ id: edge.id, edge, from, to }] : [];
   });
+  const lanesByTaskId = new Map(lanes.map(l => [l.taskId, l]));
   const routes = routeEdges(links.filter(l => l.to.col > l.from.col), nodes, lanes, columnX);
   for (const { edge, from, to } of links) {
     const pairKey = `${edge.fromPointId}=>${edge.toPointId}`;
+    let path = routes.get(edge.id);
+    if (!path && from.taskId !== to.taskId) {
+      const fromLane = lanesByTaskId.get(from.taskId);
+      const toLane = lanesByTaskId.get(to.taskId);
+      if (fromLane && toLane) {
+        path = buildCrossTaskReturnPath(
+          from,
+          to,
+          fromLane,
+          toLane,
+          gutters[from.col + 1] ?? LANE_PADDING_X,
+          gutters[to.col] ?? LANE_PADDING_X,
+        );
+      }
+    }
     layoutEdges.push({
       edge,
-      path: routes.get(edge.id) ?? buildEdgePath(from, to),
+      path: path ?? buildEdgePath(from, to),
       crossReadCount: crossByPair.get(pairKey)?.length ?? 0,
     });
   }
