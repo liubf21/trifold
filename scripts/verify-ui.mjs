@@ -3082,6 +3082,57 @@ async function verifyResize(send, report, { rich, stale }) {
   await checkSidebar(false, '1439: expected two panes');
   await close();
 
+  // P2 regressions at 1244px: partial-clip round trip, view-switch close, and empty-canvas pull-back.
+  await size(1244, 796);
+  await evaluate(`[...document.querySelectorAll('.tf-canvas-tools button')].find(b => /重置|Reset/.test(b.textContent)).click(); await new Promise(r => setTimeout(r, 100))`);
+  await wheel(100, 0);
+  const partial = await look(ids[0]);
+  await open(ids[1] ?? last);
+  await close();
+  same(partial, await look(ids[0]), '1244: open/close shifted a partially clipped first column');
+
+  const beforeSwitch = await look(last);
+  await open(last);
+  await evaluate(`[...document.querySelectorAll('.tf-viewtab')].find(b => /列表|List/.test(b.textContent)).click(); await new Promise(r => setTimeout(r, 100))`);
+  await close();
+  await evaluate(`[...document.querySelectorAll('.tf-viewtab')].find(b => /图谱|Graph/.test(b.textContent)).click(); await new Promise(r => setTimeout(r, 150))`);
+  same(beforeSwitch, await look(last), '1244: closing details in another view shifted cached graph');
+
+  await open(last);
+  await wheel(5000, 0);
+  await close();
+  const visibleCount = await evaluate(`
+    const pane = document.querySelector('.tf-canvas-viewport').getBoundingClientRect();
+    return [...document.querySelectorAll('.tf-node-card')].filter(c => {
+      const r = c.getBoundingClientRect();
+      return r.right > pane.left && r.left < pane.right && r.bottom > pane.top && r.top < pane.bottom;
+    }).length;
+  `);
+  if (visibleCount === 0) report('1244: closing details after far pan left canvas empty');
+
+  const sbOpened = await evaluate(`
+    let btn = document.querySelector('.tf-nav-points button[data-current]');
+    if (!btn) {
+      const toggle = document.querySelector('.tf-nav-task button[aria-expanded="false"]:not(:disabled)');
+      if (toggle) { toggle.click(); await new Promise(r => setTimeout(r, 100)); }
+      btn = document.querySelector('.tf-nav-points button[data-current]');
+    }
+    if (!btn) return false;
+    btn.focus();
+    btn.click();
+    await new Promise(r => setTimeout(r, 100));
+    return true;
+  `);
+  if (!sbOpened) {
+    report('1244: could not expand sidebar task to test focus transfer');
+  } else {
+    if (!await evaluate(`return !!document.activeElement?.closest('.tf-drawer')`)) {
+      report('1244: opening Point from sidebar dropped keyboard focus');
+    }
+    await close();
+  }
+  await evaluate(`[...document.querySelectorAll('.tf-canvas-tools button')].find(b => /重置|Reset/.test(b.textContent)).click(); await new Promise(r => setTimeout(r, 100))`);
+
   await size(1080);
   const closed = await look(last);
   await open(last);

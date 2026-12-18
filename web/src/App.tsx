@@ -66,14 +66,13 @@ import { TaskArchive } from './components/TaskArchive.tsx';
 import { getReadyPoints } from '../../shared/ready-points.ts';
 import { confirmAction } from './lib/confirm.ts';
 import { projectTasks, getHarnessShortName, harnessStatusLabel, isPointLive, unfinishedInputs } from './lib/layout.ts';
-import type { ViewportTransform } from './lib/viewport.ts';
 import { GoalModal } from './components/GoalModal.tsx';
 import { PathField } from './components/PathField.tsx';
 import { Sidebar, TrifoldLogo } from './components/Sidebar.tsx';
 import { shortPath } from './lib/path.ts';
 import { CommandBar, RunActions, type PlanDraft } from './components/CommandBar.tsx';
 import type { AnswerPoint } from './components/DecisionForm.tsx';
-import { GraphCanvas } from './components/GraphCanvas.tsx';
+import { GraphCanvas, type SavedViewport } from './components/GraphCanvas.tsx';
 import { GlobalInbox, type DecisionScope } from './components/GlobalInbox.tsx';
 import { InboxView } from './components/InboxView.tsx';
 import { ListView } from './components/ListView.tsx';
@@ -156,7 +155,7 @@ export function App() {
   const jumpTarget = useRef<Point | null>(null);
   // Kept here because the composer goes away while another Goal loads.
   const planDrafts = useRef(new Map<string, PlanDraft>());
-  const viewports = useRef(new Map<string, ViewportTransform>());
+  const viewports = useRef(new Map<string, SavedViewport>());
   const [selectedPointId, setSelectedPointId] = useState<string | null>(null);
   const [drawerInitialTab, setDrawerInitialTab] = useState<
     'overview' | 'session'

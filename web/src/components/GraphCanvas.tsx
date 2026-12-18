@@ -49,10 +49,15 @@ import { pointPreview } from './MarkdownView.tsx';
 import { RunProgress } from './RunProgress.tsx';
 import { StatusLabel } from './StatusIcon.tsx';
 
+export interface SavedViewport extends ViewportTransform {
+  paneLeft?: number;
+  paneTop?: number;
+}
+
 interface GraphCanvasProps {
   goalId: string;
   harnesses?: HarnessStatus[];
-  viewports: React.RefObject<Map<string, ViewportTransform>>;
+  viewports: React.RefObject<Map<string, SavedViewport>>;
   pointsById: Map<string, Point>;
   archivedInputs: Map<string, Point[]>;
   onArchiveTask: (id: string) => void;
@@ -372,7 +377,9 @@ export function GraphCanvas({
   // Apply viewport transforms directly to the DOM so pan/zoom/resize never re-render every card.
   const applyTransform = useCallback((next: ViewportTransform) => {
     viewRef.current = next;
-    viewports.current.set(goalId, detour.current?.view === next ? detour.current.home : next);
+    const cached = detour.current?.view === next ? detour.current.home : next;
+    const rect = paneRectRef.current;
+    viewports.current.set(goalId, rect ? { ...cached, paneLeft: rect.left, paneTop: rect.top } : cached);
     const world = worldRef.current;
     if (world) {
       world.style.transform = toCss(next);
@@ -426,14 +433,22 @@ export function GraphCanvas({
       return;
     }
     const saved = viewports.current.get(goalId);
-    // The pane may have changed while another view was open.
-    if (saved && !saved.whole) updateTransform(saved);
-    else fitView(saved ? 'overview' : 'readable');
+    // The pane may have shifted (e.g. sidebar or viewbar wrapped) while another view was open.
+    if (saved && !saved.whole) {
+      const rect = containerRef.current?.getBoundingClientRect();
+      const { paneLeft, paneTop, ...view } = saved;
+      const moved = rect?.width && paneLeft !== undefined && paneTop !== undefined
+        ? hold(view, { left: paneLeft, top: paneTop }, rect)
+        : view;
+      const restored = rect?.width && moved !== view ? inReach(moved, worldSize.current, rect) : moved;
+      if (rect?.width) paneRectRef.current = rect;
+      updateTransform(restored);
+    } else fitView(saved ? 'overview' : 'readable');
   }, [goalId, empty, viewports, applyTransform, updateTransform, fitView]);
 
   const settled = useRef<{
     pane: DOMRect; layout: typeof layout; selected: string | null; beside: boolean;
-    view: ViewportTransform; pushed: number;
+    view: ViewportTransform; pushed: number; covered: boolean;
   } | null>(null);
 
   // Opening a panel, resizing the window or adding a card must not move what the reader is looking at.
@@ -467,12 +482,16 @@ export function GraphCanvas({
       ? detour.current.home : undefined;
     let push = 0;
     let pushed = last?.view === view ? last.pushed : 0;
+    let covered = last?.view === view ? last.covered : false;
     if (last && pane.left > last.pane.left) {
-      // On close, protect the original first column, not the temporary pan to the selected card.
+      // On close, protect the original first column unless it was already off screen before collapse.
       const origin = selected ? view : restore ?? view;
       const edge = (CANVAS_PAD + LANE_PADDING_X) * origin.scale;
-      if (origin.x + edge >= 0 && held(origin).x + edge < 0) pushed = push = origin.x - held(origin).x;
+      if (!covered && origin.x + edge >= 0 && held(origin).x + edge < 0) pushed = push = origin.x - held(origin).x;
+      covered = false;
     } else if (last && pane.left === 0 && last.pane.left > 0) {
+      const origin = restore ?? view;
+      covered = origin.x + (CANVAS_PAD + LANE_PADDING_X) * origin.scale < 0;
       push = -pushed;
       pushed = 0;
     }
@@ -502,11 +521,11 @@ export function GraphCanvas({
     }
     // The first Points of an empty Goal.
     if (last && !last.layout.nodes.length && layout.nodes.length) next = fitFor('readable', pane);
-    // Whatever the reader was looking at may be gone, for example with an archived Task.
-    if (last && layout !== last.layout) next = inReach(next, layout, pane);
+    // Whatever the reader was looking at may be gone, for example with an archived Task or returning sidebar.
+    if (last && (layout !== last.layout || pane.left !== last.pane.left)) next = inReach(next, layout, pane);
     detour.current = home ? { view: next, home } : null;
-    settled.current = { pane, layout, selected: selectedId, beside, view: next, pushed };
-    viewports.current.set(goalId, home ?? next);
+    settled.current = { pane, layout, selected: selectedId, beside, view: next, pushed, covered };
+    viewports.current.set(goalId, { ...(home ?? next), paneLeft: pane.left, paneTop: pane.top });
     if (next === view) return;
     cancelAnimations();
     applyTransform(next);
