@@ -1723,7 +1723,14 @@ pre {
   display: flex;
   align-items: center;
   gap: 6px;
+  /* The model name gives way, so the logo never leaves the card. */
+  min-width: 0;
   color: var(--color-muted);
+}
+
+.tf-node-marks > :not(.tf-node-harness),
+.tf-node-top > :first-child {
+  flex-shrink: 0;
 }
 
 .tf-node-title {
@@ -1781,10 +1788,12 @@ pre {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
 }
 
 /* The model is named only for the card in hand. The logo does not move. */
 .tf-node-model {
+  min-width: 0;
   max-width: 140px;
   font-size: var(--text-caption);
 }
@@ -1798,6 +1807,7 @@ pre {
 }
 
 .tf-node-harness .tf-harness-icon {
+  flex-shrink: 0;
   margin: 0;
 }
 
