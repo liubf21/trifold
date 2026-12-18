@@ -18,7 +18,7 @@ Close the panel. Your choice appears on the first card. **Run ready (2)** means 
 
 On a small screen, switch to **List** and use **Plan** to hide the planning input without losing your draft. Tap the goal title to see the full name, folder and reported usage.
 
-From 540 pixels wide, Point details open beside the current view. On narrower screens, details fill the workspace. When both panes fit, the graph tries to show the selected Point and one direct input together at your current zoom.
+From 780 pixels wide, Point details open beside the current view. On narrower screens, details fill the workspace. When both panes fit, the graph tries to show the selected Point and one direct input together at your current zoom.
 
 At 1200–1439 pixels, opening details temporarily hides the sidebar. You can reopen it to browse. Selecting another Point hides it again, and closing details restores your previous sidebar choice. If you hide the sidebar while browsing, it stays hidden until you expand it outside details or reload the page.
 

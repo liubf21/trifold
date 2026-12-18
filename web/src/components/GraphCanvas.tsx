@@ -93,7 +93,7 @@ const MIN_SCALE = 0.35;
 const MAX_SCALE = 1.8;
 const READABLE_MIN_SCALE = 0.85;
 const OPEN_WHOLE_SCALE = 0.6;
-const splitView = matchMedia('(width >= 540px)');
+const splitView = matchMedia('(width >= 780px)');
 
 interface CrossTaskReturnItem {
   edgeId: string;

@@ -20,14 +20,6 @@ test('reveal pans only as far as needed, at any zoom', () => {
   assert.equal(reveal(view, card, { width: 200, height: 600 }).x, 16 - 700);
 });
 
-test('reveal gives up padding before clipping a card at the narrowest split', () => {
-  const narrow = { width: 252, height: 500 };
-  const node = { ...card, width: 250 };
-  const view = reveal({ x: 0, y: 0, scale: 1 }, node, narrow);
-  assert.ok(shows(view, node, narrow));
-  assert.equal(reveal(view, node, narrow), view);
-});
-
 test('hold cancels pane and layout movement on screen', () => {
   const view = { x: 10, y: 20, scale: 0.5 };
   // The planner pushed the pane down 200px and the sidebar freed 216px.

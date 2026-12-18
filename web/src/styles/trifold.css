@@ -246,8 +246,7 @@ pre {
   outline: none;
 }
 
-/* Below this size the split caps the panel at or below its 380px resize minimum. */
-@media (width <= 680px) {
+@media (width < 780px) {
   .tf-drawer > .tf-resize {
     display: none;
   }
@@ -988,20 +987,6 @@ pre {
   }
 }
 
-@container (max-width: 360px) {
-  .tf-viewbar {
-    padding-inline: 6px;
-  }
-
-  .tf-viewtab {
-    padding-inline: 6px;
-  }
-
-  .tf-viewtab svg {
-    display: none;
-  }
-}
-
 /* Dock navigation from 1200px. App decides whether to collapse it beside details. */
 @media (width >= 1200px) {
   .tf-shell[data-sidebar-collapsed="true"] .tf-sidebar {
@@ -1009,7 +994,7 @@ pre {
   }
 }
 
-@media (width >= 540px) {
+@media (width >= 780px) {
   .tf-shell {
     --topbar-height: 51px;
   }
@@ -1025,8 +1010,8 @@ pre {
   .tf-workspace-body .tf-drawer {
     position: relative;
     flex: none;
-    /* Reserve one 250px card at the narrowest split, then grow both panes together. */
-    --view-min: clamp(252px, 50% - 40px, 480px);
+    /* Split 380px view / 400px drawer at 780px, reaching the 480px view floor by 1000px. */
+    --view-min: clamp(380px, 50% - 20px, 480px);
     width: min(var(--drawer-width, clamp(456px, 34vw, 528px)), 100% - var(--view-min));
     box-shadow: none;
   }
@@ -1685,16 +1670,6 @@ pre {
   padding: 0;
 }
 
-@container (max-width: 300px) {
-  .tf-canvas-tools {
-    right: 4px;
-  }
-
-  .tf-canvas-tools .tf-btn:not(.tf-btn-square) {
-    padding-inline: 4px;
-  }
-}
-
 .tf-zoom {
   min-width: 42px;
   text-align: center;
@@ -1996,7 +1971,6 @@ pre {
 
 /* Right Microscope Drawer */
 .tf-drawer {
-  container-type: inline-size;
   position: absolute;
   top: 0;
   right: 0;
@@ -2267,40 +2241,6 @@ pre {
 
 .tf-point-actions > :last-child {
   margin-left: auto;
-}
-
-@container (max-width: 390px) {
-  .tf-point-config .tf-field:has(.tf-point-model) {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 0;
-    padding-top: 6px;
-  }
-
-  .tf-point-config .tf-point-model {
-    padding-inline: 0 22px;
-    background-position: right 3px center;
-    text-align-last: left;
-  }
-}
-
-@container (max-width: 360px) {
-  .tf-drawer-body {
-    padding-inline: 12px;
-  }
-
-  .tf-point-config .tf-point-model {
-    font-size: var(--text-caption);
-  }
-
-  .tf-point-actions {
-    padding-inline: 8px;
-    gap: 4px;
-  }
-
-  .tf-point-actions .tf-btn {
-    padding-inline: 8px;
-  }
 }
 
 .tf-point-panel-row {
@@ -3697,7 +3637,7 @@ pre.tf-raw {
   }
 }
 
-@media (width < 540px) {
+@media (width < 780px) {
   .tf-drawer {
     width: 100%;
   }

@@ -497,7 +497,7 @@ function createPageChecks(fixture, width, height) {
   const action = label => `${nav} button[aria-label="${label}"]`;
   const modal = '.tf-modal-backdrop';
   const mobile = width <= 900;
-  const splitView = width >= 540;
+  const splitView = width >= 780;
   const overlayNav = width < 1200;
   async function openSidebar() {
     if (!overlayNav || $(nav).dataset.open === 'true') return;
@@ -3089,17 +3089,17 @@ async function verifyResize(send, report, { rich, stale }) {
   if (!docked.inside) report('1080: the panel covers its own card');
   await size(1180);
   same(docked, await look(last), 'widening the window moved a card that was already visible');
-  for (const width of [1079, 768, 640, 540, 539, 390, 540, 1080]) {
+  for (const width of [1079, 900, 780, 779, 390, 780, 1080]) {
     await size(width);
     const { inside, inert } = await look(last);
-    if (width >= 540 ? !inside || inert : !inert) report(`${width}: selected card visible=${inside}, canvas inert=${inert}`);
-    if (width >= 540) {
+    if (width >= 780 ? !inside || inert : !inert) report(`${width}: selected card visible=${inside}, canvas inert=${inert}`);
+    if (width >= 780) {
       const issues = await evaluate(`
         const $ = selector => document.querySelector(selector);
         const drawer = $('.tf-drawer').getBoundingClientRect();
         const view = $('.tf-view').getBoundingClientRect();
         const issues = [];
-        if (view.right > drawer.left || drawer.width < 280) issues.push('invalid split');
+        if (view.right > drawer.left || drawer.width < 380) issues.push('invalid split');
         for (const selector of ['.tf-view', '.tf-viewbar', '.tf-drawer', '.tf-drawer-body', '.tf-commandbar-wrap']) {
           const el = $(selector);
           if (el.scrollWidth > el.clientWidth + 1) issues.push(selector + ' overflows by ' + (el.scrollWidth - el.clientWidth));
@@ -3114,7 +3114,7 @@ async function verifyResize(send, report, { rich, stale }) {
     }
   }
   await close();
-  same(closed, await look(last), 'closing after crossing 540 twice');
+  same(closed, await look(last), 'closing after crossing 780 twice');
 
   // Moving on to a visible card keeps the pan, also across a visit to another view.
   await open(last);
@@ -3191,11 +3191,11 @@ async function verifyResize(send, report, { rich, stale }) {
   await close();
   await checkSidebar(false, 'temporary navigation erased manual collapse');
 
-  // Cross into the overlay without changing the canvas width (995px - 456px = 539px).
-  await size(995);
+  // Cross into the overlay without changing the canvas width (1235px - 456px = 779px; sidebar auto-collapses).
+  await size(1235);
   await open(ids[0]);
-  await size(539);
-  if (!(await look(ids[0])).inert) report('canvas stays focusable after 995 → 539');
+  await size(779);
+  if (!(await look(ids[0])).inert) report('canvas stays focusable after 1235 → 779');
 
   // 适配 means "keep showing the whole graph": it follows the pane until the reader pans or zooms.
   const cutOff = () => evaluate(`const pane = document.querySelector('.tf-canvas-viewport').getBoundingClientRect();
@@ -3257,7 +3257,7 @@ async function verifyResize(send, report, { rich, stale }) {
     if (!(await look(ids[0])).inside) { report('zooming in pushed the selected card out of view'); break; }
   }
   await tool('/重置|Reset/');
-  await size(539);
+  await size(779);
 
   // A card deleted elsewhere takes its panel with it. The graph must be usable again.
   await close();
