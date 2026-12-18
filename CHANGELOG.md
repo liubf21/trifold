@@ -6,14 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+
 ### Added
-- Preview a graph change without writing it: `trifold apply --preview` or `POST /api/goals/:goalId/preview-patch`. It lists the finished Points that would become stale or ask for a decision again. Pass the returned ID when applying and Trifold refuses if the change would no longer have the same effect.
 - Global inbox now shows recently completed (last 24 hours) unarchived frontier Points under each Goal—hiding completed upstreams once a downstream progresses—ordered after active items, with completion-only Goals listed below active ones.
 - Active workers can run `archive-task` and `restore-task` (CLI and MCP) within their own Goal, verified against the active Run and recorded as `graph_op` events.
 - Support [unattended automatic resume](./docs/agent-playbook.md#unattended-recovery) for DSH (`--session-id`) after temporary failures, the run time limit, graceful shutdowns and crashes, preserving DSH structured error codes (`dsh: RATE_LIMIT:`, `dsh: SERVER:`, `dsh: TRANSPORT:`, `dsh: TIMEOUT:`, `dsh: STREAM_CLOSED:`) and guarding against permanent errors (`QUOTA`, `AUTH`, `CONTEXT_WINDOW_EXCEEDED`, `INVALID_REQUEST`). **Upgrade note:** on the first server start after upgrading, any existing failed or interrupted DSH Point in an active Task of a Goal with `autoAdvance` enabled (whose last Run has a matching session, a temporary error or interruption, and was not stopped by a person) can resume immediately because its backoff has already elapsed; turn off `autoAdvance` or stop those Points first if you do not want old failures resumed. Cursor remains excluded from unattended resume due to pre-checkpoint session loss on `--resume`.
+- Preview a graph change without writing it: `trifold apply --preview` or `POST /api/goals/:goalId/preview-patch`. It lists the finished Points that would become stale or ask for a decision again. Pass the returned ID when applying and Trifold refuses if the change would no longer have the same effect.
 
 ### Changed
-- Errors in a graph patch name the operation and the field, instead of only `Invalid graph patch`.
 - Redesign the web workspace. The sidebar holds Goals and Tasks, folds away and can be resized, as can the Point panel. Task boxes fit their cards, and lines between Points are all drawn one way. The graph, list and review board share one toolbar, and planning has its own bar below them.
 - The first column of the graph keeps its order when connections to its right change. Point cards show the tool's logo, and its model when you point at the card.
 - A lock on a Point means that AI edits to the graph keep its title and prompt. It never stops the Point from running. Turn it on or off beside the prompt.
@@ -24,17 +24,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Ask for confirmation in the app's own dialog instead of the browser's. Show the connection status and data folder in Settings, and warn in the sidebar only while reconnecting.
 - Show each tool's logo beside its name. The logos ship with the package.
 - The sidebar, first Goal form and browser tab share a new folded T logo that adapts to light and dark backgrounds.
+- Errors in a graph patch name the operation and the field, instead of only `Invalid graph patch`.
 
 ### Fixed
-- A plan preview in the web UI now says how many finished Points it would outdate, and why a plan cannot be applied. Before, the first was always empty and the second only appeared after clicking Apply.
-- Applying a plan no longer overwrites a title, harness or model that changed after the preview. The preview is checked again at no model cost. A refused plan keeps your instruction.
+- A Point waiting for your decision now shows what its direct inputs concluded, with their highlights and files, above the question. The question scrolls with the details instead of staying fixed over them.
 - Improve web workspace rendering performance after the redesign: scope sidebar/drawer resize CSS variables to their panel element instead of `:root`, cancel and skip overlapping glide animations during continuous resize, apply canvas pan/zoom transforms directly to the DOM with cached card previews and stable SVG edge ordering, isolate hover layout inside Point cards, keep planning bar drafts and live output stream updates out of root `App` state, and avoid copying `pointsById` per expanded sidebar Point row.
 - Keep the Create Point modal footer buttons in a consistent order (`Cancel`, `Create without running`, `Create & run` / `取消`、`仅创建`、`创建并运行`) across both new-point and continue entry points, while keeping the default submit button and `⌘/Ctrl+Enter` behavior unchanged.
+- Point cards name only the model when you point at them, since the logo already says which tool it is, and a long model name no longer pushes the logo outside the card.
 - Jumping from the global inbox to a Point now re-fits the graph viewport onto that Point instead of restoring a stale cached viewport, and accounts for the open right-hand Point drawer so the jumped node is never hidden behind it.
 - Keep pinned Goals in fixed pin order (earliest pinned first) instead of reordering them on later edits or `autoAdvance` toggles, preserving existing pinned order on upgrade.
 - Hide archived Tasks and their Points from the Move Point destination selector and upstream/downstream link pickers (in both the Point drawer and Create Point modal).
 - With auto-advance on, a normal server restart no longer starts an unfinished DSH (without an opened session) or Cursor run over from scratch. The Point stays `failed` until you run it again, as after a crash, and automatic starts in that Goal wait until then.
 - Preserve real `stderr` failure messages on non-zero Cursor runs without a `result` frame, and append `stderr` detail under `Missing completed DSH final` for truncated DSH runs without letting unrelated warnings trigger auto-resume.
+- Each session event in the Point panel is one line again: number, kind, what happened and time. A long run can be scanned without scrolling past two or three lines per event.
+- A plan preview in the web UI now says how many finished Points it would outdate, and why a plan cannot be applied. Before, the first was always empty and the second only appeared after clicking Apply.
+- Applying a plan no longer overwrites a title, harness or model that changed after the preview. The preview is checked again at no model cost. A refused plan keeps your instruction.
 
 ## [0.11.0] - 2026-12-17
 
