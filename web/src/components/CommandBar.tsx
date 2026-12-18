@@ -50,6 +50,8 @@ interface CommandBarProps extends Pick<RunActionsProps, 'disabled' | 'goal' | 'h
   pointsById: Map<string, Point>;
   edges: Edge[];
   previewPlan: PlanResult | null;
+  /** The words that produced previewPlan. */
+  previewInstruction?: string;
   planning: boolean;
   applyingPreview: boolean;
   onPlan: (instruction: string, harness: HarnessKind) => Promise<void>;
@@ -138,6 +140,7 @@ export function CommandBar({
   pointsById,
   edges,
   previewPlan,
+  previewInstruction,
   planning,
   applyingPreview,
   onPlan,
@@ -211,7 +214,7 @@ export function CommandBar({
               {tr('有探索点的执行器离线，点此切换')}
             </button>
           ) : instruction.trim() ? (
-            <span>{tr('AI 会先给出计划，点「应用改动」才会保存。生成预览可能消耗额度。')}</span>
+            <span>{tr('AI 会先给出计划，点「应用改动」才会保存。按 Enter 生成预览（可能消耗额度），Shift+Enter 换行。')}</span>
           ) : gettingStarted && !gates.length && readyCount > 0 ? (
             <span>{tr('点开卡片可单独运行，或点「运行就绪点」批量开始。完成后点开卡片看结果。运行可能消耗额度。')}</span>
           ) : null}
@@ -290,11 +293,11 @@ export function CommandBar({
                 className="tf-btn tf-btn-primary"
                 disabled={applyingPreview || previewPlan.ops.length === 0}
                 onClick={async () => {
-                  // Keep the words after a failure, and whatever was typed meanwhile.
-                  const submitted = instruction;
+                  // Keep the words after a failure, and whatever was typed since this preview was asked for.
+                  const planned = previewInstruction;
                   const targetGoalId = goal.id;
                   if (await onApplyPreview(previewPlan)) {
-                    updateDraft(d => d.instruction === submitted ? { ...d, instruction: '' } : d, targetGoalId);
+                    updateDraft(d => d.instruction.trim() === planned ? { ...d, instruction: '' } : d, targetGoalId);
                   }
                 }}
               >

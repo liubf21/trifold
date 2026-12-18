@@ -2287,9 +2287,10 @@ function createPageChecks(fixture, width, height) {
       await audit('preview restored', () => !!find(preview, 'Planned task') && cards() === fixture.count);
       await reachable($(preview + ' .tf-btn-primary'));
       await reachable(find(preview + ' button', '取消'));
+      setVal($('.tf-command-form textarea'), 'Newer words');
       await click(preview + ' button', '应用改动');
       await audit('preview checked again', () => !!find(preview, '应用后有 1 个已完成的步骤') && !!find('.tf-toast', '图已变化'));
-      check($('.tf-command-form textarea').value === 'Split', 'a refused plan lost its instruction');
+      check($('.tf-command-form textarea').value === 'Newer words', 'a refused plan lost the draft');
       recheck = { error: 'Operation 1 (add_edge): Duplicate edge' };
       await click(preview + ' button', '应用改动');
       await audit('plan no longer fits', () => !!find(preview, 'Duplicate edge') && !!find(preview + ' button:enabled', '重新检查'));
@@ -2299,9 +2300,10 @@ function createPageChecks(fixture, width, height) {
       await wait(() => !find(preview, 'Duplicate edge') && find(preview + ' button:enabled', '应用改动'), 'plan fits again');
       await click(preview + ' button', '应用改动');
       await wait(() => !$(preview), 'preview applied');
+      check($('.tf-command-form textarea').value === 'Newer words', 'applying an older preview cleared a newer draft');
+      setVal($('.tf-command-form textarea'), '');
       check(JSON.stringify(applied) === JSON.stringify(['v_1', 'v_2', 'v_3'].map(id => ['/api/goals/' + fixture.session.goalId + '/apply-patch', id])),
         'wrong preview destination or ID: ' + applied);
-      check($('.tf-command-form textarea').value === '', 'an applied plan kept its instruction');
     } finally { window.fetch = fetch; }
   });
 
