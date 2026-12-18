@@ -1589,23 +1589,28 @@ function createPageChecks(fixture, width, height) {
     let warning = '';
     let live = false;
     let savedPrompt;
+    let mockAutoAdvance;
+    const goalUrl = '/api/goals/' + fixture.session.goalId;
     window.confirm = text => { warning = text; return false; };
     window.fetch = async (url, init) => {
+      if (init?.method === 'PATCH' && url.endsWith(goalUrl)) {
+        mockAutoAdvance = JSON.parse(init.body).autoAdvance;
+        const graph = await (await fetch(goalUrl + '/graph')).json();
+        return Response.json({ goal: { ...graph.goal, autoAdvance: mockAutoAdvance }, staledPointIds: [] });
+      }
       if (init?.method === 'PATCH' && url.endsWith('/points/' + fixture.gate.id)) {
         savedPrompt = JSON.parse(init.body).prompt;
         return Response.json({ staledPointIds: [] });
       }
-      if (savedPrompt && url.endsWith('/graph')) {
+      if ((savedPrompt || live || mockAutoAdvance !== undefined) && url.endsWith('/graph')) {
         const graph = await (await fetch(url, init)).json();
         const p = graph.points.find(p => p.id === fixture.gate.id);
-        Object.assign(p, { prompt: savedPrompt, version: p.version + 1, questionId: 'q_edited' });
-        return Response.json(graph);
-      }
-      if (live && /\/graph$/.test(url)) {
-        const graph = await (await fetch(url, init)).json();
-        const point = graph.points.find(p => p.id === fixture.gate.id);
-        point.activeRunId = point.lastRunId;
-        graph.liveRunIds.push(point.activeRunId);
+        if (savedPrompt) Object.assign(p, { prompt: savedPrompt, version: p.version + 1, questionId: 'q_edited' });
+        if (live) {
+          p.activeRunId = p.lastRunId;
+          graph.liveRunIds.push(p.activeRunId);
+        }
+        if (mockAutoAdvance !== undefined) graph.goal.autoAdvance = mockAutoAdvance;
         return Response.json(graph);
       }
       if (!/\/(answer|run|stop)$/.test(url)) return fetch(url, init);
@@ -1622,13 +1627,22 @@ function createPageChecks(fixture, width, height) {
       $(decision).requestSubmit();
       await wait(() => !$(decision + ' textarea').value, 'decision submitted');
       await click(decision + ' button', 'Revise');
-      await click(decision + ' button[type="button"]', '只保存，不继续运行');
+      check(!find(decision, '自动推进已开启') && !find(decision + ' button', '只保存，不继续运行'),
+        'decision form should hide auto-advance footnote when off and avoid the misleading save-only label');
+      await click(decision + ' button[type="button"]', '只保存并结束本步');
       await wait(() => !$(decision + ' textarea').value, 'explicit save only');
       check(!!find('.tf-toast', '请手动运行就绪点'), 'explain manual dispatch when auto-advance is off');
       check(requests.length === 2 && requests.every(r => r.url === `/api/points/${fixture.gate.id}/answer` && r.questionId === fixture.questionId) &&
         requests[0].answer === 'Approve' && requests[0].rerunPoint === true &&
-        requests[1].answer === 'Revise' && requests[1].rerunPoint === false,
+        requests[1].answer === 'Revise' && requests[1].rerunPoint === false &&
+        !('allowAutoAdvance' in requests[1]),
         'unexpected decision requests: ' + JSON.stringify(requests));
+      await click('.tf-graph-actions .tf-switch');
+      await wait(() => !!find(decision, '自动推进已开启，保存后就绪的下游仍可能自动继续运行。'),
+        'decision form should warn when auto-advance is enabled');
+      await click('.tf-graph-actions .tf-switch');
+      await wait(() => !find(decision, '自动推进已开启'), 'decision form auto-advance warning cleared');
+      mockAutoAdvance = undefined;
       await click(decision + ' button', 'Revise');
       $(decision).requestSubmit();
       await audit('live gate', () => !!find('.tf-point-actions button:enabled', '停止'));
@@ -1915,6 +1929,10 @@ function createPageChecks(fixture, width, height) {
       const stale = 'section[aria-label="受上游更新影响的过期点"]';
       await audit('inbox', () => !!$(failed));
       resume(failed);
+      const staleBulk = find(stale + ' button', '运行就绪点（含过期点）');
+      check(!!staleBulk && !find(stale + ' button', '重跑所有就绪的过期点') &&
+        ['待执行点', '人工停止', '过期点', '3'].every(term => staleBulk.title.includes(term)),
+        'inbox stale bulk action should describe running ready pending, stopped, and stale points with concurrency cap');
       const blockedCard = stale + ` article[aria-label="${fixture.blocked.title}"]`;
       const blocked = find(blockedCard + ' button', '仍要重跑');
       const reason = $(blockedCard).innerText;
@@ -2008,6 +2026,10 @@ function createPageChecks(fixture, width, height) {
     window.fetch = (url, init) => /run-ready$/.test(url) ? new Promise(() => {}) : fetch(url, init);
     try {
       const ready = find('.tf-graph-actions button', '运行就绪点');
+      const staleAction = find('.tf-graph-actions button', '运行就绪点（含过期点');
+      check(!!staleAction && !find('.tf-graph-actions button', '重跑过期点') &&
+        ['待执行点', '人工停止', '过期点', '3'].every(term => staleAction.title.includes(term)),
+        'command bar stale action should describe running ready pending, stopped, and stale points with concurrency cap');
       const { left, top, width, height } = ready.getBoundingClientRect();
       ready.click();
       await wait(() => ready.disabled, 'run request in flight');

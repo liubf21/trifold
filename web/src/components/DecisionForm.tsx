@@ -19,12 +19,13 @@ export function decisionKey(point: Point) {
 const drafts = new Map<string, { text: string; reviewedId?: string }>();
 
 export function DecisionForm({
-  point, downstreamCount, onAnswer, disabled = false, children,
+  point, downstreamCount, onAnswer, disabled = false, autoAdvance = false, children,
 }: {
   point: Point;
   downstreamCount: number;
   onAnswer: AnswerPoint;
   disabled?: boolean;
+  autoAdvance?: boolean;
   children: ReactNode;
 }) {
   const draftKey = decisionKey(point);
@@ -71,7 +72,7 @@ export function DecisionForm({
         onClick={primary ? undefined : () => void submit(run)}
       >
         {submitting === (run ? 'run' : 'save') && <Loader2 size={14} className="animate-spin" />}
-        <span>{run ? tr('确认并继续执行') : workerQuestion ? tr('只保存，不继续运行') : tr('确认决定')}</span>
+        <span>{run ? tr('确认并继续执行') : workerQuestion ? tr('只保存并结束本步') : tr('确认决定')}</span>
       </button>
     );
   }
@@ -145,6 +146,7 @@ export function DecisionForm({
           {waitingForExit
             ? tr('请等当前运行结束后再继续执行。')
             : tr('继续执行会调用 AI，可能消耗额度。')}
+          {autoAdvance && downstreamCount > 0 && ' ' + tr('自动推进已开启，保存后就绪的下游仍可能自动继续运行。')}
         </span>
         <div className="tf-decision-buttons">
           {action(false)}

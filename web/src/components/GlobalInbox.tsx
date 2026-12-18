@@ -139,7 +139,7 @@ export function GlobalInbox({ goals, current, refreshRef, onOpen, onAnswer }: {
             ) : rows.map(({ point, task, live, doneAt, detail, decision }) => {
               const status = getStatusPresentation(point.status, live);
               if (decision) return <NeedsHumanCard key={point.id} point={point} taskTitle={task}
-                downstreamCount={decision.downstreamCount} onOpenDetail={() => onOpen(point)}
+                downstreamCount={decision.downstreamCount} autoAdvance={goal.autoAdvance} onOpenDetail={() => onOpen(point)}
                 onAnswer={(id, body) => onAnswer(decision, id, body)} />;
               return (
                 <button className="tf-global-row" data-status={point.status} key={point.id} onClick={() => onOpen(point)}>

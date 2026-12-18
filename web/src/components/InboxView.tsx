@@ -23,6 +23,7 @@ import {
 
 interface InboxViewProps {
   pointsById: ReadonlyMap<string, Point>;
+  autoAdvance?: boolean;
   tasks: Task[];
   points: Point[];
   edges: Edge[];
@@ -38,6 +39,7 @@ interface InboxViewProps {
 
 export function InboxView({
   pointsById,
+  autoAdvance,
   tasks,
   points,
   edges,
@@ -151,6 +153,7 @@ export function InboxView({
                   point={point}
                   taskTitle={taskMap.get(point.taskId)?.title}
                   downstreamCount={computeStaleBlastRadius(point.id, edges).size}
+                  autoAdvance={autoAdvance}
                   open={point.id === selectedPointId}
                   onAnswer={onAnswerPoint}
                   onOpenDetail={() => onSelectPoint(point.id, 'overview')}
@@ -188,6 +191,7 @@ export function InboxView({
                   type="button"
                   className="tf-btn tf-btn-sm"
                   disabled={rerunningAllStale}
+                  title={tr('运行所有就绪的待执行点（含曾人工停止的点）和就绪的过期点，最多同时运行 3 个，可能消耗额度')}
                   onClick={async () => {
                     setRerunningAllStale(true);
                     try {
@@ -202,7 +206,7 @@ export function InboxView({
                   ) : (
                     <RefreshCw size={13} />
                   )}
-                  <span>{tr('重跑所有就绪的过期点')}</span>
+                  <span>{tr('运行就绪点（含过期点）')}</span>
                 </button>
               )}
             </div>
@@ -451,6 +455,7 @@ export function NeedsHumanCard({
   point,
   taskTitle,
   downstreamCount,
+  autoAdvance,
   open,
   onAnswer,
   onOpenDetail,
@@ -458,6 +463,7 @@ export function NeedsHumanCard({
   point: Point;
   taskTitle?: string;
   downstreamCount: number;
+  autoAdvance?: boolean;
   /** Its panel is open, and that is where the question is answered. */
   open?: boolean;
   onAnswer: AnswerPoint;
@@ -515,6 +521,7 @@ export function NeedsHumanCard({
       key={decisionKey(point)}
       point={point}
       downstreamCount={downstreamCount}
+      autoAdvance={autoAdvance}
       onAnswer={onAnswer}
     >
       {heading}

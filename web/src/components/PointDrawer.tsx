@@ -470,6 +470,7 @@ export function PointDrawer({
       key={decisionKey(point)}
       point={point}
       downstreamCount={blastPoints.length}
+      autoAdvance={goals.find((g) => g.id === point.goalId)?.autoAdvance}
       disabled={promptDirty || actionBusy !== null || savingPrompt}
       onAnswer={async (id, body) => {
         setActionBusy('answer');

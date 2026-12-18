@@ -117,10 +117,10 @@ export function RunActions({
           className="tf-btn"
           disabled={disabled || runningReady}
           onClick={() => void onRunReady(true)}
-          title={tr('重跑已过期的探索点和受影响的下游')}
+          title={tr('运行所有就绪的待执行点（含曾人工停止的点）和就绪的过期点，最多同时运行 3 个，可能消耗额度')}
         >
           <RotateCcw size={16} />
-          <span className="tf-tabular">{tr('重跑过期点 ({0})', staleCount)}</span>
+          <span className="tf-tabular">{tr('运行就绪点（含过期点 {0}）', staleCount)}</span>
         </button>
       )}
       {children}

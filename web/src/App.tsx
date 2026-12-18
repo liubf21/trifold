@@ -1400,6 +1400,7 @@ export function App() {
               {activeView === 'inbox' && (
                 <InboxView
                   pointsById={pointsById}
+                  autoAdvance={selectedGoal.autoAdvance}
                   tasks={activeTasks}
                   points={activePoints}
                   edges={edges}
