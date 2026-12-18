@@ -1454,15 +1454,29 @@ const { TRIFOLD_API_URL, TRIFOLD_POINT_ID, TRIFOLD_RUN_ID } = process.env;
 `, { mode: 0o755 });
   await runner.startPointRun({ pointId });
   while (store.getPoint(pointId)?.status !== 'needs_human') await new Promise(r => setTimeout(r, 15));
+  const askingRunId = store.getPoint(pointId)!.activeRunId;
+  assert.ok(askingRunId);
   const questionId = store.getGoalGraphSnapshot(goalId, [])!.points.find(p => p.id === pointId)!.questionId;
+  let parked!: () => void;
+  const isParked = new Promise<void>(resolve => { parked = resolve; });
+  const origWait = runner.waitForRunExit.bind(runner);
+  t.mock.method(runner, 'waitForRunExit', async (...args: Parameters<HarnessRunner['waitForRunExit']>) => {
+    parked();
+    return origWait(...args);
+  });
+  const startSpy = t.mock.method(runner, 'startPointRun');
+  let settled = false;
   const answerPromise = fetch(apiUrl + '/api/points/' + pointId + '/answer', {
     method: 'POST', body: JSON.stringify({ questionId, answer: 'Yes', rerunPoint: true }),
-  });
-  await new Promise(r => setTimeout(r, 40));
+  }).finally(() => { settled = true; });
+  await isParked;
+  assert.equal(settled, false);
+  assert.equal(store.getPoint(pointId)?.activeRunId, askingRunId);
   store.updateGoal(goalId, { description: 'Changed while waiting' });
   writeFileSync(release, 'go');
   const res = await answerPromise;
   assert.equal(res.status, 409);
+  assert.equal(startSpy.mock.calls.length, 0, 'post-wait openGate must reject before startPointRun');
   assert.equal(store.listRunsForPoint(pointId).length, 1);
   assert.equal(store.getPoint(pointId)?.status, 'needs_human');
 });

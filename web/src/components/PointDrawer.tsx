@@ -328,6 +328,7 @@ export function PointDrawer({
 
   // Header action states
   const [actionBusy, setActionBusy] = useState<string | null>(null);
+  const answeringRef = useRef(false);
   const [headerPanel, setHeaderPanel] = useState<'move' | 'delete' | null>(null);
   useEffect(() => {
     setHeaderPanel(null);
@@ -473,11 +474,13 @@ export function PointDrawer({
       autoAdvance={goals.find((g) => g.id === point.goalId)?.autoAdvance}
       disabled={promptDirty || actionBusy !== null || savingPrompt}
       onAnswer={async (id, body) => {
+        answeringRef.current = true;
         setActionBusy('answer');
         try {
           return await onAnswerPoint(id, body);
         } finally {
-          setActionBusy(null);
+          answeringRef.current = false;
+          setActionBusy(cur => (cur === 'answer' ? null : cur));
         }
       }}
     >
@@ -1182,13 +1185,13 @@ export function PointDrawer({
             <button
               type="button"
               className="tf-btn tf-btn-danger"
-              disabled={actionBusy !== null}
+              disabled={actionBusy !== null && actionBusy !== 'answer'}
               onClick={async () => {
                 setActionBusy('stop');
                 try {
                   await onStopPoint(point.id);
                 } finally {
-                  setActionBusy(null);
+                  setActionBusy(cur => (cur === 'stop' ? (answeringRef.current ? 'answer' : null) : cur));
                 }
               }}
             >
