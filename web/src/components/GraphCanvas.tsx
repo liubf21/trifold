@@ -74,7 +74,9 @@ function dotStep(scale: number) {
 
 function dots({ x, y, scale }: ViewportTransform) {
   const step = dotStep(scale);
-  return { backgroundSize: `${step}px ${step}px`, backgroundPosition: `${x - step / 2}px ${y - step / 2}px` };
+  const ox = (((x - step / 2) % step) + step) % step - step;
+  const oy = (((y - step / 2) % step) + step) % step - step;
+  return { backgroundSize: `${step}px ${step}px`, transform: `translate(${ox}px, ${oy}px)` };
 }
 const DOT_STEP = 28;
 
@@ -109,12 +111,12 @@ export function GraphCanvas({
 }: GraphCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const worldRef = useRef<HTMLDivElement | null>(null);
+  const dotsRef = useRef<HTMLDivElement | null>(null);
   const zoomRef = useRef<HTMLSpanElement | null>(null);
   const viewRef = useRef<ViewportTransform>(UNFITTED_VIEW);
   const paneRectRef = useRef<DOMRect | null>(null);
   const animsRef = useRef<Animation[]>([]);
   const [fitted, setFitted] = useState(false);
-  const [panning, setPanning] = useState(false);
   const panStartRef = useRef<{
     pointerId: number;
     clientX: number;
@@ -233,11 +235,11 @@ export function GraphCanvas({
       const tiny = String(next.scale < 0.5);
       if (world.dataset.tiny !== tiny) world.dataset.tiny = tiny;
     }
-    const el = containerRef.current;
-    if (el) {
+    const dotsEl = dotsRef.current;
+    if (dotsEl) {
       const bg = dots(next);
-      if (el.style.backgroundSize !== bg.backgroundSize) el.style.backgroundSize = bg.backgroundSize;
-      el.style.backgroundPosition = bg.backgroundPosition;
+      if (dotsEl.style.backgroundSize !== bg.backgroundSize) dotsEl.style.backgroundSize = bg.backgroundSize;
+      dotsEl.style.transform = bg.transform;
     }
     const zoomEl = zoomRef.current;
     if (zoomEl) {
@@ -357,9 +359,9 @@ export function GraphCanvas({
     if (animate && (selectionChanged || next.scale !== view.scale) && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
       const glide = { duration: 180, easing: 'ease-out' };
       const worldAnim = worldRef.current?.animate([{ transform: toCss(shown) }, { transform: toCss(next) }], glide);
-      const dotsAnim = el.animate([dots(shown), dots(next)], glide);
+      const dotsAnim = dotsRef.current?.animate([dots(shown), dots(next)], glide);
       if (worldAnim) animsRef.current.push(worldAnim);
-      animsRef.current.push(dotsAnim);
+      if (dotsAnim) animsRef.current.push(dotsAnim);
     }
   }, [goalId, viewports, layout, selectedPointId, fitFor, cancelAnimations, applyTransform]);
 
@@ -483,7 +485,7 @@ export function GraphCanvas({
       originX: viewRef.current.x,
       originY: viewRef.current.y,
     };
-    setPanning(true);
+    e.currentTarget.dataset.panning = 'true';
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -500,7 +502,7 @@ export function GraphCanvas({
     const start = panStartRef.current;
     if (!start || start.pointerId !== e.pointerId) return;
     panStartRef.current = null;
-    setPanning(false);
+    e.currentTarget.dataset.panning = 'false';
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
@@ -556,11 +558,11 @@ export function GraphCanvas({
     <div
       ref={containerRef}
       className="tf-canvas-viewport"
-      data-panning={panning ? 'true' : 'false'}
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
       onPointerCancel={handlePointerUp}
+      onLostPointerCapture={handlePointerUp}
       onScroll={absorbScroll}
       onKeyUp={revealFocused}
       aria-label={tr('探索点关系图谱画布')}
@@ -572,9 +574,11 @@ export function GraphCanvas({
           position: 'absolute',
           left: 0,
           top: 0,
+          zIndex: 1,
           width: layout.width,
           height: layout.height,
           transformOrigin: '0 0',
+          willChange: 'transform',
         }}
       >
         {/* 0. Arrowheads */}
@@ -919,6 +923,8 @@ export function GraphCanvas({
         })}
       </div>
 
+      {/* Rendered after worldRef so `.tf-canvas-viewport > div` continues to select the world plane; painted beneath via z-index. */}
+      <div ref={dotsRef} className="tf-canvas-dots" aria-hidden="true" />
       </div>
 
       <div className="tf-canvas-tools" title={tr('空白处拖动平移，⌘/Ctrl + 滚轮缩放')}>

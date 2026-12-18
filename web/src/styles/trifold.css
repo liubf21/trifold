@@ -1425,8 +1425,19 @@ pre {
 }
 
 .tf-dot-running-live {
+  position: relative;
   background: var(--color-running);
-  box-shadow: 0 0 0 0 rgba(0, 112, 243, 0.45);
+}
+
+.tf-dot-running-live::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: rgba(0, 112, 243, 0.45);
+  opacity: 0;
+  pointer-events: none;
+  will-change: transform, opacity;
   animation: tf-live-pulse 1.8s ease-out infinite;
 }
 
@@ -1454,13 +1465,16 @@ pre {
 
 @keyframes tf-live-pulse {
   0% {
-    box-shadow: 0 0 0 0 rgba(0, 112, 243, 0.45);
+    transform: scale(1);
+    opacity: 1;
   }
   70% {
-    box-shadow: 0 0 0 6px rgba(0, 112, 243, 0);
+    transform: scale(2.5);
+    opacity: 0;
   }
   100% {
-    box-shadow: 0 0 0 0 rgba(0, 112, 243, 0);
+    transform: scale(1);
+    opacity: 0;
   }
 }
 
@@ -1557,9 +1571,23 @@ pre {
   min-height: 0;
   position: relative;
   overflow: hidden;
-  background: radial-gradient(circle, var(--color-dot) 1.1px, transparent 1.6px) var(--color-canvas);
+  background: var(--color-canvas);
   user-select: none;
   touch-action: none;
+  cursor: grab;
+}
+
+.tf-canvas-dots {
+  position: absolute;
+  left: 0;
+  top: 0;
+  z-index: 0;
+  /* Overscan past MAX_SCALE * DOT_STEP (50.4px) so modulo transform shifts never expose an edge. */
+  width: calc(100% + 64px);
+  height: calc(100% + 64px);
+  background-image: radial-gradient(circle, var(--color-dot) 1.1px, transparent 1.6px);
+  pointer-events: none;
+  will-change: transform;
 }
 
 .tf-canvas-tools {
@@ -1601,10 +1629,6 @@ pre {
 
 .tf-canvas-viewport[data-panning="true"] {
   cursor: grabbing;
-}
-
-.tf-canvas-viewport[data-panning="false"] {
-  cursor: grab;
 }
 
 .tf-lane {
