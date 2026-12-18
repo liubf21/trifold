@@ -1380,7 +1380,7 @@ test('answer-and-resume carries a revised Goal brief to the worker that asked', 
 });
 
 test('answer with rerunPoint waits for the exiting asking worker before resuming', { timeout: 10000 }, async t => {
-  const { goalId, store, runner, bin, create, apiUrl } = await httpFixture(t);
+  const { goalId, store, bus, runner, bin, create, apiUrl } = await httpFixture(t);
   const pointId = create('AskLive');
   const release = join(store.dataDir, 'release-worker');
   const log = join(store.dataDir, 'runs.log');
@@ -1433,9 +1433,66 @@ fs.appendFileSync(${JSON.stringify(log)}, (resume ? 'start:2\\n' : 'start:1\\n')
   assert.equal(res.status, 200);
   while (runner.getLiveRunIds().length) await new Promise(r => setTimeout(r, 15));
   assert.equal(readFileSync(log, 'utf8'), 'start:1\nexit:1\nstart:2\nexit:2\n');
-  const [resumed] = store.listRunsForPoint(pointId);
+  const [resumed, original] = store.listRunsForPoint(pointId);
+  assert.ok(!bus.readSessionEvents(original.eventsPath).some(e => e.title === 'Stopped after ask-human'));
   assert.equal(resumed.sessionStrategy, 'resume_self');
   assert.match(resumed.compiledPrompt, /Yes/);
+});
+
+test('ask-human stops workers that stay alive and resumes only the one answered with rerunPoint', { timeout: 20000 }, async t => {
+  const { goalId, store, bus, runner, bin, create, apiUrl } = await httpFixture(t);
+  const schedule = runner.scheduleAskHumanStop.bind(runner);
+  t.mock.method(runner, 'scheduleAskHumanStop', (id: string, runId: string) => schedule(id, runId, 1000));
+  const pointId = create('AskAndHang'), unanswered = create('StillWaiting');
+  writeFileSync(bin, `#!/usr/bin/env node
+const { TRIFOLD_API_URL, TRIFOLD_POINT_ID, TRIFOLD_RUN_ID } = process.env;
+if (process.argv.includes('resume')) {
+  console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'Continued' } }));
+} else {
+  console.log(JSON.stringify({ type: 'thread.started', thread_id: 'thread-' + TRIFOLD_POINT_ID }));
+  if (TRIFOLD_POINT_ID === ${JSON.stringify(pointId)}) process.on('SIGTERM', () => {});
+  fetch(TRIFOLD_API_URL + '/api/points/' + TRIFOLD_POINT_ID + '/agent/ask-human', {
+    method: 'POST', body: JSON.stringify({ question: 'Which zone?', runId: TRIFOLD_RUN_ID }),
+  }).then(res => {
+    if (!res.ok) process.exit(1);
+    setInterval(() => {}, 1000);
+  });
+}
+`, { mode: 0o755 });
+  try {
+    await runner.startPointRun({ pointId: unanswered });
+    const { run } = await runner.startPointRun({ pointId });
+    await t.waitFor(() => {
+      for (const id of [pointId, unanswered]) assert.equal(store.getPoint(id)?.status, 'needs_human');
+    }, { timeout: 5000 });
+    const gate = store.getGoalGraphSnapshot(goalId, [])!.points.find(p => p.id === pointId)!;
+    assert.equal(gate.activeRunId, run.id);
+    assert.ok(gate.questionId);
+
+    // Allow the 1s grace and real 3s escalation, but fail a missing automatic stop well before 45s.
+    const wait = runner.waitForRunExit.bind(runner);
+    const exit = t.mock.method(runner, 'waitForRunExit', (id: string, runId: string) => wait(id, runId, 10_000));
+    const res = await fetch(apiUrl + '/api/points/' + pointId + '/answer', {
+      method: 'POST', body: JSON.stringify({ questionId: gate.questionId, answer: 'Use UTC', rerunPoint: true }),
+    });
+    assert.equal(res.status, 200, await res.text());
+    assert.deepEqual(exit.mock.calls[0]?.arguments, [pointId, run.id]);
+    await t.waitFor(() => assert.deepEqual(runner.getLiveRunIds(), []), { timeout: 3000 });
+    const [resumed, original] = store.listRunsForPoint(pointId);
+    assert.equal(original.id, run.id);
+    assert.equal(original.status, 'stopped');
+    assert.ok(bus.readSessionEvents(original.eventsPath).some(e => e.kind === 'system' && e.title === 'Stopped after ask-human'));
+    assert.equal(resumed.sessionStrategy, 'resume_self');
+    assert.equal(resumed.status, 'done');
+    assert.match(resumed.compiledPrompt, /Use UTC/);
+    assert.match(store.getPoint(pointId)!.prompt, /Use UTC/);
+    assert.equal(store.getPoint(pointId)?.lockedByHuman, true);
+    assert.deepEqual(store.listRunsForPoint(unanswered).map(r => r.status), ['stopped']);
+    assert.equal(store.getPoint(unanswered)?.status, 'needs_human');
+    assert.equal(store.getPoint(unanswered)?.pendingQuestion?.question, 'Which zone?');
+  } finally {
+    await runner.shutdown();
+  }
 });
 
 test('answer with rerunPoint rejects if gate changes while waiting for exit', { timeout: 10000 }, async t => {

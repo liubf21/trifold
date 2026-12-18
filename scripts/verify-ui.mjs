@@ -1673,7 +1673,7 @@ function createPageChecks(fixture, width, height) {
       await audit('live gate', () => !!find('.tf-point-actions button:enabled', '停止'));
       await click(decision + ' button', 'Approve');
       check(!$(decision + ' button[type="submit"]').disabled &&
-        !!find(decision, '当前运行正在收尾'), 'allow submitting while the asking worker exits');
+        !!find(decision, '提问的进程仍在运行，系统会自动停止它'), 'allow submitting while the asking worker exits');
       $(decision).requestSubmit();
       await wait(() => !!find(decision + ' button[type="submit"]:disabled', '等待退出并继续…'),
         'show waiting label while submitting during exit');

@@ -156,7 +156,7 @@ interface RouterDeps {
   };
   runner: Pick<
     HarnessRunner,
-    keyof HarnessRunnerLike | 'selectWave' | 'isLaunching' | 'getActivePlannerCount' | 'getLaunchingCount' | 'isReloading' | 'beginDrain' | 'waitForRunExit'
+    keyof HarnessRunnerLike | 'selectWave' | 'isLaunching' | 'getActivePlannerCount' | 'getLaunchingCount' | 'isReloading' | 'beginDrain' | 'waitForRunExit' | 'scheduleAskHumanStop'
   >;
   staticDir: string;
   apiUrl?: string;
@@ -1686,6 +1686,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           });
           if (!asked) return sendError(res, 409, 'Active run no longer matches ask-human');
           const { point: updated, activeRun } = asked;
+          runner.scheduleAskHumanStop(pointId, activeRun.id);
           publishGraphOp(activeRun, { title: '发起人类拍板请求 (ask-human)', text: body.question.trim() }, now);
           eventBus.publish({ type: 'graph.changed', goalId: existing.goalId, pointId });
           sendJson(res, 200, { point: updated });

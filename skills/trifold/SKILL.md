@@ -49,7 +49,7 @@ Advance `--from` by the number of events returned, not the last event index.
 
 ## Pause or finish
 
-- For a blocking human decision, run `ask-human --question '...' [--options 'A|B']` and stop. The Point enters `needs_human`; do not commit while waiting.
+- For a blocking human decision, run `ask-human --question '...' [--options 'A|B']` and end your turn immediately on success. The Point enters `needs_human`. Do not wait for the answer, call more tools or commit. Trifold stops the worker if it is still running 30 seconds after asking.
 - Normally just reply with the conclusion. On successful exit, `stream_extract` collects the last non-empty assistant message.
 - Only for structured results, optionally run `commit --summary '...' [--artifacts 'a,b'] [--highlights 'h1|h2']`. This records a Point conclusion, not a Git commit. Check `point.status`: if `stale`, report `staleReason` instead of claiming completion.
 

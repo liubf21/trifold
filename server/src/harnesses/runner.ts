@@ -1028,6 +1028,27 @@ export class HarnessRunner implements HarnessRunnerLike {
     } else await active.finished;
   }
 
+  scheduleAskHumanStop(pointId: string, runId: string, graceMs = 30_000) {
+    const active = this.activeProcesses.get(pointId);
+    if (!active || active.runId !== runId) return;
+    // Give the harness time to flush its native session. Only stop the worker that asked.
+    const timer = setTimeout(() => {
+      if (this.activeProcesses.get(pointId) !== active || active.stopping) return;
+      void this.stopActive(active).catch(error => console.error('Failed to stop asking worker', runId, error));
+      try {
+        const run = this.options.store.getRun(runId);
+        if (run) this.append(run, {
+          timestamp: now(), kind: 'system', title: 'Stopped after ask-human',
+          text: 'Trifold automatically stopped the worker because it did not exit after asking for a decision.',
+          status: 'ok',
+        });
+      } catch (error) {
+        console.warn('Failed to log automatic stop after ask-human', runId, error);
+      }
+    }, graceMs).unref();
+    void active.finished.then(() => clearTimeout(timer));
+  }
+
   async waitForRunExit(pointId: string, runId: string, timeoutMs = 45_000): Promise<void> {
     this.checkDispatch();
     const active = this.activeProcesses.get(pointId);
