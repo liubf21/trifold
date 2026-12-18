@@ -49,7 +49,7 @@ export function DecisionForm({
   const busy = changed || !point.questionId || disabled || submitting !== null;
 
   async function submit(run: boolean, answer = draft.trim()) {
-    if (!point.questionId || !answer || busy || (run && waitingForExit)) return;
+    if (!point.questionId || !answer || busy) return;
     setSubmitting(run ? 'run' : 'save');
     try {
       if (await onAnswer(point.id, { answer, rerunPoint: run, questionId: point.questionId })) {
@@ -64,15 +64,16 @@ export function DecisionForm({
 
   function action(run: boolean) {
     const primary = run === workerQuestion;
+    const waitingSubmit = run && submitting === 'run' && waitingForExit;
     return (
       <button
         type={primary ? 'submit' : 'button'}
         className={primary ? 'tf-btn tf-btn-primary' : 'tf-btn'}
-        disabled={!answer || busy || (run && waitingForExit)}
+        disabled={!answer || busy}
         onClick={primary ? undefined : () => void submit(run)}
       >
         {submitting === (run ? 'run' : 'save') && <Loader2 size={14} className="animate-spin" />}
-        <span>{run ? tr('确认并继续执行') : workerQuestion ? tr('只保存并结束本步') : tr('确认决定')}</span>
+        <span>{waitingSubmit ? tr('等待退出并继续…') : run ? tr('确认并继续执行') : workerQuestion ? tr('只保存并结束本步') : tr('确认决定')}</span>
       </button>
     );
   }
@@ -144,7 +145,7 @@ export function DecisionForm({
             : tr('没有下游探索点。只保存将结束本分支。')}
           {' '}
           {waitingForExit
-            ? tr('请等当前运行结束后再继续执行。')
+            ? tr('当前运行正在收尾，提交后将在其退出后继续执行。')
             : tr('继续执行会调用 AI，可能消耗额度。')}
           {autoAdvance && downstreamCount > 0 && ' ' + tr('自动推进已开启，保存后就绪的下游仍可能自动继续运行。')}
         </span>

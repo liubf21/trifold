@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { Edge, Point, Task } from '../shared/types.ts';
-import { computeGraphLayout } from '../web/src/lib/layout.ts';
+import {
+  BADGE_CLEARANCE,
+  LANE_HEADER_HEIGHT,
+  computeFocusLineage,
+  computeGraphLayout,
+} from '../web/src/lib/layout.ts';
 
 /** Points along a path through its control points. The line itself stays inside them. */
 function* along(path: string) {
@@ -24,7 +29,8 @@ test('no line runs behind a card it does not join', () => {
   ];
   const { edges: drawn, nodes } = computeGraphLayout(tasks, points, edges, [], new Map());
   assert.equal(drawn.length, edges.length);
-  for (const { edge, path } of drawn) {
+  for (const { edge, path, crossTaskReturn } of drawn) {
+    if (crossTaskReturn) continue;
     for (const { x, y } of along(path)) {
       const hit = nodes.find(n => n.point.id !== edge.fromPointId && n.point.id !== edge.toPointId &&
         x > n.x && x < n.x + n.width && y > n.y && y < n.y + n.height);
@@ -162,4 +168,160 @@ test('sparse assigned rows stay inside the lane bounds', () => {
     assert.ok(n.y >= lane.y && n.y + n.height <= lane.y + lane.height, `${n.point.id} overflowed lane`);
   }
   assert.equal(layout.nodesById.get('c1')!.y, layout.nodesById.get('c')!.y);
+});
+
+test('cross-column horizontal segments clear the full lane header and archived-input badges', () => {
+  const tasks = [0, 1].map(i => ({ id: `t${i}`, title: `T${i}`, position: i }) as unknown as Task);
+  const points = [
+    { id: 't0-0', taskId: 't0', createdAt: '0' },
+    { id: 't0-1', taskId: 't0', createdAt: '1' },
+    { id: 't0-2', taskId: 't0', createdAt: '2' },
+    { id: 't1-0', taskId: 't1', createdAt: '3' },
+    { id: 't1-1', taskId: 't1', createdAt: '4' },
+  ].map(p => ({ ...p, title: '', status: 'pending' }) as unknown as Point);
+  const link = (from: string, to: string) => ({ id: `${from}>${to}`, fromPointId: from, toPointId: to }) as unknown as Edge;
+  const edges = [
+    link('t0-0', 't0-1'), link('t0-1', 't0-2'),
+    link('t1-0', 't1-1'),
+    link('t0-0', 't0-2'),
+  ];
+  const archived = new Map([['t0-1', [points[0]!]], ['t1-1', [points[0]!]]]);
+  const { edges: drawn, nodesById, lanes } = computeGraphLayout(tasks, points, edges, [], archived);
+  const skip = drawn.find(e => e.edge.id === 't0-0>t0-2')!;
+  const match = skip.path.match(/ L [\d.-]+ ([\d.-]+) /);
+  assert.ok(match, 'expected a horizontal segment for cross-column edge');
+  const y = Number(match![1]);
+  const mid = nodesById.get('t0-1')!;
+  const lane = lanes.find(l => l.taskId === 't0')!;
+  assert.ok(y <= lane.y - 6 || y >= lane.y + LANE_HEADER_HEIGHT + 6, `edge y=${y} slices lane header [${lane.y}, ${lane.y + LANE_HEADER_HEIGHT}]`);
+  assert.ok(y <= mid.y - BADGE_CLEARANCE - 6 || y >= mid.y + mid.height + 6, `edge y=${y} slices archived badge above t0-1`);
+});
+
+test('fan-out and fan-in endpoints spread cleanly and overlapping trunks stay separated inside their gap', () => {
+  const task = { id: 't', title: 'T', position: 0 } as unknown as Task;
+  const mk = (id: string, i: number) => ({ id, taskId: 't', title: '', status: 'pending', createdAt: String(i).padStart(2, '0') }) as unknown as Point;
+  const points = [
+    mk('s0', 0), mk('s1', 1), mk('s2', 2), mk('s3', 3),
+    mk('m0', 4), mk('m1', 5), mk('m2', 6), mk('m3', 7),
+    mk('e0', 8), mk('e1', 9), mk('e2', 10), mk('e3', 11),
+  ];
+  const link = (from: string, to: string) => ({ id: `${from}>${to}`, fromPointId: from, toPointId: to }) as unknown as Edge;
+  const edges = [
+    link('s0', 'm0'), link('m0', 'e0'),
+    link('s1', 'm1'), link('m1', 'e1'),
+    link('s2', 'm2'), link('m2', 'e2'),
+    link('s3', 'm3'), link('m3', 'e3'),
+    link('s1', 'm0'), link('m0', 'e1'),
+    // Three distinct-source cross-column edges competing for the 25px ROW_GAP between m1 and m2.
+    link('s1', 'e2'), link('s2', 'e1'), link('s0', 'e3'),
+  ];
+  const { edges: drawn, nodesById } = computeGraphLayout([task], points, edges, [], new Map());
+
+  const startY = (id: string) => Number(drawn.find(e => e.edge.id === id)!.path.match(/^M [\d.-]+ ([\d.-]+)/)![1]);
+  const endY = (id: string) => Number(drawn.find(e => e.edge.id === id)!.path.match(/([\d.-]+)$/)![1]);
+  assert.notEqual(endY('s0>m0'), endY('s1>m0'), 'fan-in arrows into m0 should separate');
+  assert.notEqual(startY('m0>e0'), startY('m0>e1'), 'fan-out arrows from m0 should separate');
+
+  const trunks = ['s1>e2', 's2>e1', 's0>e3'].map(id =>
+    Number(drawn.find(e => e.edge.id === id)!.path.match(/ L [\d.-]+ ([\d.-]+) /)![1]),
+  );
+  for (let i = 0; i < trunks.length; i++) {
+    for (let j = i + 1; j < trunks.length; j++) {
+      assert.ok(Math.abs(trunks[i]! - trunks[j]!) >= 5.9, `trunks too close: ${trunks[i]} vs ${trunks[j]}`);
+    }
+    for (const midId of ['m0', 'm1', 'm2', 'm3']) {
+      const n = nodesById.get(midId)!;
+      assert.ok(trunks[i]! <= n.y - 6 || trunks[i]! >= n.y + n.height + 6, `trunk ${trunks[i]} crowds ${midId}`);
+    }
+  }
+});
+
+test('dense single-row same-Task fan-in trunks stay inside their lane box', () => {
+  const tasks = [0, 1].map(i => ({ id: `t${i}`, title: `T${i}`, position: i }) as unknown as Task);
+  const pt = (id: string, taskId: string, i: number) => ({ id, taskId, title: id, status: 'pending', createdAt: String(i).padStart(2, '0') }) as unknown as Point;
+  const n = 14;
+  const points = [
+    ...Array.from({ length: n }, (_, i) => pt(`c${i}`, 't0', i)),
+    pt('other', 't1', n),
+  ];
+  const link = (from: string, to: string) => ({ id: `${from}>${to}`, fromPointId: from, toPointId: to }) as unknown as Edge;
+  const edges = [
+    ...Array.from({ length: n - 1 }, (_, i) => link(`c${i}`, `c${i + 1}`)),
+    ...Array.from({ length: n - 2 }, (_, i) => link(`c${i}`, `c${n - 1}`)),
+  ];
+  const { edges: drawn, lanes } = computeGraphLayout(tasks, points, edges, [], new Map());
+  const lane = lanes.find(l => l.taskId === 't0')!;
+  for (let i = 0; i < n - 2; i++) {
+    const path = drawn.find(e => e.edge.id === `c${i}>c${n - 1}`)!.path;
+    const match = path.match(/ L [\d.-]+ ([\d.-]+) /);
+    assert.ok(match, `expected horizontal trunk for c${i}>c${n - 1}`);
+    const y = Number(match![1]);
+    assert.ok(y >= lane.y + LANE_HEADER_HEIGHT + 6, `c${i}>c${n - 1} trunk y=${y} spilled above/into lane header`);
+    assert.ok(y <= lane.y + lane.height - 6, `c${i}>c${n - 1} trunk y=${y} spilled below lane bottom ${lane.y + lane.height}`);
+  }
+});
+
+test('cross-Task return edges (to.col <= from.col) collapse to hover overlay arcs while preserving lineage', () => {
+  const tasks = [0, 1].map(i => ({ id: `t${i}`, title: `T${i}`, position: i }) as unknown as Task);
+  const pt = (id: string, taskId: string, i: number) => ({ id, taskId, title: id, status: 'pending', createdAt: String(i).padStart(2, '0') }) as unknown as Point;
+  const points = [
+    pt('a0', 't0', 0), pt('a1', 't0', 1), pt('a2', 't0', 2),
+    pt('b0', 't1', 3), pt('b1', 't1', 4), pt('b2', 't1', 5), pt('b3', 't1', 6),
+  ];
+  const link = (from: string, to: string) => ({ id: `${from}>${to}`, fromPointId: from, toPointId: to }) as unknown as Edge;
+  const edges = [
+    link('a0', 'a1'), link('a1', 'a2'),
+    link('b0', 'b1'), link('b1', 'b2'), link('b2', 'b3'),
+    link('a2', 'b0'), // backward cross-Task (col 2 -> col 0)
+    link('a1', 'b1'), // same-column cross-Task (col 1 -> col 1)
+    link('a0', 'b3'), // forward cross-Task (col 0 -> col 3)
+  ];
+  const { edges: drawn, nodesById } = computeGraphLayout(tasks, points, edges, [], new Map());
+  const byId = new Map(drawn.map(e => [e.edge.id, e]));
+  assert.equal(byId.get('a2>b0')?.crossTaskReturn, true);
+  assert.equal(byId.get('a1>b1')?.crossTaskReturn, true);
+  assert.equal(byId.get('a0>b3')?.crossTaskReturn, undefined);
+  assert.equal(byId.get('a0>a1')?.crossTaskReturn, undefined);
+  assert.ok(byId.get('a2>b0')!.path.includes(' C '), 'return edge uses a smooth cubic arc');
+  const b0 = nodesById.get('b0')!;
+  const downwardEndY = Number(byId.get('a2>b0')!.path.match(/([\d.-]+)$/)![1]);
+  assert.equal(downwardEndY, b0.y - BADGE_CLEARANCE, 'downward return arc terminates above target input badge');
+
+  // Focus lineage still traverses collapsed cross-Task return edges in both directions.
+  const fromB0 = computeFocusLineage('b0', drawn, []);
+  assert.ok(fromB0.upstreamIds.has('a2'));
+  assert.ok(fromB0.highlightedEdgeIds.has('a2>b0'));
+  const fromA2 = computeFocusLineage('a2', drawn, []);
+  assert.ok(fromA2.downstreamBlastIds.has('b0'));
+  assert.ok(fromA2.highlightedEdgeIds.has('a2>b0'));
+});
+
+test('same-row spine edges stay dead straight when a card fans out, and bottom return badges are cleared', () => {
+  const tasks = [0, 1].map(i => ({ id: `t${i}`, title: `T${i}`, position: i }) as unknown as Task);
+  const pt = (id: string, taskId: string, i: number) => ({ id, taskId, title: id, status: 'pending', createdAt: String(i).padStart(2, '0') }) as unknown as Point;
+  const points = [
+    pt('a0', 't0', 0), pt('a1', 't0', 1), pt('a2', 't0', 2), pt('a3', 't0', 3),
+    pt('a1b', 't0', 4),
+    pt('b0', 't1', 5),
+  ];
+  const link = (from: string, to: string) => ({ id: `${from}>${to}`, fromPointId: from, toPointId: to }) as unknown as Edge;
+  const edges = [
+    link('a0', 'a1'), link('a1', 'a2'), link('a2', 'a3'),
+    link('a0', 'a1b'), // fan-out downward from a0
+    link('a1', 'b0'), // cross-Task return gives a1 a bottom outgoing badge
+    link('a1b', 'a2'),
+    link('a0', 'a2'), // cross-column over a1 (must clear a1's bottom badge or route above)
+  ];
+  const { edges: drawn, nodesById } = computeGraphLayout(tasks, points, edges, [], new Map());
+  const spine = drawn.find(e => e.edge.id === 'a0>a1')!;
+  assert.ok(!spine.path.includes(' C '), `same-row spine a0>a1 should remain straight, got: ${spine.path}`);
+  const fan = drawn.find(e => e.edge.id === 'a0>a1b')!;
+  const spineY = Number(spine.path.match(/^M [\d.-]+ ([\d.-]+)/)![1]);
+  const fanY = Number(fan.path.match(/^M [\d.-]+ ([\d.-]+)/)![1]);
+  assert.ok(fanY > spineY + 6, `downward fan-out should start below spine (${fanY} vs ${spineY})`);
+
+  const skip = drawn.find(e => e.edge.id === 'a0>a2')!;
+  const skipY = Number(skip.path.match(/ L [\d.-]+ ([\d.-]+) /)![1]);
+  const a1 = nodesById.get('a1')!;
+  assert.ok(skipY <= a1.y - BADGE_CLEARANCE - 6 || skipY >= a1.y + a1.height + 6, `skip y=${skipY} slices a1 top outgoing badge`);
 });
