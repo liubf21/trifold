@@ -6,13 +6,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-19
+
 ### Added
+- Support [supervised graceful reload](./docs/agent-playbook.md#33-safe-rebuild--restart-after-code-edits) via `trifold serve --supervised` and `trifold reload [--yes] [--wait [--timeout <seconds>]]` (plus `POST /api/server/reload` and POSIX `SIGHUP`), draining active work before swapping to a replacement process without disabling `autoAdvance`, and exposing `reloadable`, `reloading`, `generation`, and `lastReloadError` on `GET /api/health`.
+- Group the single-session native import tab by folder (matching batch import): normalize trailing slashes, pin and expand the active Goal's folder by default with a `Current folder` / `当前目录` badge, collapse other folders with an expand/collapse-all toggle, and preserve explicit per-folder expand state across filter changes.
 - Global inbox now shows recently completed (last hour, showing the 3 newest per Goal by default with an expand toggle for the rest) unarchived frontier Points under each Goal—hiding completed upstreams once a downstream progresses—ordered after active items, with completion-only Goals listed below active ones.
 - Active workers can run `create-task` (CLI and MCP) to add empty Tasks within their own Goal, verified against the active Run and recorded as `graph_op` events without consuming `maxAutoSpawns` quota.
 - Active workers can run `archive-task` and `restore-task` (CLI and MCP) within their own Goal, verified against the active Run and recorded as `graph_op` events.
 - Support [unattended automatic resume](./docs/agent-playbook.md#unattended-recovery) for DSH (`--session-id`) after temporary failures, the run time limit, graceful shutdowns and crashes, preserving DSH structured error codes (`dsh: RATE_LIMIT:`, `dsh: SERVER:`, `dsh: TRANSPORT:`, `dsh: TIMEOUT:`, `dsh: STREAM_CLOSED:`) and guarding against permanent errors (`QUOTA`, `AUTH`, `CONTEXT_WINDOW_EXCEEDED`, `INVALID_REQUEST`). **Upgrade note:** on the first server start after upgrading, any existing failed or interrupted DSH Point in an active Task of a Goal with `autoAdvance` enabled (whose last Run has a matching session, a temporary error or interruption, and was not stopped by a person) can resume immediately because its backoff has already elapsed; turn off `autoAdvance` or stop those Points first if you do not want old failures resumed. Cursor remains excluded from unattended resume due to pre-checkpoint session loss on `--resume`.
 
 ### Changed
+- Align Task swimlanes as stacked full-width horizontal lanes on a deterministic right-extending integer grid with shared column alignment, and improve swimlane header color distinction and spacing.
+- Adapt sidebar docking and graph framing for laptop viewports: lower the docked sidebar breakpoint to 1280 px, keep compact sidebar peek transient, set the split-view breakpoint to 780 px, and preserve viewport and drawer focus across automatic sidebar collapse.
+- Drive stale-context refresh propagation from a structured `Point.staleCodes` enum (with a one-time SQLite backfill) instead of parsing display text in `staleReason`.
 - Collapse cross-Task return edges (`to.col <= from.col`) into clickable source/target badges (button for one, selector for multiple) in the top badge row above each card and expand them as smooth dashed overlay arcs on hover or selection (preserving full focus lineage); polish forward edge routing with `LANE_HEADER_HEIGHT`-aligned header and badge clearance, distance-based channel separation clamped inside each Task lane, straight same-row spine anchoring with spread fan-out/fan-in ports, and crossing halos on highlighted edges.
 - Restore developer-oriented terminology in the web UI (such as 轨迹, 洁净, 分叉, 续接, 静默, Prompt, 增量/Sync Delta, 派生, 锁定, 未观测, 待拍板, 原生 Session, 预编译, L0, 控制面, 适读, and 意图与要求) while keeping clearer tooltips, aligning English labels (such as `Overview`, `Inbox`, and `Create and run now`), and fixing small copy mismatches.
 - Redesign the web workspace. The sidebar holds Goals and Tasks, folds away and can be resized, as can the Point panel. Task boxes fit their cards, and lines between Points are all drawn one way. The graph, list and review board share one toolbar, and planning has its own bar below them.
@@ -27,11 +34,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - The sidebar, first Goal form and browser tab share a new folded T logo that adapts to light and dark backgrounds.
 
 ### Fixed
+- Allow submitting **Save & run** while the asking worker is still exiting: the server waits up to 45 seconds for the active run to finish before resuming with the decision (returning 409 on timeout and keeping the drawer **Stop** button enabled during the wait).
+- Serialize settings updates and fail closed when `GET /api/health` is unavailable, leaving Run-tab defaults unselected and disabled with an alert instead of displaying fallback values.
+- Align stale-run and save-only labels with their actual scope (`Run ready (incl. stale)` / `运行就绪点（含过期点）`, `Save & finish step` / `只保存并结束本步`) and note when auto-advance is enabled.
 - The decision reply box in pending confirmations now grows automatically as you type (up to a scrollable cap) and no longer shrinks when a long question fills the card pinned above a session log.
 - The language selectors in the sidebar and in Settings always show the same choice.
 - The planning bar says that Enter generates a preview and Shift+Enter adds a line. Applying a preview no longer clears words typed after that preview was generated.
 - A Point waiting for your decision now shows what its direct inputs concluded, with their highlights and files, above the question. The question scrolls with the details instead of staying fixed over them.
 - Improve web workspace rendering performance after the redesign: scope sidebar/drawer resize CSS variables to their panel element instead of `:root`, cancel and skip overlapping glide animations during continuous resize, apply canvas pan/zoom transforms directly to the DOM with cached card previews and stable SVG edge ordering, isolate hover layout inside Point cards, keep planning bar drafts and live output stream updates out of root `App` state, and avoid copying `pointsById` per expanded sidebar Point row.
+- Composite canvas pan, dot-grid background, and live-run dot pulse on GPU layers and toggle `data-panning` directly on the DOM to avoid React re-renders while panning.
 - Keep the Create Point modal footer buttons in a consistent order (`Cancel`, `Create without running`, `Create & run` / `取消`、`仅创建`、`创建并运行`) across both new-point and continue entry points, while keeping the default submit button and `⌘/Ctrl+Enter` behavior unchanged.
 - Point cards name only the model when you point at them, since the logo already says which tool it is, and a long model name no longer pushes the logo outside the card.
 - Jumping from the global inbox to a Point now re-fits the graph viewport onto that Point instead of restoring a stale cached viewport, and accounts for the open right-hand Point drawer so the jumped node is never hidden behind it.
