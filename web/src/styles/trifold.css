@@ -2219,6 +2219,12 @@ pre {
   overflow-y: auto;
 }
 
+.tf-drawer-body > .tf-point-decision {
+  margin: 0;
+  max-height: none;
+  overflow: visible;
+}
+
 .tf-decision-question {
   white-space: pre-wrap;
   line-height: var(--leading-prose);
