@@ -61,8 +61,9 @@ function isSupersedingChild(
 /**
  * Select actionable items plus recently completed unarchived frontier points.
  * A completed point is hidden once any unarchived downstream point has progressed
- * past it (running, done, failed, or an active human gate), keeping only the latest
- * frontier completions within `windowMs` for the Goal.
+ * past it (running, done, failed, or an active human gate), keeping every frontier
+ * completion within `windowMs`; `GlobalInbox` shows the newest
+ * `RECENT_DONE_PREVIEW_LIMIT` and collapses the rest.
  */
 export function selectGlobalInboxPoints(
   snapshot: Pick<GoalGraphSnapshot, 'points' | 'tasks' | 'edges' | 'runsByPoint'>,
