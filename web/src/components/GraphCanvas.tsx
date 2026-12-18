@@ -2,6 +2,7 @@ import { HarnessIcon } from './HarnessIcon.tsx';
 import { ArchiveTaskButton, ArchivedInputBadge } from './TaskArchive.tsx';
 import { language, tr } from '../lib/i18n.ts';
 import {
+  Fragment,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -28,9 +29,11 @@ import type {
   Task,
 } from '../../../shared/types.ts';
 import {
+  BADGE_CLEARANCE,
   CANVAS_PAD,
   LANE_PADDING_X,
   computeFocusLineage,
+  type FocusLineage,
   computeGraphLayout,
   getHarnessShortName,
   pointModel,
@@ -87,6 +90,25 @@ const MIN_SCALE = 0.35;
 const MAX_SCALE = 1.8;
 const READABLE_MIN_SCALE = 0.85;
 const OPEN_WHOLE_SCALE = 0.6;
+
+function edgeHighlightStyle(
+  edge: Edge,
+  focusLineage: FocusLineage | null,
+  isHoverFocus: boolean,
+): { stroke: string; marker: string; opacity: number } | null {
+  if (!focusLineage || !focusLineage.highlightedEdgeIds.has(edge.id)) return null;
+  if (focusLineage.readEdgeIds.has(edge.id)) {
+    return { stroke: 'var(--color-link)', marker: 'url(#tf-arrow-xread)', opacity: 0.96 };
+  }
+  const isBlastEdge =
+    (edge.fromPointId === focusLineage.activeId ||
+      focusLineage.downstreamBlastIds.has(edge.fromPointId)) &&
+    focusLineage.downstreamBlastIds.has(edge.toPointId);
+  if (isHoverFocus && isBlastEdge) {
+    return { stroke: 'var(--color-stale)', marker: 'url(#tf-arrow-blast)', opacity: 0.95 };
+  }
+  return { stroke: 'var(--color-accent)', marker: 'url(#tf-arrow-ink)', opacity: 1 };
+}
 
 export function GraphCanvas({
   goalId,
@@ -172,6 +194,32 @@ export function GraphCanvas({
       layout.unlinkedCrossReadArcs,
     );
   }, [activePointId, layout.edges, layout.unlinkedCrossReadArcs]);
+
+  const crossTaskReturns = useMemo(() => {
+    const laneTitles = new Map(layout.lanes.map((l) => [l.taskId, l.title]));
+    const inputs = new Map<string, { edgeId: string; point: Point; taskTitle: string; fromAbove: boolean }[]>();
+    const outputs = new Map<string, { edgeIds: string[]; targetIds: string[]; allAbove: boolean }>();
+    for (const le of layout.edges) {
+      if (!le.crossTaskReturn) continue;
+      const from = layout.nodesById.get(le.edge.fromPointId);
+      const to = layout.nodesById.get(le.edge.toPointId);
+      if (!from || !to) continue;
+      const fromAbove = from.y <= to.y;
+      const entry = { edgeId: le.edge.id, point: from.point, taskTitle: laneTitles.get(from.taskId) ?? '', fromAbove };
+      const inList = inputs.get(to.point.id);
+      if (inList) inList.push(entry);
+      else inputs.set(to.point.id, [entry]);
+      const outEntry = outputs.get(from.point.id);
+      if (outEntry) {
+        outEntry.edgeIds.push(le.edge.id);
+        outEntry.targetIds.push(to.point.id);
+        outEntry.allAbove = outEntry.allAbove && !fromAbove;
+      } else {
+        outputs.set(from.point.id, { edgeIds: [le.edge.id], targetIds: [to.point.id], allAbove: !fromAbove });
+      }
+    }
+    return { inputs, outputs };
+  }, [layout.edges, layout.lanes, layout.nodesById]);
 
   const fitFor = useCallback(
     (mode: 'readable' | 'overview', rect: DOMRect): ViewportTransform => {
@@ -695,6 +743,7 @@ export function GraphCanvas({
         <svg
           width={layout.width}
           height={layout.height}
+          shapeRendering="geometricPrecision"
           style={{
             position: 'absolute',
             inset: 0,
@@ -706,62 +755,61 @@ export function GraphCanvas({
           {/* Keep base paths in stable DOM order; draw highlighted edges on top in a separate group. */}
           {(() => {
             const raised: ReactNode[] = [];
-            const base = layout.edges.map(({ edge, path }) => {
-              const isHighlighted =
-                focusLineage?.highlightedEdgeIds.has(edge.id) ?? false;
-              const isReadEdge = focusLineage?.readEdgeIds.has(edge.id) ?? false;
-              const isBlastEdge =
-                focusLineage !== null &&
-                (edge.fromPointId === focusLineage.activeId ||
-                  focusLineage.downstreamBlastIds.has(edge.fromPointId)) &&
-                focusLineage.downstreamBlastIds.has(edge.toPointId);
-              const dimmed = focusLineage !== null && !isHighlighted;
+            const base = layout.edges.map(({ edge, path, crossTaskReturn }) => {
+              if (crossTaskReturn) return null;
+              const highlight = edgeHighlightStyle(edge, focusLineage, isHoverFocus);
+              const dimmed = focusLineage !== null && highlight === null;
               // The steps of one Task are the main line. What a Task takes from another stays quieter until asked for.
               const crossTask = layout.nodesById.get(edge.fromPointId)?.taskId !== layout.nodesById.get(edge.toPointId)?.taskId;
               const baseOpacity = dimmed ? (isHoverFocus ? 0.16 : 0.42) : (crossTask ? 0.6 : 0.95);
 
-              let stroke: string | null = null;
-              let marker = 'url(#tf-arrow-default)';
-              let opacity = 1;
-              if (isReadEdge) {
-                // Active card actually read this upstream node's Session
-                stroke = 'var(--color-link)';
-                marker = 'url(#tf-arrow-xread)';
-                opacity = 0.96;
-              } else if (isHoverFocus && isBlastEdge) {
-                stroke = 'var(--color-stale)';
-                marker = 'url(#tf-arrow-blast)';
-                opacity = 0.95;
-              } else if (isHighlighted) {
-                stroke = 'var(--color-accent)';
-                marker = 'url(#tf-arrow-ink)';
-              }
-
-              if (stroke !== null) {
+              const haloStroke = crossTask ? 'var(--color-canvas)' : 'var(--color-lane)';
+              if (highlight !== null) {
                 raised.push(
-                  <path
-                    key={edge.id}
-                    d={path}
-                    fill="none"
-                    stroke={stroke}
-                    strokeWidth={2.2}
-                    markerEnd={marker}
-                    opacity={opacity}
-                  />,
+                  <Fragment key={edge.id}>
+                    <path
+                      d={path}
+                      fill="none"
+                      stroke={haloStroke}
+                      strokeWidth={5}
+                      strokeLinecap="round"
+                      opacity={0.9}
+                    />
+                    <path
+                      d={path}
+                      fill="none"
+                      stroke={highlight.stroke}
+                      strokeWidth={2.2}
+                      strokeLinecap="round"
+                      markerEnd={highlight.marker}
+                      opacity={highlight.opacity}
+                    />
+                  </Fragment>,
                 );
               }
 
               return (
-                <path
-                  key={edge.id}
-                  d={path}
-                  fill="none"
-                  stroke="var(--color-edge)"
-                  strokeWidth={1.6}
-                  markerEnd="url(#tf-arrow-default)"
-                  opacity={stroke !== null ? 0 : baseOpacity}
-                  style={{ transition: 'opacity 160ms ease' }}
-                />
+                <Fragment key={edge.id}>
+                  <path
+                    d={path}
+                    fill="none"
+                    stroke={haloStroke}
+                    strokeWidth={4}
+                    strokeLinecap="round"
+                    opacity={highlight !== null || dimmed ? 0 : 0.85}
+                    style={{ transition: 'opacity 160ms ease' }}
+                  />
+                  <path
+                    d={path}
+                    fill="none"
+                    stroke="var(--color-edge)"
+                    strokeWidth={1.6}
+                    strokeLinecap="round"
+                    markerEnd="url(#tf-arrow-default)"
+                    opacity={highlight !== null ? 0 : baseOpacity}
+                    style={{ transition: 'opacity 160ms ease' }}
+                  />
+                </Fragment>
               );
             });
             return (
@@ -883,11 +931,108 @@ export function GraphCanvas({
                 )}
               </button>
 
-              {archivedInputs.has(point.id) && (
-                <div style={{ position: 'absolute', left: node.x, top: node.y - 23, zIndex: 4 }}>
-                  <ArchivedInputBadge inputs={archivedInputs.get(point.id)} onSelect={onSelectPoint} />
-                </div>
-              )}
+              {(archivedInputs.has(point.id) || crossTaskReturns.inputs.has(point.id)) && (() => {
+                const returnItems = crossTaskReturns.inputs.get(point.id);
+                const returnActive = returnItems?.some((item) => focusLineage?.highlightedEdgeIds.has(item.edgeId)) ?? false;
+                const returnDimmed = isHoverFocus && focusLineage !== null && !returnActive && !isActive;
+                return (
+                  <div
+                    style={{
+                      position: 'absolute',
+                      left: node.x,
+                      top: node.y - BADGE_CLEARANCE,
+                      maxWidth: node.width,
+                      zIndex: 5,
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 4,
+                    }}
+                  >
+                    {archivedInputs.has(point.id) && (
+                      <ArchivedInputBadge inputs={archivedInputs.get(point.id)} onSelect={onSelectPoint} />
+                    )}
+                    {returnItems && returnItems.length === 1 && (() => {
+                      const src = returnItems[0]!;
+                      const label = tr('来自 {0} · {1}', src.taskTitle, src.point.title);
+                      return (
+                        <button
+                          type="button"
+                          className="tf-badge tf-return-badge"
+                          data-active={returnActive ? 'true' : 'false'}
+                          data-dimmed={returnDimmed ? 'true' : 'false'}
+                          title={label}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onSelectPoint(src.point.id);
+                          }}
+                          onMouseEnter={() => setHoveredPointId(point.id)}
+                          onMouseLeave={() => setHoveredPointId((cur) => (cur === point.id ? null : cur))}
+                          onFocus={() => setHoveredPointId(point.id)}
+                          onBlur={() => setHoveredPointId((cur) => (cur === point.id ? null : cur))}
+                        >
+                          <span aria-hidden="true">{src.fromAbove ? '↙' : '↖'}</span>
+                          <span className="tf-clamp-1">{label}</span>
+                        </button>
+                      );
+                    })()}
+                    {returnItems && returnItems.length > 1 && (
+                      <select
+                        className="tf-badge tf-return-badge"
+                        data-active={returnActive ? 'true' : 'false'}
+                        data-dimmed={returnDimmed ? 'true' : 'false'}
+                        aria-label={tr('跨任务上游 · {0}', returnItems.length)}
+                        value=""
+                        onClick={(e) => e.stopPropagation()}
+                        onChange={(e) => e.target.value && onSelectPoint(e.target.value)}
+                        onMouseEnter={() => setHoveredPointId(point.id)}
+                        onMouseLeave={() => setHoveredPointId((cur) => (cur === point.id ? null : cur))}
+                      >
+                        <option value="" disabled>{`↙ ${tr('跨任务上游 · {0}', returnItems.length)}`}</option>
+                        {returnItems.map((src) => (
+                          <option key={src.edgeId} value={src.point.id}>
+                            {tr('来自 {0} · {1}', src.taskTitle, src.point.title)}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                  </div>
+                );
+              })()}
+
+              {crossTaskReturns.outputs.has(point.id) && (() => {
+                const out = crossTaskReturns.outputs.get(point.id)!;
+                const outActive = out.edgeIds.some((id) => focusLineage?.highlightedEdgeIds.has(id)) ?? false;
+                const outDimmed = isHoverFocus && focusLineage !== null && !outActive && !isActive;
+                return (
+                  <div
+                    style={{
+                      position: 'absolute',
+                      left: node.x + node.width,
+                      top: node.y + node.height + 5,
+                      transform: 'translateX(-100%)',
+                      zIndex: 5,
+                    }}
+                  >
+                    <button
+                      type="button"
+                      className="tf-badge tf-return-badge"
+                      data-active={outActive ? 'true' : 'false'}
+                      data-dimmed={outDimmed ? 'true' : 'false'}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onSelectPoint(out.targetIds[0]!);
+                      }}
+                      onMouseEnter={() => setHoveredPointId(point.id)}
+                      onMouseLeave={() => setHoveredPointId((cur) => (cur === point.id ? null : cur))}
+                      onFocus={() => setHoveredPointId(point.id)}
+                      onBlur={() => setHoveredPointId((cur) => (cur === point.id ? null : cur))}
+                    >
+                      <span aria-hidden="true">{out.allAbove ? '↗' : '↘'}</span>
+                      <span>{tr('跨任务 · {0}', out.targetIds.length)}</span>
+                    </button>
+                  </div>
+                );
+              })()}
 
               <button
                 type="button"
@@ -917,6 +1062,55 @@ export function GraphCanvas({
             </div>
           );
         })}
+        {/* 4. Highlighted cross-Task return arcs, drawn above cards/headers on hover or selection */}
+        {focusLineage && (() => {
+          const arcs = layout.edges.filter(
+            (le) => le.crossTaskReturn && focusLineage.highlightedEdgeIds.has(le.edge.id),
+          );
+          if (!arcs.length) return null;
+          return (
+            <svg
+              width={layout.width}
+              height={layout.height}
+              aria-hidden="true"
+              shapeRendering="geometricPrecision"
+              style={{
+                position: 'absolute',
+                inset: 0,
+                zIndex: 4,
+                pointerEvents: 'none',
+                overflow: 'visible',
+              }}
+            >
+              {arcs.map(({ edge, path }) => {
+                const highlight = edgeHighlightStyle(edge, focusLineage, isHoverFocus);
+                if (!highlight) return null;
+                return (
+                  <Fragment key={edge.id}>
+                    <path
+                      d={path}
+                      fill="none"
+                      stroke="var(--color-canvas)"
+                      strokeWidth={4.8}
+                      strokeLinecap="round"
+                      opacity={0.82}
+                    />
+                    <path
+                      d={path}
+                      fill="none"
+                      stroke={highlight.stroke}
+                      strokeWidth={2.4}
+                      strokeDasharray="7 5"
+                      strokeLinecap="round"
+                      markerEnd={highlight.marker}
+                      opacity={Math.min(0.96, highlight.opacity)}
+                    />
+                  </Fragment>
+                );
+              })}
+            </svg>
+          );
+        })()}
       </div>
 
       </div>
