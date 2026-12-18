@@ -17,7 +17,7 @@ const noSsh = join(home, 'no-ssh');
 writeFileSync(noSsh, '#!/bin/sh\necho "The preview does not connect anywhere." >&2\nexit 255\n', { mode: 0o755 });
 process.env.TRIFOLD_SSH_BIN = noSsh;
 // Started from inside a Trifold worker, the preview must not talk to the server of that worker.
-for (const name of ['API_URL', 'CLI', 'GOAL_ID', 'POINT_ID', 'RUN_ID', 'SSH_TARGET', 'REMOTE_CWD', 'DATA_DIR']) delete process.env['TRIFOLD_' + name];
+for (const name of ['API_URL', 'CLI', 'GOAL_ID', 'POINT_ID', 'RUN_ID', 'SSH_TARGET', 'REMOTE_CWD', 'DATA_DIR', 'HOST']) delete process.env['TRIFOLD_' + name];
 // Importers must not list the operator's own sessions. Windows reads USERPROFILE and APPDATA.
 process.env.HOME = process.env.USERPROFILE = home;
 process.env.APPDATA = join(home, 'AppData/Roaming');
@@ -39,7 +39,7 @@ const workspace = name => {
   return dir;
 };
 const { bind, startServer } = await import('../server/src/index.ts');
-const app = startServer({ port: Number(process.argv[2] ?? 4330), dataDir: join(home, 'data'), seed: false });
+const app = startServer({ host: '127.0.0.1', port: Number(process.argv[2] ?? 4330), dataDir: join(home, 'data'), seed: false });
 const { store, eventBus, runner } = app;
 // Checked again for every run: a temp cleaner may delete the stub while the preview is open.
 // Single runs, batches and automatic resumes all end up in launchPointRun.
