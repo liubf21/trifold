@@ -1,16 +1,12 @@
+import { HarnessIcon } from './HarnessIcon.tsx';
 import { usageBadge } from './UsagePanel.tsx';
 import { ArchiveTaskButton, ArchivedInputBadge } from './TaskArchive.tsx';
+import { StatusLabel } from './StatusIcon.tsx';
 import { pointPreview } from './MarkdownView.tsx';
 import { RunProgress } from './RunProgress.tsx';
 import { language, tr, type Message } from '../lib/i18n.ts';
 import { useCallback, useMemo, useRef, useState } from 'react';
-import {
-  BookOpen,
-  Lock,
-  Play,
-  Search,
-  Square,
-} from 'lucide-react';
+import { BookOpen, FolderClosed, LockKeyhole, Play, Search, Square } from 'lucide-react';
 import type {
   CrossReadRecord,
   Edge,
@@ -200,28 +196,22 @@ export function ListView({
             gap: 10,
           }}
         >
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+          <div className="tf-segmented tf-list-filters">
             {STATUS_FILTERS.filter(
               (f) => f.key === 'all' || (statusCounts[f.key] ?? 0) > 0,
             ).map((f) => {
               const active = statusFilter === f.key;
               return (
-                <button
-                  key={f.key}
-                  type="button"
-                  className={`tf-btn tf-btn-sm ${active ? 'tf-btn-primary' : ''}`}
-                  onClick={() => setStatusFilter(f.key)}
-                >
+                <button key={f.key} type="button" className="tf-segmented-item" data-active={active} aria-pressed={active}
+                  onClick={() => setStatusFilter(f.key)}>
                   <span>{tr(f.label)}</span>
-                  <span className="tf-mono tf-tabular" style={{ opacity: 0.78 }}>
-                    {statusCounts[f.key] ?? 0}
-                  </span>
+                  <span className="tf-tabular">{statusCounts[f.key] ?? 0}</span>
                 </button>
               );
             })}
           </div>
 
-          <div style={{ position: 'relative', width: 240, maxWidth: '100%' }}>
+          <div style={{ position: 'relative', width: 280, maxWidth: '100%' }}>
             <Search
               size={14}
               aria-hidden="true"
@@ -236,7 +226,7 @@ export function ListView({
             />
             <input
               className="tf-input"
-              style={{ paddingLeft: 32, height: 30 }}
+              style={{ paddingLeft: 34 }}
               placeholder={tr('筛选标题、要求或结论…')}
               value={search}
               onChange={(e) => setSearch(e.target.value)}
@@ -263,36 +253,17 @@ export function ListView({
           grouped.map((group) => (
             <div
               key={group.taskId}
-              style={{
-                borderRadius: 'var(--radius-card)',
-                border: '1px solid var(--color-border)',
-                background: 'var(--color-surface)',
-                overflow: 'hidden',
-              }}
+              className="tf-list-group"
             >
-              <div
-                style={{
-                  padding: '10px 14px',
-                  borderBottom: '1px solid var(--color-border)',
-                  background: 'var(--color-canvas)',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                }}
-              >
-                <span style={{ fontWeight: 600, fontSize: 'var(--text-body)' }}>
+              <div className="tf-list-heading">
+                <FolderClosed size={18} aria-hidden="true" />
+                <span>
                   {group.title}
                 </span>
                 {group.taskId !== '__unassigned__' && (
                   <ArchiveTaskButton taskId={group.taskId} title={group.title} onArchive={onArchiveTask} />
                 )}
-                <span
-                  className="tf-mono tf-tabular"
-                  style={{
-                    fontSize: 'var(--text-caption)',
-                    color: 'var(--color-muted)',
-                  }}
-                >
+                <span className="tf-lane-count tf-tabular">
                   {tr('{0} 个探索点', group.items.length)}
                 </span>
               </div>
@@ -361,44 +332,26 @@ export function ListView({
                             if (el) rowRefs.current.set(point.id, el);
                             else rowRefs.current.delete(point.id);
                           }}
+                          data-point-id={point.id}
                           tabIndex={0}
                           onClick={() => onSelectPoint(point.id)}
                           onKeyDown={e => { if (e.target === e.currentTarget) handleRowKeyDown(e, point.id); }}
-                          style={{
-                            borderBottom: '1px solid var(--color-border)',
-                            cursor: 'pointer',
-                            background: selected
-                              ? 'var(--color-surface-soft)'
-                              : 'transparent',
-                          }}
+                          data-current={selected}
                         >
                           <td>
-                            <span
-                              style={{
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                gap: 6,
-                                fontSize: 'var(--text-caption)',
-                              }}
-                            >
-                              <span className={`tf-dot ${statusMeta.dotClass}`} />
-                              <span>{statusMeta.label}</span>
-                            </span>
+                            <StatusLabel meta={statusMeta} />
                           </td>
 
                           <td className="tf-list-summary">
                             <ArchivedInputBadge inputs={archivedInputs.get(point.id)} onSelect={onSelectPoint} />
                             <div className="tf-list-title">
-                              <span
-                                className="tf-clamp-1"
-                                style={{ fontWeight: 500, color: 'var(--color-ink)' }}
-                              >
+                              <span className="tf-clamp-1">
                                 {point.title}
                               </span>
                               {usage && (
                                 <span
                                   className="tf-mono tf-tabular tf-clamp-1"
-                                  title={tr('本点累计\n{0}', usage.detail)}
+                                  title={tr('探索点累计\n{0}', usage.detail)}
                                   style={{
                                     marginLeft: 'auto',
                                     flexShrink: 0,
@@ -410,49 +363,24 @@ export function ListView({
                                 </span>
                               )}
                             </div>
-                            <div
-                              className="tf-clamp-1"
-                              style={{
-                                fontSize: 'var(--text-caption)',
-                                color:
-                                  (point.status === 'needs_human' && !notDue) ||
-                                  point.status === 'stale'
-                                    ? 'var(--color-stale)'
-                                    : 'var(--color-muted)',
-                                marginTop: 2,
-                              }}
-                            >
-                              {runningId
-                                ? <RunProgress runId={runningId} />
-                                : pointPreview(point, runs[0])}
+                            <div className="tf-clamp-1">
+                              {runningId ? <RunProgress runId={runningId} /> : pointPreview(point, runs[0])}
                             </div>
                           </td>
 
                           <td>
-                            <span className="tf-badge tf-mono">
-                              {getHarnessShortName(point.harness)}
-                            </span>
+                            <HarnessIcon kind={point.harness} />{getHarnessShortName(point.harness)}
                           </td>
 
                           <td>
                             <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                               {point.lockedByHuman && (
-                                <span
-                                  style={{
-                                    display: 'inline-flex',
-                                    alignItems: 'center',
-                                    color: 'var(--color-muted)',
-                                  }}
-                                  title={tr('人工已锁定')}
-                                  aria-label={tr('人工已锁定')}
-                                >
-                                  <Lock size={12} />
-                                </span>
+                                <span className="tf-node-lock" title={tr('人工已锁定：AI 规划不会改写标题和意图与要求，不影响运行')}><LockKeyhole size={14} role="img" aria-label={tr('人工已锁定')} /></span>
                               )}
                               {xCount > 0 && (
                                 <span
                                   className="tf-badge tf-badge-xread tf-mono"
-                                  title={tr('已读取 {0} 个上游 Session', xCount)}
+                                  title={tr('已跨读 {0} 个上游 Session', xCount)}
                                 >
                                   <BookOpen size={11} />
                                   {xCount}

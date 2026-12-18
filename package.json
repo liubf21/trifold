@@ -42,6 +42,7 @@
     "shared/starter.js",
     "skills/trifold/SKILL.md",
     "dist/web/index.html",
+    "dist/web/harness/*.{svg,txt}",
     "dist/web/assets/*.{js,css,woff,woff2,ttf}",
     "README.md",
     "LICENSE"

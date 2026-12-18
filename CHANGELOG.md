@@ -7,20 +7,38 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
-- Global inbox now shows recently completed (last 24 hours) unarchived frontier Points under each Goal—hiding completed upstreams once a downstream progresses—ordered after active items, with completion-only Goals listed below active ones.
+- Global inbox now shows recently completed (last hour, up to 3 per Goal) unarchived frontier Points under each Goal—hiding completed upstreams once a downstream progresses—ordered after active items, with completion-only Goals listed below active ones.
 - Active workers can run `archive-task` and `restore-task` (CLI and MCP) within their own Goal, verified against the active Run and recorded as `graph_op` events.
 - Support [unattended automatic resume](./docs/agent-playbook.md#unattended-recovery) for DSH (`--session-id`) after temporary failures, the run time limit, graceful shutdowns and crashes, preserving DSH structured error codes (`dsh: RATE_LIMIT:`, `dsh: SERVER:`, `dsh: TRANSPORT:`, `dsh: TIMEOUT:`, `dsh: STREAM_CLOSED:`) and guarding against permanent errors (`QUOTA`, `AUTH`, `CONTEXT_WINDOW_EXCEEDED`, `INVALID_REQUEST`). **Upgrade note:** on the first server start after upgrading, any existing failed or interrupted DSH Point in an active Task of a Goal with `autoAdvance` enabled (whose last Run has a matching session, a temporary error or interruption, and was not stopped by a person) can resume immediately because its backoff has already elapsed; turn off `autoAdvance` or stop those Points first if you do not want old failures resumed. Cursor remains excluded from unattended resume due to pre-checkpoint session loss on `--resume`.
 
 ### Changed
+- Restore developer-oriented terminology in the web UI (such as 轨迹, 洁净, 分叉, 续接, 静默, Prompt, 增量/Sync Delta, 派生, 锁定, 未观测, 待拍板, 原生 Session, 预编译, L0, 控制面, 适读, and 意图与要求) while keeping clearer tooltips, aligning English labels (such as `Overview`, `Inbox`, and `Create and run now`), and fixing small copy mismatches.
+- Redesign the web workspace. The sidebar holds Goals and Tasks, folds away and can be resized, as can the Point panel. Task boxes fit their cards, and lines between Points are all drawn one way. The graph, list and review board share one toolbar, and planning has its own bar below them.
+- The first column of the graph keeps its order when connections to its right change. Point cards show the tool's logo, and its model when you point at the card.
+- A lock on a Point means that AI edits to the graph keep its title and prompt. It never stops the Point from running. Turn it on or off beside the prompt.
+- Settings show the model each tool uses by default, when it is known, and save the limit for new Goals without a separate button.
+- Settings have a list of pages on the left and one explained row per setting: Run, Tools & models, Appearance, and Service & data. Tool readiness and default models share one page, and theme and language are also in Settings.
+- Use one name for each thing in the Chinese interface. The glossary changes no API value or CLI output.
+- Create and edit Goals in one dialog. The limit on Points that workers may add now sits with the Goal it belongs to.
+- Ask for confirmation in the app's own dialog instead of the browser's. Show the connection status and data folder in Settings, and warn in the sidebar only while reconnecting.
+- Show each tool's logo beside its name. The logos ship with the package.
 - The sidebar, first Goal form and browser tab share a new folded T logo that adapts to light and dark backgrounds.
 
 ### Fixed
 - Suppress duplicate terminal assistant messages in streaming sessions while retaining the final answer across trailing tools and interleaved steps, and preserve complete planner responses.
+- The decision reply box in pending confirmations now grows automatically as you type (up to a scrollable cap) and no longer shrinks when a long question fills the card pinned above a session log.
+- The language selectors in the sidebar and in Settings always show the same choice.
+- The planning bar says that Enter generates a preview and Shift+Enter adds a line. Applying a preview no longer clears words typed after that preview was generated.
+- A Point waiting for your decision now shows what its direct inputs concluded, with their highlights and files, above the question. The question scrolls with the details instead of staying fixed over them.
+- Improve web workspace rendering performance after the redesign: scope sidebar/drawer resize CSS variables to their panel element instead of `:root`, cancel and skip overlapping glide animations during continuous resize, apply canvas pan/zoom transforms directly to the DOM with cached card previews and stable SVG edge ordering, isolate hover layout inside Point cards, keep planning bar drafts and live output stream updates out of root `App` state, and avoid copying `pointsById` per expanded sidebar Point row.
+- Keep the Create Point modal footer buttons in a consistent order (`Cancel`, `Create without running`, `Create & run` / `取消`、`仅创建`、`创建并运行`) across both new-point and continue entry points, while keeping the default submit button and `⌘/Ctrl+Enter` behavior unchanged.
+- Point cards name only the model when you point at them, since the logo already says which tool it is, and a long model name no longer pushes the logo outside the card.
 - Jumping from the global inbox to a Point now re-fits the graph viewport onto that Point instead of restoring a stale cached viewport, and accounts for the open right-hand Point drawer so the jumped node is never hidden behind it.
 - Keep pinned Goals in fixed pin order (earliest pinned first) instead of reordering them on later edits or `autoAdvance` toggles, preserving existing pinned order on upgrade.
 - Hide archived Tasks and their Points from the Move Point destination selector and upstream/downstream link pickers (in both the Point drawer and Create Point modal).
 - With auto-advance on, a normal server restart no longer starts an unfinished DSH (without an opened session) or Cursor run over from scratch. The Point stays `failed` until you run it again, as after a crash, and automatic starts in that Goal wait until then.
 - Preserve real `stderr` failure messages on non-zero Cursor runs without a `result` frame, and append `stderr` detail under `Missing completed DSH final` for truncated DSH runs without letting unrelated warnings trigger auto-resume.
+- Each session event in the Point panel is one line again: number, kind, what happened and time. A long run can be scanned without scrolling past two or three lines per event.
 
 ## [0.11.0] - 2026-12-17
 

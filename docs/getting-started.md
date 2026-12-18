@@ -32,7 +32,7 @@ Check the top of the sidebar (open the top-left menu on mobile). **One configure
 
 1. Choose **New goal** in the sidebar. Enter “Write a weekly update” and pick a trusted folder. An empty folder is fine. Put this week's actual work in **Goal background**, then click **Create**.
 2. In the top box, try: **Group the notes in the goal background into progress and risks, then use both to write a 100-word weekly update. Don't invent numbers.**
-3. Click **Preview changes**. This calls AI and may use credits, but doesn't run the proposed steps. Check the order and tools, then choose **Apply changes** or **Cancel**. To plan by hand, use **New point**, enter the instructions and select **Create point**.
+3. Click **Preview changes**. This calls AI and may use credits, but doesn't run the proposed steps. Check the order and tools, then choose **Apply changes** or **Cancel**. To plan by hand, use **New point**, enter the instructions and select **Create without running**.
 4. Open the first card, check its instructions and tool, then click **Run**. Steps that need its output wait for it to finish. If you later edit a completed step's instructions, affected results show **Stale**. Unrelated work can stand.
 
 Use **Background** beside the goal title to review or edit the instructions shared across steps. Before saving a change, check how many completed steps will become **Stale** and need to run again.

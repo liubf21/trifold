@@ -1,4 +1,4 @@
-import type { Run, SessionEventKind } from '../../../shared/types.ts';
+import type { PointConclusion, Run, SessionEventKind } from '../../../shared/types.ts';
 import { language, tr, type Message } from './i18n.ts';
 
 export const EVENT_KIND_LABEL: Record<SessionEventKind, Message> = {
@@ -12,6 +12,13 @@ export const EVENT_KIND_LABEL: Record<SessionEventKind, Message> = {
   graph_op: '图谱操作',
   error: '错误',
   usage: '用量',
+};
+
+export const SOURCE_LABEL: Record<PointConclusion['source'], Message> = {
+  agent_commit: 'AI 提交',
+  stream_extract: 'AI 回复',
+  human_edit: '人工编辑',
+  native_import: '导入',
 };
 
 export function terminalResumeCommand(run?: Run): string | null {
@@ -106,8 +113,20 @@ function explain(text: string) {
       (reason ? label(reason) + '. ' : '') + 'Start a fresh session' + (inputs ? ' with summaries and on-demand reads.' : ''));
 }
 
+/** The server's own words, in the terms this interface uses. Reasons saved earlier keep the old ones. */
+const WORDING = [
+  ['前置依赖', '上游依赖'], ['本节点', '此探索点'], ['节点', '探索点'],
+] as const;
+
+/** Titles come in 「」, after a half-width colon, or in an import warning. They stay as they were written. */
+function reword(text: string) {
+  return text.split(/(「.*?」|: .*$|^已(?:忽略|补回|移除).*$)/).map((part, i) => i % 2 ? part
+    : WORDING.reduce((out, [from, to]) => out.replaceAll(from, to), part)).join('');
+}
+
 export function diagnostic(text: string): string {
-  if (language() !== 'en' || !/\p{Script=Han}/u.test(text)) return text;
+  if (language() !== 'en') return reword(text);
+  if (!/\p{Script=Han}/u.test(text)) return text;
   const translated = explain(text);
   if (translated !== text || !text.includes('；')) return translated;
   const parts = text.split('；').map(explain);
