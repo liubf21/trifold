@@ -24,6 +24,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - The sidebar, first Goal form and browser tab share a new folded T logo that adapts to light and dark backgrounds.
 
 ### Fixed
+- The decision reply box in pending confirmations now grows automatically as you type (up to a scrollable cap) and no longer shrinks when a long question fills the card pinned above a session log.
 - The language selectors in the sidebar and in Settings always show the same choice.
 - The planning bar says that Enter generates a preview and Shift+Enter adds a line. Applying a preview no longer clears words typed after that preview was generated.
 - A Point waiting for your decision now shows what its direct inputs concluded, with their highlights and files, above the question. The question scrolls with the details instead of staying fixed over them.

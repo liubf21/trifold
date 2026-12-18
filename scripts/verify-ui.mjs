@@ -1547,6 +1547,38 @@ function createPageChecks(fixture, width, height) {
       !!find('.tf-drawer-body > .tf-section:first-child .tf-md', 'Position limits') && !!$(decision));
     await window.fetch('/api/edges/' + edge.id, { method: 'DELETE' });
     await wait(() => $(decision)?.parentElement.firstElementChild === $(decision), 'gate without inputs');
+    // Long replies expand the box without narrowing it, and a long question above the session tab cannot crush it.
+    const box = $(decision + ' textarea');
+    const base = box.getBoundingClientRect();
+    setVal(box, Array.from({ length: 12 }, (_, i) => `Decision line ${i + 1}`).join('\n'));
+    await frame();
+    const grown = box.getBoundingClientRect();
+    check(grown.height > base.height + 80 && Math.abs(grown.width - base.width) <= 1,
+      `decision textarea should grow with long text: base=${JSON.stringify(base)} grown=${JSON.stringify(grown)}`);
+    setVal(box, Array.from({ length: 40 }, (_, i) => `Decision line ${i + 1}`).join('\n'));
+    await frame();
+    const capped = box.getBoundingClientRect();
+    check(capped.height <= Math.min(420, innerHeight * 0.5) + 1 && box.scrollHeight > box.clientHeight,
+      `decision textarea should cap and scroll: height=${capped.height} scroll=${box.scrollHeight}/${box.clientHeight}`);
+    await click('.tf-drawer [role="tab"]', '会话记录');
+    await wait(() => $(decision)?.parentElement === $('.tf-drawer'), 'decision pinned above session');
+    const pinnedBox = $(decision + ' textarea');
+    const pinnedCapped = pinnedBox.getBoundingClientRect();
+    check(pinnedCapped.height <= Math.min(240, innerHeight * 0.3) + 1 && pinnedBox.scrollHeight > pinnedBox.clientHeight,
+      `pinned decision textarea should cap over session: height=${pinnedCapped.height}`);
+    const qEl = $(decision + ' .tf-decision-question');
+    const origQuestion = qEl.textContent;
+    try {
+      qEl.textContent = Array.from({ length: 40 }, (_, i) => `Long question paragraph ${i + 1}`).join('\n');
+      setVal(pinnedBox, '');
+      await frame();
+      check(pinnedBox.getBoundingClientRect().height >= 66,
+        `pinned decision textarea must not shrink under a long question: ${pinnedBox.getBoundingClientRect().height}`);
+    } finally {
+      qEl.textContent = origQuestion;
+    }
+    await click('.tf-drawer [role="tab"]', '详情');
+    await wait(() => $(decision)?.parentElement === $('.tf-drawer-body'), 'decision back in details');
     await click(decision + ' button', 'Approve');
     await audit('decision selected', () => $(decision + ' textarea')?.value === 'Approve');
     check(!find('.tf-point-actions button', '重跑') && !find('.tf-point-actions button', '运行') &&
