@@ -201,8 +201,10 @@ function isStringArray(value: unknown): value is string[] {
   return Array.isArray(value) && value.every(item => typeof item === 'string');
 }
 
-function sameStringArray(a: readonly string[], b: readonly string[]): boolean {
-  return a.length === b.length && a.every((item, i) => item === b[i]);
+function sameStringArray(a: unknown, b: unknown): boolean {
+  // Either side may come from a record saved before PATCH validated these arrays.
+  return Array.isArray(a) && Array.isArray(b) &&
+    a.length === b.length && a.every((item, i) => item === b[i]);
 }
 
 function samePointConclusion(a: PointConclusion | null, b: PointConclusion | null): boolean {
@@ -1226,7 +1228,8 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
                 summary: conclusionInput.summary,
                 artifacts: conclusionInput.artifacts,
                 highlights: conclusionInput.highlights,
-                updatedAt: conclusionInput.updatedAt ?? (sameContent ? prev.updatedAt : new Date().toISOString()),
+                updatedAt: conclusionInput.updatedAt ??
+                  (sameContent && typeof prev.updatedAt === 'string' ? prev.updatedAt : new Date().toISOString()),
                 source: conclusionInput.source,
               };
             }
@@ -1248,7 +1251,8 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
                 sameStringArray(asked.options, options);
               pendingQuestion = {
                 question, options,
-                askedAt: questionInput.askedAt ?? (sameQuestion ? asked.askedAt : new Date().toISOString()),
+                askedAt: questionInput.askedAt ??
+                  (sameQuestion && typeof asked.askedAt === 'string' ? asked.askedAt : new Date().toISOString()),
                 runId: asked?.runId ?? null, answeredAt: asked?.answeredAt,
                 answer: question === asked?.question ? asked?.answer : undefined,
               };
@@ -1256,12 +1260,14 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
               // The recorded answer no longer says what was decided.
               pendingQuestion = { ...asked, answer: undefined };
             }
+            // Self-invalidation replaces the display reason, but must honor explicit code edits.
+            const staleCodes = patch.staleCodes ?? (patch.staleReason === null ? [] : existing.staleCodes);
             const updated = store.updatePoint(pointId, {
               ...patch,
               ...(nextConclusion !== undefined && { conclusion: nextConclusion }),
               ...(pendingQuestion !== undefined && { pendingQuestion }),
               lockedByHuman: patch.lockedByHuman ?? (promptChanged ? true : undefined),
-              ...(invalidate && outdatedPatch(existing, '节点指令已更新')),
+              ...(invalidate && outdatedPatch({ ...existing, staleCodes }, '节点指令已更新')),
               bumpVersion: semanticChanged,
             })!;
 

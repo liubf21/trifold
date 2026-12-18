@@ -3181,6 +3181,85 @@ test('trifold reload CLI rejects unsupervised servers with exit 4 and validates 
   );
 });
 
+test('PATCH point repairs legacy questions without invalidating downstream work', async t => {
+  const { store, point, request } = apiFixture(t);
+  const a = point('Source'), b = point('Downstream', a);
+  const pendingQuestion = { question: 'Ship?' };
+  store.updatePoint(b.id, { status: 'done', conclusion });
+  // Before validation the API stored these minimal requests without filling in missing fields.
+  for (const legacy of [pendingQuestion, { ...pendingQuestion, options: [] }, { ...pendingQuestion, options: null }]) {
+    store.updatePoint(a.id, { pendingQuestion: legacy as Point['pendingQuestion'] });
+    const repaired = await request('PATCH', 'points/' + a.id, { pendingQuestion });
+    assert.deepEqual(repaired.point.pendingQuestion.options, []);
+    assert.equal(typeof repaired.point.pendingQuestion.askedAt, 'string');
+    assert.equal(repaired.point.version, a.version);
+    assert.deepEqual(repaired.staledPointIds, []);
+    assert.equal(store.getPoint(b.id)?.status, 'done');
+
+    const repeated = await request('PATCH', 'points/' + a.id, { pendingQuestion });
+    assert.deepEqual(repeated.point.pendingQuestion, repaired.point.pendingQuestion);
+  }
+});
+
+test('PATCH point repairs malformed legacy conclusions and invalidates descendants only once', async t => {
+  const { store, point, request } = apiFixture(t);
+  const a = point('Source'), b = point('Downstream', a);
+  for (const legacy of [
+    { ...conclusion, artifacts: undefined },
+    { ...conclusion, highlights: null },
+    { ...conclusion, highlights: 'OK' },
+    { ...conclusion, updatedAt: undefined },
+    { ...conclusion, updatedAt: 123 },
+  ]) {
+    const { updatedAt, ...minimal } = conclusion;
+    const before = store.updatePoint(a.id, { status: 'done', conclusion: legacy as unknown as PointConclusion })!;
+    store.updatePoint(b.id, { status: 'done', conclusion });
+    const repaired = await request('PATCH', 'points/' + a.id, { conclusion: minimal });
+    assert.equal(typeof repaired.point.conclusion.updatedAt, 'string');
+    assert.deepEqual(store.getPoint(a.id)?.conclusion, { ...minimal, updatedAt: repaired.point.conclusion.updatedAt });
+    assert.equal(repaired.point.version, before.version + 1);
+    assert.deepEqual(repaired.staledPointIds, [b.id]);
+    assert.equal(store.getPoint(b.id)?.status, 'stale');
+
+    store.updatePoint(b.id, { status: 'done', conclusion });
+    const repeated = await request('PATCH', 'points/' + a.id, { conclusion: minimal });
+    assert.deepEqual(repeated.point.conclusion, repaired.point.conclusion);
+    assert.equal(repeated.point.version, repaired.point.version);
+    assert.deepEqual(repeated.staledPointIds, []);
+    assert.equal(store.getPoint(b.id)?.status, 'done');
+  }
+});
+
+test('PATCH point honors stale code replacement and clearing during prompt invalidation', async t => {
+  const { store, goalId, point, request } = apiFixture(t);
+  const a = point('Source'), b = point('Downstream', a);
+  store.updatePoint(a.id, { status: 'done', conclusion, staleCodes: ['goal_cwd_changed'] });
+  store.updatePoint(b.id, { status: 'done', conclusion, staleCodes: ['task_description_changed'] });
+  const replaced = await request('PATCH', 'points/' + a.id, {
+    prompt: 'Revised', staleCodes: ['goal_description_changed', 'goal_description_changed'],
+  });
+  assert.equal(replaced.point.status, 'stale');
+  assert.deepEqual(replaced.point.staleCodes, ['goal_description_changed']);
+  assert.deepEqual(replaced.staledPointIds, [b.id]);
+  assert.deepEqual(store.getPoint(b.id)?.staleCodes, ['task_description_changed']);
+
+  store.updatePoint(a.id, { status: 'done' });
+  const cleared = await request('PATCH', 'points/' + a.id, { prompt: 'Revised again', staleReason: null });
+  assert.equal(cleared.point.status, 'stale');
+  assert.deepEqual(cleared.point.staleCodes, []);
+  assert.deepEqual(cleared.staledPointIds, []);
+
+  // Moving a completed Point with a native session also records the changed Task context.
+  const task = store.createTask({ goalId, title: 'Second Task' });
+  store.updatePointRuntime(a.id, { status: 'done', nativeSessionId: 'self', sessionVersion: cleared.point.version });
+  const moved = await request('PATCH', 'points/' + a.id, {
+    prompt: 'Revised after moving', taskId: task.id, staleCodes: ['goal_remote_changed'],
+  });
+  assert.equal(moved.point.taskId, task.id);
+  assert.equal(moved.point.nativeSessionId, 'self');
+  assert.deepEqual(moved.point.staleCodes, ['goal_remote_changed', 'task_description_changed']);
+});
+
 test('PATCH point validates inputs without partial writes and commits update + stale propagation atomically', async t => {
   const { store, goalId, point, request } = apiFixture(t);
   const a = point('Source'), b = point('Downstream', a);
@@ -3205,6 +3284,7 @@ test('PATCH point validates inputs without partial writes and commits update + s
     { staleReason: 1 },
     { staleCodes: 'goal_description_changed' },
     { staleCodes: ['bogus'] },
+    { prompt: 'Do not save', staleCodes: ['bogus'] },
     { taskId: '   ' },
     { taskId: 'missing-task' },
     { taskId: otherTask.id },
