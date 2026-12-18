@@ -421,7 +421,7 @@ export function GraphCanvas({
     updateTransform((prev) => ({
       scale: prev.scale,
       x: Math.max(40, (rect.width - lane.width * prev.scale) / 2) - lane.x * prev.scale,
-      y: Math.max(24, rect.height * 0.25 - lane.y * prev.scale),
+      y: Math.min(24, rect.height * 0.25 - lane.y * prev.scale),
     }));
   }, [focusedTaskId, cancelAnimations, updateTransform]);
 

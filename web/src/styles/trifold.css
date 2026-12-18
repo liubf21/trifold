@@ -2131,6 +2131,7 @@ pre {
 .tf-point-actions {
   flex-shrink: 0;
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
   padding: 10px 20px;
   border-top: 1px solid var(--color-border);
