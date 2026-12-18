@@ -61,6 +61,7 @@ const usage = `Usage: trifold [--host <host>] [--port <port>] [--data-dir <dir>]
   graph [--goal <id>]
   read-session <pointId> [--level card|index|slice] [--from 0] [--limit 30] [--query '...']
                          [--max-chars N] [--event-index N] [--include-raw]
+  create-task [--goal <id>] --title '...' [--description '...']
   spawn-point --task <id> --title '...' --prompt '...' [--harness ${HARNESSES.join('|')}] [--depends-on id1,id2]
               [--effort <level>] [--insert-before id1,id2]
   link <fromPointId> <toPointId>
@@ -93,6 +94,9 @@ export const tools = [
   tool('link_points', 'Link points: toPoint builds on fromPoint.', {
     goalId: string, fromPointId: string, toPointId: string,
   }, ['fromPointId', 'toPointId']),
+  tool('create_task', 'Create an empty task swimlane in the current or specified goal.', {
+    goalId: string, title: string, description: string,
+  }, ['title']),
   tool('archive_task', 'Hide a task in the current goal without deleting history or stopping live runs.', {
     taskId: string,
   }, ['taskId']),
@@ -164,7 +168,8 @@ export async function callTool(name, args = {}) {
       const { goalId, ...body } = args;
       if (caller) body.callerPointId = caller;
       if (process.env.TRIFOLD_RUN_ID) body.runId = process.env.TRIFOLD_RUN_ID;
-      return request(`goals/${goal}/${name === 'trifold_spawn_point' ? 'points' : 'edges'}`, body);
+      const endpoint = name === 'trifold_spawn_point' ? 'points' : name === 'trifold_create_task' ? 'tasks' : 'edges';
+      return request(`goals/${goal}/${endpoint}`, body);
     }
   }
 }

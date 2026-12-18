@@ -104,7 +104,7 @@ const AGY_LIMITS = JSON.stringify({
   // The sandbox blocks this machine's ports, so the Trifold commands a worker needs may run outside it. Others may not:
   // `install-skill --dir`, for example, writes to any folder.
   permissions: { allow: ['read_file(*)', 'read_url(*)',
-    ...['graph', 'read-session', 'spawn-point', 'link', 'archive-task', 'restore-task', 'ask-human', 'commit'].map(name => `command(node "$TRIFOLD_CLI" ${name})`)] },
+    ...['graph', 'read-session', 'create-task', 'spawn-point', 'link', 'archive-task', 'restore-task', 'ask-human', 'commit'].map(name => `command(node "$TRIFOLD_CLI" ${name})`)] },
 });
 
 function spawnHarness(bin: string, flags: string[], options: { cwd: string; env: NodeJS.ProcessEnv }) {

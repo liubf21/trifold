@@ -74,6 +74,7 @@ These operations write immediately unless marked **preview**. Substitute real ID
 | Revise instructions | `trifold edit "$point" --prompt "$brief"` | A changed prompt locks the brief and invalidates completed work downstream. Planner patches cannot rewrite a locked title or prompt. |
 | Try an alternative | `trifold fork "$point" --title 'Alternative'` | Copies the brief and incoming edges, not outgoing edges or Run history. This is not a native session fork. |
 | Reorganize | `trifold move "$point" --task "$task"` | Same Goal preserves edges. For another Goal also pass `--goal "$other"`. Wait for worker exit first. |
+| Create a Task | `trifold create-task --goal "$goal" --title 'PR #12' [--description '...']` | Adds an empty Task swimlane without starting a Run or consuming spawn quota. |
 | Hide or restore a Task | `trifold archive-task "$task"` / `trifold restore-task "$task"` | Archive skips planning and waves; preserves history, edges and active Runs. Unfinished archived inputs can still block consumers. |
 | Archive a Goal | `trifold edit "$goal" --archive` | Clears pinning and auto-advance, not live work. Restore with `--no-archive` before enabling automation again. |
 | Delete a Goal, Task or Point | `trifold delete "$id"` | **Preview.** Check cascade scope. With `--yes` refuses active Runs and pending launches. Cannot undo workspace edits. |
@@ -266,6 +267,7 @@ The [compiler](../server/src/core/context-compiler.ts) checks `skills/trifold/SK
 
 - Inspect with `node "$TRIFOLD_CLI" graph` or `status`. For needed evidence use the bounded commands below. Do not run other operator mutations (such as `answer`, `run`, `auto`, `edit`, `delete`, or `settings`).
 - Only if authorized, `spawn-point` and `link` extend the graph using the current caller and Run IDs. `--depends-on` and `--insert-before` add edges atomically with the new Point, never removing old ones. Current worker-created Points count against `goal.maxAutoSpawns` even when complete. Links do not. On quota conflict ask a human and stop; on a superseded Run stop without retrying.
+- Only if authorized, `create-task [--goal "$TRIFOLD_GOAL_ID"] --title '...' [--description '...']` creates an empty Task swimlane within the current Goal using the active Run ID (no spawn quota consumed, audited via `graph_op`, does not start any Run).
 - Only if authorized, `archive-task <taskId>` and `restore-task <taskId>` hide or restore a Task within the current Goal using the active Run ID (no spawn quota consumed, audited via `graph_op`; workers cannot edit Task titles or descriptions). While `autoAdvance` is on, the server refuses (`409`) worker requests to archive an active Task containing a `failed` Point so a worker cannot lift the Goal's failure pause. Restoring an unfinished Task can still start billable work when `autoAdvance` is on, and archiving hides unstarted gates; use them only when authorized and do not restore an unfinished Task archived by a person unless explicitly asked.
 - For a blocking decision use `node "$TRIFOLD_CLI" ask-human --question "$question" --options 'A|B'` and stop. Never commit while waiting.
 
