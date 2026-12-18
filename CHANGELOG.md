@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - The first column of the graph keeps its order when connections to its right change. Point cards show the tool's logo, and its model when you point at the card.
 - A lock on a Point means that AI edits to the graph keep its title and prompt. It never stops the Point from running. Turn it on or off beside the prompt.
 - Settings show the model each tool uses by default, when it is known, and save the limit for new Goals without a separate button.
+- Settings have a list of pages on the left and one explained row per setting: Run, Tools & models, Appearance, and Service & data. Tool readiness and default models share one page, and theme and language are also in Settings.
 - Use one name for each thing in the Chinese interface. The glossary changes no API value or CLI output.
 - Create and edit Goals in one dialog. The limit on Points that workers may add now sits with the Goal it belongs to.
 - Ask for confirmation in the app's own dialog instead of the browser's. Show the connection status and data folder in Settings, and warn in the sidebar only while reconnecting.

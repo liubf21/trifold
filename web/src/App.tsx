@@ -1560,6 +1560,8 @@ export function App() {
       <SettingsModal
         tab={settingsTab}
         connected={sseState.connected}
+        theme={theme}
+        onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
         onTabChange={setSettingsTab}
         onClose={() => setSettingsTab(null)}
         health={health}

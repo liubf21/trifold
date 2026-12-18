@@ -742,7 +742,7 @@ function createPageChecks(fixture, width, height) {
     const dialog = modal + '[aria-label="设置"]';
     async function permission(label, count) {
       await click(cp + ' button', '本地执行器');
-      await click(dialog + ' [role="tab"]', '运行设置');
+      await click(dialog + ' [role="tab"]', '运行');
       const buttons = dialog + ' [aria-label="执行权限"] button';
       await click(buttons, label);
       await audit(label, () => find(buttons, label)?.getAttribute('aria-pressed') === 'true');
@@ -1130,17 +1130,18 @@ function createPageChecks(fixture, width, height) {
     check(!find('.tf-commandbar-wrap button', '直接应用') && !!find('.tf-commandbar-wrap button', '生成改动预览'),
       'command bar should keep only 生成改动预览 and omit 直接应用');
     const dialog = modal + '[aria-label="设置"]';
-    const section = dialog + ' section[aria-label="本地执行器"]';
-    const refresh = section + ' button[aria-label="重新检测执行器"]';
+    const section = dialog + ' section[aria-label="执行器与模型"]';
+    const refresh = dialog + ' button[aria-label="重新检测执行器"]';
+    const rows = dialog + ' .tf-settings-harness';
+    // A page of settings may scroll down, never sideways.
     const checkDiagnostics = (parts = [section, refresh]) => {
       const bounds = $(dialog + ' .tf-modal').getBoundingClientRect();
-      const body = $(parts[0]).parentElement;
-      check(body.scrollWidth <= body.clientWidth + 1 && body.scrollHeight <= body.clientHeight + 1,
-        `settings body scroll=${body.scrollWidth}x${body.scrollHeight}, client=${body.clientWidth}x${body.clientHeight}`);
+      const body = $(dialog + ' .tf-settings-main');
+      check(body.scrollWidth <= body.clientWidth + 1,
+        `settings body scroll=${body.scrollWidth}, client=${body.clientWidth}`);
       for (const el of parts.map(part => $(part))) {
         const rect = el.getBoundingClientRect();
-        check(visible(el) && rect.left >= bounds.left && rect.right <= bounds.right &&
-          rect.top >= bounds.top && rect.bottom <= bounds.bottom && el.scrollWidth <= el.clientWidth + 1,
+        check(visible(el) && rect.left >= bounds.left && rect.right <= bounds.right && el.scrollWidth <= el.clientWidth + 1,
           `${describe(el)} rect=${JSON.stringify(rect)}, modal=${JSON.stringify(bounds)}, width=${el.scrollWidth}/${el.clientWidth}`);
       }
     };
@@ -1149,7 +1150,7 @@ function createPageChecks(fixture, width, height) {
     check(visible($(summaryBar)) && !!find(summaryBar, '执行器') && !!find(summaryBar, '1/5 就绪') && $(summaryBar).title.includes('Codex'),
       `expected a harness row saying 1/5 ready, with names on hover, got ${$(summaryBar)?.textContent}`);
     await click(summaryBar);
-    await audit('local harness diagnostics', () => visible($(refresh)) && !!find(section, '本地执行器'));
+    await audit('local harness diagnostics', () => visible($(refresh)) && !!find(section, 'Codex'));
     checkDiagnostics();
     check($(section).innerText.includes('2.1.314'), 'Claude sandbox restriction is not visible without hover');
     check(!!find(section, 'Codex') && !!find(section, '1.0') && !!find(section, '就绪') &&
@@ -1171,21 +1172,28 @@ function createPageChecks(fixture, width, height) {
     await audit('settings modal', () => !!$(dialog + ' .tf-modal') && !!$(dialog + ' [aria-label="默认思考强度"]') &&
       !!$(permGroup) && find(permGroup + ' button', '工作区沙盒')?.getAttribute('aria-pressed') === 'true' &&
       !!find(dialog + ' [aria-label="默认思考强度"] button', 'max'));
-    check(!$(dialog + ' .tf-settings-model-row'), 'the run page should only link to the model list');
+    check(!$(rows), 'the run page should not list the tools');
     const modalHeight = $(dialog + ' .tf-modal').offsetHeight;
-    await click(dialog + ' .tf-settings-link', '默认模型');
-    await audit('default models', () => !!find(dialog, '实际强度') && !!$(dialog + ' .tf-settings-model-row'));
+    await click(dialog + ' [role="tab"]', '界面');
+    await click(dialog + ' [aria-label="主题"] button', '深色');
+    await audit('dark from settings', () => document.documentElement.dataset.theme === 'dark');
+    await click(dialog + ' [aria-label="主题"] button', '浅色');
+    await audit('light from settings', () => !document.documentElement.dataset.theme && !!$(dialog + ' [aria-label="界面语言"]'));
+    await click(dialog + ' [role="tab"]', '服务与数据');
+    await audit('service page', () => !!find(dialog, '已连接') && !!find(dialog, '数据目录'));
+    await click(dialog + ' [role="tab"]', '执行器与模型');
+    await audit('default models', () => !!$(rows + ' select'));
     check($(dialog + ' .tf-modal').offsetHeight === modalHeight, 'the dialog changed height between tabs');
-    await click(dialog + ' [role="tab"]', '运行设置');
+    await click(dialog + ' [role="tab"]', '运行');
     // Every other setting applies at once, so a typed limit must not be lost by closing the dialog.
     const spawnLimit = dialog + ' #settings-default-limit';
     const savedLimit = async () => (await (await fetch('/api/health')).json()).settings.maxAutoSpawns;
     const original = $(spawnLimit).value;
     const closers = {
-      done: () => { $(spawnLimit).blur(); find(dialog + ' button', '完成').click(); },
+      close: () => { $(spawnLimit).blur(); $(dialog + ' [aria-label="关闭窗口"]').click(); },
       escape: () => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })),
     };
-    for (const [how, value] of [['done', '37'], ['escape', original]]) {
+    for (const [how, value] of [['close', '37'], ['escape', original]]) {
       $(spawnLimit).focus();
       setVal($(spawnLimit), value);
       await frame();
@@ -1212,25 +1220,25 @@ function createPageChecks(fixture, width, height) {
     choose(defaults, 'codex');
     await audit('default harness restored', () => $(defaults + ':enabled')?.value === 'codex' &&
       $('.tf-command-form select').value === 'codex');
-    await click(dialog + ' .tf-settings-link', '默认模型');
-    await audit('default models again', () => !!$(dialog + ' .tf-settings-model-row'));
-    const modelRows = all(dialog + ' .tf-settings-model-row');
-    check(modelRows.map(row => row.firstElementChild.textContent).join(',') === 'AGY,Claude,Codex,Cursor,DSH' &&
+    await click(dialog + ' [role="tab"]', '执行器与模型');
+    await audit('default models again', () => !!$(rows + ' select'));
+    const modelRows = all(rows);
+    check(modelRows.map(row => row.querySelector('strong').firstChild.textContent).join(',') === 'AGY,Claude,Codex,Cursor,DeepSeek Harness' &&
       !!$(dialog + ' [aria-label="DSH 默认模型"]:disabled') &&
-      !!find(dialog + ' .tf-settings-model-row', '由 dsh 配置') &&
-      modelRows[0].textContent.endsWith('max') && modelRows[2].textContent.endsWith('medium') && !$(section) &&
+      !!find(rows, '由 dsh 配置') &&
+      modelRows[0].textContent.endsWith('max') && modelRows[2].textContent.endsWith('medium') &&
       modelRows.every((row, index) => !index || row.getBoundingClientRect().top >= modelRows[index - 1].getBoundingClientRect().bottom),
       'each harness should have its own model row in alphabetical order with the effort it really uses');
-    await click(dialog + ' [role="tab"]', '运行设置');
+    await click(dialog + ' [role="tab"]', '运行');
     await click(permGroup + ' button', '完全权限');
     await audit('permission mode full-access', () =>
       find(permGroup + ' button', '完全权限')?.getAttribute('aria-pressed') === 'true' &&
-      !!find(dialog, 'full-access') && $(dialog).innerText.includes('跳过沙盒'));
+      !!find(dialog + ' .tf-settings-warning', '跳过沙盒'));
     checkDiagnostics([dialog + ' section[aria-label="全局默认配置"]', permGroup]);
     await click(permGroup + ' button', '工作区沙盒');
     await audit('permission mode workspace-write', () =>
       find(permGroup + ' button', '工作区沙盒')?.getAttribute('aria-pressed') === 'true' &&
-      !!find(dialog, 'workspace-write'));
+      !$(dialog + ' .tf-settings-warning'));
     check(!find(dialog, '当前目标'), 'settings for every goal should not mix in those of one goal');
     await click(dialog + ' [aria-label="关闭窗口"]');
     await audit('settings closed', () => !$(dialog));
