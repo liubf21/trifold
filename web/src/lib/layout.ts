@@ -127,8 +127,8 @@ export function getStatusPresentation(
       };
     }
     return {
-      label: tr('状态未知'),
-      shortLabel: tr('未知'),
+      label: tr('状态未观测'),
+      shortLabel: tr('未观测'),
       dotClass: 'tf-dot-running-unobserved',
       badgeClass: '',
     };
@@ -137,15 +137,15 @@ export function getStatusPresentation(
     case 'needs_human':
       if (notDue) {
         return {
-          label: tr('等待上游完成'),
-          shortLabel: tr('等待上游完成'),
+          label: tr('尚未轮到拍板'),
+          shortLabel: tr('尚未轮到拍板'),
           dotClass: 'tf-dot-pending',
           badgeClass: '',
         };
       }
       return {
-        label: tr('待确认'),
-        shortLabel: tr('待确认'),
+        label: tr('待拍板'),
+        shortLabel: tr('待拍板'),
         dotClass: 'tf-dot-needs_human',
         badgeClass: 'tf-badge-needs_human',
       };
@@ -206,7 +206,7 @@ export function defaultModelLabel(
   const used = info?.defaultEffort ?? effort;
   return label
     ? tr('默认 · {0} ({1})', label, used)
-    : tr('默认 ({0}) · 型号由 {1} 决定', used, getHarnessShortName(kind));
+    : tr('默认 ({0}) · 模型由 {1} 决定', used, getHarnessShortName(kind));
 }
 
 /** The short form for a card: never a guess. */
@@ -358,7 +358,38 @@ export function isFutureHumanGate(point: Point, pointsById: ReadonlyMap<string, 
   return point.status === 'needs_human' && !isActiveHumanGate(point, pointsById, edges);
 }
 
-/** Only for links that do not go to a later column, which the column layout normally rules out. */
+/** Routes cross-Task links with to.col <= from.col through column gutters and the inter-lane gap so they never cross cards. */
+function buildCrossTaskReturnPath(
+  from: LayoutNode,
+  to: LayoutNode,
+  fromLane: LayoutLane,
+  toLane: LayoutLane,
+  rightGutter: number,
+  leftGutter: number,
+): string {
+  const x1 = from.x + from.width;
+  const y1 = from.y + from.height / 2;
+  const x2 = to.x;
+  const y2 = to.y + to.height / 2;
+  const gx1 = x1 + Math.min(28, rightGutter / 2);
+  const gx2 = x2 - Math.min(28, leftGutter / 2);
+  const gapY = toLane.y > fromLane.y
+    ? toLane.y - LANE_GAP / 2
+    : toLane.y + toLane.height + LANE_GAP / 2;
+  const r = 8;
+  const sy1 = gapY > y1 ? 1 : -1;
+  const sy2 = y2 > gapY ? 1 : -1;
+  return (
+    `M ${x1} ${y1}` +
+    ` L ${gx1 - r} ${y1} Q ${gx1} ${y1} ${gx1} ${y1 + sy1 * r}` +
+    ` L ${gx1} ${gapY - sy1 * r} Q ${gx1} ${gapY} ${gx1 - r} ${gapY}` +
+    ` L ${gx2 + r} ${gapY} Q ${gx2} ${gapY} ${gx2} ${gapY + sy2 * r}` +
+    ` L ${gx2} ${y2 - sy2 * r} Q ${gx2} ${y2} ${gx2 + r} ${y2}` +
+    ` L ${x2} ${y2}`
+  );
+}
+
+/** Fallback for same-Task links that stay in the same column or point backward (e.g. cycle recovery). */
 function buildEdgePath(from: LayoutNode, to: LayoutNode): string {
   const sameCol = Math.abs(from.x - to.x) < 4;
 
@@ -455,14 +486,6 @@ export function computeGraphLayout(
     return a.id.localeCompare(b.id);
   };
 
-  // Compute topological depth (column index) using Kahn's algorithm on all directed edges
-  const inDegree = new Map<string, number>();
-  const outgoing = new Map<string, string[]>();
-  for (const p of points) {
-    inDegree.set(p.id, 0);
-    outgoing.set(p.id, []);
-  }
-
   const seenEdgePairs = new Set<string>();
   const uniqueEdges: Edge[] = [];
   for (const e of edges) {
@@ -477,60 +500,6 @@ export function computeGraphLayout(
     if (seenEdgePairs.has(pairKey)) continue;
     seenEdgePairs.add(pairKey);
     uniqueEdges.push(e);
-  }
-
-  for (const e of uniqueEdges) {
-    outgoing.get(e.fromPointId)!.push(e.toPointId);
-    inDegree.set(e.toPointId, (inDegree.get(e.toPointId) ?? 0) + 1);
-  }
-
-  const depth = new Map<string, number>();
-  const queue = points.filter((p) => (inDegree.get(p.id) ?? 0) === 0);
-  const visited = new Set<string>();
-
-  for (const p of queue) {
-    depth.set(p.id, 0);
-  }
-
-  for (let head = 0; head < queue.length; head++) {
-    const cur = queue[head]!;
-    if (visited.has(cur.id)) continue;
-    visited.add(cur.id);
-    const curDepth = depth.get(cur.id) ?? 0;
-
-    for (const nextId of outgoing.get(cur.id) ?? []) {
-      const nextDepth = Math.max(depth.get(nextId) ?? 0, curDepth + 1);
-      depth.set(nextId, nextDepth);
-      const nextDeg = (inDegree.get(nextId) ?? 1) - 1;
-      inDegree.set(nextId, nextDeg);
-      if (nextDeg <= 0) {
-        const nextPoint = pointById.get(nextId);
-        if (nextPoint) queue.push(nextPoint);
-      }
-    }
-  }
-
-  // Fallback for any nodes trapped in a cycle
-  const remaining = points
-    .filter((p) => !visited.has(p.id))
-    .sort(deterministicCompare);
-  for (const p of remaining) {
-    if (!depth.has(p.id)) {
-      depth.set(p.id, 0);
-    }
-  }
-
-  // A point with no inputs sits right before the first point it feeds, not in a far-left column of its own.
-  for (const p of points) {
-    const next = outgoing.get(p.id)!;
-    if (visited.has(p.id) && next.length && !uniqueEdges.some(e => e.toPointId === p.id)) {
-      depth.set(p.id, Math.max(0, Math.min(...next.map(id => depth.get(id) ?? 0)) - 1));
-    }
-  }
-
-  let maxCol = 0;
-  for (const d of depth.values()) {
-    if (d > maxCol) maxCol = d;
   }
 
   // Group points by Task swimlane; keep any orphaned taskIds in an explicit bucket so nothing is dropped
@@ -567,7 +536,120 @@ export function computeGraphLayout(
     });
   }
 
-  // Widen only the gutters with archived inputs, keeping columns aligned across lanes. The box on the left ends before it.
+  // Index each point's assigned bucket key so in-Task edges can be grouped in O(E).
+  const bucketKeyByPointId = new Map<string, string>();
+  for (const bucket of laneBuckets) {
+    for (const p of bucket.points) {
+      bucketKeyByPointId.set(p.id, bucket.taskId);
+    }
+  }
+  const inLaneEdgesByBucket = new Map<string, Edge[]>();
+  for (const e of uniqueEdges) {
+    const fromBucket = bucketKeyByPointId.get(e.fromPointId);
+    if (!fromBucket || fromBucket !== bucketKeyByPointId.get(e.toPointId)) continue;
+    const list = inLaneEdgesByBucket.get(fromBucket);
+    if (list) list.push(e);
+    else inLaneEdgesByBucket.set(fromBucket, [e]);
+  }
+
+  // Compute each Task's columns and rows independently on a strict integer grid.
+  // Cross-Task edges do not push a lane right; backward/same-column cross-Task edges are allowed.
+  const depth = new Map<string, number>();
+  let maxCol = 0;
+  const lanePlans = laneBuckets.map((bucket) => {
+    const inDegree = new Map<string, number>();
+    const outgoing = new Map<string, string[]>();
+    const incoming = new Map<string, string[]>();
+    for (const p of bucket.points) {
+      inDegree.set(p.id, 0);
+      outgoing.set(p.id, []);
+      incoming.set(p.id, []);
+    }
+    for (const e of inLaneEdgesByBucket.get(bucket.taskId) ?? []) {
+      outgoing.get(e.fromPointId)!.push(e.toPointId);
+      incoming.get(e.toPointId)!.push(e.fromPointId);
+      inDegree.set(e.toPointId, (inDegree.get(e.toPointId) ?? 0) + 1);
+    }
+
+    // Kahn's topological order breaking ties by creation order (deterministicCompare),
+    // so appending a newer node never shifts already-placed nodes' rows.
+    const ready = bucket.points.filter((p) => (inDegree.get(p.id) ?? 0) === 0);
+    for (const p of ready) depth.set(p.id, 0);
+    const visited = new Set<string>();
+    const order: Point[] = [];
+
+    while (ready.length > 0) {
+      let bestIdx = 0;
+      for (let i = 1; i < ready.length; i++) {
+        if (deterministicCompare(ready[i]!, ready[bestIdx]!) < 0) bestIdx = i;
+      }
+      const cur = ready.splice(bestIdx, 1)[0]!;
+      if (visited.has(cur.id)) continue;
+      visited.add(cur.id);
+      order.push(cur);
+      const curDepth = depth.get(cur.id) ?? 0;
+
+      for (const nextId of outgoing.get(cur.id) ?? []) {
+        const nextDepth = Math.max(depth.get(nextId) ?? 0, curDepth + 1);
+        depth.set(nextId, nextDepth);
+        const nextDeg = (inDegree.get(nextId) ?? 1) - 1;
+        inDegree.set(nextId, nextDeg);
+        if (nextDeg <= 0) {
+          const nextPoint = pointById.get(nextId);
+          if (nextPoint) ready.push(nextPoint);
+        }
+      }
+    }
+
+    // Fallback for any nodes trapped in a cycle
+    for (const p of bucket.points) {
+      if (!visited.has(p.id)) {
+        if (!depth.has(p.id)) depth.set(p.id, 0);
+        order.push(p);
+      }
+    }
+
+    // Within a Task, a source node with outgoing edges sits right before the earliest node it feeds.
+    for (const p of bucket.points) {
+      const next = outgoing.get(p.id)!;
+      if (visited.has(p.id) && next.length > 0 && incoming.get(p.id)!.length === 0) {
+        depth.set(p.id, Math.max(0, Math.min(...next.map((id) => depth.get(id) ?? 0)) - 1));
+      }
+    }
+
+    for (const p of bucket.points) {
+      const d = depth.get(p.id) ?? 0;
+      if (d > maxCol) maxCol = d;
+    }
+
+    // Assign stable integer rows: start at the parent's row (or 0 for roots) and walk downward
+    // to the first free row in the same column, so nothing drifts to the center or shifts existing nodes.
+    const takenByCol = new Map<number, Set<number>>();
+    const rowByPoint = new Map<string, number>();
+    let maxRowInLane = 0;
+    for (const point of order) {
+      const col = depth.get(point.id) ?? 0;
+      let taken = takenByCol.get(col);
+      if (!taken) {
+        taken = new Set();
+        takenByCol.set(col, taken);
+      }
+      const parentRows: number[] = [];
+      for (const parentId of incoming.get(point.id) ?? []) {
+        const parentRow = rowByPoint.get(parentId);
+        if (parentRow !== undefined) parentRows.push(parentRow);
+      }
+      let row = parentRows.length > 0 ? Math.min(...parentRows) : 0;
+      while (taken.has(row)) row++;
+      taken.add(row);
+      rowByPoint.set(point.id, row);
+      if (row > maxRowInLane) maxRowInLane = row;
+    }
+
+    return { bucket, rowByPoint, rowCount: maxRowInLane + 1 };
+  });
+
+  // Widen only the gutters with archived inputs, keeping columns aligned across all lanes.
   const badgeSpace = (id: string) => {
     const count = archivedInputs.get(id)?.length ?? 0;
     return count ? (count > 1 ? 220 : 128) : 0;
@@ -577,10 +659,10 @@ export function computeGraphLayout(
   for (const id of archivedInputs.keys()) {
     const col = depth.get(id);
     if (col === undefined) continue;
-    gutters[col] = Math.max(gutters[col], badgeSpace(id) + LANE_PADDING_X + (col ? LANE_PADDING_X + LANE_GAP : 0));
+    gutters[col] = Math.max(gutters[col]!, badgeSpace(id) + LANE_PADDING_X);
   }
   let laneWidth = 0;
-  const columnX = gutters.map(gap => {
+  const columnX = gutters.map((gap) => {
     const x = CANVAS_PAD + laneWidth + gap;
     laneWidth += gap + NODE_WIDTH;
     return x;
@@ -591,96 +673,51 @@ export function computeGraphLayout(
   const nodesById = new Map<string, LayoutNode>();
   const lanes: LayoutLane[] = [];
 
-  // Each box covers only its own columns, and moves up as far as the boxes before it in those columns allow.
-  const bottom = Array<number>(maxCol + 1).fill(CANVAS_PAD - LANE_GAP);
-
-  for (const bucket of laneBuckets) {
-    // Group bucket points by topological column
-    const cols = new Map<number, Point[]>();
-    for (const p of bucket.points) {
-      const col = depth.get(p.id) ?? 0;
-      const list = cols.get(col);
-      if (list) list.push(p);
-      else cols.set(col, [p]);
-    }
-
-    let maxRowsInLane = 1;
-    for (const list of cols.values()) {
-      if (list.length > maxRowsInLane) maxRowsInLane = list.length;
-    }
-
+  // Stack every Task as a full-width, left-aligned horizontal swimlane.
+  let cursorY = CANVAS_PAD;
+  for (const { bucket, rowByPoint, rowCount } of lanePlans) {
     const contentHeight =
       bucket.points.length === 0
         ? 64
-        : maxRowsInLane * NODE_HEIGHT +
-          Math.max(0, maxRowsInLane - 1) * ROW_GAP;
+        : rowCount * NODE_HEIGHT + Math.max(0, rowCount - 1) * ROW_GAP;
     const laneHeight = LANE_PADDING_TOP + contentHeight + LANE_PADDING_BOTTOM;
-
-    const firstCol = cols.size ? Math.min(...cols.keys()) : 0;
-    const lastCol = cols.size ? Math.max(...cols.keys()) : 0;
-    const left = columnX[firstCol]! - LANE_PADDING_X - Math.max(0, ...(cols.get(firstCol) ?? []).map(p => badgeSpace(p.id)));
-    const laneY = Math.max(...bottom.slice(firstCol, lastCol + 1)) + LANE_GAP;
-    bottom.fill(laneY + laneHeight, firstCol, lastCol + 1);
+    const laneY = cursorY;
+    cursorY += laneHeight + LANE_GAP;
 
     lanes.push({
       taskId: bucket.taskId,
       title: bucket.title,
       description: bucket.description,
       isVirtual: bucket.isVirtual,
-      x: left,
+      x: CANVAS_PAD,
       y: laneY,
-      width: columnX[lastCol]! + NODE_WIDTH + LANE_PADDING_X - left,
+      width: laneWidth,
       height: laneHeight,
       pointCount: bucket.points.length,
       doneCount: bucket.points.filter((p) => p.status === 'done').length,
     });
 
-    for (const [col, list] of cols.entries()) {
-      // A shorter column sits in the middle of its lane, so branches fan out and join symmetrically.
-      const offset = (maxRowsInLane - list.length) * (NODE_HEIGHT + ROW_GAP) / 2;
-      list.forEach((point, rowIdx) => {
-        const x = columnX[col];
-        const y =
-          laneY + LANE_PADDING_TOP + offset + rowIdx * (NODE_HEIGHT + ROW_GAP);
-        const node: LayoutNode = {
-          point,
-          taskId: bucket.taskId,
-          col,
-          rowInCol: rowIdx,
-          x,
-          y,
-          width: NODE_WIDTH,
-          height: NODE_HEIGHT,
-        };
-        nodes.push(node);
-        nodesById.set(point.id, node);
-      });
+    const orderedNodes = [...bucket.points].sort((a, b) => {
+      const colDiff = (depth.get(a.id) ?? 0) - (depth.get(b.id) ?? 0);
+      if (colDiff !== 0) return colDiff;
+      return (rowByPoint.get(a.id) ?? 0) - (rowByPoint.get(b.id) ?? 0);
+    });
+    for (const point of orderedNodes) {
+      const col = depth.get(point.id) ?? 0;
+      const row = rowByPoint.get(point.id) ?? 0;
+      const node: LayoutNode = {
+        point,
+        taskId: bucket.taskId,
+        col,
+        rowInCol: row,
+        x: columnX[col]!,
+        y: laneY + LANE_PADDING_TOP + row * (NODE_HEIGHT + ROW_GAP),
+        width: NODE_WIDTH,
+        height: NODE_HEIGHT,
+      };
+      nodes.push(node);
+      nodesById.set(point.id, node);
     }
-  }
-
-  // Cards that share a column of a box follow the height of their inputs, so lines cross less.
-  // The first column keeps its own order: nothing on the right may reorder where the graph starts.
-  const inputs = new Map<string, LayoutNode[]>(nodes.map(n => [n.point.id, []]));
-  for (const { fromPointId, toPointId } of uniqueEdges) {
-    const [from, to] = [nodesById.get(fromPointId), nodesById.get(toPointId)];
-    if (!from || !to) continue;
-    inputs.get(toPointId)!.push(from);
-  }
-  const stacks = new Map<string, LayoutNode[]>();
-  for (const n of nodes) {
-    if (n.col === 0) continue;
-    const key = `${n.taskId} ${n.col}`;
-    const stack = stacks.get(key);
-    if (stack) stack.push(n);
-    else stacks.set(key, [n]);
-  }
-  for (const stack of [...stacks.values()].sort((a, b) => a[0]!.col - b[0]!.col)) {
-    const rows = stack.map(n => n.y);
-    const height = new Map(stack.map(n => {
-      const near = inputs.get(n.point.id)!;
-      return [n, near.length ? near.reduce((sum, other) => sum + other.y, 0) / near.length : n.y];
-    }));
-    stack.sort((a, b) => height.get(a)! - height.get(b)!).forEach((n, i) => { n.y = rows[i]!; n.rowInCol = i; });
   }
 
   // Index observed cross-session reads by (targetPointId => callerPointId)
@@ -703,12 +740,28 @@ export function computeGraphLayout(
     const to = nodesById.get(edge.toPointId);
     return from && to ? [{ id: edge.id, edge, from, to }] : [];
   });
+  const lanesByTaskId = new Map(lanes.map(l => [l.taskId, l]));
   const routes = routeEdges(links.filter(l => l.to.col > l.from.col), nodes, lanes, columnX);
   for (const { edge, from, to } of links) {
     const pairKey = `${edge.fromPointId}=>${edge.toPointId}`;
+    let path = routes.get(edge.id);
+    if (!path && from.taskId !== to.taskId) {
+      const fromLane = lanesByTaskId.get(from.taskId);
+      const toLane = lanesByTaskId.get(to.taskId);
+      if (fromLane && toLane) {
+        path = buildCrossTaskReturnPath(
+          from,
+          to,
+          fromLane,
+          toLane,
+          gutters[from.col + 1] ?? LANE_PADDING_X,
+          gutters[to.col] ?? LANE_PADDING_X,
+        );
+      }
+    }
     layoutEdges.push({
       edge,
-      path: routes.get(edge.id) ?? buildEdgePath(from, to),
+      path: path ?? buildEdgePath(from, to),
       crossReadCount: crossByPair.get(pairKey)?.length ?? 0,
     });
   }
@@ -738,7 +791,7 @@ export function computeGraphLayout(
   }
 
   const totalWidth = CANVAS_PAD * 2 + laneWidth;
-  const totalHeight = Math.max(...bottom) + CANVAS_PAD;
+  const totalHeight = lanes.length > 0 ? cursorY - LANE_GAP + CANVAS_PAD : CANVAS_PAD * 2;
 
   return {
     nodes,

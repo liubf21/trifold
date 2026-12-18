@@ -161,7 +161,7 @@ export function CreatePointModal({
       className="tf-modal-backdrop"
       role="dialog"
       aria-modal="true"
-      aria-label={continueFromPoint ? tr('新建下一步') : tr('新建探索点')}
+      aria-label={continueFromPoint ? tr('续接探索点') : tr('新建探索点')}
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -180,7 +180,7 @@ export function CreatePointModal({
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
             <h2 style={{ margin: 0, fontSize: 'var(--text-lead)', fontWeight: 600, flexShrink: 0 }}>
-              {continueFromPoint ? tr('新建下一步') : tr('新建探索点')}
+              {continueFromPoint ? tr('续接探索点') : tr('新建探索点')}
             </h2>
             {continueFromPoint && (
               <span
@@ -471,7 +471,7 @@ export function CreatePointModal({
               type={primaryAutoRun ? 'submit' : 'button'}
               className={primaryAutoRun ? 'tf-btn tf-btn-primary' : 'tf-btn'}
               disabled={!canSubmit}
-              title={primaryAutoRun ? tr('创建并立即运行（⌘/Ctrl+Enter）') : undefined}
+              title={primaryAutoRun ? (continueFromPoint ? tr('创建并立即续跑（⌘/Ctrl+Enter）') : tr('创建并立即运行（⌘/Ctrl+Enter）')) : undefined}
               onClick={primaryAutoRun ? undefined : () => void submitWith(true)}
             >
               {submittingMode === 'run' ? (

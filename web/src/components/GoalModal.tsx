@@ -295,13 +295,13 @@ export function GoalModal({ goal, focusBackground, goals, autoSpawnedCount, full
           </div>
           {goal && (
             <div className="tf-field">
-              <label htmlFor="goal-limit">{tr('探索点自动新增上限')}</label>
+              <label htmlFor="goal-limit">{tr('自动派生上限')}</label>
               <input id="goal-limit" className="tf-input" type="number" inputMode="numeric" required disabled={goal.archived}
                 min={AUTO_SPAWNS.min} max={AUTO_SPAWNS.max} step={1}
                 value={draft.limit} onChange={e => change({ limit: e.target.value })} />
               <small>{goal.archived
                 ? tr('已归档目标不可修改，取消归档后可调整。')
-                : tr('范围 {0}–{1}；设为 0 则禁止 AI 自动新增。已新增 {2} 个（含已完成）。', AUTO_SPAWNS.min, AUTO_SPAWNS.max, autoSpawnedCount)}</small>
+                : tr('范围 {0}–{1}；设为 0 禁止自动派生。已派生 {2} 个（含已完成）。', AUTO_SPAWNS.min, AUTO_SPAWNS.max, autoSpawnedCount)}</small>
             </div>
           )}
           {error && <div role="alert">{error}</div>}

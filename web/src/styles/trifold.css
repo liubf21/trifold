@@ -2131,6 +2131,7 @@ pre {
 .tf-point-actions {
   flex-shrink: 0;
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
   padding: 10px 20px;
   border-top: 1px solid var(--color-border);
@@ -2233,6 +2234,18 @@ pre {
   margin: 0;
   max-height: none;
   overflow: visible;
+}
+
+/* Grow with long replies instead of staying at two rows, and never shrink when a long question fills a capped card. */
+.tf-point-decision .tf-textarea {
+  flex-shrink: 0;
+  field-sizing: content;
+  min-height: 68px;
+  max-height: min(420px, 50dvh);
+}
+
+.tf-drawer > .tf-point-decision .tf-textarea {
+  max-height: min(240px, 30dvh);
 }
 
 .tf-decision-question {

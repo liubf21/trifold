@@ -7,11 +7,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
-- Global inbox now shows recently completed (last 24 hours) unarchived frontier Points under each Goal—hiding completed upstreams once a downstream progresses—ordered after active items, with completion-only Goals listed below active ones.
+- Global inbox now shows recently completed (last hour, up to 3 per Goal) unarchived frontier Points under each Goal—hiding completed upstreams once a downstream progresses—ordered after active items, with completion-only Goals listed below active ones.
 - Active workers can run `archive-task` and `restore-task` (CLI and MCP) within their own Goal, verified against the active Run and recorded as `graph_op` events.
 - Support [unattended automatic resume](./docs/agent-playbook.md#unattended-recovery) for DSH (`--session-id`) after temporary failures, the run time limit, graceful shutdowns and crashes, preserving DSH structured error codes (`dsh: RATE_LIMIT:`, `dsh: SERVER:`, `dsh: TRANSPORT:`, `dsh: TIMEOUT:`, `dsh: STREAM_CLOSED:`) and guarding against permanent errors (`QUOTA`, `AUTH`, `CONTEXT_WINDOW_EXCEEDED`, `INVALID_REQUEST`). **Upgrade note:** on the first server start after upgrading, any existing failed or interrupted DSH Point in an active Task of a Goal with `autoAdvance` enabled (whose last Run has a matching session, a temporary error or interruption, and was not stopped by a person) can resume immediately because its backoff has already elapsed; turn off `autoAdvance` or stop those Points first if you do not want old failures resumed. Cursor remains excluded from unattended resume due to pre-checkpoint session loss on `--resume`.
 
 ### Changed
+- Restore developer-oriented terminology in the web UI (such as 轨迹, 洁净, 分叉, 续接, 静默, Prompt, 增量/Sync Delta, 派生, 锁定, 未观测, 待拍板, 原生 Session, 预编译, L0, 控制面, 适读, and 意图与要求) while keeping clearer tooltips, aligning English labels (such as `Overview`, `Inbox`, and `Create and run now`), and fixing small copy mismatches.
 - Redesign the web workspace. The sidebar holds Goals and Tasks, folds away and can be resized, as can the Point panel. Task boxes fit their cards, and lines between Points are all drawn one way. The graph, list and review board share one toolbar, and planning has its own bar below them.
 - The first column of the graph keeps its order when connections to its right change. Point cards show the tool's logo, and its model when you point at the card.
 - A lock on a Point means that AI edits to the graph keep its title and prompt. It never stops the Point from running. Turn it on or off beside the prompt.
@@ -24,6 +25,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - The sidebar, first Goal form and browser tab share a new folded T logo that adapts to light and dark backgrounds.
 
 ### Fixed
+- The decision reply box in pending confirmations now grows automatically as you type (up to a scrollable cap) and no longer shrinks when a long question fills the card pinned above a session log.
 - The language selectors in the sidebar and in Settings always show the same choice.
 - Each Goal keeps its own plan preview. Applying a preview clears its draft even if you switch Goals and back.
 - The planning bar says that Enter generates a preview and Shift+Enter adds a line. Applying a preview no longer clears words typed after that preview was generated.

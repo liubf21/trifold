@@ -724,7 +724,7 @@ function createPageChecks(fixture, width, height) {
     await audit('unarchived', () => !!find('.tf-sidebar button', '已归档 (1)') && !!$(target));
     check(!find('.tf-sidebar button', '默认思考强度'), 'sidebar top should not show an inline effort accordion');
     const settingsBtn = $('.tf-sidebar button[aria-label="打开设置"]');
-    const importBtn = find('.tf-sidebar button', '导入本地会话');
+    const importBtn = find('.tf-sidebar button', '导入原生 Session');
     check(visible(settingsBtn) && visible(importBtn), 'bottom-left settings and import buttons should be visible');
     const sRect = settingsBtn.getBoundingClientRect();
     const iRect = importBtn.getBoundingClientRect();
@@ -808,8 +808,8 @@ function createPageChecks(fixture, width, height) {
     choose('.tf-drawer select[aria-label="选择下游探索点"]', fixture.interrupted.id);
     await click('.tf-drawer form button[type="submit"]', '关联');
     await audit('drawer downstream added', () => !!find('.tf-drawer', fixture.interrupted.title));
-    await click('.tf-point-actions button', '新建下一步');
-    const contModal = modal + '[aria-label="新建下一步"]';
+    await click('.tf-point-actions button', '续接');
+    const contModal = modal + '[aria-label="续接探索点"]';
     await audit('continue modal from drawer', () => !!$(contModal + ' .tf-modal') &&
       $('#cp-harness')?.value === 'dsh' && !!find(contModal, '上游 · Temporary check') && !!find(contModal + ' [role="tab"]', '上游 (1)') &&
       !!find(contModal + ' button[type="submit"]', '仅创建'));
@@ -819,7 +819,7 @@ function createPageChecks(fixture, width, height) {
     await click('.tf-node-card', fixture.rich.title);
     await wait(() => $('.tf-drawer')?.getAttribute('aria-label') === '探索点详情：' + fixture.rich.title,
       'select rich point for canvas continue');
-    const canvasContinueBtn = `.tf-node-continue-btn[aria-label="在「${fixture.rich.title}」之后新建探索点"]`;
+    const canvasContinueBtn = `.tf-node-continue-btn[aria-label="在「${fixture.rich.title}」后续接探索点"]`;
     await wait(() => visible($(canvasContinueBtn)), 'canvas continue + handle should appear for selected node');
     await click(canvasContinueBtn);
     await audit('continue modal from canvas', () => !!$(contModal + ' .tf-modal') &&
@@ -840,7 +840,7 @@ function createPageChecks(fixture, width, height) {
       return response;
     };
     try {
-      await click('.tf-drawer [role="tab"]', '会话记录');
+      await click('.tf-drawer [role="tab"]', '轨迹');
       await wait(() => !!$('.tf-timeline'), 'continued point session tab ready');
       await click('[aria-label="删除探索点"]');
       await click('[aria-label="确认删除探索点"] button', '确认删除');
@@ -866,7 +866,7 @@ function createPageChecks(fixture, width, height) {
         await click('.tf-node-card', 'Temporary check');
         await wait(() => $('.tf-drawer')?.getAttribute('aria-label') === '探索点详情：Temporary check',
           'open point in task before deleting task');
-        await click('.tf-drawer [role="tab"]', '会话记录');
+        await click('.tf-drawer [role="tab"]', '轨迹');
         await wait(() => !!$('.tf-timeline'), 'task point session tab ready');
       }
       await click(action('删除任务 Renamed lane'));
@@ -939,7 +939,7 @@ function createPageChecks(fixture, width, height) {
     await click(newGoalForm + ' button', '取消');
     window.confirm = confirm;
     if (mobile) {
-      await click('.tf-sidebar button', '导入本地会话');
+      await click('.tf-sidebar button', '导入原生 Session');
       await closeSidebar();
       await click('.tf-import-header button[role="tab"]', 'SSH 会话');
     } else {
@@ -973,7 +973,7 @@ function createPageChecks(fixture, width, height) {
       await click('.tf-sidebar section[aria-label="目标列表"] button.tf-btn-danger', '删除');
       await audit('remote ssh goal deleted', () => !$(nav + ' [aria-label="远端 SSH 目标"]') && cards() === fixture.count);
     } finally { window.fetch = fetch; }
-    await click('.tf-sidebar button', '导入本地会话');
+    await click('.tf-sidebar button', '导入原生 Session');
     await closeSidebar();
     await click('.tf-import-header button[role="tab"]', '导入到当前目标');
     await audit('import session', () => !!$('#import-target-task') && !!find('.tf-import-row', 'Design the alpha pipeline'));
@@ -1008,7 +1008,7 @@ function createPageChecks(fixture, width, height) {
   scenarios.set('continuation after health changes', async () => {
     const { fetch } = window;
     const dialog = modal + '[aria-label="设置"]';
-    const cp = modal + '[aria-label="新建下一步"]';
+    const cp = modal + '[aria-label="续接探索点"]';
     const shortcut = () => $('#cp-prompt').dispatchEvent(new KeyboardEvent('keydown',
       { key: 'Enter', ctrlKey: true, bubbles: true, cancelable: true }));
     const created = [];
@@ -1043,7 +1043,7 @@ function createPageChecks(fixture, width, height) {
     }
     try {
       await drawer(fixture.rich);
-      await click('.tf-point-actions button', '新建下一步');
+      await click('.tf-point-actions button', '续接');
       const input = $('#cp-prompt');
       setVal(input, 'Offline draft');
       choose(cp + ' [aria-label="模型"]', 'sample');
@@ -1099,7 +1099,7 @@ function createPageChecks(fixture, width, height) {
       await goal(main);
       await wait(() => cards() === fixture.count, 'back to main goal');
       await drawer(fixture.rich);
-      await click('.tf-point-actions button', '新建下一步');
+      await click('.tf-point-actions button', '续接');
       setVal($('#cp-prompt'), 'Reassigned continuation');
       await recheck(['agy']);
       await audit('only replacement ready', () => $('#cp-harness')?.value === '' &&
@@ -1262,7 +1262,7 @@ function createPageChecks(fixture, width, height) {
     const limit = '.tf-goal-form #goal-limit';
     const save = '.tf-goal-form button[type="submit"]';
     await click('.tf-topbar button[aria-label="目标设置"]');
-    await audit('goal limit', () => $(limit)?.value === '20' && !!find('.tf-goal-form', '已新增 1 个'));
+    await audit('goal limit', () => $(limit)?.value === '20' && !!find('.tf-goal-form', '已派生 1 个'));
     for (const bad of ['', '201', '1.5']) {
       setVal($(limit), bad);
       await frame();
@@ -1351,7 +1351,7 @@ function createPageChecks(fixture, width, height) {
     await drawer(fixture.spawned);
     await click('.tf-spawn-lineage button', fixture.rich.title);
     await audit('lineage parent', () => drawerShows(fixture.rich) && !!find('.tf-drawer [aria-selected="true"]', '详情'));
-    await click('.tf-drawer [role="tab"]', '会话记录');
+    await click('.tf-drawer [role="tab"]', '轨迹');
     await click('.tf-event-row', 'Agent 派生新探索点');
     await audit('spawn event', () => !!find('.tf-event-actions button', fixture.spawned.title));
     await click('.tf-event-actions button', fixture.spawned.title);
@@ -1547,6 +1547,38 @@ function createPageChecks(fixture, width, height) {
       !!find('.tf-drawer-body > .tf-section:first-child .tf-md', 'Position limits') && !!$(decision));
     await window.fetch('/api/edges/' + edge.id, { method: 'DELETE' });
     await wait(() => $(decision)?.parentElement.firstElementChild === $(decision), 'gate without inputs');
+    // Long replies expand the box without narrowing it, and a long question above the session tab cannot crush it.
+    const box = $(decision + ' textarea');
+    const base = box.getBoundingClientRect();
+    setVal(box, Array.from({ length: 12 }, (_, i) => `Decision line ${i + 1}`).join('\n'));
+    await frame();
+    const grown = box.getBoundingClientRect();
+    check(grown.height > base.height + 80 && Math.abs(grown.width - base.width) <= 1,
+      `decision textarea should grow with long text: base=${JSON.stringify(base)} grown=${JSON.stringify(grown)}`);
+    setVal(box, Array.from({ length: 40 }, (_, i) => `Decision line ${i + 1}`).join('\n'));
+    await frame();
+    const capped = box.getBoundingClientRect();
+    check(capped.height <= Math.min(420, innerHeight * 0.5) + 1 && box.scrollHeight > box.clientHeight,
+      `decision textarea should cap and scroll: height=${capped.height} scroll=${box.scrollHeight}/${box.clientHeight}`);
+    await click('.tf-drawer [role="tab"]', '轨迹');
+    await wait(() => $(decision)?.parentElement === $('.tf-drawer'), 'decision pinned above session');
+    const pinnedBox = $(decision + ' textarea');
+    const pinnedCapped = pinnedBox.getBoundingClientRect();
+    check(pinnedCapped.height <= Math.min(240, innerHeight * 0.3) + 1 && pinnedBox.scrollHeight > pinnedBox.clientHeight,
+      `pinned decision textarea should cap over session: height=${pinnedCapped.height}`);
+    const qEl = $(decision + ' .tf-decision-question');
+    const origQuestion = qEl.textContent;
+    try {
+      qEl.textContent = Array.from({ length: 40 }, (_, i) => `Long question paragraph ${i + 1}`).join('\n');
+      setVal(pinnedBox, '');
+      await frame();
+      check(pinnedBox.getBoundingClientRect().height >= 66,
+        `pinned decision textarea must not shrink under a long question: ${pinnedBox.getBoundingClientRect().height}`);
+    } finally {
+      qEl.textContent = origQuestion;
+    }
+    await click('.tf-drawer [role="tab"]', '详情');
+    await wait(() => $(decision)?.parentElement === $('.tf-drawer-body'), 'decision back in details');
     await click(decision + ' button', 'Approve');
     await audit('decision selected', () => $(decision + ' textarea')?.value === 'Approve');
     check(!find('.tf-point-actions button', '重跑') && !find('.tf-point-actions button', '运行') &&
@@ -1557,23 +1589,28 @@ function createPageChecks(fixture, width, height) {
     let warning = '';
     let live = false;
     let savedPrompt;
+    let mockAutoAdvance;
+    const goalUrl = '/api/goals/' + fixture.session.goalId;
     window.confirm = text => { warning = text; return false; };
     window.fetch = async (url, init) => {
+      if (init?.method === 'PATCH' && url.endsWith(goalUrl)) {
+        mockAutoAdvance = JSON.parse(init.body).autoAdvance;
+        const graph = await (await fetch(goalUrl + '/graph')).json();
+        return Response.json({ goal: { ...graph.goal, autoAdvance: mockAutoAdvance }, staledPointIds: [] });
+      }
       if (init?.method === 'PATCH' && url.endsWith('/points/' + fixture.gate.id)) {
         savedPrompt = JSON.parse(init.body).prompt;
         return Response.json({ staledPointIds: [] });
       }
-      if (savedPrompt && url.endsWith('/graph')) {
+      if ((savedPrompt || live || mockAutoAdvance !== undefined) && url.endsWith('/graph')) {
         const graph = await (await fetch(url, init)).json();
         const p = graph.points.find(p => p.id === fixture.gate.id);
-        Object.assign(p, { prompt: savedPrompt, version: p.version + 1, questionId: 'q_edited' });
-        return Response.json(graph);
-      }
-      if (live && /\/graph$/.test(url)) {
-        const graph = await (await fetch(url, init)).json();
-        const point = graph.points.find(p => p.id === fixture.gate.id);
-        point.activeRunId = point.lastRunId;
-        graph.liveRunIds.push(point.activeRunId);
+        if (savedPrompt) Object.assign(p, { prompt: savedPrompt, version: p.version + 1, questionId: 'q_edited' });
+        if (live) {
+          p.activeRunId = p.lastRunId;
+          graph.liveRunIds.push(p.activeRunId);
+        }
+        if (mockAutoAdvance !== undefined) graph.goal.autoAdvance = mockAutoAdvance;
         return Response.json(graph);
       }
       if (!/\/(answer|run|stop)$/.test(url)) return fetch(url, init);
@@ -1590,13 +1627,22 @@ function createPageChecks(fixture, width, height) {
       $(decision).requestSubmit();
       await wait(() => !$(decision + ' textarea').value, 'decision submitted');
       await click(decision + ' button', 'Revise');
-      await click(decision + ' button[type="button"]', '只保存，不继续运行');
+      check(!find(decision, '自动推进已开启') && !find(decision + ' button', '只保存，不继续运行'),
+        'decision form should hide auto-advance footnote when off and avoid the misleading save-only label');
+      await click(decision + ' button[type="button"]', '只保存并结束本步');
       await wait(() => !$(decision + ' textarea').value, 'explicit save only');
       check(!!find('.tf-toast', '请手动运行就绪点'), 'explain manual dispatch when auto-advance is off');
       check(requests.length === 2 && requests.every(r => r.url === `/api/points/${fixture.gate.id}/answer` && r.questionId === fixture.questionId) &&
         requests[0].answer === 'Approve' && requests[0].rerunPoint === true &&
-        requests[1].answer === 'Revise' && requests[1].rerunPoint === false,
+        requests[1].answer === 'Revise' && requests[1].rerunPoint === false &&
+        !('allowAutoAdvance' in requests[1]),
         'unexpected decision requests: ' + JSON.stringify(requests));
+      await click('.tf-graph-actions .tf-switch');
+      await wait(() => !!find(decision, '自动推进已开启，保存后就绪的下游仍可能自动继续运行。'),
+        'decision form should warn when auto-advance is enabled');
+      await click('.tf-graph-actions .tf-switch');
+      await wait(() => !find(decision, '自动推进已开启'), 'decision form auto-advance warning cleared');
+      mockAutoAdvance = undefined;
       await click(decision + ' button', 'Revise');
       $(decision).requestSubmit();
       await audit('live gate', () => !!find('.tf-point-actions button:enabled', '停止'));
@@ -1614,7 +1660,7 @@ function createPageChecks(fixture, width, height) {
       await click('.tf-drawer section button', '保存');
       await wait(() => savedPrompt && !find('.tf-drawer button', '撤销'), 'prompt saved');
       check($(decision + ' textarea').value === 'Deploy after checking', 'saving the prompt discarded a decision draft');
-      check(!!find(decision, '相关内容已变化') && $(decision + ' button[type="submit"]').disabled,
+      check(!!find(decision, '拍板依据已变化') && $(decision + ' button[type="submit"]').disabled,
         'draft must be reviewed against the changed context');
       await click(decision + ' button', '已重新核对');
       $(decision).requestSubmit();
@@ -1627,7 +1673,7 @@ function createPageChecks(fixture, width, height) {
 
   scenarios.set('native resume commands', async () => {
     await drawer(fixture.session);
-    await click('.tf-drawer [role="tab"]', '会话记录');
+    await click('.tf-drawer [role="tab"]', '轨迹');
     let copied;
     const clipboard = navigator.clipboard;
     clipboard.writeText = async text => { copied = text; };
@@ -1649,13 +1695,13 @@ function createPageChecks(fixture, width, height) {
 
   scenarios.set('session', async () => {
     await drawer(fixture.session);
-    await click('.tf-drawer [role="tab"]', '会话记录');
+    await click('.tf-drawer [role="tab"]', '轨迹');
     const rows = () => all('.tf-event-row').length;
     // Index intentionally excludes tool_result. Only the full trace contains the last row.
     await audit('session index', () => rows() === 200 && !!find('.tf-timeline', '200 / 204'));
-    check(!!find('.tf-run-telemetry span[title*="当前已加载的事件"]', '报错 1 次') &&
+    check(!!find('.tf-run-telemetry span[title*="当前已加载的时间线事件"]', '报错 1 次') &&
       !find('.tf-run-telemetry span', '工具'), 'Timeline errors must be scoped and visible without tool calls');
-    await click('.tf-timeline-tools button', '全部记录');
+    await click('.tf-timeline-tools button', '全部轨迹');
     const more = '加载全部（剩余 5 条）';
     await audit('session first page', () => rows() === 200 && !!find('.tf-timeline button', more));
     await click('.tf-timeline button', more);
@@ -1674,14 +1720,14 @@ function createPageChecks(fixture, width, height) {
 
   scenarios.set('session continuation', async () => {
     await drawer(fixture.session);
-    await click('.tf-drawer [role="tab"]', '会话记录');
+    await click('.tf-drawer [role="tab"]', '轨迹');
     const anchor = '.tf-resume-anchor';
     await audit('resume anchor', () => visible($(anchor)) && !!find('.tf-timeline', '200 / 204'));
     const bar = $(anchor);
     const rect = bar.getBoundingClientRect();
     const panel = $('.tf-session').getBoundingClientRect();
     const label = $(anchor + ' .tf-clamp-1');
-    const button = find(anchor + ' button', '查看更早的记录');
+    const button = find(anchor + ' button', '查看前序轨迹');
     check(label?.textContent === `延续自中断运行 ${fixture.priorRunId} · 同一会话 fixture-…`,
       `${anchor}: unexpected label ${label?.textContent}`);
     check(rect.left >= panel.left && rect.right <= panel.right && rect.top >= panel.top && rect.bottom <= panel.bottom &&
@@ -1693,11 +1739,11 @@ function createPageChecks(fixture, width, height) {
       return getComputedStyle(el).whiteSpace === 'nowrap' && el.scrollHeight <= el.clientHeight + 1 &&
         Math.abs(pos.top + pos.height / 2 - rect.top - rect.height / 2) <= 1;
     }), `${anchor}: expected visible, single-line label and button`);
-    await click(anchor + ' button', '查看更早的记录');
+    await click(anchor + ' button', '查看前序轨迹');
     await audit('prior interrupted run', () => $('[aria-label="选择运行记录"]')?.value === fixture.priorRunId &&
       !!find('.tf-event-row', 'Simulation checkpoint'));
     check(!$(anchor), `${anchor}: unexpected continuation on the first run`);
-    await click('.tf-timeline-tools button', '全部记录');
+    await click('.tf-timeline-tools button', '全部轨迹');
     await wait(() => all('.tf-event-row').length === 3, 'full prior trace');
     const prompt = $('.tf-event-row').textContent;
     check(prompt.split('指令').length === 2 && prompt.includes('Run simulation') &&
@@ -1725,7 +1771,7 @@ function createPageChecks(fixture, width, height) {
 
     // Empty replies state offers one-click switch back to 关键步骤.
     await drawer(fixture.rich);
-    await click('.tf-drawer [role="tab"]', '会话记录');
+    await click('.tf-drawer [role="tab"]', '轨迹');
     await click('.tf-timeline-tools button', '只看回复');
     await audit('replies empty state', () => !!find('.tf-reply-empty', '本次运行暂无文本回复') &&
       !!find('.tf-reply-empty button', '查看关键步骤'));
@@ -1768,8 +1814,8 @@ function createPageChecks(fixture, width, height) {
       const downOpts = all('.tf-drawer select[aria-label="选择下游探索点"] option').map(o => o.textContent);
       check(downOpts.includes(fixture.rich.title) && !downOpts.includes(fixture.session.title),
         'drawer downstream picker showed archived point: ' + JSON.stringify(downOpts));
-      await click('.tf-point-actions button', '新建下一步');
-      const contModal = '[role="dialog"][aria-label="新建下一步"]';
+      await click('.tf-point-actions button', '续接');
+      const contModal = '[role="dialog"][aria-label="续接探索点"]';
       await wait(() => !!$(contModal + ' .tf-modal'), 'continue archived point modal');
       const contLabels = all(contModal + ' label').map(el => el.textContent);
       check(contLabels.some(t => t.includes(fixture.gate.title)) &&
@@ -1866,9 +1912,9 @@ function createPageChecks(fixture, width, height) {
       await audit('list', () => all(rows).length === fixture.count);
       checkPreviews(rows);
       const future = find(rows, 'Keep monitoring?');
-      check(future?.textContent.includes('等待上游完成') && !future.querySelector('button'), 'future gate must wait in the list');
-      check(find('.tf-list-filters button', '待确认')?.textContent === '待确认3', 'list should count only due gates');
-      await click('.tf-list-filters button', '待确认');
+      check(future?.textContent.includes('尚未轮到拍板') && !future.querySelector('button'), 'future gate must wait in the list');
+      check(find('.tf-list-filters button', '待拍板')?.textContent === '待拍板3', 'list should count only due gates');
+      await click('.tf-list-filters button', '待拍板');
       await audit('due gates', () => all(rows).length === 3 && !find(rows, 'Keep monitoring?'));
       await click('.tf-list-filters button', '全部');
       await wait(() => all(rows).length === fixture.count, 'all points');
@@ -1883,6 +1929,10 @@ function createPageChecks(fixture, width, height) {
       const stale = 'section[aria-label="受上游更新影响的过期点"]';
       await audit('inbox', () => !!$(failed));
       resume(failed);
+      const staleBulk = find(stale + ' button', '运行就绪点（含过期点）');
+      check(!!staleBulk && !find(stale + ' button', '重跑所有就绪的过期点') &&
+        ['待执行点', '人工停止', '过期点', '3'].every(term => staleBulk.title.includes(term)),
+        'inbox stale bulk action should describe running ready pending, stopped, and stale points with concurrency cap');
       const blockedCard = stale + ` article[aria-label="${fixture.blocked.title}"]`;
       const blocked = find(blockedCard + ' button', '仍要重跑');
       const reason = $(blockedCard).innerText;
@@ -1918,7 +1968,7 @@ function createPageChecks(fixture, width, height) {
     const notice = '.tf-commandbar-wrap [role="status"]';
     check(!$(notice), 'pause notice shown while auto-advance is off');
     await click(button, '自动推进');
-    await audit('auto-advance paused', () => !!find(notice, '2 个点执行失败') && !find(notice, '待确认'));
+    await audit('auto-advance paused', () => !!find(notice, '2 个点执行失败') && !find(notice, '待拍板'));
     await reachable($(notice + ' button'));
     await click(notice + ' button', '去处理');
     await audit('paused in inbox', () => !!$('section[aria-label="执行失败"]'));
@@ -1951,7 +2001,7 @@ function createPageChecks(fixture, width, height) {
   });
 
   scenarios.set('gate not due yet', async () => {
-    check(!!find('.tf-node-card[data-status="pending"]', '等待上游完成'), 'future gate is not marked on the graph');
+    check(!!find('.tf-node-card[data-status="pending"]', '尚未轮到拍板'), 'future gate is not marked on the graph');
     check(find('.tf-viewbar [role="tab"]', '待处理')?.textContent === '待处理7', 'badge should count three due gates, two stale and two failed points');
     await drawer({ title: 'Monitor' });
     await audit('future gate drawer', () => !!find('.tf-drawer', '等待上游完成：Publish'));
@@ -1959,8 +2009,8 @@ function createPageChecks(fixture, width, height) {
     check(!find('.tf-point-actions button', '运行'), 'future gate offers a run');
     await closeDrawer();
     await view('待处理');
-    await wait(() => $('section[aria-label="待确认"]'), 'decisions');
-    check(all('section[aria-label="待确认"] form').length === 3 && !find('.tf-workspace-body form', 'Keep monitoring?'),
+    await wait(() => $('section[aria-label="待人工拍板"]'), 'decisions');
+    check(all('section[aria-label="待人工拍板"] form').length === 3 && !find('.tf-workspace-body form', 'Keep monitoring?'),
       'Review should list only the gates that are due');
     await openSidebar();
     await click(nav + ' button', '总览');
@@ -1976,6 +2026,10 @@ function createPageChecks(fixture, width, height) {
     window.fetch = (url, init) => /run-ready$/.test(url) ? new Promise(() => {}) : fetch(url, init);
     try {
       const ready = find('.tf-graph-actions button', '运行就绪点');
+      const staleAction = find('.tf-graph-actions button', '运行就绪点（含过期点');
+      check(!!staleAction && !find('.tf-graph-actions button', '重跑过期点') &&
+        ['待执行点', '人工停止', '过期点', '3'].every(term => staleAction.title.includes(term)),
+        'command bar stale action should describe running ready pending, stopped, and stale points with concurrency cap');
       const { left, top, width, height } = ready.getBoundingClientRect();
       ready.click();
       await wait(() => ready.disabled, 'run request in flight');
@@ -2081,6 +2135,18 @@ function createPageChecks(fixture, width, height) {
     }).then(r => r.json());
     const nextId = created.point.id;
     const targetDoneId = targetDone.point.id;
+    const extraDoneSpecs = [
+      { title: 'Recent frontier kept', minutesAgo: 10 },
+      { title: 'Recent frontier trimmed', minutesAgo: 20 },
+      { title: 'Expired frontier hidden', minutesAgo: 65 },
+    ];
+    const extraCreated = await Promise.all(extraDoneSpecs.map(({ title }) =>
+      fetch(`/api/goals/${fixture.session.goalId}/points`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ taskId: fixture.session.taskId, title, prompt: title }),
+      }).then(r => r.json())));
+    const extraIds = extraCreated.map(r => r.point.id);
     try {
       await Promise.all([
         fetch(`/api/points/${nextId}`, {
@@ -2111,12 +2177,30 @@ function createPageChecks(fixture, width, height) {
             },
           }),
         }),
+        ...extraCreated.map((res, idx) => fetch(`/api/points/${res.point.id}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            status: 'done',
+            conclusion: {
+              summary: extraDoneSpecs[idx].title,
+              highlights: [],
+              artifacts: [],
+              source: 'human_edit',
+              updatedAt: new Date(Date.now() - extraDoneSpecs[idx].minutesAgo * 60_000).toISOString(),
+            },
+          }),
+        })),
       ]);
       await wait(() =>
         !!find('.tf-global-row[data-status="done"]', 'Publish simulation verdict')
         && !find('.tf-global-row[data-status="done"]', fixture.session.title)
-        && !!find('.tf-global-row[data-status="done"]', 'Release notes drafted'),
-      'downstream completion supersedes upstream and done-only goal appears in global inbox');
+        && !!find('.tf-global-row[data-status="done"]', 'Recent frontier kept')
+        && !find('.tf-global-row[data-status="done"]', 'Recent frontier trimmed')
+        && !find('.tf-global-row[data-status="done"]', 'Expired frontier hidden')
+        && !!find('.tf-global-row[data-status="done"]', 'Release notes drafted')
+        && !!find('.tf-global-counts', '最近完成 4'),
+      'global inbox caps recent completions to 3 newest within 1h per goal');
       const goalHeaders = all('.tf-global-inbox section > h3').map(el => el.textContent?.trim());
       check(
         goalHeaders.indexOf('Portfolio risk review') < goalHeaders.indexOf(fixture.target.title),
@@ -2136,10 +2220,8 @@ function createPageChecks(fixture, width, height) {
       await closeDrawer();
       await goal('Portfolio risk review');
     } finally {
-      await Promise.all([
-        fetch(`/api/points/${nextId}`, { method: 'DELETE' }),
-        fetch(`/api/points/${targetDoneId}`, { method: 'DELETE' }),
-      ]);
+      await Promise.all([nextId, targetDoneId, ...extraIds].map(id =>
+        fetch(`/api/points/${id}`, { method: 'DELETE' })));
     }
     await wait(() => cards() === fixture.count, 'graph restored after global inbox check');
   });
@@ -2669,7 +2751,7 @@ function createPageChecks(fixture, width, height) {
   scenarios.set('organize native sessions', async () => {
     await openSidebar();
     await audit('import launcher');
-    await click(nav + ' button', '导入本地会话');
+    await click(nav + ' button', '导入原生 Session');
     await closeSidebar();
     const rows = '.tf-import-row';
     const hidden = '.tf-import-filters input[type="checkbox"]';
@@ -2879,7 +2961,7 @@ function createPageChecks(fixture, width, height) {
   scenarios.set('continuous single import', async () => {
     await goal('Weekly update');
     await openSidebar();
-    await click(nav + ' button', '导入本地会话');
+    await click(nav + ' button', '导入原生 Session');
     await closeSidebar();
     await click('.tf-import-header button[role="tab"]', '导入到当前目标');
     await click('.tf-import-filters input[type="checkbox"]');
@@ -3102,6 +3184,234 @@ async function verifyResize(send, report) {
   if (!added.gone || added.drawer || added.inert) report('graph unusable after its selected card was deleted elsewhere: ' + JSON.stringify(added));
 }
 
+async function verifySettingsResilience(send, navigate, url, store, report) {
+  const prev = store.getSettings();
+  const check = (ok, message) => { if (!ok) report('settings resilience: ' + message); };
+  const evaluate = async (fn) => {
+    const { result, exceptionDetails } = await send('Runtime.evaluate', {
+      expression: `(${fn})()`,
+      awaitPromise: true,
+      returnByValue: true,
+    });
+    if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
+    return result.value;
+  };
+  let scriptId = null;
+  try {
+    // 1. Initial GET /api/health failure must not show workspace-write or high as selected, and must alert on the Run tab.
+    store.updateSettings({ permissionMode: 'full-access', maxAutoSpawns: 20 });
+    const added = await send('Page.addScriptToEvaluateOnNewDocument', {
+      source: `(() => {
+        const orig = window.fetch.bind(window);
+        window.fetch = (input, init) => {
+          const target = typeof input === 'string' ? input : input.url;
+          if (new URL(target, location.href).pathname === '/api/health') {
+            return Promise.resolve(new Response(JSON.stringify({ error: 'health unavailable' }), {
+              status: 503,
+              headers: { 'content-type': 'application/json' },
+            }));
+          }
+          return orig(input, init);
+        };
+      })();`,
+    });
+    scriptId = added.identifier;
+    await navigate('about:blank');
+    await navigate(url);
+    await send('Page.removeScriptToEvaluateOnNewDocument', { identifier: scriptId });
+    scriptId = null;
+    const unknown = await evaluate(async () => {
+      const $ = s => document.querySelector(s);
+      const all = s => [...document.querySelectorAll(s)];
+      const frame = () => new Promise(r => requestAnimationFrame(r));
+      const wait = async (cond, desc) => {
+        for (let i = 0; i < 300; i++) { if (cond()) return; await frame(); }
+        throw new Error('Timed out waiting for ' + desc);
+      };
+      await wait(() => !!$('.tf-sidebar button[aria-label="打开设置"]'), 'settings button');
+      $('.tf-sidebar button[aria-label="打开设置"]').click();
+      const run = '.tf-modal-backdrop[aria-label="设置"] section[aria-label="全局默认配置"]';
+      await wait(() => !!$(run + ' [role="alert"]'), 'run tab health alert');
+      const alert = $(run + ' [role="alert"]');
+      const perms = all(run + ' [aria-label="执行权限"] button').map(b => ({
+        text: b.textContent.trim(),
+        pressed: b.getAttribute('aria-pressed'),
+        disabled: b.disabled,
+      }));
+      const efforts = all(run + ' [aria-label="默认思考强度"] button').map(b => ({
+        text: b.textContent.trim(),
+        pressed: b.getAttribute('aria-pressed'),
+        active: b.dataset.active,
+        disabled: b.disabled,
+      }));
+      const harness = $(run + ' [aria-label="默认执行器"]');
+      const limit = $(run + ' #settings-default-limit');
+      return {
+        alertText: alert.textContent.trim(),
+        alertTitle: alert.title,
+        perms,
+        efforts,
+        harnessDisabled: harness?.disabled,
+        harnessValue: harness?.value,
+        limitDisabled: limit?.disabled,
+        limitValue: limit?.value,
+        warning: !!$(run + ' .tf-settings-warning'),
+      };
+    });
+    check(unknown.alertText.includes('检测失败') && unknown.alertTitle === 'health unavailable',
+      'expected run tab health alert, got ' + JSON.stringify(unknown));
+    check(unknown.perms.length === 2 && unknown.perms.every(p => p.pressed === 'false' && p.disabled),
+      'unknown permission mode must stay unselected and disabled: ' + JSON.stringify(unknown.perms));
+    check(unknown.efforts.length > 0 && unknown.efforts.every(e => e.pressed === 'false' && e.active === 'false' && e.disabled),
+      'unknown default effort must stay unselected and disabled: ' + JSON.stringify(unknown.efforts));
+    check(unknown.harnessDisabled && unknown.harnessValue === '' && unknown.limitDisabled && unknown.limitValue === '' && !unknown.warning,
+      'unknown harness/limit controls should be disabled and empty without warning: ' + JSON.stringify(unknown));
+
+    // 2. Auto-save serialization, revert before response, health refresh ordering, and retry after failure.
+    store.updateSettings({ permissionMode: 'workspace-write', maxAutoSpawns: 20 });
+    await navigate('about:blank');
+    await navigate(url);
+    await send('Page.bringToFront');
+    const race = await evaluate(async () => {
+      const $ = s => document.querySelector(s);
+      const all = s => [...document.querySelectorAll(s)];
+      const find = (s, t) => all(s).find(el => el.textContent.includes(t));
+      const frame = () => new Promise(r => requestAnimationFrame(r));
+      const issues = [];
+      const requests = [];
+      const assert = (ok, msg) => { if (!ok) issues.push(msg); };
+      const wait = async (cond, desc) => {
+        for (let i = 0; i < 300; i++) { if (cond()) return; await frame(); }
+        throw new Error(`Timed out waiting for ${desc}; active=${document.activeElement?.id}; hasFocus=${document.hasFocus()}; issues=${JSON.stringify(issues)}; reqs=${JSON.stringify(requests.map(r => ({ m: r.method, p: r.path, b: r.body })))}`);
+      };
+      const setVal = (el, value) => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, value);
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+      };
+      await wait(() => !!$('.tf-sidebar button[aria-label="打开设置"]'), 'settings button');
+      $('.tf-sidebar button[aria-label="打开设置"]').click();
+      const dialog = '.tf-modal-backdrop[aria-label="设置"]';
+      const limitSel = dialog + ' #settings-default-limit';
+      const permBtn = (label) => find(dialog + ' [aria-label="执行权限"] button', label);
+      await wait(() => $(limitSel + ':enabled')?.value === '20', 'initial limit 20');
+
+      const origFetch = window.fetch.bind(window);
+      window.fetch = (input, init) => {
+        const parsed = new URL(typeof input === 'string' ? input : input.url, location.href);
+        const method = (init?.method ?? 'GET').toUpperCase();
+        const isPatch = method === 'PATCH' && parsed.pathname === '/api/settings';
+        const isRefresh = method === 'GET' && parsed.pathname === '/api/health' && parsed.searchParams.get('refresh') === 'true';
+        if (!isPatch && !isRefresh) return origFetch(input, init);
+        const gate = Promise.withResolvers();
+        const req = {
+          method,
+          path: parsed.pathname + parsed.search,
+          body: typeof init?.body === 'string' ? JSON.parse(init.body) : null,
+          sendReal: async () => {
+            const res = await origFetch(input, init);
+            gate.resolve(res);
+          },
+          fail: (error) => {
+            gate.resolve(new Response(JSON.stringify({ error }), {
+              status: 500,
+              headers: { 'content-type': 'application/json' },
+            }));
+          },
+        };
+        requests.push(req);
+        return gate.promise;
+      };
+      try {
+        // 2a. Limit change (20 -> 0) + immediate full-access click are serialized; stale workspace-write never wins.
+        $(limitSel).focus();
+        setVal($(limitSel), '0');
+        await frame();
+        permBtn('完全权限').focus();
+        $(limitSel).blur();
+        permBtn('完全权限').click();
+        await wait(() => requests.length === 1, 'first PATCH (maxAutoSpawns: 0)');
+        assert(requests[0].body?.maxAutoSpawns === 0, 'expected first PATCH maxAutoSpawns=0');
+        assert($(limitSel).value === '0', 'draft should stay 0 while first PATCH is in flight');
+        await frame(); await frame();
+        assert(requests.length === 1, 'second PATCH must wait behind in-flight PATCH');
+        requests[0].sendReal();
+        await wait(() => requests.length === 2, 'second PATCH (permissionMode: full-access)');
+        assert(requests[1].body?.permissionMode === 'full-access', 'expected second PATCH permissionMode=full-access');
+        requests[1].sendReal();
+        await wait(() => permBtn('完全权限')?.getAttribute('aria-pressed') === 'true' && !permBtn('完全权限').disabled, 'full-access applied');
+        assert($(limitSel).value === '0' && permBtn('工作区沙盒')?.getAttribute('aria-pressed') === 'false',
+          'expected limit=0 and workspace-write unselected after serialized saves');
+
+        // 2b. Reverting 0 -> 20 -> 0 before the first response returns must not be skipped.
+        $(limitSel).focus();
+        setVal($(limitSel), '20');
+        await frame();
+        $(limitSel).dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+        await wait(() => requests.length === 3, 'third PATCH (maxAutoSpawns: 20)');
+        setVal($(limitSel), '0');
+        await frame();
+        $(limitSel).dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+        await frame(); await frame();
+        assert(requests.length === 3, 'revert PATCH must queue behind in-flight PATCH');
+        requests[2].sendReal();
+        await wait(() => requests.length === 4, 'fourth PATCH (revert maxAutoSpawns: 0)');
+        assert(requests[3].body?.maxAutoSpawns === 0, 'expected revert PATCH maxAutoSpawns=0');
+        assert($(limitSel).value === '0', 'input must keep reverted draft 0');
+        requests[3].sendReal();
+        await frame(); await frame();
+        assert($(limitSel).value === '0', 'input must stay 0 after revert PATCH resolves');
+
+        // 2c. Health refresh waits behind an in-flight commitLimit PATCH.
+        setVal($(limitSel), '12');
+        await frame();
+        $(limitSel).dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+        await wait(() => requests.length === 5, 'fifth PATCH (maxAutoSpawns: 12)');
+        find(dialog + ' [role="tab"]', '执行器与模型').click();
+        const refreshBtn = dialog + ' button[aria-label="重新检测执行器"]';
+        await wait(() => !!$(refreshBtn + ':enabled'), 'refresh button enabled');
+        $(refreshBtn).click();
+        await frame(); await frame();
+        assert(requests.length === 5, 'health refresh must wait behind in-flight PATCH');
+        requests[4].sendReal();
+        await wait(() => requests.length === 6, 'queued health refresh');
+        assert(requests[5].method === 'GET' && requests[5].path === '/api/health?refresh=true', 'expected queued GET /api/health?refresh=true');
+        requests[5].sendReal();
+        await wait(() => !!$(refreshBtn + ':enabled'), 'refresh button re-enabled');
+        find(dialog + ' [role="tab"]', '运行').click();
+        await wait(() => $(limitSel)?.value === '12', 'limit 12 preserved after refresh');
+
+        // 2d. Failed PATCH retains draft so user can retry cleanly.
+        $(limitSel).focus();
+        setVal($(limitSel), '7');
+        await frame();
+        $(limitSel).dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+        await wait(() => requests.length === 7, 'seventh PATCH (maxAutoSpawns: 7)');
+        requests[6].fail('simulated save error');
+        await wait(() => all('.tf-toast[data-tone="error"]').some(el => el.textContent.includes('simulated save error')), 'error toast');
+        assert($(limitSel).value === '7', 'failed PATCH must preserve draft 7');
+        $(limitSel).dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+        await wait(() => requests.length === 8, 'retry PATCH (maxAutoSpawns: 7)');
+        assert(requests[7].body?.maxAutoSpawns === 7, 'expected retry PATCH maxAutoSpawns=7');
+        await requests[7].sendReal();
+        await wait(() => all('.tf-toast').some(el => el.textContent.includes('已更新默认配置')), 'retry success toast');
+        await frame(); await frame();
+        assert($(limitSel).value === '7', 'input must show 7 after retry succeeds');
+      } finally {
+        window.fetch = origFetch;
+      }
+      return { issues, count: requests.length };
+    });
+    for (const msg of race.issues) check(false, msg);
+    check(race.count === 8, `expected 8 intercepted requests, got ${race.count}`);
+    const after = store.getSettings();
+    check(after.maxAutoSpawns === 7 && after.permissionMode === 'full-access',
+      'expected final persisted settings maxAutoSpawns=7, full-access; got ' + JSON.stringify(after));
+  } finally {
+    if (scriptId) await send('Page.removeScriptToEvaluateOnNewDocument', { identifier: scriptId }).catch(() => {});
+    store.updateSettings(prev);
+  }
+}
+
 async function verifyViewport({ send, navigate }, home, width, height, report) {
   const dataDir = join(home, 'data-' + width);
   process.env.TRIFOLD_DATA_DIR = dataDir;
@@ -3208,6 +3518,9 @@ fi
       const updated = store.getGoal(fixture.spawned.goalId);
       if (updated?.maxAutoSpawns !== 200 || updated.autoAdvance) {
         report('Auto-spawn quota was not persisted independently of autoAdvance');
+      }
+      if (width === 1440) {
+        await verifySettingsResilience(send, navigate, url, store, report);
       }
     }
     if (requested.has('Markdown and point actions')) {

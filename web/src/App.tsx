@@ -128,6 +128,8 @@ export function App() {
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [healthError, setHealthError] = useState<string | null>(null);
   const [refreshingHealth, setRefreshingHealth] = useState(true);
+  const healthQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const healthRefreshSeqRef = useRef(0);
 
   const [goals, setGoals] = useState<Goal[]>([]);
   const [goalsLoaded, setGoalsLoaded] = useState(false);
@@ -204,26 +206,38 @@ export function App() {
     [],
   );
 
+  const enqueueHealth = useCallback(<T,>(task: () => Promise<T>): Promise<T> => {
+    const run = healthQueueRef.current.then(task, task);
+    healthQueueRef.current = run.then(() => undefined, () => undefined);
+    return run;
+  }, []);
+
   const handleRefreshHealth = useCallback(async (refresh = true) => {
+    const seq = ++healthRefreshSeqRef.current;
     setRefreshingHealth(true);
-    try {
-      const next = await fetchHealth({ refresh });
-      setHealth(next);
-      setHealthError(null);
-      if (refresh) {
-        const summary = next.harnesses.map(h =>
-          `${getHarnessShortName(h.kind)} ${harnessStatusLabel(h)}`,
-        );
-        pushToast(summary.join(' · '));
+    await enqueueHealth(async () => {
+      if (seq !== healthRefreshSeqRef.current) return;
+      try {
+        const next = await fetchHealth({ refresh });
+        if (seq !== healthRefreshSeqRef.current) return;
+        setHealth(next);
+        setHealthError(null);
+        if (refresh) {
+          const summary = next.harnesses.map(h =>
+            `${getHarnessShortName(h.kind)} ${harnessStatusLabel(h)}`,
+          );
+          pushToast(summary.join(' · '));
+        }
+      } catch (err) {
+        if (seq !== healthRefreshSeqRef.current) return;
+        const message = getErrorMessage(err);
+        setHealthError(message);
+        if (refresh) pushToast(tr('重新检测失败：{0}', message), 'error');
+      } finally {
+        if (seq === healthRefreshSeqRef.current) setRefreshingHealth(false);
       }
-    } catch (err) {
-      const message = getErrorMessage(err);
-      setHealthError(message);
-      if (refresh) pushToast(tr('重新检测失败：{0}', message), 'error');
-    } finally {
-      setRefreshingHealth(false);
-    }
-  }, [pushToast]);
+    });
+  }, [enqueueHealth, pushToast]);
 
   // Initial health & goals load
   useEffect(() => {
@@ -681,7 +695,7 @@ export function App() {
     const task = tasks.find(t => t.id === taskId);
     if (!task) return;
     if (archived && points.some(p => p.taskId === taskId && (p.status !== 'done' || p.activeRunId)) &&
-      !await confirmAction(tr('归档「{0}」？', task.title), tr('归档'), tr('还有未完成的探索点。归档后不再自动推进，运行中的任务不会停止。'))) return;
+      !await confirmAction(tr('归档「{0}」？', task.title), tr('归档'), tr('还有未完成的探索点。归档后不再自动推进，运行中的探索点不会停止。'))) return;
     // handleUpdateTask reports failures via toast.
     void handleUpdateTask(taskId, { archived }).catch(() => {});
   };
@@ -903,9 +917,9 @@ export function App() {
       const res = await forkPoint(pointId);
       await refreshGraph(selectedGoalId, { silent: true });
       handleSelectPoint(res.point.id, 'overview');
-      pushToast(tr('已复制为新探索点「{0}」', res.point.title));
+      pushToast(tr('已分叉出新探索点「{0}」', res.point.title));
     } catch (err) {
-      pushToast(tr('复制失败：{0}', getErrorMessage(err)), 'error');
+      pushToast(tr('分叉失败：{0}', getErrorMessage(err)), 'error');
     }
   };
 
@@ -1049,36 +1063,39 @@ export function App() {
     const res = 'remoteKey' in data
       ? await importRemoteSession(selectedGoalId, data.remoteKey, { taskId, newTaskTitle })
       : await importNativeSession(selectedGoalId, {
-          taskId: taskId ?? (await createTask(selectedGoalId, { title: newTaskTitle || tr('导入的会话') })).task.id,
+          taskId: taskId ?? (await createTask(selectedGoalId, { title: newTaskTitle || tr('导入的原生会话') })).task.id,
           harness: data.harness, sessionId: data.sessionId, path: data.path, title: data.title,
         });
     if (currentGoalId.current !== selectedGoalId) return;
     await refreshGraph(selectedGoalId, { silent: true });
     handleSelectPoint(res.point.id, 'session');
-    pushToast(tr('已导入会话「{0}」', res.point.title));
+    pushToast(tr('已导入原生 Session「{0}」', res.point.title));
   };
 
   const handleUpdateSettings = useCallback(
-    async (body: SettingsPatch) => {
-      try {
-        const res = await updateSettings(body);
-        setHealthError(null);
-        setHealth((prev) =>
-          prev
-            ? { ...prev, settings: res.settings, harnesses: res.harnesses }
-            : { ok: true, settings: res.settings, harnesses: res.harnesses, dataDir: '' },
-        );
-        const modeLabel = res.settings.permissionMode === 'full-access' ? tr('完全权限') : tr('工作区沙盒');
-        pushToast(
-          body.permissionMode !== undefined
-            ? tr('已切换执行权限为「{0}」', modeLabel)
-            : tr('已更新默认配置'),
-        );
-      } catch (err) {
-        pushToast(tr('更新配置失败：{0}', getErrorMessage(err)), 'error');
-      }
-    },
-    [pushToast],
+    (body: SettingsPatch) =>
+      enqueueHealth(async () => {
+        try {
+          const res = await updateSettings(body);
+          setHealthError(null);
+          setHealth((prev) =>
+            prev
+              ? { ...prev, settings: res.settings, harnesses: res.harnesses }
+              : { ok: true, settings: res.settings, harnesses: res.harnesses, dataDir: '' },
+          );
+          const modeLabel = res.settings.permissionMode === 'full-access' ? tr('完全权限') : tr('工作区沙盒');
+          pushToast(
+            body.permissionMode !== undefined
+              ? tr('已切换执行权限为「{0}」', modeLabel)
+              : tr('已更新默认配置'),
+          );
+          return true;
+        } catch (err) {
+          pushToast(tr('更新配置失败：{0}', getErrorMessage(err)), 'error');
+          return false;
+        }
+      }),
+    [enqueueHealth, pushToast],
   );
 
   const selectedGoal = goals.find((g) => g.id === selectedGoalId);
@@ -1266,7 +1283,7 @@ export function App() {
               }}
             >
               <Loader2 size={16} className="animate-spin" />
-              <span>{tr('正在连接 Trifold 服务…')}</span>
+              <span>{tr('正在连接 Trifold 控制面…')}</span>
             </div>
           ) : !selectedGoal ? (
             <EmptyGoalWorkspace onCreateGoal={handleCreateGoal} />
@@ -1403,6 +1420,7 @@ export function App() {
               {activeView === 'inbox' && (
                 <InboxView
                   pointsById={pointsById}
+                  autoAdvance={selectedGoal.autoAdvance}
                   tasks={activeTasks}
                   points={activePoints}
                   edges={edges}
