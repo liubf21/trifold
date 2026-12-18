@@ -12,7 +12,6 @@ import {
   ArrowRight,
   BookOpen,
   Check,
-  ChevronDown,
   ChevronRight,
   Copy,
   CornerDownRight,
@@ -2045,18 +2044,16 @@ function SessionEventRow({
   return (
     <div className="tf-event" data-tone={isError ? 'error' : isCrossRead ? 'cross-read' : undefined}>
       <button type="button" className="tf-event-row" aria-expanded={expanded} onClick={toggle}>
+        <ChevronRight size={14} aria-hidden="true" />
         <span className="tf-tabular">#{event.index}</span>
-        <span className="tf-event-main">
-          <span className="tf-event-head">
-            <strong className="tf-clamp-1" title={title}>{title ?? label}</strong>
-            {title && <span className={`tf-event-kind ${badgeClass}`}>{label}</span>}
-            <time dateTime={event.timestamp}>{formatRelativeTime(event.timestamp)}</time>
-          </span>
+        <span className={`tf-badge ${badgeClass}`}>{label}</span>
+        <span className="tf-clamp-1" title={title}>
+          {title && <strong>{title}</strong>}
           {!expanded && preview && preview !== title && (
-            <span className="tf-event-preview">{event.kind === 'message' ? markdownPreview(preview) : preview}</span>
+            <> {event.kind === 'message' ? markdownPreview(preview) : preview}</>
           )}
         </span>
-        <ChevronDown size={17} aria-hidden="true" />
+        <time dateTime={event.timestamp}>{formatRelativeTime(event.timestamp)}</time>
       </button>
       {expanded && (
         <div className="tf-event-body">

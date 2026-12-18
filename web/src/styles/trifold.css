@@ -2724,47 +2724,23 @@ pre {
   background: var(--color-accent-soft);
 }
 
+/* One line an event, so a long run can be scanned: number, kind, what happened, when. */
 .tf-event-row {
   width: 100%;
   display: grid;
-  grid-template-columns: 30px minmax(0, 1fr) auto;
+  grid-template-columns: 14px 30px auto minmax(0, 1fr) auto;
+  align-items: center;
   gap: 8px;
-  padding: 11px 18px 11px 16px;
+  padding: 8px 16px 8px 12px;
+  white-space: nowrap;
   text-align: left;
   cursor: pointer;
   scroll-margin-top: 130px;
 }
 
-.tf-event-row > :first-child,
+.tf-event-row > .tf-tabular,
 .tf-event-row time {
   font-size: var(--text-caption);
-  line-height: 1.25rem;
-}
-
-.tf-event-head {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  white-space: nowrap;
-}
-
-.tf-event-head time {
-  margin-left: auto;
-}
-
-.tf-event-kind {
-  flex-shrink: 0;
-}
-
-/* Two lines say what happened without opening the event. */
-.tf-event-preview {
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-  overflow: hidden;
-  margin-top: 3px;
-  line-height: 1.25rem;
-  overflow-wrap: anywhere;
 }
 
 .tf-event-row > svg {
@@ -2773,18 +2749,10 @@ pre {
 }
 
 .tf-event-row[aria-expanded="true"] > svg {
-  transform: rotate(180deg);
+  transform: rotate(90deg);
 }
 
-.tf-event-row strong {
-  font-size: var(--text-body);
-}
-
-.tf-event-kind {
-  font-size: var(--text-caption);
-}
-
-.tf-event[data-tone="error"] :is(.tf-event-kind, strong) {
+.tf-event[data-tone="error"] strong {
   color: var(--color-danger);
 }
 
