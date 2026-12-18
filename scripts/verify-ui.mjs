@@ -3223,9 +3223,11 @@ async function verifyResize(send, report, { rich, stale }) {
 
   // Opening a card before the focus scroll's own scroll event arrives must still count that scroll.
   await wheel(-900, 0);
-  await evaluate(`card('${ids[0]}').focus({ preventScroll: true }); card('${last}').focus(); card('${last}').click()`);
+  const scrolled = await evaluate(`card('${ids[0]}').focus({ preventScroll: true }); card('${last}').focus();
+    const { scrollLeft } = document.querySelector('.tf-canvas-viewport'); card('${last}').click(); return scrollLeft`);
   await sleep(350);
-  if (!(await look(last)).inside) report('opening a card right after focus scrolled to it hides it');
+  if (!scrolled) report('focus did not scroll the canvas, so the pending-scroll check tested nothing');
+  else if (!(await look(last)).inside) report('opening a card right after focus scrolled to it hides it');
   await key('Escape', 27);
 
   // Tab and Shift+Tab walk the whole graph, whichever side the next card is on.
