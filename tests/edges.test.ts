@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { Edge, Point, Task } from '../shared/types.ts';
-import { computeFocusLineage, computeGraphLayout } from '../web/src/lib/layout.ts';
+import {
+  BADGE_CLEARANCE,
+  LANE_HEADER_HEIGHT,
+  computeFocusLineage,
+  computeGraphLayout,
+} from '../web/src/lib/layout.ts';
 
 /** Points along a path through its control points. The line itself stays inside them. */
 function* along(path: string) {
@@ -188,11 +193,11 @@ test('cross-column horizontal segments clear the full lane header and archived-i
   const y = Number(match![1]);
   const mid = nodesById.get('t0-1')!;
   const lane = lanes.find(l => l.taskId === 't0')!;
-  assert.ok(y <= lane.y - 6 || y >= lane.y + 54 + 6, `edge y=${y} slices lane header [${lane.y}, ${lane.y + 54}]`);
-  assert.ok(y <= mid.y - 23 - 6 || y >= mid.y + mid.height + 6, `edge y=${y} slices archived badge above t0-1`);
+  assert.ok(y <= lane.y - 6 || y >= lane.y + LANE_HEADER_HEIGHT + 6, `edge y=${y} slices lane header [${lane.y}, ${lane.y + LANE_HEADER_HEIGHT}]`);
+  assert.ok(y <= mid.y - BADGE_CLEARANCE - 6 || y >= mid.y + mid.height + 6, `edge y=${y} slices archived badge above t0-1`);
 });
 
-test('fan-out and fan-in endpoints spread cleanly and 4+ overlapping trunks stay separated', () => {
+test('fan-out and fan-in endpoints spread cleanly and overlapping trunks stay separated inside their gap', () => {
   const task = { id: 't', title: 'T', position: 0 } as unknown as Task;
   const mk = (id: string, i: number) => ({ id, taskId: 't', title: '', status: 'pending', createdAt: String(i).padStart(2, '0') }) as unknown as Point;
   const points = [
@@ -207,8 +212,8 @@ test('fan-out and fan-in endpoints spread cleanly and 4+ overlapping trunks stay
     link('s2', 'm2'), link('m2', 'e2'),
     link('s3', 'm3'), link('m3', 'e3'),
     link('s1', 'm0'), link('m0', 'e1'),
-    // Four distinct-source cross-column edges competing around the center ROW_GAP between m1 and m2.
-    link('s1', 'e2'), link('s2', 'e1'), link('s0', 'e2'), link('s3', 'e1'),
+    // Three distinct-source cross-column edges competing for the 25px ROW_GAP between m1 and m2.
+    link('s1', 'e2'), link('s2', 'e1'), link('s0', 'e3'),
   ];
   const { edges: drawn, nodesById } = computeGraphLayout([task], points, edges, [], new Map());
 
@@ -217,7 +222,7 @@ test('fan-out and fan-in endpoints spread cleanly and 4+ overlapping trunks stay
   assert.notEqual(endY('s0>m0'), endY('s1>m0'), 'fan-in arrows into m0 should separate');
   assert.notEqual(startY('m0>e0'), startY('m0>e1'), 'fan-out arrows from m0 should separate');
 
-  const trunks = ['s1>e2', 's2>e1', 's0>e2', 's3>e1'].map(id =>
+  const trunks = ['s1>e2', 's2>e1', 's0>e3'].map(id =>
     Number(drawn.find(e => e.edge.id === id)!.path.match(/ L [\d.-]+ ([\d.-]+) /)![1]),
   );
   for (let i = 0; i < trunks.length; i++) {
@@ -228,6 +233,31 @@ test('fan-out and fan-in endpoints spread cleanly and 4+ overlapping trunks stay
       const n = nodesById.get(midId)!;
       assert.ok(trunks[i]! <= n.y - 6 || trunks[i]! >= n.y + n.height + 6, `trunk ${trunks[i]} crowds ${midId}`);
     }
+  }
+});
+
+test('dense single-row same-Task fan-in trunks stay inside their lane box', () => {
+  const tasks = [0, 1].map(i => ({ id: `t${i}`, title: `T${i}`, position: i }) as unknown as Task);
+  const pt = (id: string, taskId: string, i: number) => ({ id, taskId, title: id, status: 'pending', createdAt: String(i).padStart(2, '0') }) as unknown as Point;
+  const n = 14;
+  const points = [
+    ...Array.from({ length: n }, (_, i) => pt(`c${i}`, 't0', i)),
+    pt('other', 't1', n),
+  ];
+  const link = (from: string, to: string) => ({ id: `${from}>${to}`, fromPointId: from, toPointId: to }) as unknown as Edge;
+  const edges = [
+    ...Array.from({ length: n - 1 }, (_, i) => link(`c${i}`, `c${i + 1}`)),
+    ...Array.from({ length: n - 2 }, (_, i) => link(`c${i}`, `c${n - 1}`)),
+  ];
+  const { edges: drawn, lanes } = computeGraphLayout(tasks, points, edges, [], new Map());
+  const lane = lanes.find(l => l.taskId === 't0')!;
+  for (let i = 0; i < n - 2; i++) {
+    const path = drawn.find(e => e.edge.id === `c${i}>c${n - 1}`)!.path;
+    const match = path.match(/ L [\d.-]+ ([\d.-]+) /);
+    assert.ok(match, `expected horizontal trunk for c${i}>c${n - 1}`);
+    const y = Number(match![1]);
+    assert.ok(y >= lane.y + LANE_HEADER_HEIGHT + 6, `c${i}>c${n - 1} trunk y=${y} spilled above/into lane header`);
+    assert.ok(y <= lane.y + lane.height - 6, `c${i}>c${n - 1} trunk y=${y} spilled below lane bottom ${lane.y + lane.height}`);
   }
 });
 
@@ -246,13 +276,16 @@ test('cross-Task return edges (to.col <= from.col) collapse to hover overlay arc
     link('a1', 'b1'), // same-column cross-Task (col 1 -> col 1)
     link('a0', 'b3'), // forward cross-Task (col 0 -> col 3)
   ];
-  const { edges: drawn } = computeGraphLayout(tasks, points, edges, [], new Map());
+  const { edges: drawn, nodesById } = computeGraphLayout(tasks, points, edges, [], new Map());
   const byId = new Map(drawn.map(e => [e.edge.id, e]));
   assert.equal(byId.get('a2>b0')?.crossTaskReturn, true);
   assert.equal(byId.get('a1>b1')?.crossTaskReturn, true);
   assert.equal(byId.get('a0>b3')?.crossTaskReturn, undefined);
   assert.equal(byId.get('a0>a1')?.crossTaskReturn, undefined);
   assert.ok(byId.get('a2>b0')!.path.includes(' C '), 'return edge uses a smooth cubic arc');
+  const b0 = nodesById.get('b0')!;
+  const downwardEndY = Number(byId.get('a2>b0')!.path.match(/([\d.-]+)$/)![1]);
+  assert.equal(downwardEndY, b0.y - BADGE_CLEARANCE, 'downward return arc terminates above target input badge');
 
   // Focus lineage still traverses collapsed cross-Task return edges in both directions.
   const fromB0 = computeFocusLineage('b0', drawn, []);
@@ -290,5 +323,5 @@ test('same-row spine edges stay dead straight when a card fans out, and bottom r
   const skip = drawn.find(e => e.edge.id === 'a0>a2')!;
   const skipY = Number(skip.path.match(/ L [\d.-]+ ([\d.-]+) /)![1]);
   const a1 = nodesById.get('a1')!;
-  assert.ok(skipY <= a1.y - 6 || skipY >= a1.y + a1.height + 23 + 6, `skip y=${skipY} slices a1 bottom badge`);
+  assert.ok(skipY <= a1.y - BADGE_CLEARANCE - 6 || skipY >= a1.y + a1.height + 6, `skip y=${skipY} slices a1 top outgoing badge`);
 });

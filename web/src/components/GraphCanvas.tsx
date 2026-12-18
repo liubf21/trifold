@@ -31,6 +31,7 @@ import type {
 import {
   BADGE_CLEARANCE,
   CANVAS_PAD,
+  LANE_HEADER_HEIGHT,
   LANE_PADDING_X,
   computeFocusLineage,
   type FocusLineage,
@@ -90,6 +91,95 @@ const MIN_SCALE = 0.35;
 const MAX_SCALE = 1.8;
 const READABLE_MIN_SCALE = 0.85;
 const OPEN_WHOLE_SCALE = 0.6;
+
+interface CrossTaskReturnItem {
+  edgeId: string;
+  point: Point;
+  taskTitle: string;
+  above: boolean;
+}
+
+function CrossTaskReturnBadge({
+  direction,
+  items,
+  active,
+  dimmed,
+  alignRight = false,
+  onSelect,
+  onHover,
+}: {
+  direction: 'in' | 'out';
+  items: CrossTaskReturnItem[];
+  active: boolean;
+  dimmed: boolean;
+  alignRight?: boolean;
+  onSelect: (id: string) => void;
+  onHover: (hovering: boolean) => void;
+}) {
+  const arrowFor = (above: boolean) =>
+    direction === 'in' ? (above ? '↙' : '↖') : (above ? '↗' : '↘');
+  const formatItem = (item: CrossTaskReturnItem) =>
+    direction === 'in'
+      ? tr('来自 {0} · {1}', item.taskTitle, item.point.title)
+      : tr('前往 {0} · {1}', item.taskTitle, item.point.title);
+  const style = alignRight ? { marginLeft: 'auto' } : undefined;
+
+  if (items.length === 1) {
+    const item = items[0]!;
+    const label = formatItem(item);
+    return (
+      <button
+        type="button"
+        className="tf-badge tf-return-badge"
+        data-active={active ? 'true' : 'false'}
+        data-dimmed={dimmed ? 'true' : 'false'}
+        style={style}
+        title={label}
+        aria-label={label}
+        onClick={(e) => {
+          e.stopPropagation();
+          onSelect(item.point.id);
+        }}
+        onMouseEnter={() => onHover(true)}
+        onMouseLeave={() => onHover(false)}
+        onFocus={() => onHover(true)}
+        onBlur={() => onHover(false)}
+      >
+        <span aria-hidden="true">{arrowFor(item.above)}</span>
+        <span className="tf-clamp-1">{label}</span>
+      </button>
+    );
+  }
+
+  const allAbove = items.every((i) => i.above);
+  const summary = direction === 'in'
+    ? tr('跨任务上游 · {0}', items.length)
+    : tr('跨任务下游 · {0}', items.length);
+  return (
+    <select
+      className="tf-badge tf-return-badge"
+      data-active={active ? 'true' : 'false'}
+      data-dimmed={dimmed ? 'true' : 'false'}
+      style={style}
+      title={summary}
+      aria-label={summary}
+      value=""
+      onClick={(e) => e.stopPropagation()}
+      onChange={(e) => e.target.value && onSelect(e.target.value)}
+      onMouseEnter={() => onHover(true)}
+      onMouseLeave={() => onHover(false)}
+      onFocus={() => onHover(true)}
+      onBlur={() => onHover(false)}
+    >
+      <option value="" disabled>{`${arrowFor(allAbove)} ${summary}`}</option>
+      {items.map((item) => (
+        <option key={item.edgeId} value={item.point.id}>
+          {formatItem(item)}
+        </option>
+      ))}
+    </select>
+  );
+}
 
 function edgeHighlightStyle(
   edge: Edge,
@@ -197,26 +287,33 @@ export function GraphCanvas({
 
   const crossTaskReturns = useMemo(() => {
     const laneTitles = new Map(layout.lanes.map((l) => [l.taskId, l.title]));
-    const inputs = new Map<string, { edgeId: string; point: Point; taskTitle: string; fromAbove: boolean }[]>();
-    const outputs = new Map<string, { edgeIds: string[]; targetIds: string[]; allAbove: boolean }>();
+    const inputs = new Map<string, CrossTaskReturnItem[]>();
+    const outputs = new Map<string, CrossTaskReturnItem[]>();
     for (const le of layout.edges) {
       if (!le.crossTaskReturn) continue;
       const from = layout.nodesById.get(le.edge.fromPointId);
       const to = layout.nodesById.get(le.edge.toPointId);
       if (!from || !to) continue;
       const fromAbove = from.y <= to.y;
-      const entry = { edgeId: le.edge.id, point: from.point, taskTitle: laneTitles.get(from.taskId) ?? '', fromAbove };
+      const inItem: CrossTaskReturnItem = {
+        edgeId: le.edge.id,
+        point: from.point,
+        taskTitle: laneTitles.get(from.taskId) ?? '',
+        above: fromAbove,
+      };
       const inList = inputs.get(to.point.id);
-      if (inList) inList.push(entry);
-      else inputs.set(to.point.id, [entry]);
-      const outEntry = outputs.get(from.point.id);
-      if (outEntry) {
-        outEntry.edgeIds.push(le.edge.id);
-        outEntry.targetIds.push(to.point.id);
-        outEntry.allAbove = outEntry.allAbove && !fromAbove;
-      } else {
-        outputs.set(from.point.id, { edgeIds: [le.edge.id], targetIds: [to.point.id], allAbove: !fromAbove });
-      }
+      if (inList) inList.push(inItem);
+      else inputs.set(to.point.id, [inItem]);
+
+      const outItem: CrossTaskReturnItem = {
+        edgeId: le.edge.id,
+        point: to.point,
+        taskTitle: laneTitles.get(to.taskId) ?? '',
+        above: !fromAbove,
+      };
+      const outList = outputs.get(from.point.id);
+      if (outList) outList.push(outItem);
+      else outputs.set(from.point.id, [outItem]);
     }
     return { inputs, outputs };
   }, [layout.edges, layout.lanes, layout.nodesById]);
@@ -690,7 +787,7 @@ export function GraphCanvas({
                 height: lane.height,
               }}
             >
-              <div className="tf-lane-header">
+              <div className="tf-lane-header" style={{ height: LANE_HEADER_HEIGHT }}>
                 <FolderClosed size={18} aria-hidden="true" />
                 <span className="tf-lane-title tf-clamp-1" title={lane.title}>{lane.title}</span>
                 <span className="tf-lane-count tf-tabular">{lane.doneCount}/{lane.pointCount}</span>
@@ -717,7 +814,7 @@ export function GraphCanvas({
               {lane.pointCount === 0 && (
                 <div
                   style={{
-                    height: lane.height - 54,
+                    flex: 1,
                     display: 'flex',
                     alignItems: 'center',
                     padding: '0 24px',
@@ -789,27 +886,17 @@ export function GraphCanvas({
               }
 
               return (
-                <Fragment key={edge.id}>
-                  <path
-                    d={path}
-                    fill="none"
-                    stroke={haloStroke}
-                    strokeWidth={4}
-                    strokeLinecap="round"
-                    opacity={highlight !== null || dimmed ? 0 : 0.85}
-                    style={{ transition: 'opacity 160ms ease' }}
-                  />
-                  <path
-                    d={path}
-                    fill="none"
-                    stroke="var(--color-edge)"
-                    strokeWidth={1.6}
-                    strokeLinecap="round"
-                    markerEnd="url(#tf-arrow-default)"
-                    opacity={highlight !== null ? 0 : baseOpacity}
-                    style={{ transition: 'opacity 160ms ease' }}
-                  />
-                </Fragment>
+                <path
+                  key={edge.id}
+                  d={path}
+                  fill="none"
+                  stroke="var(--color-edge)"
+                  strokeWidth={1.6}
+                  strokeLinecap="round"
+                  markerEnd="url(#tf-arrow-default)"
+                  opacity={highlight !== null ? 0 : baseOpacity}
+                  style={{ transition: 'opacity 160ms ease' }}
+                />
               );
             });
             return (
@@ -931,105 +1018,54 @@ export function GraphCanvas({
                 )}
               </button>
 
-              {(archivedInputs.has(point.id) || crossTaskReturns.inputs.has(point.id)) && (() => {
-                const returnItems = crossTaskReturns.inputs.get(point.id);
-                const returnActive = returnItems?.some((item) => focusLineage?.highlightedEdgeIds.has(item.edgeId)) ?? false;
-                const returnDimmed = isHoverFocus && focusLineage !== null && !returnActive && !isActive;
+              {(archivedInputs.has(point.id) || crossTaskReturns.inputs.has(point.id) || crossTaskReturns.outputs.has(point.id)) && (() => {
+                const inItems = crossTaskReturns.inputs.get(point.id);
+                const outItems = crossTaskReturns.outputs.get(point.id);
+                const inActive = inItems?.some((item) => focusLineage?.highlightedEdgeIds.has(item.edgeId)) ?? false;
+                const outActive = outItems?.some((item) => focusLineage?.highlightedEdgeIds.has(item.edgeId)) ?? false;
+                const inDimmed = isHoverFocus && focusLineage !== null && !inActive && !isActive;
+                const outDimmed = isHoverFocus && focusLineage !== null && !outActive && !isActive;
+                const onHoverCard = (hovering: boolean) =>
+                  setHoveredPointId((cur) => (hovering ? point.id : cur === point.id ? null : cur));
                 return (
                   <div
+                    className="tf-card-badge-row"
                     style={{
                       position: 'absolute',
                       left: node.x,
                       top: node.y - BADGE_CLEARANCE,
-                      maxWidth: node.width,
+                      width: node.width,
                       zIndex: 5,
                       display: 'flex',
                       alignItems: 'center',
                       gap: 4,
+                      pointerEvents: 'none',
                     }}
                   >
                     {archivedInputs.has(point.id) && (
                       <ArchivedInputBadge inputs={archivedInputs.get(point.id)} onSelect={onSelectPoint} />
                     )}
-                    {returnItems && returnItems.length === 1 && (() => {
-                      const src = returnItems[0]!;
-                      const label = tr('来自 {0} · {1}', src.taskTitle, src.point.title);
-                      return (
-                        <button
-                          type="button"
-                          className="tf-badge tf-return-badge"
-                          data-active={returnActive ? 'true' : 'false'}
-                          data-dimmed={returnDimmed ? 'true' : 'false'}
-                          title={label}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onSelectPoint(src.point.id);
-                          }}
-                          onMouseEnter={() => setHoveredPointId(point.id)}
-                          onMouseLeave={() => setHoveredPointId((cur) => (cur === point.id ? null : cur))}
-                          onFocus={() => setHoveredPointId(point.id)}
-                          onBlur={() => setHoveredPointId((cur) => (cur === point.id ? null : cur))}
-                        >
-                          <span aria-hidden="true">{src.fromAbove ? '↙' : '↖'}</span>
-                          <span className="tf-clamp-1">{label}</span>
-                        </button>
-                      );
-                    })()}
-                    {returnItems && returnItems.length > 1 && (
-                      <select
-                        className="tf-badge tf-return-badge"
-                        data-active={returnActive ? 'true' : 'false'}
-                        data-dimmed={returnDimmed ? 'true' : 'false'}
-                        aria-label={tr('跨任务上游 · {0}', returnItems.length)}
-                        value=""
-                        onClick={(e) => e.stopPropagation()}
-                        onChange={(e) => e.target.value && onSelectPoint(e.target.value)}
-                        onMouseEnter={() => setHoveredPointId(point.id)}
-                        onMouseLeave={() => setHoveredPointId((cur) => (cur === point.id ? null : cur))}
-                      >
-                        <option value="" disabled>{`↙ ${tr('跨任务上游 · {0}', returnItems.length)}`}</option>
-                        {returnItems.map((src) => (
-                          <option key={src.edgeId} value={src.point.id}>
-                            {tr('来自 {0} · {1}', src.taskTitle, src.point.title)}
-                          </option>
-                        ))}
-                      </select>
+                    {inItems && (
+                      <CrossTaskReturnBadge
+                        direction="in"
+                        items={inItems}
+                        active={inActive}
+                        dimmed={inDimmed}
+                        onSelect={onSelectPoint}
+                        onHover={onHoverCard}
+                      />
                     )}
-                  </div>
-                );
-              })()}
-
-              {crossTaskReturns.outputs.has(point.id) && (() => {
-                const out = crossTaskReturns.outputs.get(point.id)!;
-                const outActive = out.edgeIds.some((id) => focusLineage?.highlightedEdgeIds.has(id)) ?? false;
-                const outDimmed = isHoverFocus && focusLineage !== null && !outActive && !isActive;
-                return (
-                  <div
-                    style={{
-                      position: 'absolute',
-                      left: node.x + node.width,
-                      top: node.y + node.height + 5,
-                      transform: 'translateX(-100%)',
-                      zIndex: 5,
-                    }}
-                  >
-                    <button
-                      type="button"
-                      className="tf-badge tf-return-badge"
-                      data-active={outActive ? 'true' : 'false'}
-                      data-dimmed={outDimmed ? 'true' : 'false'}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onSelectPoint(out.targetIds[0]!);
-                      }}
-                      onMouseEnter={() => setHoveredPointId(point.id)}
-                      onMouseLeave={() => setHoveredPointId((cur) => (cur === point.id ? null : cur))}
-                      onFocus={() => setHoveredPointId(point.id)}
-                      onBlur={() => setHoveredPointId((cur) => (cur === point.id ? null : cur))}
-                    >
-                      <span aria-hidden="true">{out.allAbove ? '↗' : '↘'}</span>
-                      <span>{tr('跨任务 · {0}', out.targetIds.length)}</span>
-                    </button>
+                    {outItems && (
+                      <CrossTaskReturnBadge
+                        direction="out"
+                        items={outItems}
+                        active={outActive}
+                        dimmed={outDimmed}
+                        alignRight
+                        onSelect={onSelectPoint}
+                        onHover={onHoverCard}
+                      />
+                    )}
                   </div>
                 );
               })()}

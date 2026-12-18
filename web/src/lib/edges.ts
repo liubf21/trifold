@@ -13,7 +13,7 @@ type Interval = readonly [number, number];
 const INITIAL_CLEAR = 8;
 const MIN_CLEAR = 6;
 const LANE_SEP = 6;
-const MAX_OFFSET_STEPS = 12;
+const MAX_OFFSET_STEPS = 4;
 const PORT_STEP = 12;
 const MAX_PORT_HALF_SPAN = 28;
 
@@ -85,15 +85,15 @@ const distributePorts = (
 /**
  * Lines from left to right, all drawn one way: they rise and fall only in the space between two columns. A line that
  * passes other columns crosses them level, at the height free of cards, headers, and badges that takes it least out of
- * its way.
+ * its way. Same-Task trunks stay inside their lane box whenever a clear corridor exists there, and share the preferred
+ * corridor once its free gap is full.
  */
 export function routeEdges(
   links: Link[],
   nodes: LayoutNode[],
   lanes: LayoutLane[],
   columnX: number[],
-  topBadgedIds?: ReadonlySet<string>,
-  bottomBadgedIds?: ReadonlySet<string>,
+  badgedNodeIds?: ReadonlySet<string>,
 ): Map<string, string> {
   // Read layout.ts constants lazily because layout.ts imports routeEdges before initializing them.
   const clear = ROW_GAP / 2;
@@ -101,8 +101,8 @@ export function routeEdges(
     nodes
       .filter(n => n.col === col)
       .map(n => [
-        n.y - (topBadgedIds?.has(n.point.id) ? BADGE_CLEARANCE : 0),
-        n.y + n.height + (bottomBadgedIds?.has(n.point.id) ? BADGE_CLEARANCE : 0),
+        n.y - (badgedNodeIds?.has(n.point.id) ? BADGE_CLEARANCE : 0),
+        n.y + n.height,
       ] as const),
   );
   // Collect each lane header once per spanned link rather than repeating it per column.
@@ -111,21 +111,20 @@ export function routeEdges(
     right: l.x + l.width,
     span: [l.y, l.y + LANE_HEADER_HEIGHT] as const,
   }));
+  const lanesByTaskId = new Map(lanes.map(l => [l.taskId, l]));
 
-  const findCandidates = ({ from, to }: Link, taken: readonly Interval[]) => {
+  const findPreferred = ({ from, to }: Link, taken: readonly Interval[], minY: number, maxY: number) => {
     const [y1, y2] = [middle(from), middle(to)];
     const detour = (y: number) => Math.abs(y - y1) + Math.abs(y - y2);
-    const raw = [y1, y2, ...taken.flatMap(([top, bottom]) => [top - clear, bottom + clear])]
-      .filter(y => !isBlocked(y, taken, INITIAL_CLEAR))
-      .sort((a, b) => {
-        const diff = detour(a) - detour(b);
-        return Math.abs(diff) < 0.5 ? 0 : diff;
-      });
-    const unique: number[] = [];
-    for (const y of raw) {
-      if (!unique.some(c => Math.abs(c - y) < 0.5)) unique.push(y);
+    const raw = [y1, y2, ...taken.flatMap(([top, bottom]) => [top - clear, bottom + clear])];
+    // Include midpoints of consecutive obstacle gaps (e.g., the 20px strip between a 44px header and row 0).
+    for (let i = 0; i + 1 < taken.length; i++) {
+      raw.push((taken[i]![1] + taken[i + 1]![0]) / 2);
     }
-    return unique;
+    const valid = raw.filter(y => !isBlocked(y, taken, INITIAL_CLEAR));
+    const inLane = valid.filter(y => y >= minY && y <= maxY);
+    const pool = inLane.length ? inLane : valid;
+    return pool.reduce((best, y) => (detour(y) < detour(best) - 0.5 ? y : best));
   };
 
   // Lines from one card share a trunk when they pick the same corridor. Others stay separated by LANE_SEP.
@@ -145,8 +144,10 @@ export function routeEdges(
       ...columns.slice(startCol, endCol).flat(),
       ...laneHeaders.filter(l => l.left < spanEnd && l.right > spanStart).map(l => l.span),
     ]);
-    const candidates = findCandidates(link, taken);
-    const preferred = candidates[0]!;
+    const lane = from.taskId === to.taskId ? lanesByTaskId.get(from.taskId) : undefined;
+    const minY = lane ? lane.y + LANE_HEADER_HEIGHT + MIN_CLEAR : -Infinity;
+    const maxY = lane ? lane.y + lane.height - MIN_CLEAR : Infinity;
+    const preferred = findPreferred(link, taken, minY, maxY);
     const overlaps = runs.filter(r => r.end > startCol && r.start < endCol);
 
     const shared = overlaps.find(
@@ -158,29 +159,30 @@ export function routeEdges(
       continue;
     }
 
-    let chosen: number | undefined;
-    outer: for (const baseY of candidates) {
-      if (!isBlocked(baseY, taken, MIN_CLEAR) && !overlaps.some(r => Math.abs(r.y - baseY) < LANE_SEP - 0.1)) {
-        chosen = baseY;
-        break;
-      }
-      // Stay inside the same contiguous free gap before spilling to the next-best corridor.
+    const canPlace = (y: number) =>
+      y >= minY && y <= maxY
+      && !isBlocked(y, taken, MIN_CLEAR)
+      && !overlaps.some(r => Math.abs(r.y - y) < LANE_SEP - 0.1);
+
+    let chosen: number | undefined = canPlace(preferred) ? preferred : undefined;
+    if (chosen === undefined) {
       let upOpen = true;
       let downOpen = true;
       for (let step = 1; step <= MAX_OFFSET_STEPS && (upOpen || downOpen); step++) {
         const delta = step * LANE_SEP;
         if (upOpen) {
-          const y = baseY - delta;
-          if (isBlocked(y, taken, MIN_CLEAR)) upOpen = false;
-          else if (!overlaps.some(r => Math.abs(r.y - y) < LANE_SEP - 0.1)) { chosen = y; break outer; }
+          const y = preferred - delta;
+          if (y < minY || isBlocked(y, taken, MIN_CLEAR)) upOpen = false;
+          else if (!overlaps.some(r => Math.abs(r.y - y) < LANE_SEP - 0.1)) { chosen = y; break; }
         }
         if (downOpen) {
-          const y = baseY + delta;
-          if (isBlocked(y, taken, MIN_CLEAR)) downOpen = false;
-          else if (!overlaps.some(r => Math.abs(r.y - y) < LANE_SEP - 0.1)) { chosen = y; break outer; }
+          const y = preferred + delta;
+          if (y > maxY || isBlocked(y, taken, MIN_CLEAR)) downOpen = false;
+          else if (!overlaps.some(r => Math.abs(r.y - y) < LANE_SEP - 0.1)) { chosen = y; break; }
         }
       }
     }
+    // Share the preferred corridor once its free gap is full instead of spilling outside the lane.
     const y = chosen ?? preferred;
     runs.push({ from, start: startCol, end: endCol, y, baseY: preferred });
     levels.set(link.id, y);

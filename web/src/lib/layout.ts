@@ -19,8 +19,8 @@ export const NODE_HEIGHT = 122;
 export const COL_GAP = 126;
 export const ROW_GAP = 25;
 export const LANE_PADDING_X = 24;
-export const LANE_PADDING_TOP = 59;
-export const LANE_HEADER_HEIGHT = 54;
+export const LANE_PADDING_TOP = 64;
+export const LANE_HEADER_HEIGHT = 44;
 export const BADGE_CLEARANCE = 23;
 export const LANE_PADDING_BOTTOM = 24;
 export const LANE_GAP = 21;
@@ -368,7 +368,7 @@ function buildCrossTaskReturnArc(from: LayoutNode, to: LayoutNode): string {
   const sx = from.x + from.width / 2;
   const sy = goingDown ? from.y + from.height : from.y;
   const tx = to.x + to.width / 2;
-  const ty = goingDown ? to.y : to.y + to.height;
+  const ty = goingDown ? to.y - BADGE_CLEARANCE : to.y + to.height;
   const dy = Math.abs(ty - sy);
   const midY = (sy + ty) / 2;
   const pull = Math.min(120, dy * 0.12);
@@ -729,12 +729,11 @@ export function computeGraphLayout(
     const to = nodesById.get(edge.toPointId);
     return from && to ? [{ id: edge.id, edge, from, to }] : [];
   });
-  const topBadgedIds = new Set<string>(archivedInputs.keys());
-  const bottomBadgedIds = new Set<string>();
+  const badgedNodeIds = new Set<string>(archivedInputs.keys());
   for (const { from, to } of links) {
     if (from.taskId !== to.taskId && to.col <= from.col) {
-      topBadgedIds.add(to.point.id);
-      bottomBadgedIds.add(from.point.id);
+      badgedNodeIds.add(from.point.id);
+      badgedNodeIds.add(to.point.id);
     }
   }
   const routes = routeEdges(
@@ -742,8 +741,7 @@ export function computeGraphLayout(
     nodes,
     lanes,
     columnX,
-    topBadgedIds.size ? topBadgedIds : undefined,
-    bottomBadgedIds.size ? bottomBadgedIds : undefined,
+    badgedNodeIds.size ? badgedNodeIds : undefined,
   );
   for (const { edge, from, to } of links) {
     const pairKey = `${edge.fromPointId}=>${edge.toPointId}`;

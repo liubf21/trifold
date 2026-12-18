@@ -1,7 +1,7 @@
 import { HarnessIcon } from './HarnessIcon.tsx';
 import { PathField } from './PathField.tsx';
 import { languagePreference, setLanguage, tr, type Message } from '../lib/i18n.ts';
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Database, Palette, Play, RefreshCw, Terminal, X } from 'lucide-react';
 import {
   AUTO_SPAWNS,
@@ -11,7 +11,6 @@ import {
   REASONING_EFFORTS,
   type HarnessKind,
   type PermissionMode,
-  type ReasoningEffort,
 } from '../../../shared/types.ts';
 import type { HealthResponse, SettingsPatch } from '../lib/api.ts';
 import { getHarnessShortName, harnessStatusLabel } from '../lib/layout.ts';
@@ -65,7 +64,7 @@ interface SettingsModalProps {
   healthError: string | null;
   refreshingHealth: boolean;
   onRefreshHealth: () => Promise<void>;
-  onUpdateSettings: (body: SettingsPatch) => Promise<void>;
+  onUpdateSettings: (body: SettingsPatch) => Promise<boolean>;
 }
 
 export function SettingsModal({
@@ -84,25 +83,57 @@ export function SettingsModal({
   const open = tab !== null;
   const [savingSettings, setSavingSettings] = useState(false);
   const [defaultDraft, setDefaultDraft] = useState<string | null>(null);
+  const defaultDraftRef = useRef<string | null>(null);
+  const pendingLimitRef = useRef<{ value: number; seq: number } | null>(null);
+  const limitCommitSeqRef = useRef(0);
   const defaultLimit = health?.settings?.maxAutoSpawns;
-  const parsedDefault = parseAutoSpawnLimit(defaultDraft ?? undefined);
-  const limitChanged = parsedDefault !== undefined && parsedDefault !== defaultLimit;
+  const defaultLimitRef = useRef(defaultLimit);
+  defaultLimitRef.current = defaultLimit;
+  const setLimitDraft = (value: string | null) => {
+    defaultDraftRef.current = value;
+    setDefaultDraft(value);
+  };
   // Not through handleSaveSettings: that disables the form, and would swallow the click that took the focus away.
   const commitLimit = () => {
-    if (limitChanged) void onUpdateSettings({ maxAutoSpawns: parsedDefault });
-    setDefaultDraft(null);
+    const draft = defaultDraftRef.current;
+    if (draft === null) return;
+    const parsed = parseAutoSpawnLimit(draft);
+    const pending = pendingLimitRef.current;
+    const targetBase = pending?.value ?? defaultLimitRef.current;
+    if (parsed === undefined) {
+      setLimitDraft(pending ? String(pending.value) : null);
+      return;
+    }
+    if (parsed === targetBase) {
+      if (!pending) setLimitDraft(null);
+      return;
+    }
+    const seq = ++limitCommitSeqRef.current;
+    pendingLimitRef.current = { value: parsed, seq };
+    void onUpdateSettings({ maxAutoSpawns: parsed }).then((ok) => {
+      if (pendingLimitRef.current?.seq === seq) pendingLimitRef.current = null;
+      if (ok && parseAutoSpawnLimit(defaultDraftRef.current ?? undefined) === parsed) {
+        setLimitDraft(null);
+      }
+    });
   };
   // Escape closes the dialog without a blur.
   useEffect(() => { if (!open) commitLimit(); }, [open]);
   const harnesses = HARNESSES.map(kind => ({
     kind, label: getHarnessShortName(kind), info: health?.harnesses.find(h => h.kind === kind),
   }));
+  const settingsLoaded = Boolean(health?.settings);
   const settingsBusy = savingSettings || refreshingHealth;
-  const defaultEffort: ReasoningEffort = health?.settings?.defaultEffort ?? 'high';
+  const defaultEffort = health?.settings?.defaultEffort;
   const defaultModels = health?.settings?.defaultModels ?? {};
   const effortLevels = REASONING_EFFORTS.filter(level => level !== 'max' || defaultEffort === level ||
     harnesses.some(({ info }) => info?.available && info.efforts.includes(level)));
-  const permissionMode: PermissionMode = health?.settings?.permissionMode ?? 'workspace-write';
+  const permissionMode = health?.settings?.permissionMode;
+  const healthAlert = healthError && (
+    <div role="alert" title={healthError} style={{ fontSize: 'var(--text-caption)', marginTop: 12 }}>
+      {health ? tr('检测失败，以下为上次结果。') : tr('检测失败，请检查后端连接后重试。')}
+    </div>
+  );
 
   if (!open) return null;
   const page = PAGES.find(p => p.key === tab)!;
@@ -167,13 +198,14 @@ export function SettingsModal({
           </header>
 
           {tab === 'run' && <section aria-label={tr('全局默认配置')}>
+            {healthAlert}
             <h4>{tr('默认值')}</h4>
             <div className="tf-settings-group">
               <Row title={tr('执行器')} hint={tr('探索点没有单独指定时使用')}>
                 <select
                   className="tf-select"
                   aria-label={tr('默认执行器')}
-                  disabled={settingsBusy || !health?.settings}
+                  disabled={settingsBusy || !settingsLoaded}
                   value={health?.settings?.defaultHarness ?? ''}
                   onChange={e => void handleSaveSettings({ defaultHarness: e.target.value as HarnessKind })}
                 >
@@ -188,7 +220,7 @@ export function SettingsModal({
               <Row title={tr('思考强度')} hint={tr('模型不支持时采用最接近的强度')}>
                 <div className="tf-segmented" role="group" aria-label={tr('默认思考强度')}>
                   {effortLevels.map(level => (
-                    <button key={level} type="button" className="tf-segmented-item tf-mono" disabled={settingsBusy}
+                    <button key={level} type="button" className="tf-segmented-item tf-mono" disabled={settingsBusy || !settingsLoaded}
                       data-active={defaultEffort === level} aria-pressed={defaultEffort === level}
                       onClick={() => void handleSaveSettings({ defaultEffort: level })}>
                       {level}
@@ -201,7 +233,7 @@ export function SettingsModal({
                 <input id="settings-default-limit" className="tf-input tf-mono tf-stepper-input"
                   type="number" inputMode="numeric" min={AUTO_SPAWNS.min} max={AUTO_SPAWNS.max} step={1}
                   disabled={settingsBusy || defaultLimit === undefined}
-                  value={defaultDraft ?? defaultLimit ?? ''} onChange={e => setDefaultDraft(e.target.value)}
+                  value={defaultDraft ?? defaultLimit ?? ''} onChange={e => setLimitDraft(e.target.value)}
                   onBlur={commitLimit} onKeyDown={e => { if (e.key === 'Enter') commitLimit(); }} />
               </Row>
             </div>
@@ -211,7 +243,7 @@ export function SettingsModal({
               {PERMISSION_MODES.map(mode => {
                 const meta = PERMISSION_MODE_META[mode];
                 return (
-                  <button key={mode} type="button" className="tf-settings-option" disabled={settingsBusy}
+                  <button key={mode} type="button" className="tf-settings-option" disabled={settingsBusy || !settingsLoaded}
                     aria-pressed={permissionMode === mode} title={tr(meta.title)}
                     onClick={() => void handleSaveSettings({ permissionMode: mode })}>
                     <i aria-hidden="true" />
@@ -232,11 +264,7 @@ export function SettingsModal({
 
           {/* Whether a tool can run and which model it uses, side by side: one list to read, not two. */}
           {tab === 'harnesses' && <section aria-label={tr('执行器与模型')}>
-            {healthError && (
-              <div role="alert" title={healthError} style={{ fontSize: 'var(--text-caption)' }}>
-                {health ? tr('检测失败，以下为上次结果。') : tr('检测失败，请检查后端连接后重试。')}
-              </div>
-            )}
+            {healthAlert}
             {[harnesses.filter(h => h.info?.available), harnesses.filter(h => !h.info?.available)].map((group, index) => group.length > 0 && (
               <div key={index}>
                 <h4>{index ? tr('未就绪') : tr('就绪')}</h4>

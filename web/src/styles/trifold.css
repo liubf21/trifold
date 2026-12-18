@@ -22,6 +22,9 @@
   --color-accent-soft: #eeeeff;
   --color-card: #ffffff;
   --color-lane: #f0f1f4;
+  --color-lane-header: #e6e8ef;
+  --color-lane-header-focus: #e9eafa;
+  --color-lane-header-border: #d8dbe4;
   --color-dot: #d5d6dc;
   --color-lane-border: #dcdee5;
 
@@ -94,6 +97,9 @@
   --color-accent-soft: #272947;
   --color-card: #24252d;
   --color-lane: #191a1f;
+  --color-lane-header: #20222a;
+  --color-lane-header-focus: #23253b;
+  --color-lane-header-border: #2c2e39;
   --color-dot: #2b2e38;
   --color-lane-border: #30323d;
 
@@ -1537,6 +1543,10 @@ pre {
   color: var(--color-link);
 }
 
+.tf-card-badge-row > * {
+  pointer-events: auto;
+}
+
 .tf-return-badge {
   display: inline-flex;
   align-items: center;
@@ -1629,7 +1639,10 @@ pre {
 }
 
 .tf-lane {
+  --lane-header-bg: var(--color-lane-header);
   position: absolute;
+  display: flex;
+  flex-direction: column;
   border-radius: var(--radius-panel);
   border: 1px solid var(--color-lane-border);
   background: var(--color-lane);
@@ -1637,21 +1650,31 @@ pre {
 }
 
 .tf-lane-header {
-  /* Edges run over the box but not through its header bar, title, count, or actions. */
-  position: relative;
-  z-index: 3;
-  background: var(--color-lane);
-  border-radius: calc(var(--radius-panel) - 1px) calc(var(--radius-panel) - 1px) 0 0;
   display: flex;
+  flex-shrink: 0;
   align-items: center;
   gap: 10px;
-  height: 54px;
+  height: 44px;
   padding: 0 14px 0 20px;
+  border-bottom: 1px solid var(--color-lane-header-border);
+  border-radius: calc(var(--radius-panel) - 1px) calc(var(--radius-panel) - 1px) 0 0;
+  background: var(--lane-header-bg);
+  color: var(--color-ink);
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+/* Keep only header content above the edge SVG so cross-lane curves in empty column gutters stay unbroken. */
+.tf-lane-header > * {
+  position: relative;
+  z-index: 3;
+  background: var(--lane-header-bg);
+  transition: background-color 140ms ease;
 }
 
 .tf-lane-header > svg {
   flex-shrink: 0;
   color: var(--color-muted);
+  transition: color 140ms ease, background-color 140ms ease;
 }
 
 .tf-lane-title {
@@ -1671,16 +1694,25 @@ pre {
   flex-shrink: 1000;
 }
 
-.tf-lane-header {
-  color: var(--color-ink);
-}
-
 .tf-lane-header .tf-icon-btn + .tf-icon-btn {
   margin-left: -8px;
 }
 
+.tf-lane-header .tf-icon-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--color-ink) 7%, transparent);
+}
+
 .tf-lane[data-focused="true"] {
+  --lane-header-bg: var(--color-lane-header-focus);
   border-color: var(--color-accent);
+}
+
+.tf-lane[data-focused="true"] .tf-lane-header {
+  border-bottom-color: color-mix(in srgb, var(--color-accent) 28%, var(--color-lane-border));
+}
+
+.tf-lane[data-focused="true"] .tf-lane-header > svg {
+  color: var(--color-accent);
 }
 
 .tf-run-progress {
