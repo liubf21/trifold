@@ -156,7 +156,7 @@ interface RouterDeps {
   };
   runner: Pick<
     HarnessRunner,
-    keyof HarnessRunnerLike | 'selectWave' | 'isLaunching' | 'getActivePlannerCount' | 'getLaunchingCount' | 'isReloading' | 'beginDrain'
+    keyof HarnessRunnerLike | 'selectWave' | 'isLaunching' | 'getActivePlannerCount' | 'getLaunchingCount' | 'isReloading' | 'beginDrain' | 'waitForRunExit'
   >;
   staticDir: string;
   apiUrl?: string;
@@ -727,14 +727,25 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
         }
 
         if (sub === 'tasks' && method === 'POST') {
-          if (!store.getGoal(goalId)) return sendError(res, 404, 'Goal not found');
-          const body = await readJsonBody<{ title?: string; description?: string }>(req);
-          if (!body.title?.trim()) return sendError(res, 400, 'title is required');
-          const task = store.createTask({
-            goalId,
-            title: body.title.trim(),
-            description: body.description?.trim() || '',
+          const body = await readJsonBody<{ title?: unknown; description?: unknown } & GraphCaller>(req);
+          const title = typeof body.title === 'string' ? body.title.trim() : '';
+          if (!title) return sendError(res, 400, 'title is required');
+          if (body.description !== undefined && typeof body.description !== 'string') {
+            return sendError(res, 400, 'description must be a string');
+          }
+          const description = typeof body.description === 'string' ? body.description.trim() : '';
+          const { task, run } = store.transaction(() => {
+            if (!store.getGoal(goalId)) throw new TargetGoalNotFoundError('Goal not found');
+            const run = graphWorkerRun(store, goalId, req, body);
+            const task = store.createTask({ goalId, title, description });
+            return { task, run };
           });
+          if (run) {
+            publishGraphOp(run, {
+              title: 'Agent 新建任务泳道 (create-task)',
+              text: `${task.title} (${task.id})`,
+            });
+          }
           eventBus.publish({ type: 'graph.changed', goalId });
           sendJson(res, 201, { task });
           return;
@@ -1142,9 +1153,14 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
 
           let run;
           if (body.rerunPoint) {
+            let target = selected;
+            if (selected.activeRunId && selected.pendingQuestion?.runId === selected.activeRunId) {
+              await runner.waitForRunExit(pointId, selected.activeRunId);
+              target = openGate();
+            }
             const started = await runner.startPointRun({
               pointId,
-              mode: selected.nativeSessionId ? 'resume' : 'fresh',
+              mode: target.nativeSessionId ? 'resume' : 'fresh',
             }, applyAnswer);
             run = started.run;
           } else {

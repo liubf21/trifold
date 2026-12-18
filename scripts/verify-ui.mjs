@@ -1588,6 +1588,7 @@ function createPageChecks(fixture, width, height) {
     const requests = [];
     let warning = '';
     let live = false;
+    let releaseAnswer = null;
     let savedPrompt;
     let mockAutoAdvance;
     const goalUrl = '/api/goals/' + fixture.session.goalId;
@@ -1614,8 +1615,13 @@ function createPageChecks(fixture, width, height) {
         return Response.json(graph);
       }
       if (!/\/(answer|run|stop)$/.test(url)) return fetch(url, init);
-      live = requests.length === 2 && url.endsWith('/answer');
+      const hold = live && url.endsWith('/answer');
+      live = requests.length === 2 && url.endsWith('/answer') || hold;
       requests.push({ url, ...JSON.parse(init.body ?? '{}') });
+      if (hold) {
+        await new Promise(resolve => { releaseAnswer = resolve; });
+        live = false;
+      }
       return Response.json({ point: { status: 'done' }, staledPointIds: [] });
     };
     try {
@@ -1647,14 +1653,20 @@ function createPageChecks(fixture, width, height) {
       $(decision).requestSubmit();
       await audit('live gate', () => !!find('.tf-point-actions button:enabled', '停止'));
       await click(decision + ' button', 'Approve');
-      check($(decision + ' button[type="submit"]').disabled &&
-        !!find(decision, '请等当前运行结束'), 'do not start a second run while the worker exits');
-      await click('.tf-point-actions button', '停止');
-      await wait(() => !find('.tf-point-actions button', '停止') && !$(decision + ' button[type="submit"]').disabled, 'stopped gate');
       check(!$(decision + ' button[type="submit"]').disabled &&
-        $(decision + ' textarea').value === 'Approve', 'enable continuation without losing the draft after exit');
+        !!find(decision, '当前运行正在收尾'), 'allow submitting while the asking worker exits');
+      $(decision).requestSubmit();
+      await wait(() => !!find(decision + ' button[type="submit"]:disabled', '等待退出并继续…'),
+        'show waiting label while submitting during exit');
+      check(!!find('.tf-point-actions button:enabled', '停止'),
+        'keep stop enabled while waiting for the asking worker to exit');
+      await click('.tf-point-actions button', '停止');
+      await wait(() => !find('.tf-point-actions button', '停止'), 'stopped gate');
+      releaseAnswer?.();
+      await wait(() => !$(decision + ' textarea').value, 'queued answer completed after exit');
       check(requests[2]?.url === `/api/points/${fixture.gate.id}/answer` && requests[2].rerunPoint &&
-        requests[3]?.url === `/api/points/${fixture.gate.id}/stop`, 'answer-and-continue or stop failed');
+        requests[3]?.url === `/api/points/${fixture.gate.id}/answer` && requests[3].rerunPoint &&
+        requests[4]?.url === `/api/points/${fixture.gate.id}/stop`, 'answer-and-continue or stop failed');
       setVal($(decision + ' textarea'), 'Deploy after checking');
       setVal($('#drawer-prompt'), 'Changed instructions');
       await click('.tf-drawer section button', '保存');
@@ -1664,8 +1676,8 @@ function createPageChecks(fixture, width, height) {
         'draft must be reviewed against the changed context');
       await click(decision + ' button', '已重新核对');
       $(decision).requestSubmit();
-      await wait(() => requests.length === 5, 'reviewed submission');
-      check(requests[4].questionId === 'q_edited' && requests[4].answer === 'Deploy after checking',
+      await wait(() => requests.length === 6, 'reviewed submission');
+      check(requests[5].questionId === 'q_edited' && requests[5].answer === 'Deploy after checking',
         'wrong question after reviewing a draft');
     } finally { Object.assign(window, { fetch, confirm }); }
     await closeDrawer();
@@ -2071,6 +2083,75 @@ function createPageChecks(fixture, width, height) {
       await click('button[aria-label="恢复任务「Release checks」"]');
       await audit('restored', () => cards() === fixture.count);
     } finally { window.confirm = confirm; }
+  });
+
+  scenarios.set('cross-task return badges', async () => {
+    const jsonPost = (url, body) => fetch(url, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    }).then(r => r.json());
+    const { goal } = await jsonPost('/api/goals', { title: 'Return badge check', cwd: '/workspace/return-badges' });
+    try {
+      const { tasks: [t0] } = await (await fetch(`/api/goals/${goal.id}/graph`)).json();
+      const { task: t1 } = await jsonPost(`/api/goals/${goal.id}/tasks`, { title: 'Follow-up' });
+      const mk = (taskId, title) => jsonPost(`/api/goals/${goal.id}/points`, { taskId, title, prompt: 'x' }).then(r => r.point);
+      const link = (fromPointId, toPointId) => jsonPost(`/api/goals/${goal.id}/edges`, { fromPointId, toPointId });
+      const a0 = await mk(t0.id, 'A0 root');
+      const a1 = await mk(t0.id, 'A1 row');
+      const a01 = await mk(t0.id, 'A0 step 1');
+      const a02 = await mk(t0.id, 'A0 step 2');
+      const b0 = await mk(t1.id, 'B0 root');
+      const b1 = await mk(t1.id, 'B1 step 1');
+      await link(a0.id, a01.id);
+      await link(a01.id, a02.id);
+      await link(b0.id, b1.id);
+      // Cross-Task returns: multi-input select on B0, multi-output select on A0_2, consecutive-row A0/A1 badges.
+      await link(a02.id, b0.id);
+      await link(a02.id, b1.id);
+      await link(a0.id, b0.id);
+      await link(b1.id, a1.id);
+
+      await openSidebar();
+      await click(nav + ' button', 'Return badge check');
+      await audit('return badges shown', () => cards() === 6 && all('.tf-return-badge').length >= 5);
+      await closeSidebar();
+
+      const badges = all('.tf-return-badge').map(el => ({ el, r: el.getBoundingClientRect() }));
+      const cardRects = all('.tf-node-card').map(el => el.getBoundingClientRect());
+      for (let i = 0; i < badges.length; i++) {
+        const a = badges[i].r;
+        for (let j = i + 1; j < badges.length; j++) {
+          const b = badges[j].r;
+          const overlap = a.left < b.right - 1 && a.right > b.left + 1 && a.top < b.bottom - 1 && a.bottom > b.top + 1;
+          check(!overlap, `return badges overlap: "${badges[i].el.textContent}" vs "${badges[j].el.textContent}"`);
+        }
+        for (const c of cardRects) {
+          const overlap = a.left < c.right - 1 && a.right > c.left + 1 && a.top < c.bottom - 1 && a.bottom > c.top + 1;
+          check(!overlap, `return badge overlaps a card: "${badges[i].el.textContent}"`);
+        }
+      }
+      check(all('.tf-canvas-viewport svg').every(s => s.style.zIndex !== '4'), 'return overlay arc should be hidden at rest');
+
+      const a1Badge = find('button.tf-return-badge', 'B1 step 1');
+      check(!!a1Badge, 'missing A1 incoming return badge button');
+      check(all('select.tf-return-badge').length === 2, 'expected multi-input and multi-output return badge selects');
+      a1Badge?.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      a1Badge?.dispatchEvent(new FocusEvent('focus', { bubbles: false }));
+      await wait(() => all('.tf-canvas-viewport svg').some(s => s.style.zIndex === '4' && s.querySelector('path[stroke-dasharray]')),
+        'hover/focus should draw return overlay arc');
+      await click('button.tf-return-badge', 'B1 step 1');
+      await audit('badge click opens upstream', () => drawerShows(b1));
+      await closeDrawer();
+    } finally {
+      await openSidebar();
+      await click(nav + ' button', 'Portfolio risk review');
+      await wait(() => cards() === fixture.count, 'restored fixture goal');
+      await fetch(`/api/goals/${encodeURIComponent(goal.id)}`, { method: 'DELETE' });
+      await wait(
+        () => !$(`.tf-sidebar button[title="Return badge check"]`) && cards() === fixture.count,
+        'removed temporary return-badge goal from sidebar',
+      );
+      await closeSidebar();
+    }
   });
 
   scenarios.set('global inbox', async () => {
