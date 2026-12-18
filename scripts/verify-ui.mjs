@@ -341,7 +341,7 @@ async function inspectLanguage(browserDefault) {
   if (picker?.value !== 'auto' || document.documentElement.lang !== browserDefault) {
     throw new Error('Expected browser language: ' + browserDefault);
   }
-  const overlayNav = innerWidth < 1440;
+  const overlayNav = innerWidth < 1200;
   if (overlayNav) {
     $('.tf-topbar .tf-mobile-only').click();
     await wait(() => Math.abs($('.tf-sidebar').getBoundingClientRect().left) < 0.5);
@@ -497,7 +497,8 @@ function createPageChecks(fixture, width, height) {
   const action = label => `${nav} button[aria-label="${label}"]`;
   const modal = '.tf-modal-backdrop';
   const mobile = width <= 900;
-  const overlayNav = width < 1440;
+  const splitView = width >= 780;
+  const overlayNav = width < 1200;
   async function openSidebar() {
     if (!overlayNav || $(nav).dataset.open === 'true') return;
     await click('.tf-topbar .tf-mobile-only');
@@ -976,7 +977,9 @@ function createPageChecks(fixture, width, height) {
     await click('.tf-sidebar button', '导入原生 Session');
     await closeSidebar();
     await click('.tf-import-header button[role="tab"]', '导入到当前目标');
-    await audit('import session', () => !!$('#import-target-task') && !!find('.tf-import-row', 'Design the alpha pipeline'));
+    await audit('import session', () => !!$('#import-target-task') && all('.tf-import-group').length === 4);
+    check(all('.tf-import-row').length === 0, 'single import directory groups without a matching goal cwd should start collapsed');
+    check(!find('.tf-import-row', 'Previously imported simulation'), 'single import should hide already-imported sessions by default');
     const source = '.tf-import-filters select[aria-label="按执行器筛选"]';
     check([...$(source).options].map(o => o.textContent).join(',') === '来源：全部,AGY,Claude,Codex,Cursor,DSH',
       'local import filters should list all harnesses in alphabetical order');
@@ -985,18 +988,34 @@ function createPageChecks(fixture, width, height) {
     hintWidth.font = getComputedStyle(searchBox).font;
     check(searchBox.clientWidth - 42 >= hintWidth.measureText(searchBox.placeholder).width,
       `the search hint needs more than ${searchBox.clientWidth}px`);
-    check(all('.tf-import-row button:enabled').length === 5, 'expected five unimported single-session actions by default');
-    check(!find('.tf-import-row', 'Previously imported simulation'), 'single import should hide already-imported sessions by default');
-    check(!find('.tf-import-row', '仅元数据'), 'metadata-only records should not clutter selectable session rows');
+    // Showing already-imported sessions reveals the current goal folder pinned first and expanded by default.
+    await click('.tf-import-filters input[type="checkbox"]');
+    await audit('single current folder pinned', () => {
+      const firstGroup = all('.tf-import-group')[0];
+      return !!firstGroup?.textContent?.includes('/workspace/risk') &&
+        !!firstGroup.textContent.includes('当前目录') &&
+        all('.tf-import-row').length === 1 &&
+        Boolean(find('.tf-import-row', 'Previously imported simulation')?.querySelector('button')?.disabled);
+    });
+    await click('.tf-import-filters input[type="checkbox"]');
+    await audit('single hide previous imports restored', () => all('.tf-import-row').length === 0 && all('.tf-import-group').length === 4);
     choose(source, 'cursor');
     await audit('cursor import filter', () => all('.tf-import-row').length === 1 && !!find('.tf-import-row', 'Inspect Cursor rollout'));
+    // Collapsing a single auto-expanded folder must remain collapsed once the filter is cleared.
+    await click('.tf-import-group-toggle', '/workspace/gamma');
+    await audit('cursor import collapsed', () => all('.tf-import-row').length === 0);
     choose(source, 'dsh');
     await audit('dsh import filter', () => all('.tf-import-row').length === 1 && !!find('.tf-import-row', 'Inspect DSH transcript'));
     choose(source, 'all');
-    await audit('all import filter restored', () => all('.tf-import-row button:enabled').length === 5);
+    await audit('all import filter restored', () => all('.tf-import-group').length === 4 && all('.tf-import-row').length === 0);
+    await click('.tf-import-filters button', '全部展开');
+    await audit('single import expanded', () => all('.tf-import-row button:enabled').length === 5 && !!find('.tf-import-row', 'Design the alpha pipeline'));
+    check(!find('.tf-import-row', '仅元数据'), 'metadata-only records should not clutter selectable session rows');
     await click('.tf-import-filters input[type="checkbox"]');
     await audit('single show previous imports', () => all('.tf-import-row button:enabled').length === 5 &&
       find('.tf-import-row', 'Previously imported simulation')?.querySelector('button').disabled);
+    await click('.tf-import-filters button', '全部折叠');
+    await audit('single import collapsed', () => all('.tf-import-row').length === 0);
     await click('[aria-label="关闭窗口"]');
   });
 
@@ -1334,7 +1353,7 @@ function createPageChecks(fixture, width, height) {
     };
     await drawer(fixture.spawned);
     await settled();
-    if (!mobile) {
+    if (splitView) {
       check(inside(), `the panel covers its own card: ${JSON.stringify(card.getBoundingClientRect())}`);
       // No further than it takes: 16px from the sides, 64px above the zoom controls.
       const pane = $('.tf-canvas-viewport').getBoundingClientRect();
@@ -2077,7 +2096,7 @@ function createPageChecks(fixture, width, height) {
       await audit('archived input open', () => drawerShows(fixture.gate));
       const covered = all('.tf-view button, .tf-view summary, .tf-view textarea').filter(el =>
         el.checkVisibility({ visibilityProperty: true }) && !el.closest('[inert]'));
-      check(innerWidth >= 1080 || !covered.length, 'controls under the panel stay in the tab order: ' + covered.slice(0, 3).map(describe).join(', '));
+      check(splitView || !covered.length, 'controls under the panel stay in the tab order: ' + covered.slice(0, 3).map(describe).join(', '));
       await closeDrawer();
       await click('summary', '已归档任务 (1)');
       await click('button[aria-label="恢复任务「Release checks」"]');
@@ -2280,8 +2299,20 @@ function createPageChecks(fixture, width, height) {
         && !find('.tf-global-row[data-status="done"]', 'Recent frontier trimmed')
         && !find('.tf-global-row[data-status="done"]', 'Expired frontier hidden')
         && !!find('.tf-global-row[data-status="done"]', 'Release notes drafted')
-        && !!find('.tf-global-counts', '最近完成 4'),
-      'global inbox caps recent completions to 3 newest within 1h per goal');
+        && !!find('.tf-global-counts', '最近完成 5')
+        && !!find('button.tf-global-more', '展开其余 1 条'),
+      'global inbox shows 3 newest recent completions collapsed with true 1h total badge');
+      await click('button.tf-global-more', '展开其余 1 条');
+      await wait(() =>
+        !!find('.tf-global-row[data-status="done"]', 'Recent frontier trimmed')
+        && !find('.tf-global-row[data-status="done"]', 'Expired frontier hidden')
+        && !!find('button.tf-global-more', '收起'),
+      'expanding recent completions reveals remaining items within 1h only');
+      await click('button.tf-global-more', '收起');
+      await wait(() =>
+        !find('.tf-global-row[data-status="done"]', 'Recent frontier trimmed')
+        && !!find('button.tf-global-more', '展开其余 1 条'),
+      'collapsing recent completions hides overflow again');
       const goalHeaders = all('.tf-global-inbox section > h3').map(el => el.textContent?.trim());
       check(
         goalHeaders.indexOf('Portfolio risk review') < goalHeaders.indexOf(fixture.target.title),
@@ -2580,7 +2611,7 @@ function createPageChecks(fixture, width, height) {
           check(document.activeElement === row, 'list row not focusable');
           row.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
           await wait(() => !!$('.tf-drawer'), 'keyboard row open');
-          if (mobile) {
+          if (!splitView) {
             check(!visible(row), 'list actions exposed beneath mobile drawer');
           } else {
             results.push('list=' + await split('list split', row.querySelector('button')));
@@ -2601,7 +2632,7 @@ function createPageChecks(fixture, width, height) {
           await reachable(open);
           open.click();
           await wait(() => !!$('.tf-drawer'), 'inbox drawer open');
-          if (mobile) {
+          if (!splitView) {
             check(!visible(rerun), 'inbox actions exposed beneath mobile drawer');
           } else {
             results.push('inbox=' + await split('inbox split', rerun));
@@ -2988,8 +3019,8 @@ function createPageChecks(fixture, width, height) {
   return { names: [...scenarios.keys()], run };
 }
 
-/** Drive one page across both breakpoints: what a fixed-size audit cannot see. Expects the fixture goal at 1440x900. */
-async function verifyResize(send, report) {
+/** Drive one page across the layout breakpoints: what a fixed-size audit cannot see. Expects the fixture goal at 1440x900. */
+async function verifyResize(send, report, { rich, stale }) {
   const evaluate = async body => {
     const { result, exceptionDetails } = await send('Runtime.evaluate', {
       expression: `(async () => { ${body} })()`, awaitPromise: true, returnByValue: true,
@@ -3027,12 +3058,98 @@ async function verifyResize(send, report) {
   const last = ids.at(-1);
 
   // The docked sidebar may push the graph right, but crossing back must undo it.
-  await size(1439);
+  await size(1199);
   await evaluate(`[...document.querySelectorAll('.tf-canvas-tools button')].find(b => /重置|Reset/.test(b.textContent)).click(); await new Promise(r => setTimeout(r, 100))`);
   const before = await look(ids[0]);
+  await size(1200);
+  if (await evaluate(`return getComputedStyle(document.querySelector('.tf-sidebar')).position`) !== 'relative') {
+    report('1200: sidebar should be docked');
+  }
+  await size(1199);
+  same(before, await look(ids[0]), 'resizing 1199 → 1200 → 1199');
+
+  const checkSidebar = async (expanded, label) => {
+    if (!await evaluate(`return document.querySelector('.tf-sidebar').checkVisibility({ visibilityProperty: true }) === ${expanded} &&
+      document.querySelector('.tf-sidebar-toggle').ariaExpanded === '${expanded}'`)) report(label);
+  };
+  await size(1244, 796);
+  await checkSidebar(true, '1244: navigation missing while browsing');
+  if (await evaluate(`return document.querySelector('.tf-viewbar').getBoundingClientRect().bottom > 105`)) {
+    report('1244: workspace header not compact');
+  }
+  const home = await look(last);
+  await open(last);
+  await checkSidebar(false, '1244: navigation competes with details');
+  if (!(await look(last)).inside) report('1244: selected card clipped');
+  await close();
+  await checkSidebar(true, '1244: navigation not restored');
+  same(home, await look(last), 'opening and closing details at 1244');
+  // Clip the parent even after the navigation space is reclaimed. Both cards fit without zooming.
+  await wheel((await look(rich.id)).x + 60, 0);
+  const clipped = await look(rich.id);
+  await open(stale.id);
+  if (clipped.inside || !(await look(rich.id)).inside || !(await look(stale.id)).inside) {
+    report('1244: opening details should reveal the selected card and its input');
+  }
+  await close();
+  same(clipped, await look(rich.id), 'restoring the pan after showing an input');
+  await open(last);
   await size(1440);
+  await checkSidebar(true, '1440: expected three panes');
   await size(1439);
-  same(before, await look(ids[0]), 'resizing 1439 → 1440 → 1439');
+  await checkSidebar(false, '1439: expected two panes');
+  await close();
+
+  // P2 regressions at 1244px: partial-clip round trip, view-switch close, and empty-canvas pull-back.
+  await size(1244, 796);
+  await evaluate(`[...document.querySelectorAll('.tf-canvas-tools button')].find(b => /重置|Reset/.test(b.textContent)).click(); await new Promise(r => setTimeout(r, 100))`);
+  await wheel(100, 0);
+  const partial = await look(ids[0]);
+  await open(ids[1] ?? last);
+  await close();
+  same(partial, await look(ids[0]), '1244: open/close shifted a partially clipped first column');
+
+  const beforeSwitch = await look(last);
+  await open(last);
+  await evaluate(`[...document.querySelectorAll('.tf-viewtab')].find(b => /列表|List/.test(b.textContent)).click(); await new Promise(r => setTimeout(r, 100))`);
+  await close();
+  await evaluate(`[...document.querySelectorAll('.tf-viewtab')].find(b => /图谱|Graph/.test(b.textContent)).click(); await new Promise(r => setTimeout(r, 150))`);
+  same(beforeSwitch, await look(last), '1244: closing details in another view shifted cached graph');
+
+  await open(last);
+  await wheel(5000, 0);
+  await close();
+  const visibleCount = await evaluate(`
+    const pane = document.querySelector('.tf-canvas-viewport').getBoundingClientRect();
+    return [...document.querySelectorAll('.tf-node-card')].filter(c => {
+      const r = c.getBoundingClientRect();
+      return r.right > pane.left && r.left < pane.right && r.bottom > pane.top && r.top < pane.bottom;
+    }).length;
+  `);
+  if (visibleCount === 0) report('1244: closing details after far pan left canvas empty');
+
+  const sbOpened = await evaluate(`
+    let btn = document.querySelector('.tf-nav-points button[data-current]');
+    if (!btn) {
+      const toggle = document.querySelector('.tf-nav-task button[aria-expanded="false"]:not(:disabled)');
+      if (toggle) { toggle.click(); await new Promise(r => setTimeout(r, 100)); }
+      btn = document.querySelector('.tf-nav-points button[data-current]');
+    }
+    if (!btn) return false;
+    btn.focus();
+    btn.click();
+    await new Promise(r => setTimeout(r, 100));
+    return true;
+  `);
+  if (!sbOpened) {
+    report('1244: could not expand sidebar task to test focus transfer');
+  } else {
+    if (!await evaluate(`return !!document.activeElement?.closest('.tf-drawer')`)) {
+      report('1244: opening Point from sidebar dropped keyboard focus');
+    }
+    await close();
+  }
+  await evaluate(`[...document.querySelectorAll('.tf-canvas-tools button')].find(b => /重置|Reset/.test(b.textContent)).click(); await new Promise(r => setTimeout(r, 100))`);
 
   await size(1080);
   const closed = await look(last);
@@ -3041,13 +3158,32 @@ async function verifyResize(send, report) {
   if (!docked.inside) report('1080: the panel covers its own card');
   await size(1180);
   same(docked, await look(last), 'widening the window moved a card that was already visible');
-  for (const width of [1080, 1079, 901, 1079, 1080]) {
+  for (const width of [1079, 900, 780, 779, 390, 780, 1080]) {
     await size(width);
     const { inside, inert } = await look(last);
-    if (width >= 1080 ? !inside || inert : !inert) report(`${width}: selected card visible=${inside}, canvas inert=${inert}`);
+    if (width >= 780 ? !inside || inert : !inert) report(`${width}: selected card visible=${inside}, canvas inert=${inert}`);
+    if (width >= 780) {
+      const issues = await evaluate(`
+        const $ = selector => document.querySelector(selector);
+        const drawer = $('.tf-drawer').getBoundingClientRect();
+        const view = $('.tf-view').getBoundingClientRect();
+        const issues = [];
+        if (view.right > drawer.left || drawer.width < 380) issues.push('invalid split');
+        for (const selector of ['.tf-view', '.tf-viewbar', '.tf-drawer', '.tf-drawer-body', '.tf-commandbar-wrap']) {
+          const el = $(selector);
+          if (el.scrollWidth > el.clientWidth + 1) issues.push(selector + ' overflows by ' + (el.scrollWidth - el.clientWidth));
+        }
+        if (document.querySelector('.tf-point-actions')?.offsetHeight > 68) issues.push('wrapped Point actions');
+        for (const button of document.querySelectorAll('.tf-viewbar button, .tf-canvas-tools button')) {
+          const box = button.getBoundingClientRect();
+          if (box.left < view.left || box.right > view.right) issues.push('clipped: ' + button.textContent);
+        }
+        return issues;`);
+      for (const issue of issues) report(width + ': ' + issue);
+    }
   }
   await close();
-  same(closed, await look(last), 'closing after crossing 1080 twice');
+  same(closed, await look(last), 'closing after crossing 780 twice');
 
   // Moving on to a visible card keeps the pan, also across a visit to another view.
   await open(last);
@@ -3070,12 +3206,29 @@ async function verifyResize(send, report) {
   if (!focused.inside) report('focus did not bring an off-screen card into view');
   await key('Enter', 13, '\r');
   if (!await evaluate(`return !!document.activeElement.closest('.tf-drawer')`)) report('Enter on a card did not open its panel and move focus there');
-  if (!(await look(last)).inside) report('opening a card reached by keyboard hides it');
+  if (!(await look(last)).inside) {
+    report('opening a card reached by keyboard hides it ' + JSON.stringify(await evaluate(`
+      const r = e => { const b = e?.getBoundingClientRect(); return b && [b.left, b.top, b.right, b.bottom].map(Math.round); };
+      const v = document.querySelector('.tf-canvas-viewport'), w = card('${last}')?.closest('.tf-canvas-viewport > div');
+      const now = { card: r(card('${last}')), pane: r(v), drawer: r(document.querySelector('.tf-drawer')), scroll: [v.scrollLeft, v.scrollTop],
+        transform: w?.style.transform, anims: document.getAnimations().map(a => a.playState) };
+      await new Promise(f => setTimeout(f, 1000));
+      return { ...now, later: r(card('${last}')) };`)));
+  }
   await key('Escape', 27);
   if (!await evaluate(`return !document.querySelector('.tf-drawer') && document.activeElement === card('${last}')`)) {
     report('Escape did not close the panel and give focus back to the card');
   }
   same(focused, await look(last), 'closing a card reached by keyboard');
+
+  // Opening a card before the focus scroll's own scroll event arrives must still count that scroll.
+  await wheel(-900, 0);
+  const scrolled = await evaluate(`card('${ids[0]}').focus({ preventScroll: true }); card('${last}').focus();
+    const { scrollLeft } = document.querySelector('.tf-canvas-viewport'); card('${last}').click(); return scrollLeft`);
+  await sleep(350);
+  if (!scrolled) report('focus did not scroll the canvas, so the pending-scroll check tested nothing');
+  else if (!(await look(last)).inside) report('opening a card right after focus scrolled to it hides it');
+  await key('Escape', 27);
 
   // Tab and Shift+Tab walk the whole graph, whichever side the next card is on.
   for (const [modifiers, name] of [[0, 'Tab'], [8, 'Shift+Tab']]) {
@@ -3102,12 +3255,33 @@ async function verifyResize(send, report) {
   await toggle('.tf-sidebar-toggle');
   if (left && !(await look(left)).inside) report('expanding the sidebar covers the first column');
 
-  // 1600 → 1072 swaps a 528px panel beside the canvas for one above it, and the canvas keeps its size.
+  await size(1244);
+  await open(last);
+  await checkSidebar(false, 'expanding while browsing should restore automatic collapse');
   await toggle('.tf-sidebar-toggle');
-  await size(1600);
+  await checkSidebar(true, 'temporary navigation did not open');
+  await open(rich.id);
+  await checkSidebar(false, 'temporary navigation followed selection to another Point');
+  await open(last);
+  await checkSidebar(false, 'temporary navigation returned with a previous Point');
+  await toggle('.tf-sidebar-toggle');
+  await close();
+  await checkSidebar(true, 'closing details should restore browsing navigation');
+  await open(last);
+  await checkSidebar(false, 'temporary navigation persisted after close and reopen');
+  await close();
+  await toggle('.tf-sidebar-toggle');
+  await open(last);
+  await toggle('.tf-sidebar-toggle');
+  await checkSidebar(true, 'cannot peek after explicitly hiding navigation');
+  await close();
+  await checkSidebar(false, 'temporary navigation erased manual collapse');
+
+  // Cross into the overlay without changing the canvas width (1235px - 456px = 779px; sidebar auto-collapses).
+  await size(1235);
   await open(ids[0]);
-  await size(1072);
-  if (!(await look(ids[0])).inert) report('canvas stays focusable after 1600 → 1072');
+  await size(779);
+  if (!(await look(ids[0])).inert) report('canvas stays focusable after 1235 → 779');
 
   // 适配 means "keep showing the whole graph": it follows the pane until the reader pans or zooms.
   const cutOff = () => evaluate(`const pane = document.querySelector('.tf-canvas-viewport').getBoundingClientRect();
@@ -3169,7 +3343,7 @@ async function verifyResize(send, report) {
     if (!(await look(ids[0])).inside) { report('zooming in pushed the selected card out of view'); break; }
   }
   await tool('/重置|Reset/');
-  await size(1072);
+  await size(779);
 
   // A card deleted elsewhere takes its panel with it. The graph must be usable again.
   await close();
@@ -3505,7 +3679,7 @@ fi
     await send('Emulation.setUserAgentOverride', { userAgent, acceptLanguage: 'en-US' });
     await navigate(url);
     if (width === 1440) {
-      await verifyResize(send, message => report('resize: ' + message));
+      await verifyResize(send, message => report('resize: ' + message), fixture);
       await send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
       await navigate('about:blank');
       await navigate(url);

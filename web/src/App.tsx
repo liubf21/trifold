@@ -66,14 +66,13 @@ import { TaskArchive } from './components/TaskArchive.tsx';
 import { getReadyPoints } from '../../shared/ready-points.ts';
 import { confirmAction } from './lib/confirm.ts';
 import { projectTasks, getHarnessShortName, harnessStatusLabel, isPointLive, unfinishedInputs } from './lib/layout.ts';
-import type { ViewportTransform } from './lib/viewport.ts';
 import { GoalModal } from './components/GoalModal.tsx';
 import { PathField } from './components/PathField.tsx';
 import { Sidebar, TrifoldLogo } from './components/Sidebar.tsx';
 import { shortPath } from './lib/path.ts';
 import { CommandBar, RunActions, type PlanDraft } from './components/CommandBar.tsx';
 import type { AnswerPoint } from './components/DecisionForm.tsx';
-import { GraphCanvas } from './components/GraphCanvas.tsx';
+import { GraphCanvas, type SavedViewport } from './components/GraphCanvas.tsx';
 import { GlobalInbox, type DecisionScope } from './components/GlobalInbox.tsx';
 import { InboxView } from './components/InboxView.tsx';
 import { ListView } from './components/ListView.tsx';
@@ -93,6 +92,13 @@ interface ToastItem {
 }
 
 const STORAGE_THEME_KEY = 'trifold-theme';
+
+const compactDesktop = matchMedia('(1200px <= width < 1440px)');
+
+function subscribeCompactDesktop(notify: () => void) {
+  compactDesktop.addEventListener('change', notify);
+  return () => compactDesktop.removeEventListener('change', notify);
+}
 
 export function App() {
   const locale = useSyncExternalStore(subscribeLanguage, language);
@@ -149,7 +155,7 @@ export function App() {
   const jumpTarget = useRef<Point | null>(null);
   // Kept here because the composer goes away while another Goal loads.
   const planDrafts = useRef(new Map<string, PlanDraft>());
-  const viewports = useRef(new Map<string, ViewportTransform>());
+  const viewports = useRef(new Map<string, SavedViewport>());
   const [selectedPointId, setSelectedPointId] = useState<string | null>(null);
   const [drawerInitialTab, setDrawerInitialTab] = useState<
     'overview' | 'session'
@@ -160,7 +166,9 @@ export function App() {
   const [focusedTaskId, setFocusedTaskId] = useState<string | null>(null);
 
   const [sidebarOpen, setSidebarOpen] = useState(false);
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [sidebarHidden, setSidebarHidden] = useState(false);
+  const [sidebarPeek, setSidebarPeek] = useState<string | null>(null);
+  const compact = useSyncExternalStore(subscribeCompactDesktop, () => compactDesktop.matches);
   // Closed until asked for, except where an empty Goal needs somewhere to start.
   const [goalModal, setGoalModal] = useState<{ goal?: Goal; focusBackground?: boolean } | null>(null);
   const [createPointModal, setCreatePointModal] = useState<{
@@ -1096,6 +1104,10 @@ export function App() {
   );
 
   const selectedGoal = goals.find((g) => g.id === selectedGoalId);
+  // A peek belongs to one open panel. It never changes the browsing preference.
+  const compactPointId = compact && selectedPoint ? selectedPoint.id : null;
+  if (sidebarPeek && sidebarPeek !== compactPointId) setSidebarPeek(null);
+  const sidebarCollapsed = compactPointId ? sidebarPeek !== compactPointId : sidebarHidden;
   const sidebarAction = sidebarCollapsed ? tr('展开侧边栏') : tr('收起侧边栏');
   const remoteInfo = selectedGoal?.remote ? tr('查看 SSH 会话 · {0}:{1}\n本地暂存目录：{2}',
     selectedGoal.remote.sshTarget, selectedGoal.remote.remoteCwd, selectedGoal.cwd) : undefined;
@@ -1161,7 +1173,10 @@ export function App() {
               aria-expanded={!sidebarCollapsed}
               aria-label={sidebarAction}
               title={sidebarAction}
-              onClick={() => setSidebarCollapsed(value => !value)}
+              onClick={() => {
+                if (compactPointId) setSidebarPeek(sidebarCollapsed ? compactPointId : null);
+                else setSidebarHidden(hidden => !hidden);
+              }}
             >
               {sidebarCollapsed ? <PanelLeftOpen size={17} /> : <PanelLeftClose size={17} />}
             </button>

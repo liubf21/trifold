@@ -186,9 +186,12 @@ export function PointDrawer({
 }: PointDrawerProps) {
   const [tab, setTab] = useState<'overview' | 'session'>(initialTab);
   const panel = useRef<HTMLElement>(null);
-  // Opening a card from the graph hands the keyboard to its panel. App gives it back on close.
+  // Opening a card from the graph or sidebar hands the keyboard to its panel. App gives it back on close.
   useLayoutEffect(() => {
-    if (document.activeElement?.closest('.tf-canvas-viewport')) panel.current?.focus({ preventScroll: true });
+    const active = document.activeElement;
+    if (!active || active === document.body || active.closest('.tf-canvas-viewport, .tf-sidebar')) {
+      panel.current?.focus({ preventScroll: true });
+    }
   }, [point.id]);
   const [timelineScope, setTimelineScope] = useState<TimelineScope>('index');
 

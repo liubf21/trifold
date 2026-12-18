@@ -25,6 +25,24 @@ export function reveal(view: ViewportTransform, node: Box, pane: Size): Viewport
   return Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5 ? { ...view, x: view.x + dx, y: view.y + dy } : view;
 }
 
+/** On opening details, keep one direct input in view if it fits at the current zoom. */
+export function revealWithInput(view: ViewportTransform, node: Box, pane: Size, inputs: Box[]): ViewportTransform {
+  const selected = reveal(view, node, pane);
+  let best = selected;
+  let distance = Infinity;
+  for (const input of inputs) {
+    const candidate = reveal(selected, input, pane);
+    if (candidate === selected) return selected;
+    if (reveal(candidate, node, pane) !== candidate) continue;
+    const pan = Math.hypot(candidate.x - view.x, candidate.y - view.y);
+    if (pan < distance) {
+      best = candidate;
+      distance = pan;
+    }
+  }
+  return best;
+}
+
 /** Whether the whole card is on screen, however close to the edge. */
 export function shows(view: ViewportTransform, node: Box, pane: Size): boolean {
   const x = view.x + node.x * view.scale;
