@@ -4,7 +4,7 @@ export const english = {
   '{0} 个未归档目标': 'Unarchived goals: {0}',
   '正在汇总目标…': 'Loading goals…',
   '最近完成': 'Recently done',
-  '没有运行中、待确认、失败或最近 24 小时完成的探索点。': 'No points running, awaiting review, failed, or completed in the last 24 hours.',
+  '没有运行中、待确认、失败或最近 1 小时完成的探索点。': 'No points running, awaiting review, failed, or completed in the last hour.',
   '用量账本加载失败': 'Could not load usage',
   '正在加载用量…': 'Loading usage…',
   '探索点累计': 'Point totals',

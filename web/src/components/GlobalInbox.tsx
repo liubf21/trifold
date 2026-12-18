@@ -126,7 +126,7 @@ export function GlobalInbox({ goals, current, refreshRef, onOpen, onAnswer }: {
           })}
         </div>}
         {loading && <span role="status">{tr('正在汇总目标…')}</span>}
-        {!loading && !nonempty.length && <p>{tr('没有运行中、待确认、失败或最近 24 小时完成的探索点。')}</p>}
+        {!loading && !nonempty.length && <p>{tr('没有运行中、待确认、失败或最近 1 小时完成的探索点。')}</p>}
         {nonempty.map(({ goal, rows }) => (
           <section key={goal.id} aria-label={goalLabel(goal)}>
             <h3>{goalLabel(goal)}</h3>
