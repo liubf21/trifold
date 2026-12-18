@@ -3206,7 +3206,15 @@ async function verifyResize(send, report, { rich, stale }) {
   if (!focused.inside) report('focus did not bring an off-screen card into view');
   await key('Enter', 13, '\r');
   if (!await evaluate(`return !!document.activeElement.closest('.tf-drawer')`)) report('Enter on a card did not open its panel and move focus there');
-  if (!(await look(last)).inside) report('opening a card reached by keyboard hides it');
+  if (!(await look(last)).inside) {
+    report('opening a card reached by keyboard hides it ' + JSON.stringify(await evaluate(`
+      const r = e => { const b = e?.getBoundingClientRect(); return b && [b.left, b.top, b.right, b.bottom].map(Math.round); };
+      const v = document.querySelector('.tf-canvas-viewport'), w = card('${last}')?.closest('.tf-canvas-viewport > div');
+      const now = { card: r(card('${last}')), pane: r(v), drawer: r(document.querySelector('.tf-drawer')), scroll: [v.scrollLeft, v.scrollTop],
+        transform: w?.style.transform, anims: document.getAnimations().map(a => a.playState) };
+      await new Promise(f => setTimeout(f, 1000));
+      return { ...now, later: r(card('${last}')) };`)));
+  }
   await key('Escape', 27);
   if (!await evaluate(`return !document.querySelector('.tf-drawer') && document.activeElement === card('${last}')`)) {
     report('Escape did not close the panel and give focus back to the card');
