@@ -58,7 +58,7 @@ test('doctor works before serve, checks local MCP and reports per-harness sandbo
   const report = JSON.parse(result.stdout);
   assert.equal(report.ok, true);
   assert.deepEqual(report.node, { version: process.versions.node, ok: true });
-  assert.deepEqual(report.mcp, { ok: true, toolCount: 8 });
+  assert.deepEqual(report.mcp, { ok: true, toolCount: 9 });
   assert.equal(report.ssh, null);
   assert.deepEqual(HARNESSES, ['agy', 'claude', 'codex', 'cursor', 'dsh']);
   assert.deepEqual(report.harnesses.map((h: { kind: string }) => h.kind), HARNESSES);

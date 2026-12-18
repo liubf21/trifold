@@ -4603,6 +4603,103 @@ test('Workers can archive and restore tasks only within their active Goal with g
   assert.equal(store.getTask(target.id)?.archived, true);
 });
 
+test('Workers can create tasks only within their active Goal with graph_op audit', async t => {
+  const { store, goalId, run, callerPointId, apiUrl, bus } = await graphWorkerFixture(t);
+  const otherGoal = store.createGoal({ title: 'Other Goal', cwd: store.dataDir });
+  const workerEnv = {
+    TRIFOLD_API_URL: apiUrl,
+    TRIFOLD_GOAL_ID: goalId,
+    TRIFOLD_POINT_ID: callerPointId,
+    TRIFOLD_RUN_ID: run.id,
+  };
+  const cli = (args: string[], env: NodeJS.ProcessEnv = workerEnv) =>
+    promisify(execFile)(process.execPath, ['bin/trifold.mjs', ...args], { env });
+
+  const created = JSON.parse((await cli(['create-task', '--title', '  PR #55  ', '--description', '  Web redesign  '])).stdout);
+  assert.equal(created.task.goalId, goalId);
+  assert.equal(created.task.title, 'PR #55');
+  assert.equal(created.task.description, 'Web redesign');
+  assert.equal(created.task.archived, false);
+  assert.equal(store.countAutoSpawnedPoints(goalId), 0);
+
+  // MCP tool path forwards worker identity and audits the same way.
+  const { callTool } = await import(new URL('../bin/trifold.mjs', import.meta.url).href);
+  const prevEnv = {
+    TRIFOLD_API_URL: process.env.TRIFOLD_API_URL,
+    TRIFOLD_GOAL_ID: process.env.TRIFOLD_GOAL_ID,
+    TRIFOLD_POINT_ID: process.env.TRIFOLD_POINT_ID,
+    TRIFOLD_RUN_ID: process.env.TRIFOLD_RUN_ID,
+  };
+  Object.assign(process.env, workerEnv);
+  t.after(() => {
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+  const mcpCreated = await callTool('trifold_create_task', { title: 'Follow-up' });
+  assert.equal(mcpCreated.task.goalId, goalId);
+  assert.equal(mcpCreated.task.title, 'Follow-up');
+  assert.equal(mcpCreated.task.description, '');
+
+  const ops = bus.readSessionEvents(run.eventsPath).filter(e => e.kind === 'graph_op');
+  assert.deepEqual(ops.map(e => [e.title, e.text]), [
+    ['Agent 新建任务泳道 (create-task)', `PR #55 (${created.task.id})`],
+    ['Agent 新建任务泳道 (create-task)', `Follow-up (${mcpCreated.task.id})`],
+  ]);
+
+  // Cross-goal task creation is rejected (409).
+  const beforeOther = store.listTasks(otherGoal.id).length;
+  await assert.rejects(cli(['create-task', '--goal', otherGoal.id, '--title', 'Sneaky']), /Active run is missing|409/);
+  assert.equal(store.listTasks(otherGoal.id).length, beforeOther);
+
+  // Missing runId when callerPointId is set is rejected (400).
+  await assert.rejects(
+    cli(['create-task', '--title', 'No run'], { TRIFOLD_API_URL: apiUrl, TRIFOLD_GOAL_ID: goalId, TRIFOLD_POINT_ID: callerPointId }),
+    /runId is required/,
+  );
+
+  // Invalid title/description types return 400 rather than 500.
+  const badTitle = await fetch(`${apiUrl}/api/goals/${goalId}/tasks`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title: 123, callerPointId, runId: run.id }),
+  });
+  assert.equal(badTitle.status, 400);
+  const badDesc = await fetch(`${apiUrl}/api/goals/${goalId}/tasks`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title: 'Valid', description: null, callerPointId, runId: run.id }),
+  });
+  assert.equal(badDesc.status, 400);
+
+  // Operators without --goal or TRIFOLD_GOAL_ID are rejected rather than silently picking the first Goal.
+  const beforePrimary = store.listTasks(goalId).length;
+  await assert.rejects(
+    cli(['create-task', '--title', 'Ambiguous'], { TRIFOLD_API_URL: apiUrl }),
+    /goalId is required/,
+  );
+  delete process.env.TRIFOLD_GOAL_ID;
+  delete process.env.TRIFOLD_POINT_ID;
+  delete process.env.TRIFOLD_RUN_ID;
+  await assert.rejects(callTool('trifold_create_task', { title: 'Ambiguous MCP' }), /goalId is required/);
+  assert.equal(store.listTasks(goalId).length, beforePrimary);
+  assert.equal(store.listTasks(otherGoal.id).length, beforeOther);
+
+  // Operators without worker identity can still create tasks on any Goal without emitting graph_op.
+  const manual = JSON.parse((await cli(
+    ['create-task', '--goal', otherGoal.id, '--title', 'Operator Lane'],
+    { TRIFOLD_API_URL: apiUrl },
+  )).stdout);
+  assert.equal(manual.task.goalId, otherGoal.id);
+  assert.equal(store.listTasks(otherGoal.id).length, beforeOther + 1);
+  assert.equal(bus.readSessionEvents(run.eventsPath).filter(e => e.kind === 'graph_op').length, 2);
+
+  // Ended run is rejected (409).
+  store.updateRun(run.id, { status: 'done' });
+  await assert.rejects(cli(['create-task', '--title', 'Late']), /Active run is missing|409/);
+});
+
 for (const automatic of [false, true]) {
   test('Task archive filters ' + (automatic ? 'autoAdvance' : 'run-ready') + ' without erasing dependencies', async t => {
     const { store, goalId, taskId, create, bin, runner, completed } = fixture(t);
