@@ -9,15 +9,30 @@
 [![MIT 许可证](https://img.shields.io/badge/license-MIT-171717.svg)](./LICENSE)
 [![CI](https://github.com/liubf21/trifold/actions/workflows/ci.yml/badge.svg)](https://github.com/liubf21/trifold/actions/workflows/ci.yml)
 
-**线性会话（Chat）是为人类的“单线程口语交流”设计的 UI，却成了 AI 推进复杂工作的最大瓶颈。**
+Trifold 把 Claude Code、Codex 等编程工具的本地会话连成一张任务图。Agent 拿到上游结论后，可以直接查阅另一款工具的原始输出。你改了一个决定，Trifold 会标出哪些工作需要重新检查。[观看演示](#操作演示)
 
-Trifold 把 Claude Code、Codex 等工具的本地会话连成一张任务图。
+## 用 Trifold 排查 Trifold 的画布卡顿
 
-在下面的演示中，Codex 审查 Webhook，Antigravity 同时压测结账流程。写迁移手册时，Codex 可以直接查阅 Antigravity 的压测记录，你也能从手册里的 `p99 = 318 ms` 追到原始输出。
+一张有 94 个探索点的任务图，拖起来明显卡顿。**我们就在这张图上，让两个 Agent 查原因。**
 
-![Billing v2 演示：查看迁移手册，跳转到压测会话，再修改 Webhook 审查要求](https://raw.githubusercontent.com/liubf21/trifold/main/docs/assets/trifold-demo.gif)
+Codex 在隔离实验中测出，`pointermove` 事件处理耗时的 **P95 只有 0.1 ms**。Antigravity 用 Chrome 追踪实际页面，再用 Trifold 的 `read-session` 查阅 Codex 的会话，对照两边的结果。慢的是浏览器反复重绘画布，而不是处理鼠标事件。
 
-*Billing v2 · 模拟数据* — 给 Webhook 审查加一句「24 小时后重试，会不会重复扣款？」Trifold 自动把审查和迁移手册标为「已过期」，**结账压测不用重跑。**
+维护者拍板后，[PR #94](https://github.com/liubf21/trifold/pull/94) 调整了画布的渲染方式，[只改了两个文件](https://github.com/liubf21/trifold/commit/81b67c2db021670c0c5eb03be0e70ce33a2d210f)，没有重写布局算法。
+
+<details>
+<summary>展开看实验：关掉点阵背景，拖动就流畅了吗？</summary>
+
+Antigravity 在 Chrome 中把实际页面缩放到 12.8%，模拟一次分 50 步的拖动。下表是本地排查时整次拖动的耗时，不是合入前后的性能基准。
+
+| 实验条件 | 拖动总耗时 |
+| --- | ---: |
+| 原始画布 | 4,036 ms |
+| 隐藏点阵背景 | 4,063 ms |
+| 隐藏点阵，并将任务图放到独立合成层 | 1,251 ms |
+
+单独隐藏点阵并没有改善。最终方案**保留了点阵**，让它[在独立的图层上移动](https://github.com/liubf21/trifold/blob/81b67c2db021670c0c5eb03be0e70ce33a2d210f/web/src/styles/trifold.css#L1611-L1622)。评审者随后追问：放大画布时文字会不会变糊？[查看截图对比结果](https://github.com/liubf21/trifold/pull/94#discussion_r4976293298)。
+
+</details>
 
 ## 快速开始
 
@@ -61,6 +76,14 @@ trifold wait --goal "$goal" --timeout 300
 - 开发 Trifold 时，可用 `trifold serve --supervised` 启用显式平滑重载（通过 `trifold reload --yes` 触发，不监听文件变化），或用 `npm start -- --watch`（`trifold serve --watch`）等待执行器和规划器结束后再[更新后端](docs/agent-playbook.md#33-safe-rebuild--restart-after-code-edits)。仅用于可信代码；恢复自动推进可能产生费用。
 
 常用时可执行 `npm install -g trifold`，之后直接用 `trifold`、`trifold doctor` 和 `trifold install-skill`。`trifold serve` 仍只启动服务，不打开浏览器。
+
+## 操作演示
+
+**Billing v2 · 模拟数据。** Codex 根据 Antigravity 的压测结果编写迁移手册。从手册里的 `p99 = 318 ms` 追到压测原始输出，再修改 Webhook 审查要求。
+
+![Billing v2 演示：查看迁移手册，跳转到压测会话，再修改 Webhook 审查要求](https://raw.githubusercontent.com/liubf21/trifold/main/docs/assets/trifold-demo.gif)
+
+给 Webhook 审查加一句「24 小时后重试，会不会重复扣款？」Trifold 自动把审查和迁移手册标为「已过期」，**结账压测不用重跑。**
 
 ## 我们在押注什么
 
