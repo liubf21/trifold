@@ -80,7 +80,7 @@ import { GlobalInbox, type DecisionScope } from './components/GlobalInbox.tsx';
 import { InboxView } from './components/InboxView.tsx';
 import { ListView } from './components/ListView.tsx';
 import { UsagePanel, useUsageLedger } from './components/UsagePanel.tsx';
-import { PointDrawer } from './components/PointDrawer.tsx';
+import { PointDrawer, type LiveStream } from './components/PointDrawer.tsx';
 import { RunProgressProvider } from './components/RunProgress.tsx';
 import { ImportSessionModal, type ImportMode, type ImportSelection } from './components/ImportSessionModal.tsx';
 import { CreatePointModal } from './components/CreatePointModal.tsx';
@@ -146,7 +146,7 @@ export function App() {
   const refreshInbox = useRef<((id?: string) => void) | null>(null);
   const jumpTarget = useRef<Point | null>(null);
   // Kept here because the composer goes away while another Goal loads.
-  const [planDrafts, setPlanDrafts] = useState<Record<string, PlanDraft>>({});
+  const planDrafts = useRef(new Map<string, PlanDraft>());
   const viewports = useRef(new Map<string, ViewportTransform>());
   const [selectedPointId, setSelectedPointId] = useState<string | null>(null);
   const [drawerInitialTab, setDrawerInitialTab] = useState<
@@ -178,8 +178,22 @@ export function App() {
 
   const [liveEventTick, setLiveEventTick] = useState(0);
   const recordProgress = useRef<(event: TrifoldSseEvent) => void>(null);
-  const [stream, setStream] = useState<{ runId: string; text: string } | null>(null);
-  useEffect(() => setStream(null), [selectedPointId]);
+  const streamRef = useRef<{ runId: string; text: string } | null>(null);
+  const streamListeners = useRef(new Set<() => void>());
+  const setStream = useCallback((update: (prev: { runId: string; text: string } | null) => { runId: string; text: string } | null) => {
+    const next = update(streamRef.current);
+    if (next === streamRef.current) return;
+    streamRef.current = next;
+    for (const listener of streamListeners.current) listener();
+  }, []);
+  const liveStream = useMemo<LiveStream>(() => ({
+    subscribe: (listener) => {
+      streamListeners.current.add(listener);
+      return () => streamListeners.current.delete(listener);
+    },
+    getSnapshot: () => streamRef.current,
+  }), []);
+  useEffect(() => setStream(() => null), [selectedPointId, setStream]);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const nextToastId = useRef(1);
 
@@ -316,6 +330,7 @@ export function App() {
       ) {
         clearScheduledRefresh();
         viewports.current.delete(current);
+        planDrafts.current.delete(current);
         setSelectedGoalId((nextGoals.find((g) => !g.archived) ?? nextGoals[0])?.id ?? null);
       }
     } catch {
@@ -396,7 +411,7 @@ export function App() {
         }
       }
     },
-    [selectedGoalId, selectedPointId, scheduleGoalsRefresh, scheduleSilentRefresh],
+    [selectedGoalId, selectedPointId, scheduleGoalsRefresh, scheduleSilentRefresh, setStream],
   );
 
   const sseState = useTrifoldEvents(activeView === 'global' ? null : selectedGoalId, handleSseEvent);
@@ -607,6 +622,7 @@ export function App() {
     try {
       await deleteGoal(goalId);
       viewports.current.delete(goalId);
+      planDrafts.current.delete(goalId);
       if (currentGoalId.current === goalId) {
         clearScheduledRefresh();
         currentGoalId.current = null;
@@ -1437,8 +1453,8 @@ export function App() {
               )}
 
               <CommandBar
-                draft={planDrafts[selectedGoal.id] ?? { instruction: '' }}
-                onDraftChange={(update) => setPlanDrafts(all => ({ ...all, [selectedGoal.id]: update(all[selectedGoal.id] ?? { instruction: '' }) }))}
+                key={`command ${selectedGoal.id}`}
+                drafts={planDrafts}
                 disabled={snapshot?.goal.id !== selectedGoalId}
                 goal={selectedGoal}
                 harnesses={healthError ? [] : health?.harnesses}
@@ -1489,7 +1505,7 @@ export function App() {
                   defaultEffort={health?.settings?.defaultEffort ?? 'high'}
                   initialTab={drawerInitialTab}
                   liveEventTick={liveEventTick}
-                  liveText={stream && stream.runId === selectedPoint.activeRunId ? stream.text : ''}
+                  liveStream={liveStream}
                   jumpBackPoint={
                     jumpBackStack[jumpBackStack.length - 1] ?? null
                   }
