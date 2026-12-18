@@ -1588,6 +1588,7 @@ function createPageChecks(fixture, width, height) {
     const requests = [];
     let warning = '';
     let live = false;
+    let releaseAnswer = null;
     let savedPrompt;
     let mockAutoAdvance;
     const goalUrl = '/api/goals/' + fixture.session.goalId;
@@ -1614,8 +1615,13 @@ function createPageChecks(fixture, width, height) {
         return Response.json(graph);
       }
       if (!/\/(answer|run|stop)$/.test(url)) return fetch(url, init);
-      live = requests.length === 2 && url.endsWith('/answer');
+      const hold = live && url.endsWith('/answer');
+      live = requests.length === 2 && url.endsWith('/answer') || hold;
       requests.push({ url, ...JSON.parse(init.body ?? '{}') });
+      if (hold) {
+        await new Promise(resolve => { releaseAnswer = resolve; });
+        live = false;
+      }
       return Response.json({ point: { status: 'done' }, staledPointIds: [] });
     };
     try {
@@ -1647,14 +1653,20 @@ function createPageChecks(fixture, width, height) {
       $(decision).requestSubmit();
       await audit('live gate', () => !!find('.tf-point-actions button:enabled', '停止'));
       await click(decision + ' button', 'Approve');
-      check($(decision + ' button[type="submit"]').disabled &&
-        !!find(decision, '请等当前运行结束'), 'do not start a second run while the worker exits');
-      await click('.tf-point-actions button', '停止');
-      await wait(() => !find('.tf-point-actions button', '停止') && !$(decision + ' button[type="submit"]').disabled, 'stopped gate');
       check(!$(decision + ' button[type="submit"]').disabled &&
-        $(decision + ' textarea').value === 'Approve', 'enable continuation without losing the draft after exit');
+        !!find(decision, '当前运行正在收尾'), 'allow submitting while the asking worker exits');
+      $(decision).requestSubmit();
+      await wait(() => !!find(decision + ' button[type="submit"]:disabled', '等待退出并继续…'),
+        'show waiting label while submitting during exit');
+      check(!!find('.tf-point-actions button:enabled', '停止'),
+        'keep stop enabled while waiting for the asking worker to exit');
+      await click('.tf-point-actions button', '停止');
+      await wait(() => !find('.tf-point-actions button', '停止'), 'stopped gate');
+      releaseAnswer?.();
+      await wait(() => !$(decision + ' textarea').value, 'queued answer completed after exit');
       check(requests[2]?.url === `/api/points/${fixture.gate.id}/answer` && requests[2].rerunPoint &&
-        requests[3]?.url === `/api/points/${fixture.gate.id}/stop`, 'answer-and-continue or stop failed');
+        requests[3]?.url === `/api/points/${fixture.gate.id}/answer` && requests[3].rerunPoint &&
+        requests[4]?.url === `/api/points/${fixture.gate.id}/stop`, 'answer-and-continue or stop failed');
       setVal($(decision + ' textarea'), 'Deploy after checking');
       setVal($('#drawer-prompt'), 'Changed instructions');
       await click('.tf-drawer section button', '保存');
@@ -1664,8 +1676,8 @@ function createPageChecks(fixture, width, height) {
         'draft must be reviewed against the changed context');
       await click(decision + ' button', '已重新核对');
       $(decision).requestSubmit();
-      await wait(() => requests.length === 5, 'reviewed submission');
-      check(requests[4].questionId === 'q_edited' && requests[4].answer === 'Deploy after checking',
+      await wait(() => requests.length === 6, 'reviewed submission');
+      check(requests[5].questionId === 'q_edited' && requests[5].answer === 'Deploy after checking',
         'wrong question after reviewing a draft');
     } finally { Object.assign(window, { fetch, confirm }); }
     await closeDrawer();
