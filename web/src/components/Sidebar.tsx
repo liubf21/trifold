@@ -690,7 +690,7 @@ export function Sidebar({
                 className="tf-language"
                 aria-label={tr('界面语言')}
                 title={tr('界面语言')}
-                defaultValue={languagePreference()}
+                value={languagePreference()}
                 onChange={e => setLanguage(e.target.value)}
               >
                 <option value="auto">{tr('跟随浏览器')}</option>

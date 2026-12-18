@@ -24,6 +24,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - The sidebar, first Goal form and browser tab share a new folded T logo that adapts to light and dark backgrounds.
 
 ### Fixed
+- The language selectors in the sidebar and in Settings always show the same choice.
 - The planning bar says that Enter generates a preview and Shift+Enter adds a line. Applying a preview no longer clears words typed after that preview was generated.
 - A Point waiting for your decision now shows what its direct inputs concluded, with their highlights and files, above the question. The question scrolls with the details instead of staying fixed over them.
 - Improve web workspace rendering performance after the redesign: scope sidebar/drawer resize CSS variables to their panel element instead of `:root`, cancel and skip overlapping glide animations during continuous resize, apply canvas pan/zoom transforms directly to the DOM with cached card previews and stable SVG edge ordering, isolate hover layout inside Point cards, keep planning bar drafts and live output stream updates out of root `App` state, and avoid copying `pointsById` per expanded sidebar Point row.

@@ -1181,6 +1181,16 @@ function createPageChecks(fixture, width, height) {
     check(!$(rows), 'the run page should not list the tools');
     const modalHeight = $(dialog + ' .tf-modal').offsetHeight;
     await click(dialog + ' [role="tab"]', '界面');
+    await wait(() => !!$(dialog + ' [aria-label="界面语言"]'), 'language setting');
+    const select = $(dialog + ' [aria-label="界面语言"]');
+    const pickLanguage = async (value) => {
+      select.value = value;
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+      await wait(() => $('.tf-language').value === value, 'sidebar language should follow Settings: ' + value);
+    };
+    const savedLanguage = $('.tf-language').value;
+    for (const value of ['en', 'auto', savedLanguage]) await pickLanguage(value);
+    await wait(() => !!find(dialog + ' [role="tab"]', '界面'), 'language restored');
     await click(dialog + ' [aria-label="主题"] button', '深色');
     await audit('dark from settings', () => document.documentElement.dataset.theme === 'dark');
     await click(dialog + ' [aria-label="主题"] button', '浅色');
