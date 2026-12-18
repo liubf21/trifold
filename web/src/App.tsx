@@ -1,6 +1,6 @@
 import { isActiveHumanGate } from '../../shared/human-gate.ts';
 import { displayTasks, goalDescription, goalLabel, showEnglishStarter, starterPoint } from './lib/starter.ts';
-import { language, subscribeLanguage, tr } from './lib/i18n.ts';
+import { language, languagePreference, subscribeLanguage, tr } from './lib/i18n.ts';
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, useLayoutEffect } from 'react';
 import {
   AlertCircle,
@@ -96,6 +96,8 @@ const STORAGE_THEME_KEY = 'trifold-theme';
 
 export function App() {
   const locale = useSyncExternalStore(subscribeLanguage, language);
+  // "Follow the browser" and the language it resolves to look the same above; the selectors still differ.
+  useSyncExternalStore(subscribeLanguage, languagePreference);
   useLayoutEffect(() => {
     document.documentElement.lang = locale;
   }, [locale]);
