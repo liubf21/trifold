@@ -170,7 +170,7 @@ export function App() {
   const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(null);
 
   // Planning can outlive a goal switch, so a preview belongs to the goal it was made for.
-  const [preview, setPreview] = useState<{ goalId: string; plan: PlanResult } | null>(null);
+  const [preview, setPreview] = useState<{ goalId: string; plan: PlanResult; instruction: string } | null>(null);
   const previewPlan = preview?.goalId === selectedGoalId ? preview.plan : null;
   const [planning, setPlanning] = useState(false);
   const [applyingPreview, setApplyingPreview] = useState(false);
@@ -966,7 +966,7 @@ export function App() {
         harness,
         apply: false,
       });
-      setPreview({ goalId, plan: result });
+      setPreview({ goalId, plan: result, instruction });
       if (goalId !== currentGoalId.current) {
         pushToast(tr('「{0}」的改动预览已生成，切回该目标查看', goalTitle ?? goalId));
       }
@@ -1446,6 +1446,7 @@ export function App() {
                 pointsById={pointsById}
                 edges={edges}
                 previewPlan={previewPlan}
+                previewInstruction={preview?.instruction}
                 planning={planning}
                 applyingPreview={applyingPreview}
                 onPlan={handlePlan}
