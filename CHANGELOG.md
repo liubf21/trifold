@@ -30,6 +30,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Hide archived Tasks and their Points from the Move Point destination selector and upstream/downstream link pickers (in both the Point drawer and Create Point modal).
 - With auto-advance on, a normal server restart no longer starts an unfinished DSH (without an opened session) or Cursor run over from scratch. The Point stays `failed` until you run it again, as after a crash, and automatic starts in that Goal wait until then.
 - Preserve real `stderr` failure messages on non-zero Cursor runs without a `result` frame, and append `stderr` detail under `Missing completed DSH final` for truncated DSH runs without letting unrelated warnings trigger auto-resume.
+- Each session event in the Point panel is one line again: number, kind, what happened and time. A long run can be scanned without scrolling past two or three lines per event.
 
 ## [0.11.0] - 2026-12-17
 
