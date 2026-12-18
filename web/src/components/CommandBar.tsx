@@ -1,6 +1,6 @@
 import { HarnessIcon } from './HarnessIcon.tsx';
 import { tr } from '../lib/i18n.ts';
-import { useState, type RefObject } from 'react';
+import { useState, useSyncExternalStore } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -38,26 +38,51 @@ interface RunActionsProps {
   children?: React.ReactNode;
 }
 
-export interface PlanDraft { instruction: string; harness?: HarnessKind }
+interface PlanDraft {
+  instruction: string;
+  harness?: HarnessKind;
+  preview?: { plan: PlanResult; instruction: string };
+  busy?: 'planning' | 'applying';
+}
+
+// Requests outlive the mounted composer. Only the composer needs to render on each keystroke.
+export function createPlanDrafts() {
+  const drafts = new Map<string, PlanDraft>();
+  const empty: PlanDraft = { instruction: '' };
+  const get = (id: string) => drafts.get(id) ?? empty;
+  const listeners = new Set<() => void>();
+  const notify = () => { for (const listener of listeners) listener(); };
+  return {
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    get,
+    update(id: string, changes: Partial<PlanDraft>) {
+      drafts.set(id, { ...get(id), ...changes });
+      notify();
+    },
+    delete(id: string) {
+      if (drafts.delete(id)) notify();
+    },
+    prune(goals: Goal[]) {
+      const ids = new Set(goals.map(g => g.id));
+      for (const id of drafts.keys()) if (!ids.has(id)) this.delete(id);
+    },
+  };
+}
 
 interface CommandBarProps extends Pick<RunActionsProps, 'disabled' | 'goal' | 'harnesses' | 'readyPointIds'> {
   defaultHarness?: HarnessKind;
   /** Points of Tasks that are not archived. */
   activePoints: Point[];
-  drafts: RefObject<Map<string, PlanDraft>>;
+  drafts: ReturnType<typeof createPlanDrafts>;
   onOpenPoint: (pointId: string) => void;
   onOpenHarnesses: () => void;
   pointsById: Map<string, Point>;
   edges: Edge[];
-  previewPlan: PlanResult | null;
-  /** The words that produced previewPlan. */
-  previewInstruction?: string;
-  planning: boolean;
-  applyingPreview: boolean;
   onPlan: (instruction: string, harness: HarnessKind) => Promise<void>;
-  /** Resolves to whether the plan was applied. */
-  onApplyPreview: (plan: PlanResult) => Promise<boolean>;
-  onDismissPreview: () => void;
+  onApplyPreview: (plan: PlanResult) => Promise<void>;
   onOpenInbox?: () => void;
 }
 
@@ -139,25 +164,16 @@ export function CommandBar({
   onOpenHarnesses,
   pointsById,
   edges,
-  previewPlan,
-  previewInstruction,
-  planning,
-  applyingPreview,
   onPlan,
   onApplyPreview,
-  onDismissPreview,
   onOpenInbox,
   drafts,
 }: CommandBarProps) {
-  const [draft, setDraft] = useState<PlanDraft>(() => drafts.current.get(goal.id) ?? { instruction: '' });
-  const updateDraft = (update: (prev: PlanDraft) => PlanDraft, targetGoalId = goal.id) => {
-    const next = update(drafts.current.get(targetGoalId) ?? { instruction: '' });
-    drafts.current.set(targetGoalId, next);
-    if (targetGoalId === goal.id) setDraft(next);
-  };
-  const { instruction, harness: chosenHarness } = draft;
-  const setInstruction = (instruction: string) => updateDraft(d => ({ ...d, instruction }));
-  const setHarness = (harness: HarnessKind) => updateDraft(d => ({ ...d, harness }));
+  const draft = useSyncExternalStore(drafts.subscribe, () => drafts.get(goal.id));
+  const { instruction, harness: chosenHarness, preview, busy } = draft;
+  const previewPlan = preview?.plan;
+  const planning = busy === 'planning';
+  const applyingPreview = busy === 'applying';
   const available = harnesses?.filter(h => h.available);
   const planners = harnesses?.filter(h => h.plannerAvailable ?? h.available);
   const harness = planners?.find(h => h.kind === (chosenHarness ?? defaultHarness))?.kind;
@@ -176,12 +192,11 @@ export function CommandBar({
   const gettingStarted = !goal.autoAdvance && !points.some(p => p.lastRunId || p.activeRunId);
   const noHarness = !available?.length;
   const noPlanner = !planners?.length;
-  const canSubmit = !disabled && !planning && !!harness && instruction.trim().length > 0;
+  const canSubmit = !disabled && !busy && !!harness && instruction.trim().length > 0;
 
   const handlePlan = async () => {
-    const text = instruction.trim();
     if (!canSubmit || !harness) return;
-    await onPlan(text, harness);
+    await onPlan(instruction, harness);
   };
 
   return (
@@ -282,7 +297,7 @@ export function CommandBar({
               <button
                 type="button"
                 className="tf-btn"
-                onClick={onDismissPreview}
+                onClick={() => drafts.update(goal.id, { preview: undefined })}
                 disabled={applyingPreview}
               >
                 <X size={14} />
@@ -291,15 +306,8 @@ export function CommandBar({
               <button
                 type="button"
                 className="tf-btn tf-btn-primary"
-                disabled={applyingPreview || previewPlan.ops.length === 0}
-                onClick={async () => {
-                  // Keep the words after a failure, and whatever was typed since this preview was asked for.
-                  const planned = previewInstruction;
-                  const targetGoalId = goal.id;
-                  if (await onApplyPreview(previewPlan)) {
-                    updateDraft(d => d.instruction.trim() === planned ? { ...d, instruction: '' } : d, targetGoalId);
-                  }
-                }}
+                disabled={!!busy || previewPlan.ops.length === 0}
+                onClick={() => void onApplyPreview(previewPlan)}
               >
                 {applyingPreview ? (
                   <Loader2 size={13} className="animate-spin" />
@@ -381,7 +389,7 @@ export function CommandBar({
           rows={1}
           disabled={disabled || planning}
           value={instruction}
-          onChange={(e) => setInstruction(e.target.value)}
+          onChange={(e) => drafts.update(goal.id, { instruction: e.target.value })}
           onKeyDown={(e) => {
             // Enter also confirms a word in a Chinese or Japanese input method.
             // Safari ends the composition first, and then only keyCode 229 tells.
@@ -398,7 +406,7 @@ export function CommandBar({
           <select
             value={harness ?? ''}
             title={!harness ? tr('执行器不可用，请重新选择') : undefined}
-            onChange={(e) => setHarness(e.target.value as HarnessKind)}
+            onChange={(e) => drafts.update(goal.id, { harness: e.target.value as HarnessKind })}
             disabled={disabled || planning || noPlanner}
             aria-label={tr('规划执行器')}
           >

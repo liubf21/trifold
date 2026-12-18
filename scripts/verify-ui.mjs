@@ -2265,6 +2265,13 @@ function createPageChecks(fixture, width, height) {
     } finally { window.fetch = fetch; }
   });
 
+  function planResponse(title) {
+    return Response.json({
+      summary: 'Split', plannerHarness: 'codex', applied: false, staledPointIds: [], createdPointIds: [],
+      ops: [{ op: 'create_task', title }],
+    });
+  }
+
   scenarios.set('plan preview after goal switch', async () => {
     const { fetch } = window;
     const reply = Promise.withResolvers();
@@ -2284,10 +2291,7 @@ function createPageChecks(fixture, width, height) {
       setVal(input, 'Split');
       await click('.tf-command-form button', '生成改动预览');
       await goal(fixture.target.title);
-      reply.resolve(Response.json({
-        summary: 'Split', plannerHarness: 'codex', applied: false, staledPointIds: [], createdPointIds: [],
-        ops: [{ op: 'create_task', title: 'Planned task' }],
-      }));
+      reply.resolve(planResponse('Planned task'));
       await audit('preview ready elsewhere', () => !!find('.tf-toast', '切回该目标查看'));
       check(!$(preview), 'preview leaked into another goal');
       await goal(main);
@@ -2301,6 +2305,79 @@ function createPageChecks(fixture, width, height) {
       setVal($('.tf-command-form textarea'), '');
       check(applied.length === 1 && applied[0] === '/api/goals/' + fixture.session.goalId + '/apply-patch',
         'wrong preview destination: ' + applied);
+    } finally { window.fetch = fetch; }
+  });
+
+  scenarios.set('independent goal previews', async () => {
+    const { fetch } = window;
+    const main = $(nav + ' button[aria-current="true"]').title;
+    const input = () => $('.tf-command-form textarea');
+    const preview = '.tf-plan-preview';
+    window.fetch = (url, init) => url.endsWith('/plan')
+      ? Promise.resolve(planResponse(JSON.parse(init.body).instruction)) : fetch(url, init);
+    async function generate(title) {
+      await wait(() => input() && !input().disabled, 'composer ready');
+      setVal(input(), title);
+      await click('.tf-command-form button', '生成改动预览');
+      await wait(() => find(preview, title), title);
+    }
+    try {
+      await generate('First task');
+      await goal(fixture.target.title);
+      await generate('Second task');
+      await goal(main);
+      await audit('first goal after second preview', () => cards() === fixture.count);
+      check(find(preview, 'First task'), 'the second goal overwrote the first preview');
+      if ($(preview)) await click(preview + ' button', '取消');
+      setVal(input(), '');
+      await goal(fixture.target.title);
+      await wait(() => input()?.value === 'Second task', 'second goal restored');
+      check(find(preview, 'Second task'), 'dismissing the first preview removed the second');
+      if ($(preview)) await click(preview + ' button', '取消');
+      setVal(input(), '');
+      await goal(main);
+      await wait(() => cards() === fixture.count, 'back to main goal');
+    } finally { window.fetch = fetch; }
+  });
+
+  scenarios.set('goal switch while applying preview', async () => {
+    const { fetch } = window;
+    const main = $(nav + ' button[aria-current="true"]').title;
+    const input = () => $('.tf-command-form textarea');
+    const reply = Promise.withResolvers();
+    let attempts = 0;
+    window.fetch = (url, init) => {
+      if (url.endsWith('/plan')) return Promise.resolve(planResponse('Apply me'));
+      if (url.endsWith('/apply-patch')) {
+        if (++attempts === 1) return Promise.resolve(Response.json({ error: 'Test apply failure' }, { status: 409 }));
+        return reply.promise;
+      }
+      return fetch(url, init);
+    };
+    try {
+      setVal(input(), ' Apply me ');
+      await click('.tf-command-form button', '生成改动预览');
+      await click('.tf-plan-preview button', '应用改动');
+      await wait(() => find('.tf-toast', 'Test apply failure'), 'failed apply notification');
+      check(input().value === ' Apply me ' && find('.tf-plan-preview', 'Apply me'), 'failed apply lost the draft or preview');
+      find('.tf-toast', 'Test apply failure').querySelector('button').click();
+      await click('.tf-plan-preview button', '应用改动');
+      await goal(fixture.target.title);
+      await wait(() => input() && !input().disabled, 'other composer');
+      setVal(input(), 'Other draft');
+      await goal(main);
+      await audit('applying after return', () => cards() === fixture.count && !!$('.tf-plan-preview .tf-btn-primary:disabled'));
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+      await frame();
+      check($('.tf-plan-preview') && attempts === 2, 'Escape dismissed a pending apply or the retry ran twice');
+      reply.resolve(Response.json({ staledPointIds: [] }));
+      await wait(() => !$('.tf-plan-preview'), 'delayed apply completed');
+      check(input().value === '', 'the remounted composer kept the applied draft');
+      await goal(fixture.target.title);
+      await wait(() => input()?.value === 'Other draft', 'other draft preserved');
+      setVal(input(), '');
+      await goal(main);
+      await wait(() => cards() === fixture.count, 'back to main goal');
     } finally { window.fetch = fetch; }
   });
 

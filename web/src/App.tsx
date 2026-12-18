@@ -71,7 +71,7 @@ import { GoalModal } from './components/GoalModal.tsx';
 import { PathField } from './components/PathField.tsx';
 import { Sidebar, TrifoldLogo } from './components/Sidebar.tsx';
 import { shortPath } from './lib/path.ts';
-import { CommandBar, RunActions, type PlanDraft } from './components/CommandBar.tsx';
+import { CommandBar, RunActions, createPlanDrafts } from './components/CommandBar.tsx';
 import type { AnswerPoint } from './components/DecisionForm.tsx';
 import { GraphCanvas } from './components/GraphCanvas.tsx';
 import { GlobalInbox, type DecisionScope } from './components/GlobalInbox.tsx';
@@ -146,7 +146,7 @@ export function App() {
   const refreshInbox = useRef<((id?: string) => void) | null>(null);
   const jumpTarget = useRef<Point | null>(null);
   // Kept here because the composer goes away while another Goal loads.
-  const planDrafts = useRef(new Map<string, PlanDraft>());
+  const [planDrafts] = useState(createPlanDrafts);
   const viewports = useRef(new Map<string, ViewportTransform>());
   const [selectedPointId, setSelectedPointId] = useState<string | null>(null);
   const [drawerInitialTab, setDrawerInitialTab] = useState<
@@ -169,11 +169,6 @@ export function App() {
   const [importMode, setImportMode] = useState<ImportMode | null>(null);
   const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(null);
 
-  // Planning can outlive a goal switch, so a preview belongs to the goal it was made for.
-  const [preview, setPreview] = useState<{ goalId: string; plan: PlanResult; instruction: string } | null>(null);
-  const previewPlan = preview?.goalId === selectedGoalId ? preview.plan : null;
-  const [planning, setPlanning] = useState(false);
-  const [applyingPreview, setApplyingPreview] = useState(false);
   const [runningReady, setRunningReady] = useState(false);
 
   const [liveEventTick, setLiveEventTick] = useState(0);
@@ -320,6 +315,7 @@ export function App() {
       const { goals: nextGoals } = await fetchGoals();
       if (seq !== goalsRequestSeqRef.current) return;
       setGoals(nextGoals);
+      planDrafts.prune(nextGoals);
       const current = currentGoalId.current;
       if (!current) {
         const next = (nextGoals.find((g) => !g.archived) ?? nextGoals[0])?.id ?? null;
@@ -330,13 +326,12 @@ export function App() {
       ) {
         clearScheduledRefresh();
         viewports.current.delete(current);
-        planDrafts.current.delete(current);
         setSelectedGoalId((nextGoals.find((g) => !g.archived) ?? nextGoals[0])?.id ?? null);
       }
     } catch {
       // Ignore transient background goal-list sync errors.
     }
-  }, [clearScheduledRefresh]);
+  }, [clearScheduledRefresh, planDrafts]);
 
   const scheduleGoalsRefresh = useCallback(() => {
     if (goalsRefreshTimerRef.current !== null) return;
@@ -455,13 +450,14 @@ export function App() {
         setJumpBackStack([]);
         return;
       }
-      if (previewPlan) {
-        setPreview(null);
+      if (selectedGoalId) {
+        const draft = planDrafts.get(selectedGoalId);
+        if (draft.preview && draft.busy !== 'applying') planDrafts.update(selectedGoalId, { preview: undefined });
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [importMode, goalModal, settingsTab, createPointModal.open, selectedPointId, previewPlan]);
+  }, [importMode, goalModal, settingsTab, createPointModal.open, selectedPointId, selectedGoalId, planDrafts]);
 
   // Derived graph collections
   const starter = showEnglishStarter(snapshot?.goal);
@@ -622,7 +618,7 @@ export function App() {
     try {
       await deleteGoal(goalId);
       viewports.current.delete(goalId);
-      planDrafts.current.delete(goalId);
+      planDrafts.delete(goalId);
       if (currentGoalId.current === goalId) {
         clearScheduledRefresh();
         currentGoalId.current = null;
@@ -956,39 +952,48 @@ export function App() {
   };
 
   const handlePlan = async (instruction: string, harness: HarnessKind) => {
-    if (!selectedGoalId) return;
+    if (!selectedGoalId || planDrafts.get(selectedGoalId).busy) return;
     const goalId = selectedGoalId;
     const goalTitle = goals.find((g) => g.id === goalId)?.title;
-    setPlanning(true);
+    planDrafts.update(goalId, { busy: 'planning' });
     try {
       const result = await planGoal(goalId, {
-        instruction,
+        instruction: instruction.trim(),
         harness,
         apply: false,
       });
-      setPreview({ goalId, plan: result, instruction });
+      if (planDrafts.get(goalId).busy !== 'planning') return;
+      planDrafts.update(goalId, { preview: { plan: result, instruction }, busy: undefined });
       if (goalId !== currentGoalId.current) {
         pushToast(tr('「{0}」的改动预览已生成，切回该目标查看', goalTitle ?? goalId));
       }
     } catch (err) {
+      if (planDrafts.get(goalId).busy !== 'planning') return;
+      planDrafts.update(goalId, { busy: undefined });
       pushToast(tr('规划失败：{0}', getErrorMessage(err)), 'error');
-    } finally {
-      setPlanning(false);
     }
   };
 
   // Apply the exact reviewed GraphPatchOp list atomically via the lock-sovereign server owner
-  const handleApplyPreview = async (plan: PlanResult): Promise<boolean> => {
-    if (!preview || preview.plan !== plan || preview.goalId !== currentGoalId.current || applyingPreview) return false;
-    const { goalId } = preview;
+  const handleApplyPreview = async (plan: PlanResult) => {
+    const goalId = selectedGoalId;
+    if (!goalId || goalId !== currentGoalId.current) return;
+    const { preview, busy } = planDrafts.get(goalId);
+    if (busy || preview?.plan !== plan) return;
     const seq = graphRequestSeqRef.current;
-    setApplyingPreview(true);
+    planDrafts.update(goalId, { busy: 'applying' });
     try {
       const res = await applyGoalPatch(goalId, {
         ops: plan.ops,
         reason: plan.summary ? tr('应用规划预览: {0}', plan.summary.slice(0, 60)) : tr('应用图谱改动预览'),
       });
-      setPreview(current => current === preview ? null : current);
+      const current = planDrafts.get(goalId);
+      if (current.preview === preview) {
+        planDrafts.update(goalId, {
+          preview: undefined,
+          instruction: current.instruction === preview.instruction ? '' : current.instruction,
+        });
+      }
       if (goalId === currentGoalId.current && res.snapshot && seq === graphRequestSeqRef.current) {
         ++graphRequestSeqRef.current;
         setSnapshot(res.snapshot);
@@ -1001,12 +1006,10 @@ export function App() {
           : tr('已应用 {0} 项图谱改动', plan.ops.length),
         res.staledPointIds.length > 0 ? 'warning' : 'info',
       );
-      return true;
     } catch (err) {
       pushToast(tr('应用预览失败：{0}', getErrorMessage(err)), 'error');
-      return false;
     } finally {
-      setApplyingPreview(false);
+      if (planDrafts.get(goalId).busy === 'applying') planDrafts.update(goalId, { busy: undefined });
     }
   };
 
@@ -1445,13 +1448,8 @@ export function App() {
                 onOpenHarnesses={() => setSettingsTab('harnesses')}
                 pointsById={pointsById}
                 edges={edges}
-                previewPlan={previewPlan}
-                previewInstruction={preview?.instruction}
-                planning={planning}
-                applyingPreview={applyingPreview}
                 onPlan={handlePlan}
                 onApplyPreview={handleApplyPreview}
-                onDismissPreview={() => setPreview(null)}
                 defaultHarness={health?.settings?.defaultHarness}
                 activePoints={activePoints}
                 onOpenInbox={activeView === 'inbox' ? undefined : () => {
