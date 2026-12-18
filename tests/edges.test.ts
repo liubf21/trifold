@@ -32,21 +32,26 @@ test('no line runs behind a card it does not join', () => {
   }
 });
 
-test('a Task box covers only its own columns, and boxes never overlap', () => {
+test('each Task gets a full-width left-aligned horizontal lane and boxes never overlap', () => {
   const tasks = [0, 1, 2].map(i => ({ id: `t${i}`, title: '', position: i }) as unknown as Task);
   const points = ['t0-a', 't0-b', 't1-c', 't1-d', 't2-e'].map((id, i) => ({ id, taskId: id.slice(0, 2), title: '', status: 'pending', createdAt: String(i) }) as unknown as Point);
   const edges = [['t0-a', 't0-b'], ['t0-b', 't1-c'], ['t1-c', 't1-d'], ['t0-a', 't2-e']].map(([from, to]) =>
     ({ id: `${from}>${to}`, fromPointId: from, toPointId: to }) as unknown as Edge);
   for (const archived of [new Map(), new Map([['t1-c', [points[0]!]]])]) {
-    const { lanes, nodes } = computeGraphLayout(tasks, points, edges, [], archived);
+    const { lanes, nodes, nodesById, edges: drawn } = computeGraphLayout(tasks, points, edges, [], archived);
+    assert.equal(drawn.length, edges.length);
     for (const n of nodes) {
       const l = lanes.find(lane => lane.taskId === n.taskId)!;
       assert.ok(n.x > l.x && n.x + n.width < l.x + l.width && n.y > l.y && n.y + n.height < l.y + l.height);
     }
     for (const [i, a] of lanes.entries()) for (const b of lanes.slice(i + 1)) {
-      assert.ok(a.x + a.width <= b.x || b.x + b.width <= a.x || a.y + a.height <= b.y || b.y + b.height <= a.y, `${a.taskId} overlaps ${b.taskId}`);
+      assert.equal(a.x, b.x, 'lanes share the same left edge');
+      assert.equal(a.width, b.width, 'lanes share the same width');
+      assert.ok(a.y + a.height < b.y, `${b.taskId} stacks strictly below ${a.taskId}`);
     }
-    assert.equal(lanes[1]!.y, lanes[0]!.y, 'a later step sits beside the first, not below it');
+    // Cross-Task downstream still starts at column 0 in its own lane (backward edge is allowed).
+    assert.equal(nodesById.get('t1-c')!.col, 0);
+    assert.equal(nodesById.get('t1-c')!.x, nodesById.get('t0-a')!.x);
   }
 });
 
@@ -76,4 +81,84 @@ test('a change on the right never reorders the first column', () => {
     const { nodesById } = computeGraphLayout([task], points, pairs.map(link), [], new Map());
     assert.ok(nodesById.get('a')!.y < nodesById.get('b')!.y);
   }
+});
+
+test('new children extend straight right without drifting to the vertical middle', () => {
+  const task = { id: 't', title: 'T', position: 0 } as unknown as Task;
+  const pt = (id: string, i: number) => ({ id, taskId: 't', title: '', status: 'pending', createdAt: String(i).padStart(2, '0') }) as unknown as Point;
+  const link = (from: string, to: string) => ({ id: `${from}>${to}`, fromPointId: from, toPointId: to }) as unknown as Edge;
+
+  const base = computeGraphLayout([task], [pt('a', 0), pt('b', 1), pt('a1', 2)], [link('a', 'a1')], [], new Map());
+  assert.equal(base.nodesById.get('a1')!.y, base.nodesById.get('a')!.y);
+
+  const extended = computeGraphLayout(
+    [task],
+    [pt('a', 0), pt('b', 1), pt('a1', 2), pt('b1', 3), pt('a2', 4)],
+    [link('a', 'a1'), link('b', 'b1'), link('a1', 'a2')],
+    [],
+    new Map(),
+  );
+  for (const id of ['a', 'b', 'a1']) {
+    assert.equal(extended.nodesById.get(id)!.y, base.nodesById.get(id)!.y, `${id} shifted vertically`);
+  }
+  assert.equal(extended.nodesById.get('b1')!.y, extended.nodesById.get('b')!.y);
+  assert.equal(extended.nodesById.get('a2')!.y, extended.nodesById.get('a1')!.y);
+});
+
+test('fan-out takes the first free row downward in the same column without moving existing nodes', () => {
+  const task = { id: 't', title: 'T', position: 0 } as unknown as Task;
+  const pt = (id: string, i: number) => ({ id, taskId: 't', title: '', status: 'pending', createdAt: String(i).padStart(2, '0') }) as unknown as Point;
+  const link = (from: string, to: string) => ({ id: `${from}>${to}`, fromPointId: from, toPointId: to }) as unknown as Edge;
+
+  // Fan-out from A picks (1, 1) (first free in col 1); B -> B1 then drops to (1, 2); existing nodes stay pinned.
+  const before = computeGraphLayout(
+    [task],
+    [pt('a', 0), pt('b', 1), pt('a1', 2)],
+    [link('a', 'a1')],
+    [],
+    new Map(),
+  );
+  const afterFanOut = computeGraphLayout(
+    [task],
+    [pt('a', 0), pt('b', 1), pt('a1', 2), pt('a2', 3), pt('b1', 4)],
+    [link('a', 'a1'), link('a', 'a2'), link('b', 'b1')],
+    [],
+    new Map(),
+  );
+  for (const id of ['a', 'b', 'a1']) {
+    assert.equal(afterFanOut.nodesById.get(id)!.y, before.nodesById.get(id)!.y, `${id} shifted vertically`);
+  }
+  assert.equal(afterFanOut.nodesById.get('a2')!.rowInCol, 1);
+  assert.equal(afterFanOut.nodesById.get('b1')!.rowInCol, 2);
+
+  // An earlier branch occupying row 1 at col 1 does not leave an empty gap at col 3.
+  const distant = computeGraphLayout(
+    [task],
+    [pt('a', 0), pt('a1', 1), pt('old', 2), pt('a2', 3), pt('a3', 4), pt('branch', 5)],
+    [link('a', 'a1'), link('a', 'old'), link('a1', 'a2'), link('a2', 'a3'), link('a2', 'branch')],
+    [],
+    new Map(),
+  );
+  assert.equal(distant.nodesById.get('old')!.rowInCol, 1);
+  assert.equal(distant.nodesById.get('branch')!.col, 3);
+  assert.equal(distant.nodesById.get('branch')!.rowInCol, 1);
+});
+
+test('sparse assigned rows stay inside the lane bounds', () => {
+  const task = { id: 't', title: 'T', position: 0 } as unknown as Task;
+  const pt = (id: string, i: number) => ({ id, taskId: 't', title: '', status: 'pending', createdAt: String(i).padStart(2, '0') }) as unknown as Point;
+  const link = (from: string, to: string) => ({ id: `${from}>${to}`, fromPointId: from, toPointId: to }) as unknown as Edge;
+
+  const layout = computeGraphLayout(
+    [task],
+    [pt('a', 0), pt('b', 1), pt('c', 2), pt('c1', 3)],
+    [link('c', 'c1')],
+    [],
+    new Map(),
+  );
+  const lane = layout.lanes[0]!;
+  for (const n of layout.nodes) {
+    assert.ok(n.y >= lane.y && n.y + n.height <= lane.y + lane.height, `${n.point.id} overflowed lane`);
+  }
+  assert.equal(layout.nodesById.get('c1')!.y, layout.nodesById.get('c')!.y);
 });
