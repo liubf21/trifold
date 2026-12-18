@@ -31,9 +31,9 @@ npx trifold
 
 浏览器会自动打开 [本地界面](http://127.0.0.1:4319)。保持终端运行，按 Ctrl+C 停止服务。
 
-启动时若没有目标，Trifold 会自动创建「**新手示例 · 给待办清单加功能**」。点 **先做选择** → 选一个功能 → **确认决定**。看到 **运行就绪步骤 (2)**，就可以并行设计操作流程和编写测试用例了。到这里无需安装 AI 工具，也不会调用模型。
+启动时若没有目标，Trifold 会自动创建「**新手示例 · 给待办清单加功能**」。点 **先做选择** → 选一个功能 → **确认决定**。看到 **运行就绪点 (2)**，就可以并行设计操作流程和编写测试用例了。到这里无需安装 AI 工具，也不会调用模型。
 
-界面默认跟随浏览器语言，点侧栏顶部 **Trifold** 旁的语言图标可切换 English / 简体中文。
+界面默认跟随浏览器语言，点侧栏底部的语言图标（或在 **设置** 中）可切换 English / 简体中文。点侧栏顶部的 **总览** 可跨目标查看运行中、待拍板、失败及最近 1 小时完成的探索点。
 
 [**图文上手：跑完示例、新建自己的目标、排查工具离线**](./docs/getting-started.zh-CN.md) · [从源码启动](./CONTRIBUTING.md#run-a-local-checkout)
 
@@ -58,7 +58,7 @@ trifold wait --goal "$goal" --timeout 300
 - `npx trifold doctor` 检查本机环境，不启动服务、不验证账号。给 Agent 使用时加 `--json`。
 - `npx trifold install-skill` 将可选的 Skill 写入 `~/.agents/skills/trifold/SKILL.md`，会替换同名文件。用 `--dir <目录>` 指定存放 `SKILL.md` 的目录。
 - `npx trifold --no-open --host 127.0.0.1 --port 0 --data-dir ./demo-data` 不打开浏览器，自动分配端口并打印地址。默认数据目录为 `~/.trifold`。请保持本机访问，不要把服务暴露到公网。
-- 开发 Trifold 时，`npm start -- --watch`（或 `trifold serve --watch`）会等待执行器和规划器结束后再[更新后端](docs/agent-playbook.md#33-safe-rebuild--restart-after-code-edits)。仅用于可信代码；恢复自动推进可能产生费用。
+- 开发 Trifold 时，可用 `trifold serve --supervised` 启用显式平滑重载（通过 `trifold reload --yes` 触发，不监听文件变化），或用 `npm start -- --watch`（`trifold serve --watch`）等待执行器和规划器结束后再[更新后端](docs/agent-playbook.md#33-safe-rebuild--restart-after-code-edits)。仅用于可信代码；恢复自动推进可能产生费用。
 
 常用时可执行 `npm install -g trifold`，之后直接用 `trifold`、`trifold doctor` 和 `trifold install-skill`。`trifold serve` 仍只启动服务，不打开浏览器。
 
@@ -101,13 +101,13 @@ Trifold 的设计建立在下面四个判断上：
 
 [自动推进](./docs/agent-playbook.md#13-operator-execution-pattern-parallel-waves--gates)**默认关闭**，开启时或开启后重启服务均可能产生费用。临时失败或中断后，支持的执行器最多可[自动续跑两次](./docs/agent-playbook.md#unattended-recovery)。归档任务和手动停止的探索点不会自动重启。它无需调用规划模型，每个目标最多并发运行三个就绪的 `pending` 探索点。未归档任务中有探索点执行失败时，整个目标暂停自动启动新步骤；人工决策关卡（`needs_human`）仅阻断其下游步骤，无关分支可继续推进；正在运行的步骤不受影响。
 
-`trifold archive-task "$task"` 让任务退出规划和就绪调度，不停止已有运行，不删除历史，依赖仍然有效。用 `trifold restore-task "$task"` 恢复。`trifold edit "$point" --effort medium` 设置单个探索点的思考强度偏好，`--effort default` 恢复默认。Cursor 和 DSH 不支持单独设置强度。
+可用 `trifold create-task`、`trifold archive-task "$task"` 与 `trifold restore-task "$task"` 新建、归档或恢复任务（运行中的 Agent 也可在当前目标内按授权调用）。归档会让任务退出规划和就绪调度，不停止已有运行，不删除历史，依赖仍然有效。`trifold edit "$point" --effort medium` 设置单个探索点的思考强度偏好，`--effort default` 恢复默认。Cursor 和 DSH 不支持单独设置强度。
 
 [可移植 Skill](./skills/trifold/SKILL.md) 指导 Agent 按需取证、请求人工决策和提交结果。不同工具的安装目录见[各执行器的安装路径](./docs/agent-playbook.md#21-worker-skill-and-injected-environment-variables)。
 
 ### 导入原生 Session
 
-如果排查或开发已经进行到一半，可点击侧栏的 **导入本地会话**，把 Antigravity、Claude Code、Codex、Cursor 或 DSH 的可用历史会话整理为目标，回看记录或接着做。
+如果排查或开发已经进行到一半，可点击侧栏的 **导入原生 Session**，把 Antigravity、Claude Code、Codex、Cursor 或 DSH 的可用历史会话整理为目标，回看记录或接着做。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/liubf21/trifold/main/docs/assets/trifold-hero-dark.png">

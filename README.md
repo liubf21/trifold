@@ -33,7 +33,7 @@ Your browser opens [the local app](http://127.0.0.1:4319). Keep the terminal run
 
 If you have no goals at startup, Trifold creates **Starter · Add a to-do feature**. Click **Make a choice**, pick a feature and click **Save decision**. **Run ready (2)** means you can now design the user flow and write test cases in parallel. No AI tool or model call is needed to get this far.
 
-The interface follows your browser language. Click the language icon beside **Trifold** to switch between English and 简体中文.
+The interface follows your browser language. Use the language picker at the bottom of the sidebar (or in **Settings**) to switch between English and 简体中文. Open **Overview** in the sidebar to watch running, awaiting-review, failed, and recently completed (last hour) Points across all unarchived Goals.
 
 [**Illustrated guide: finish the example, start your own project and troubleshoot setup**](./docs/getting-started.md) · [Run a checkout](./CONTRIBUTING.md#run-a-local-checkout)
 
@@ -58,7 +58,7 @@ trifold wait --goal "$goal" --timeout 300
 - `npx trifold doctor` checks local prerequisites without starting a server or testing login. Add `--json` for agents.
 - `npx trifold install-skill` writes the optional Skill to `~/.agents/skills/trifold/SKILL.md`, replacing any previous copy. Use `--dir <directory>` to choose the folder containing `SKILL.md`.
 - `npx trifold --no-open --host 127.0.0.1 --port 0 --data-dir ./demo-data` skips the browser, picks a free port and prints the URL. The default data directory is `~/.trifold`. Keep the server on loopback; don't expose it to the public internet.
-- Developing Trifold? `npm start -- --watch` (or `trifold serve --watch`) waits for workers and planners to finish before [reloading the backend](docs/agent-playbook.md#33-safe-rebuild--restart-after-code-edits). Use only with trusted code. Deferred auto-advance can start paid work.
+- Developing Trifold? Start with `trifold serve --supervised` for explicit graceful reloads (`trifold reload --yes`, no file watching), or `npm start -- --watch` (`trifold serve --watch`) to [reload the backend](docs/agent-playbook.md#33-safe-rebuild--restart-after-code-edits) after workers and planners finish. Use only with trusted code. Deferred auto-advance can start paid work.
 
 For regular use, `npm install -g trifold` gives you `trifold`, `trifold doctor` and `trifold install-skill`. The explicit `trifold serve` command stays headless.
 
@@ -101,7 +101,7 @@ Suppose you switch from “Complete multiple tasks” to “Due date reminders�
 
 [Auto-advance](./docs/agent-playbook.md#13-operator-execution-pattern-parallel-waves--gates) is **off by default**. Enabling it or restarting the server while it is on can start paid work. Eligible workers can [resume automatically](./docs/agent-playbook.md#unattended-recovery) up to twice after temporary failures or interruptions. Archived Tasks and manually stopped Points do not restart automatically. It fills up to three slots per Goal with ready `pending` Points, without a planner call. A failure in an unarchived Task pauses new automatic starts across the Goal; a human gate blocks only its downstream steps while unrelated branches continue. Running agents continue.
 
-`trifold archive-task "$task"` removes a Task from planning and ready waves without stopping live work or losing history. Dependencies still count. Use `trifold restore-task "$task"` to bring it back. Set a Point's preferred effort with `trifold edit "$point" --effort medium`; `--effort default` clears it. Cursor and DSH have no separate effort setting.
+Create, hide or restore Tasks with `trifold create-task`, `trifold archive-task "$task"` and `trifold restore-task "$task"` (active workers can also use these within their own Goal when authorized). Archiving removes a Task from planning and ready waves without stopping live work or losing history; dependencies still count. Set a Point's preferred effort with `trifold edit "$point" --effort medium`; `--effort default` clears it. Cursor and DSH have no separate effort setting.
 
 The [portable Skill](./skills/trifold/SKILL.md) teaches workers how to read evidence, ask a human and report results. See [per-harness paths](./docs/agent-playbook.md#21-worker-skill-and-injected-environment-variables).
 
