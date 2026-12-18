@@ -531,7 +531,7 @@ pre {
 
 .tf-topbar {
   container-type: inline-size;
-  height: 63px;
+  height: var(--topbar-height, 63px);
   flex-shrink: 0;
   display: flex;
   align-items: center;
@@ -570,7 +570,7 @@ pre {
 /* Opens right at the button that asked for it. Browsers without anchors put it in the corner below the header. */
 .tf-popover {
   position: fixed;
-  inset: 63px auto auto 16px;
+  inset: var(--topbar-height, 63px) auto auto 16px;
   margin: 0;
   width: min(340px, calc(100vw - 32px));
   max-height: 75dvh;
@@ -987,14 +987,26 @@ pre {
   }
 }
 
-/* Three panes from 1280px, two from 1080px, one below. The canvas holds its cards still while it resizes. */
-@media (width >= 1280px) {
+/* Dock navigation from 1200px. App decides whether to collapse it beside details. */
+@media (width >= 1200px) {
   .tf-shell[data-sidebar-collapsed="true"] .tf-sidebar {
     display: none;
   }
 }
 
 @media (width >= 1080px) {
+  .tf-shell {
+    --topbar-height: 51px;
+  }
+
+  .tf-viewbar {
+    min-height: 50px;
+  }
+
+  .tf-viewtabs {
+    margin-block: 4px;
+  }
+
   .tf-workspace-body .tf-drawer {
     position: relative;
     flex: none;
@@ -3588,7 +3600,7 @@ pre.tf-raw {
   display: none;
 }
 
-@media (width < 1280px) {
+@media (width < 1200px) {
   .tf-topbar .tf-sidebar-toggle {
     display: none;
   }

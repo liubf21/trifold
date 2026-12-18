@@ -94,6 +94,13 @@ interface ToastItem {
 
 const STORAGE_THEME_KEY = 'trifold-theme';
 
+const compactDesktop = matchMedia('(1200px <= width < 1440px)');
+
+function subscribeCompactDesktop(notify: () => void) {
+  compactDesktop.addEventListener('change', notify);
+  return () => compactDesktop.removeEventListener('change', notify);
+}
+
 export function App() {
   const locale = useSyncExternalStore(subscribeLanguage, language);
   // "Follow the browser" and the language it resolves to look the same above; the selectors still differ.
@@ -160,7 +167,8 @@ export function App() {
   const [focusedTaskId, setFocusedTaskId] = useState<string | null>(null);
 
   const [sidebarOpen, setSidebarOpen] = useState(false);
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [sidebarOverride, setSidebarOverride] = useState<'expanded' | 'collapsed' | null>(null);
+  const compact = useSyncExternalStore(subscribeCompactDesktop, () => compactDesktop.matches);
   // Closed until asked for, except where an empty Goal needs somewhere to start.
   const [goalModal, setGoalModal] = useState<{ goal?: Goal; focusBackground?: boolean } | null>(null);
   const [createPointModal, setCreatePointModal] = useState<{
@@ -1096,6 +1104,7 @@ export function App() {
   );
 
   const selectedGoal = goals.find((g) => g.id === selectedGoalId);
+  const sidebarCollapsed = sidebarOverride === null ? compact && !!selectedPoint : sidebarOverride === 'collapsed';
   const sidebarAction = sidebarCollapsed ? tr('展开侧边栏') : tr('收起侧边栏');
   const remoteInfo = selectedGoal?.remote ? tr('查看 SSH 会话 · {0}:{1}\n本地暂存目录：{2}',
     selectedGoal.remote.sshTarget, selectedGoal.remote.remoteCwd, selectedGoal.cwd) : undefined;
@@ -1161,7 +1170,7 @@ export function App() {
               aria-expanded={!sidebarCollapsed}
               aria-label={sidebarAction}
               title={sidebarAction}
-              onClick={() => setSidebarCollapsed(value => !value)}
+              onClick={() => setSidebarOverride(sidebarCollapsed ? 'expanded' : 'collapsed')}
             >
               {sidebarCollapsed ? <PanelLeftOpen size={17} /> : <PanelLeftClose size={17} />}
             </button>

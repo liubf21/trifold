@@ -16,7 +16,9 @@ Click **Make a choice**. Pick **Complete multiple tasks** or enter your own feat
 
 Close the panel. Your choice appears on the first card. **Run ready (2)** means two steps have the information they need, not that an AI tool is installed. You can stop here to avoid model calls.
 
-On a small screen, switch to **List** and use **Plan** to hide the planning input without losing your draft. Tap the goal title to see the full name, folder and reported usage. On desktop, collapse the sidebar for more room beside an open details panel.
+On a small screen, switch to **List** and use **Plan** to hide the planning input without losing your draft. Tap the goal title to see the full name, folder and reported usage.
+
+At viewport widths of 1200–1439 pixels, opening Point details collapses the sidebar and closing details brings it back. If you expand or collapse the sidebar yourself, that choice takes priority until you reload the page. When you open details on the graph, Trifold tries to show the selected Point and one direct input together at your current zoom.
 
 ## 2. Write the development ticket with AI
 

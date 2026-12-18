@@ -44,7 +44,7 @@ import {
   runningRunId,
 } from '../lib/layout.ts';
 import { isActiveHumanGate } from '../../../shared/human-gate.ts';
-import { inReach, shows, touches, zoomAt, hold, nearest, reveal, type ViewportTransform } from '../lib/viewport.ts';
+import { inReach, shows, touches, zoomAt, hold, nearest, reveal, revealWithInput, type ViewportTransform } from '../lib/viewport.ts';
 import { pointPreview } from './MarkdownView.tsx';
 import { RunProgress } from './RunProgress.tsx';
 import { StatusLabel } from './StatusIcon.tsx';
@@ -431,7 +431,7 @@ export function GraphCanvas({
   }, [goalId, empty, viewports, applyTransform, updateTransform, fitView]);
 
   const settled = useRef<{
-    pane: DOMRect; layout: typeof layout; selected: string | null; beside: boolean; wide: boolean;
+    pane: DOMRect; layout: typeof layout; selected: string | null; beside: boolean;
     view: ViewportTransform; pushed: number;
   } | null>(null);
 
@@ -444,9 +444,8 @@ export function GraphCanvas({
     paneRectRef.current = pane;
     if (view === UNFITTED_VIEW) return;
     const last = settled.current;
-    // The same breakpoints as trifold.css: below 1080px the panel covers the canvas, from 1280px the sidebar is docked.
+    // Below 1080px the panel covers the canvas (see trifold.css).
     const beside = matchMedia('(width >= 1080px)').matches;
-    const wide = matchMedia('(width >= 1280px)').matches;
     // A card deleted elsewhere stays in selectedPointId, but its panel is gone.
     const node = selectedPointId ? layout.nodesById.get(selectedPointId) : undefined;
     const selectedId = node?.point.id ?? null;
@@ -462,28 +461,38 @@ export function GraphCanvas({
       last ? hold(v, last.pane, pane, anchor, anchor && layout.nodesById.get(anchor.point.id)) : v;
 
     // A sidebar that appears would cover the first column. Push the graph clear of it, and take exactly that push
-    // back when a shrinking window removes the sidebar again, unless the reader has moved the graph since.
+    // back when the sidebar leaves the layout, unless the reader has moved the graph since.
+    const selected = beside ? node : undefined;
+    const restore = detour.current?.view === view && !(selectionChanged && last?.selected && selectedId)
+      ? detour.current.home : undefined;
     let push = 0;
     let pushed = last?.view === view ? last.pushed : 0;
     if (last && pane.left > last.pane.left) {
-      const edge = (CANVAS_PAD + LANE_PADDING_X) * view.scale;
-      if (view.x + edge >= 0 && held(view).x + edge < 0) pushed = push = view.x - held(view).x;
-    } else if (last?.wide && !wide) {
-      if (pane.left < last.pane.left) push = -pushed;
+      // On close, protect the original first column, not the temporary pan to the selected card.
+      const origin = selected ? view : restore ?? view;
+      const edge = (CANVAS_PAD + LANE_PADDING_X) * origin.scale;
+      if (origin.x + edge >= 0 && held(origin).x + edge < 0) pushed = push = origin.x - held(origin).x;
+    } else if (last && pane.left === 0 && last.pane.left > 0) {
+      push = -pushed;
       pushed = 0;
     }
     const moved = (v: ViewportTransform) => (push ? { ...held(v), x: held(v).x + push } : held(v));
     // Closing the panel undoes the detour. Panning by hand or moving on to another card makes it permanent.
     const shown = moved(view);
-    let home = detour.current?.view === view && !(selectionChanged && last?.selected && selectedId)
-      ? moved(detour.current.home) : undefined;
-    const selected = beside ? node : undefined;
+    let home = restore && moved(restore);
     let next = shown;
     if (!selected) {
       next = home ?? shown;
       home = undefined;
     } else if (selectionChanged || wasVisible || !last?.beside) {
-      next = reveal(shown, selected, pane);
+      if (last && !last.selected && !view.whole) {
+        const inputs = layout.edges
+          .filter(({ edge }) => edge.toPointId === selectedId)
+          .map(({ edge }) => layout.nodesById.get(edge.fromPointId)!);
+        next = revealWithInput(shown, selected, pane, inputs);
+      } else {
+        next = reveal(shown, selected, pane);
+      }
       if (next !== shown) home ??= shown;
     }
     // Whoever asked for the whole graph keeps seeing it while panels open and close and Points come and go.
@@ -496,7 +505,7 @@ export function GraphCanvas({
     // Whatever the reader was looking at may be gone, for example with an archived Task.
     if (last && layout !== last.layout) next = inReach(next, layout, pane);
     detour.current = home ? { view: next, home } : null;
-    settled.current = { pane, layout, selected: selectedId, beside, wide, view: next, pushed };
+    settled.current = { pane, layout, selected: selectedId, beside, view: next, pushed };
     viewports.current.set(goalId, home ?? next);
     if (next === view) return;
     cancelAnimations();
