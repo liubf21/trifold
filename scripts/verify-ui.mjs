@@ -1647,10 +1647,10 @@ function createPageChecks(fixture, width, height) {
       $(decision).requestSubmit();
       await audit('live gate', () => !!find('.tf-point-actions button:enabled', '停止'));
       await click(decision + ' button', 'Approve');
-      check($(decision + ' button[type="submit"]').disabled &&
-        !!find(decision, '请等当前运行结束'), 'do not start a second run while the worker exits');
+      check(!$(decision + ' button[type="submit"]').disabled &&
+        !!find(decision, '当前运行正在收尾'), 'allow submitting while the asking worker exits');
       await click('.tf-point-actions button', '停止');
-      await wait(() => !find('.tf-point-actions button', '停止') && !$(decision + ' button[type="submit"]').disabled, 'stopped gate');
+      await wait(() => !find('.tf-point-actions button', '停止') && !find(decision, '当前运行正在收尾'), 'stopped gate');
       check(!$(decision + ' button[type="submit"]').disabled &&
         $(decision + ' textarea').value === 'Approve', 'enable continuation without losing the draft after exit');
       check(requests[2]?.url === `/api/points/${fixture.gate.id}/answer` && requests[2].rerunPoint &&

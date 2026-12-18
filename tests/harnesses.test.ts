@@ -1379,6 +1379,94 @@ test('answer-and-resume carries a revised Goal brief to the worker that asked', 
   assert.match(resumed.compiledPrompt, /UTC/);
 });
 
+test('answer with rerunPoint waits for the exiting asking worker before resuming', { timeout: 10000 }, async t => {
+  const { goalId, store, runner, bin, create, apiUrl } = await httpFixture(t);
+  const pointId = create('AskLive');
+  const release = join(store.dataDir, 'release-worker');
+  const log = join(store.dataDir, 'runs.log');
+  writeFileSync(bin, `#!/usr/bin/env node
+const fs = require('node:fs');
+const { TRIFOLD_API_URL, TRIFOLD_POINT_ID, TRIFOLD_RUN_ID } = process.env;
+const send = obj => console.log(JSON.stringify(obj));
+const resume = process.argv.includes('resume');
+fs.appendFileSync(${JSON.stringify(log)}, (resume ? 'start:2\\n' : 'start:1\\n'));
+(async () => {
+  if (!resume) {
+    const res = await fetch(TRIFOLD_API_URL + '/api/points/' + TRIFOLD_POINT_ID + '/agent/ask-human', {
+      method: 'POST', body: JSON.stringify({ question: 'Continue?', runId: TRIFOLD_RUN_ID }),
+    });
+    if (!res.ok) process.exit(1);
+    while (!fs.existsSync(${JSON.stringify(release)})) await new Promise(r => setTimeout(r, 15));
+    // Emit session ID late (right before exit) so rerun must re-read latest nativeSessionId.
+    send({ type: 'thread.started', thread_id: 'ask-thread' });
+    fs.appendFileSync(${JSON.stringify(log)}, 'exit:1\\n');
+  } else {
+    send({ type: 'item.completed', item: { type: 'agent_message', text: 'Continued cleanly' } });
+    fs.appendFileSync(${JSON.stringify(log)}, 'exit:2\\n');
+  }
+})();
+`, { mode: 0o755 });
+  await runner.startPointRun({ pointId });
+  while (store.getPoint(pointId)?.status !== 'needs_human') await new Promise(r => setTimeout(r, 15));
+  const asking = store.getPoint(pointId)!;
+  assert.ok(asking.activeRunId, 'asking worker should still be active');
+  const questionId = store.getGoalGraphSnapshot(goalId, [])!.points.find(p => p.id === pointId)!.questionId;
+  assert.ok(questionId);
+
+  // Bounded timeout fails closed without killing the worker or applying the answer.
+  await assert.rejects(
+    () => runner.waitForRunExit(pointId, asking.activeRunId!, 40),
+    /still exiting/,
+  );
+  assert.equal(store.getPoint(pointId)?.status, 'needs_human');
+  assert.equal(store.getPoint(pointId)?.activeRunId, asking.activeRunId);
+
+  const answerPromise = fetch(apiUrl + '/api/points/' + pointId + '/answer', {
+    method: 'POST', body: JSON.stringify({ questionId, answer: 'Yes', rerunPoint: true }),
+  });
+  await new Promise(r => setTimeout(r, 60));
+  assert.equal(readFileSync(log, 'utf8'), 'start:1\n', 'must not launch rerun before asking worker exits');
+  assert.equal(store.getPoint(pointId)?.status, 'needs_human');
+
+  writeFileSync(release, 'go');
+  const res = await answerPromise;
+  assert.equal(res.status, 200);
+  while (runner.getLiveRunIds().length) await new Promise(r => setTimeout(r, 15));
+  assert.equal(readFileSync(log, 'utf8'), 'start:1\nexit:1\nstart:2\nexit:2\n');
+  const [resumed] = store.listRunsForPoint(pointId);
+  assert.equal(resumed.sessionStrategy, 'resume_self');
+  assert.match(resumed.compiledPrompt, /Yes/);
+});
+
+test('answer with rerunPoint rejects if gate changes while waiting for exit', { timeout: 10000 }, async t => {
+  const { goalId, store, runner, bin, create, apiUrl } = await httpFixture(t);
+  const pointId = create('AskStale');
+  const release = join(store.dataDir, 'release-stale');
+  writeFileSync(bin, `#!/usr/bin/env node
+const fs = require('node:fs');
+const { TRIFOLD_API_URL, TRIFOLD_POINT_ID, TRIFOLD_RUN_ID } = process.env;
+(async () => {
+  await fetch(TRIFOLD_API_URL + '/api/points/' + TRIFOLD_POINT_ID + '/agent/ask-human', {
+    method: 'POST', body: JSON.stringify({ question: 'Ship?', runId: TRIFOLD_RUN_ID }),
+  });
+  while (!fs.existsSync(${JSON.stringify(release)})) await new Promise(r => setTimeout(r, 15));
+})();
+`, { mode: 0o755 });
+  await runner.startPointRun({ pointId });
+  while (store.getPoint(pointId)?.status !== 'needs_human') await new Promise(r => setTimeout(r, 15));
+  const questionId = store.getGoalGraphSnapshot(goalId, [])!.points.find(p => p.id === pointId)!.questionId;
+  const answerPromise = fetch(apiUrl + '/api/points/' + pointId + '/answer', {
+    method: 'POST', body: JSON.stringify({ questionId, answer: 'Yes', rerunPoint: true }),
+  });
+  await new Promise(r => setTimeout(r, 40));
+  store.updateGoal(goalId, { description: 'Changed while waiting' });
+  writeFileSync(release, 'go');
+  const res = await answerPromise;
+  assert.equal(res.status, 409);
+  assert.equal(store.listRunsForPoint(pointId).length, 1);
+  assert.equal(store.getPoint(pointId)?.status, 'needs_human');
+});
+
 test('a worker resumed by an answer learns that the Goal changed while it waited', { timeout: 10000 }, async t => {
   const { store, bin, create, apiUrl, goalId, completed } = await httpFixture(t);
   const id = create('Ask');

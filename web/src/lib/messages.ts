@@ -321,6 +321,8 @@ export const english = {
   '决定将锁定，AI 规划不会静默改写。影响 {0} 个下游探索点。': 'Saving locks this decision from planner edits. Downstream points affected: {0}.',
   '没有下游探索点。只保存将结束本分支。': 'No steps follow. Saving without running ends this branch.',
   '请等当前运行结束后再继续执行。': 'Wait for the current run to finish before continuing.',
+  '等待退出并继续…': 'Waiting for exit…',
+  '当前运行正在收尾，提交后将在其退出后继续执行。': 'Current run is finishing; submitting will continue once it exits.',
   '继续执行会调用 AI，可能消耗额度。': 'Save & run uses AI on this step and may consume credits.',
   '请输入你的决定。': 'Enter your decision for this step.',
   '从断点续跑': 'Resume',

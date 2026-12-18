@@ -156,7 +156,7 @@ interface RouterDeps {
   };
   runner: Pick<
     HarnessRunner,
-    keyof HarnessRunnerLike | 'selectWave' | 'isLaunching' | 'getActivePlannerCount' | 'getLaunchingCount' | 'isReloading' | 'beginDrain'
+    keyof HarnessRunnerLike | 'selectWave' | 'isLaunching' | 'getActivePlannerCount' | 'getLaunchingCount' | 'isReloading' | 'beginDrain' | 'waitForRunExit'
   >;
   staticDir: string;
   apiUrl?: string;
@@ -1153,9 +1153,14 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
 
           let run;
           if (body.rerunPoint) {
+            let target = selected;
+            if (selected.activeRunId && selected.pendingQuestion?.runId === selected.activeRunId) {
+              await runner.waitForRunExit(pointId, selected.activeRunId);
+              target = openGate();
+            }
             const started = await runner.startPointRun({
               pointId,
-              mode: selected.nativeSessionId ? 'resume' : 'fresh',
+              mode: target.nativeSessionId ? 'resume' : 'fresh',
             }, applyAnswer);
             run = started.run;
           } else {

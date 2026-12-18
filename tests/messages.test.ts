@@ -31,3 +31,11 @@ test('decision save-only label avoids promising no downstream auto-advance', () 
     'Auto-advance is on. Ready downstream steps may still run automatically.',
   );
 });
+
+test('decision waiting-for-exit labels exist in English dictionary', () => {
+  assert.equal(dict['等待退出并继续…'], 'Waiting for exit…');
+  assert.equal(
+    dict['当前运行正在收尾，提交后将在其退出后继续执行。'],
+    'Current run is finishing; submitting will continue once it exits.',
+  );
+});
