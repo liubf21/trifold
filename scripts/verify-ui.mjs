@@ -2113,6 +2113,18 @@ function createPageChecks(fixture, width, height) {
     }).then(r => r.json());
     const nextId = created.point.id;
     const targetDoneId = targetDone.point.id;
+    const extraDoneSpecs = [
+      { title: 'Recent frontier kept', minutesAgo: 10 },
+      { title: 'Recent frontier trimmed', minutesAgo: 20 },
+      { title: 'Expired frontier hidden', minutesAgo: 65 },
+    ];
+    const extraCreated = await Promise.all(extraDoneSpecs.map(({ title }) =>
+      fetch(`/api/goals/${fixture.session.goalId}/points`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ taskId: fixture.session.taskId, title, prompt: title }),
+      }).then(r => r.json())));
+    const extraIds = extraCreated.map(r => r.point.id);
     try {
       await Promise.all([
         fetch(`/api/points/${nextId}`, {
@@ -2143,12 +2155,30 @@ function createPageChecks(fixture, width, height) {
             },
           }),
         }),
+        ...extraCreated.map((res, idx) => fetch(`/api/points/${res.point.id}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            status: 'done',
+            conclusion: {
+              summary: extraDoneSpecs[idx].title,
+              highlights: [],
+              artifacts: [],
+              source: 'human_edit',
+              updatedAt: new Date(Date.now() - extraDoneSpecs[idx].minutesAgo * 60_000).toISOString(),
+            },
+          }),
+        })),
       ]);
       await wait(() =>
         !!find('.tf-global-row[data-status="done"]', 'Publish simulation verdict')
         && !find('.tf-global-row[data-status="done"]', fixture.session.title)
-        && !!find('.tf-global-row[data-status="done"]', 'Release notes drafted'),
-      'downstream completion supersedes upstream and done-only goal appears in global inbox');
+        && !!find('.tf-global-row[data-status="done"]', 'Recent frontier kept')
+        && !find('.tf-global-row[data-status="done"]', 'Recent frontier trimmed')
+        && !find('.tf-global-row[data-status="done"]', 'Expired frontier hidden')
+        && !!find('.tf-global-row[data-status="done"]', 'Release notes drafted')
+        && !!find('.tf-global-counts', '最近完成 4'),
+      'global inbox caps recent completions to 3 newest within 1h per goal');
       const goalHeaders = all('.tf-global-inbox section > h3').map(el => el.textContent?.trim());
       check(
         goalHeaders.indexOf('Portfolio risk review') < goalHeaders.indexOf(fixture.target.title),
@@ -2168,10 +2198,8 @@ function createPageChecks(fixture, width, height) {
       await closeDrawer();
       await goal('Portfolio risk review');
     } finally {
-      await Promise.all([
-        fetch(`/api/points/${nextId}`, { method: 'DELETE' }),
-        fetch(`/api/points/${targetDoneId}`, { method: 'DELETE' }),
-      ]);
+      await Promise.all([nextId, targetDoneId, ...extraIds].map(id =>
+        fetch(`/api/points/${id}`, { method: 'DELETE' })));
     }
     await wait(() => cards() === fixture.count, 'graph restored after global inbox check');
   });
