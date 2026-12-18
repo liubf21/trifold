@@ -28,9 +28,9 @@ import {
 import { compilePointPrompt, isTrifoldSkillInstalled, planPointContext } from '../server/src/core/context-compiler.ts';
 import { TrifoldEventBus } from '../server/src/core/events.ts';
 import { buildDeterministicOrganizePlan, validateOrganizePlan } from '../server/src/core/session-organizer.ts';
-import { computeFitViewport, computeGraphLayout, projectTasks } from '../web/src/lib/layout.ts';
+import { computeGraphLayout, projectTasks } from '../web/src/lib/layout.ts';
 import {
-  isRecentDone, RECENT_DONE_WINDOW_MS, selectGlobalInboxPoints, sortGlobalInboxSections,
+  isRecentDone, RECENT_DONE_LIMIT_PER_GOAL, RECENT_DONE_WINDOW_MS, selectGlobalInboxPoints, sortGlobalInboxSections,
 } from '../web/src/lib/global-inbox.ts';
 
 const conclusion: PointConclusion = {
@@ -3235,7 +3235,7 @@ test('selectGlobalInboxPoints keeps recent unarchived completion frontiers and o
   store.updatePoint(beforeFailed.id, { status: 'done', conclusion: doneConclusion(18) });
   store.updatePoint(failedChild.id, { status: 'failed' });
 
-  // Excluded done points: archived task, native import (including edited conclusion), older than 24h.
+  // Excluded done points: archived task, native import (including edited conclusion), older than 1h.
   const archivedDone = add('Archived done', [], archivedTask.id);
   store.updatePoint(archivedDone.id, { status: 'done', conclusion: doneConclusion(1) });
   const importedDone = add('Imported done');
@@ -3264,7 +3264,7 @@ test('selectGlobalInboxPoints keeps recent unarchived completion frontiers and o
   store.updateRun(workerRun.id, { status: 'done', endedAt: iso(3) });
   store.updatePoint(rerunImport.id, { status: 'done', conclusion: doneConclusion(3, 'agent_commit') });
   const oldDone = add('Old done');
-  store.updatePoint(oldDone.id, { status: 'done', conclusion: doneConclusion(24 * 60 + 5) });
+  store.updatePoint(oldDone.id, { status: 'done', conclusion: doneConclusion(60 + 5) });
 
   // Active done point whose only child is in an archived task stays visible.
   const activeBeforeArchived = add('Active before archived');
@@ -3273,6 +3273,8 @@ test('selectGlobalInboxPoints keeps recent unarchived completion frontiers and o
   store.updatePoint(archivedChild.id, { status: 'done', conclusion: doneConclusion(6) });
 
   const snapshot = store.getGoalGraphSnapshot(goal.id, [])!;
+  assert.equal(RECENT_DONE_WINDOW_MS, 60 * 60 * 1000);
+  assert.equal(RECENT_DONE_LIMIT_PER_GOAL, 3);
   const selected = selectGlobalInboxPoints(snapshot, now, RECENT_DONE_WINDOW_MS);
   assert.deepEqual(
     selected.map(entry => `${entry.point.status}:${entry.point.title}`),
@@ -3283,9 +3285,30 @@ test('selectGlobalInboxPoints keeps recent unarchived completion frontiers and o
       'done:Before future gate',
       'done:Rerun native import',
       'done:Rerun source',
+    ],
+  );
+  const uncapped = selectGlobalInboxPoints(snapshot, now, RECENT_DONE_WINDOW_MS, Number.POSITIVE_INFINITY);
+  assert.deepEqual(
+    uncapped.map(entry => `${entry.point.status}:${entry.point.title}`),
+    [
+      'needs_human:Due gate',
+      'failed:Failed child',
+      'running:Running child',
+      'done:Before future gate',
+      'done:Rerun native import',
+      'done:Rerun source',
       'done:Active before archived',
       'done:Step 2',
       'done:Sibling done',
+    ],
+  );
+  const zeroDone = selectGlobalInboxPoints(snapshot, now, RECENT_DONE_WINDOW_MS, 0);
+  assert.deepEqual(
+    zeroDone.map(entry => `${entry.point.status}:${entry.point.title}`),
+    [
+      'needs_human:Due gate',
+      'failed:Failed child',
+      'running:Running child',
     ],
   );
 
@@ -3301,112 +3324,7 @@ test('selectGlobalInboxPoints keeps recent unarchived completion frontiers and o
     { goal: gError, rows: { error: 'Network error' } },
   ]);
   assert.deepEqual(sorted.map(s => s.goal.title), ['Active goal', 'Error goal', 'Done newer', 'Done older']);
-  assert.equal(isRecentDone(iso(24 * 60 - 1), now, RECENT_DONE_WINDOW_MS), true);
-  assert.equal(isRecentDone(iso(24 * 60 + 1), now, RECENT_DONE_WINDOW_MS), false);
-});
-
-test('computeFitViewport keeps focused nodes clear of an open right drawer', t => {
-  const { store, goal, task } = fixture(t);
-  const lanes = [
-    task,
-    store.createTask({ goalId: goal.id, title: 'Lane 2' }),
-    store.createTask({ goalId: goal.id, title: 'Lane 3' }),
-    store.createTask({ goalId: goal.id, title: 'Lane 4' }),
-    store.createTask({ goalId: goal.id, title: 'Lane 5' }),
-  ];
-  let prevId: string | null = null;
-  let rightmostId = '';
-  for (let col = 0; col < 5; col++) {
-    const dependsOn: string[] = prevId ? [prevId] : [];
-    const { point } = store.createPoint({
-      goalId: goal.id, taskId: lanes[0].id, title: `Col ${col}`, prompt: `Step ${col}`,
-      dependsOn,
-    });
-    prevId = point.id;
-    rightmostId = point.id;
-  }
-  let bottomNodeId = '';
-  for (let i = 1; i < lanes.length; i++) {
-    const p = store.createPoint({ goalId: goal.id, taskId: lanes[i].id, title: `Lane ${i + 1}`, prompt: 'p' }).point;
-    bottomNodeId = p.id;
-  }
-  const snap = store.getGoalGraphSnapshot(goal.id, [])!;
-  const layout = computeGraphLayout(snap.tasks, snap.points, snap.edges, [], new Map());
-
-  // Desktop 1440px (sidebar 268px -> canvas 1172px, drawer 560px -> visible 612px):
-  // rightmost frontier node must stay left of the 560px drawer.
-  const rightmost = layout.nodesById.get(rightmostId)!;
-  const desktopRight = computeFitViewport({
-    viewportWidth: 1172,
-    viewportHeight: 760,
-    rightInset: 560,
-    layoutWidth: layout.width,
-    layoutHeight: layout.height,
-    focusNode: rightmost,
-  });
-  const rLeft = desktopRight.x + rightmost.x * desktopRight.scale;
-  const rRight = desktopRight.x + (rightmost.x + rightmost.width) * desktopRight.scale;
-  assert.ok(desktopRight.scale >= 0.85, `expected readable scale, got ${desktopRight.scale}`);
-  assert.ok(rLeft >= 0 && rRight <= 1172 - 560, `rightmost node [${rLeft}, ${rRight}] overlapped drawer at 612`);
-
-  // Bottom-lane node on a tall graph must stay vertically visible as well.
-  const bottom = layout.nodesById.get(bottomNodeId)!;
-  const desktopBottom = computeFitViewport({
-    viewportWidth: 1172,
-    viewportHeight: 500,
-    rightInset: 560,
-    layoutWidth: layout.width,
-    layoutHeight: layout.height,
-    focusNode: bottom,
-  });
-  const bTop = desktopBottom.y + bottom.y * desktopBottom.scale;
-  const bBottom = desktopBottom.y + (bottom.y + bottom.height) * desktopBottom.scale;
-  assert.ok(bTop >= 0 && bBottom <= 500, `bottom node [${bTop}, ${bBottom}] outside viewport [0, 500]`);
-
-  // 2-column graph fits in full 1172px canvas, yet its second column would sit behind a 560px drawer
-  // unless rightInset shrinks the visible centering area.
-  const twoColGoal = store.createGoal({ title: 'Two col', description: '', cwd: goal.cwd });
-  const t2 = store.createTask({ goalId: twoColGoal.id, title: 'Main' });
-  const c0 = store.createPoint({ goalId: twoColGoal.id, taskId: t2.id, title: 'Start', prompt: 's' }).point;
-  const c1 = store.createPoint({ goalId: twoColGoal.id, taskId: t2.id, title: 'Finish', prompt: 'f', dependsOn: [c0.id] }).point;
-  const snap2 = store.getGoalGraphSnapshot(twoColGoal.id, [])!;
-  const layout2 = computeGraphLayout(snap2.tasks, snap2.points, snap2.edges, [], new Map());
-  const finishNode = layout2.nodesById.get(c1.id)!;
-  const twoColFit = computeFitViewport({
-    viewportWidth: 1172,
-    viewportHeight: 760,
-    rightInset: 560,
-    layoutWidth: layout2.width,
-    layoutHeight: layout2.height,
-    focusNode: finishNode,
-  });
-  const fLeft = twoColFit.x + finishNode.x * twoColFit.scale;
-  const fRight = twoColFit.x + (finishNode.x + finishNode.width) * twoColFit.scale;
-  assert.ok(fLeft >= 0 && fRight <= 1172 - 560, `two-col finish node [${fLeft}, ${fRight}] overlapped drawer at 612`);
-
-  // Medium 1080px viewport (canvas 812px, drawer 560px -> visible 252px) keeps focused node inside [0, 252].
-  const mediumFit = computeFitViewport({
-    viewportWidth: 812,
-    viewportHeight: 640,
-    rightInset: 560,
-    layoutWidth: layout.width,
-    layoutHeight: layout.height,
-    focusNode: rightmost,
-  });
-  const mLeft = mediumFit.x + rightmost.x * mediumFit.scale;
-  const mRight = mediumFit.x + (rightmost.x + rightmost.width) * mediumFit.scale;
-  assert.ok(mLeft >= 0 && mRight <= 812 - 560, `medium viewport node [${mLeft}, ${mRight}] outside [0, 252]`);
-
-  // Mobile full-width drawer (390px) falls back to the full viewport width so closing it reveals the centered node.
-  const mobileFit = computeFitViewport({
-    viewportWidth: 390,
-    viewportHeight: 700,
-    rightInset: 390,
-    layoutWidth: layout2.width,
-    layoutHeight: layout2.height,
-    focusNode: finishNode,
-  });
-  const mobLeft = mobileFit.x + finishNode.x * mobileFit.scale;
-  const mobRight = mobileFit.x + (finishNode.x + finishNode.width) * mobileFit.scale;
-  assert.ok(mobLeft >= 0 && mobRight <= 390, `mobile node [${mobLeft}, ${mobRight}] outside [0, 390]`);
+  assert.equal(isRecentDone(iso(60 - 1), now, RECENT_DONE_WINDOW_MS), true);
+  assert.equal(isRecentDone(iso(60), now, RECENT_DONE_WINDOW_MS), true);
+  assert.equal(isRecentDone(iso(60 + 1), now, RECENT_DONE_WINDOW_MS), false);
 });

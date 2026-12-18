@@ -116,7 +116,7 @@ export function GlobalInbox({ goals, current, refreshRef, onOpen, onAnswer }: {
   return (
     <div className="tf-inbox-view">
       <div className="tf-global-inbox">
-        <h2>{tr('全局指挥台')} · {tr('{0} 个未归档目标', active.length)}</h2>
+        <h2>{tr('总览')} · {tr('{0} 个未归档目标', active.length)}</h2>
         {items.length > 0 && <div className="tf-global-counts">
           {(['running', 'needs_human', 'failed', 'done'] as const).map(key => {
             const count = items.filter(({ point, live }) => point.status === key && (key !== 'running' || live)).length;
@@ -126,7 +126,7 @@ export function GlobalInbox({ goals, current, refreshRef, onOpen, onAnswer }: {
           })}
         </div>}
         {loading && <span role="status">{tr('正在汇总目标…')}</span>}
-        {!loading && !nonempty.length && <p>{tr('没有运行中、待拍板、失败或最近 24 小时完成的探索点。')}</p>}
+        {!loading && !nonempty.length && <p>{tr('没有运行中、待拍板、失败或最近 1 小时完成的探索点。')}</p>}
         {nonempty.map(({ goal, rows }) => (
           <section key={goal.id} aria-label={goalLabel(goal)}>
             <h3>{goalLabel(goal)}</h3>
@@ -139,7 +139,7 @@ export function GlobalInbox({ goals, current, refreshRef, onOpen, onAnswer }: {
             ) : rows.map(({ point, task, live, doneAt, detail, decision }) => {
               const status = getStatusPresentation(point.status, live);
               if (decision) return <NeedsHumanCard key={point.id} point={point} taskTitle={task}
-                downstreamCount={decision.downstreamCount} onOpenDetail={() => onOpen(point)}
+                downstreamCount={decision.downstreamCount} autoAdvance={goal.autoAdvance} onOpenDetail={() => onOpen(point)}
                 onAnswer={(id, body) => onAnswer(decision, id, body)} />;
               return (
                 <button className="tf-global-row" data-status={point.status} key={point.id} onClick={() => onOpen(point)}>

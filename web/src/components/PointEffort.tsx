@@ -11,7 +11,7 @@ export function PointEffort({ harness, value, disabled, onChange }: {
   return (
     <select
       className="tf-select tf-point-effort"
-      aria-label={tr('节点思考强度')}
+      aria-label={tr('探索点思考强度')}
       title={tr('优先使用此强度；不支持时采用模型可用的强度')}
       disabled={disabled}
       value={value ?? ''}

@@ -7,7 +7,7 @@ export function ArchiveTaskButton({ taskId, title, onArchive }: {
   title: string;
   onArchive: (id: string) => void;
 }) {
-  const label = tr('归档命题「{0}」', title);
+  const label = tr('归档任务「{0}」', title);
   return (
     <button type="button" className="tf-icon-btn" title={label} aria-label={label}
       style={{ marginLeft: 'auto', flexShrink: 0, width: 26, height: 26 }}
@@ -22,7 +22,7 @@ export function ArchivedInputBadge({ inputs, onSelect }: {
   onSelect: (id: string) => void;
 }) {
   if (!inputs?.length) return null;
-  const label = tr('来自已归档命题 · {0}', inputs.length);
+  const label = tr('来自已归档任务 · {0}', inputs.length);
   if (inputs.length === 1) {
     return (
       <button type="button" className="tf-badge" title={inputs[0].title}
@@ -50,7 +50,7 @@ export function TaskArchive({ groups, onRestore, onSelect }: {
     <details style={{ flexShrink: 0, padding: '4px 16px', maxHeight: '30vh', overflow: 'auto',
       borderBottom: '1px solid var(--color-border)', fontSize: 'var(--text-caption)' }}>
       <summary style={{ cursor: 'pointer', lineHeight: '24px' }}>
-        {tr('已归档命题 ({0})', groups.length)}
+        {tr('已归档任务 ({0})', groups.length)}
       </summary>
       {groups.map(({ task, points }) => (
         <div key={task.id} style={{ display: 'flex', alignItems: 'flex-start', gap: 8, paddingLeft: 12 }}>
@@ -65,7 +65,7 @@ export function TaskArchive({ groups, onRestore, onSelect }: {
             ))}
           </details>
           <button type="button" className="tf-btn tf-btn-ghost tf-btn-sm"
-            aria-label={tr('恢复命题「{0}」', task.title)} onClick={() => onRestore(task.id)}>
+            aria-label={tr('恢复任务「{0}」', task.title)} onClick={() => onRestore(task.id)}>
             <ArchiveRestore size={14} />{tr('恢复')}
           </button>
         </div>

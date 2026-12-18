@@ -12,15 +12,17 @@ import type {
   Task,
 } from '../../../shared/types.ts';
 
-export const NODE_WIDTH = 276;
-export const NODE_HEIGHT = 124;
-export const COL_GAP = 88;
-export const ROW_GAP = 24;
+import { routeEdges } from './edges.ts';
+
+export const NODE_WIDTH = 250;
+export const NODE_HEIGHT = 122;
+export const COL_GAP = 126;
+export const ROW_GAP = 25;
 export const LANE_PADDING_X = 24;
-export const LANE_PADDING_TOP = 46;
-export const LANE_PADDING_BOTTOM = 22;
-export const LANE_GAP = 24;
-export const CANVAS_PAD = 40;
+export const LANE_PADDING_TOP = 59;
+export const LANE_PADDING_BOTTOM = 24;
+export const LANE_GAP = 21;
+export const CANVAS_PAD = 22;
 
 export interface LayoutNode {
   point: Point;
@@ -49,8 +51,6 @@ export interface LayoutLane {
 export interface LayoutEdge {
   edge: Edge;
   path: string;
-  labelX: number;
-  labelY: number;
   crossReadCount: number;
 }
 
@@ -193,6 +193,7 @@ export function getHarnessDisplayName(harness: HarnessKind): string {
   return harness === 'agy' ? 'AGY' : HARNESS_NAMES[harness];
 }
 
+/** Names the model a Point without one will use, when the harness reports it, and says so when it does not. */
 export function defaultModelLabel(
   kind: HarnessKind, info: HarnessStatus | undefined, effort: ReasoningEffort, preference: ReasoningEffort | null = null,
 ) {
@@ -200,8 +201,20 @@ export function defaultModelLabel(
   const model = info?.defaultModel;
   if (kind === 'cursor') return model || tr('自动（CLI 默认）');
   const label = model && (info.modelLabels?.[model] ?? model);
-  if (preference) return label || tr('默认模型');
-  return tr('默认 ({0}{1})', info?.defaultEffort ?? effort, label ? ' · ' + label : '');
+  // The level asked for may not be the one the model ends up using, so do not name it here.
+  if (preference) return label ? tr('{0}（默认）', label) : tr('默认模型');
+  const used = info?.defaultEffort ?? effort;
+  return label
+    ? tr('默认 · {0} ({1})', label, used)
+    : tr('默认 ({0}) · 模型由 {1} 决定', used, getHarnessShortName(kind));
+}
+
+/** The short form for a card: never a guess. */
+export function pointModel(point: Point, info: HarnessStatus | undefined) {
+  const model = point.model || info?.defaultModel;
+  if (!model) return tr('默认模型');
+  const name = info?.modelLabels?.[model] ?? model;
+  return point.model ? name : tr('{0}（默认）', name);
 }
 
 /**
@@ -341,33 +354,44 @@ export function projectTasks(tasks: Task[], points: Point[], edges: Edge[]) {
   };
 }
 
-export function isFutureHumanGate(point: Point, pointsById: Map<string, Point>, edges: Edge[]): boolean {
+export function isFutureHumanGate(point: Point, pointsById: ReadonlyMap<string, Point>, edges: readonly Edge[]): boolean {
   return point.status === 'needs_human' && !isActiveHumanGate(point, pointsById, edges);
 }
 
-function buildEdgePath(from: LayoutNode, to: LayoutNode): {
-  path: string;
-  labelX: number;
-  labelY: number;
-} {
-  const sameCol = Math.abs(from.x - to.x) < 4;
-  const forward = to.x > from.x + 4;
+/** Routes cross-Task links with to.col <= from.col through column gutters and the inter-lane gap so they never cross cards. */
+function buildCrossTaskReturnPath(
+  from: LayoutNode,
+  to: LayoutNode,
+  fromLane: LayoutLane,
+  toLane: LayoutLane,
+  rightGutter: number,
+  leftGutter: number,
+): string {
+  const x1 = from.x + from.width;
+  const y1 = from.y + from.height / 2;
+  const x2 = to.x;
+  const y2 = to.y + to.height / 2;
+  const gx1 = x1 + Math.min(28, rightGutter / 2);
+  const gx2 = x2 - Math.min(28, leftGutter / 2);
+  const gapY = toLane.y > fromLane.y
+    ? toLane.y - LANE_GAP / 2
+    : toLane.y + toLane.height + LANE_GAP / 2;
+  const r = 8;
+  const sy1 = gapY > y1 ? 1 : -1;
+  const sy2 = y2 > gapY ? 1 : -1;
+  return (
+    `M ${x1} ${y1}` +
+    ` L ${gx1 - r} ${y1} Q ${gx1} ${y1} ${gx1} ${y1 + sy1 * r}` +
+    ` L ${gx1} ${gapY - sy1 * r} Q ${gx1} ${gapY} ${gx1 - r} ${gapY}` +
+    ` L ${gx2 + r} ${gapY} Q ${gx2} ${gapY} ${gx2} ${gapY + sy2 * r}` +
+    ` L ${gx2} ${y2 - sy2 * r} Q ${gx2} ${y2} ${gx2 + r} ${y2}` +
+    ` L ${x2} ${y2}`
+  );
+}
 
-  if (forward) {
-    const x1 = from.x + from.width;
-    const y1 = from.y + from.height / 2;
-    const x2 = to.x;
-    // Separate converging arrowheads without moving them onto the rounded corners.
-    const inset = to.height / 3;
-    const offset = Math.max(-inset, Math.min(inset, (from.y - to.y) / 10));
-    const y2 = to.y + to.height / 2 + offset;
-    const dx = Math.max(40, (x2 - x1) * 0.48);
-    return {
-      path: `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`,
-      labelX: (x1 + x2) / 2,
-      labelY: (y1 + y2) / 2,
-    };
-  }
+/** Fallback for same-Task links that stay in the same column or point backward (e.g. cycle recovery). */
+function buildEdgePath(from: LayoutNode, to: LayoutNode): string {
+  const sameCol = Math.abs(from.x - to.x) < 4;
 
   if (sameCol) {
     const goingDown = to.y > from.y;
@@ -380,11 +404,7 @@ function buildEdgePath(from: LayoutNode, to: LayoutNode): {
     // Adjacent vertical nodes in same column: direct subtle curve
     if (dist <= ROW_GAP + LANE_GAP + LANE_PADDING_TOP + 24) {
       const cy = (y1 + y2) / 2;
-      return {
-        path: `M ${x1} ${y1} C ${x1} ${cy}, ${x2} ${cy}, ${x2} ${y2}`,
-        labelX: x1 + 8,
-        labelY: cy,
-      };
+      return `M ${x1} ${y1} C ${x1} ${cy}, ${x2} ${cy}, ${x2} ${y2}`;
     }
 
     // Distant vertical nodes in same column: route along right edge cleanly
@@ -392,11 +412,7 @@ function buildEdgePath(from: LayoutNode, to: LayoutNode): {
     const ry1 = from.y + from.height / 2;
     const ry2 = to.y + to.height / 2;
     const offset = Math.min(64, Math.max(36, dist * 0.16));
-    return {
-      path: `M ${rx} ${ry1} C ${rx + offset} ${ry1}, ${rx + offset} ${ry2}, ${rx} ${ry2}`,
-      labelX: rx + offset * 0.78,
-      labelY: (ry1 + ry2) / 2,
-    };
+    return `M ${rx} ${ry1} C ${rx + offset} ${ry1}, ${rx + offset} ${ry2}, ${rx} ${ry2}`;
   }
 
   // Backward edge (e.g., layout fallback): smooth top arch
@@ -405,11 +421,7 @@ function buildEdgePath(from: LayoutNode, to: LayoutNode): {
   const x2 = to.x + to.width * 0.5;
   const y2 = to.y;
   const archY = Math.min(y1, y2) - Math.min(72, Math.max(38, Math.abs(x1 - x2) * 0.14));
-  return {
-    path: `M ${x1} ${y1} C ${x1} ${archY}, ${x2} ${archY}, ${x2} ${y2}`,
-    labelX: (x1 + x2) / 2,
-    labelY: archY + 8,
-  };
+  return `M ${x1} ${y1} C ${x1} ${archY}, ${x2} ${archY}, ${x2} ${y2}`;
 }
 
 function buildCrossReadArcPath(from: LayoutNode, to: LayoutNode): {
@@ -474,14 +486,6 @@ export function computeGraphLayout(
     return a.id.localeCompare(b.id);
   };
 
-  // Compute topological depth (column index) using Kahn's algorithm on all directed edges
-  const inDegree = new Map<string, number>();
-  const outgoing = new Map<string, string[]>();
-  for (const p of points) {
-    inDegree.set(p.id, 0);
-    outgoing.set(p.id, []);
-  }
-
   const seenEdgePairs = new Set<string>();
   const uniqueEdges: Edge[] = [];
   for (const e of edges) {
@@ -496,52 +500,6 @@ export function computeGraphLayout(
     if (seenEdgePairs.has(pairKey)) continue;
     seenEdgePairs.add(pairKey);
     uniqueEdges.push(e);
-  }
-
-  for (const e of uniqueEdges) {
-    outgoing.get(e.fromPointId)!.push(e.toPointId);
-    inDegree.set(e.toPointId, (inDegree.get(e.toPointId) ?? 0) + 1);
-  }
-
-  const depth = new Map<string, number>();
-  const queue = points.filter((p) => (inDegree.get(p.id) ?? 0) === 0);
-  const visited = new Set<string>();
-
-  for (const p of queue) {
-    depth.set(p.id, 0);
-  }
-
-  for (let head = 0; head < queue.length; head++) {
-    const cur = queue[head]!;
-    if (visited.has(cur.id)) continue;
-    visited.add(cur.id);
-    const curDepth = depth.get(cur.id) ?? 0;
-
-    for (const nextId of outgoing.get(cur.id) ?? []) {
-      const nextDepth = Math.max(depth.get(nextId) ?? 0, curDepth + 1);
-      depth.set(nextId, nextDepth);
-      const nextDeg = (inDegree.get(nextId) ?? 1) - 1;
-      inDegree.set(nextId, nextDeg);
-      if (nextDeg <= 0) {
-        const nextPoint = pointById.get(nextId);
-        if (nextPoint) queue.push(nextPoint);
-      }
-    }
-  }
-
-  // Fallback for any nodes trapped in a cycle
-  const remaining = points
-    .filter((p) => !visited.has(p.id))
-    .sort(deterministicCompare);
-  for (const p of remaining) {
-    if (!depth.has(p.id)) {
-      depth.set(p.id, 0);
-    }
-  }
-
-  let maxCol = 0;
-  for (const d of depth.values()) {
-    if (d > maxCol) maxCol = d;
   }
 
   // Group points by Task swimlane; keep any orphaned taskIds in an explicit bucket so nothing is dropped
@@ -578,17 +536,133 @@ export function computeGraphLayout(
     });
   }
 
-  // Widen only the gutters with archived inputs, keeping columns aligned across lanes.
+  // Index each point's assigned bucket key so in-Task edges can be grouped in O(E).
+  const bucketKeyByPointId = new Map<string, string>();
+  for (const bucket of laneBuckets) {
+    for (const p of bucket.points) {
+      bucketKeyByPointId.set(p.id, bucket.taskId);
+    }
+  }
+  const inLaneEdgesByBucket = new Map<string, Edge[]>();
+  for (const e of uniqueEdges) {
+    const fromBucket = bucketKeyByPointId.get(e.fromPointId);
+    if (!fromBucket || fromBucket !== bucketKeyByPointId.get(e.toPointId)) continue;
+    const list = inLaneEdgesByBucket.get(fromBucket);
+    if (list) list.push(e);
+    else inLaneEdgesByBucket.set(fromBucket, [e]);
+  }
+
+  // Compute each Task's columns and rows independently on a strict integer grid.
+  // Cross-Task edges do not push a lane right; backward/same-column cross-Task edges are allowed.
+  const depth = new Map<string, number>();
+  let maxCol = 0;
+  const lanePlans = laneBuckets.map((bucket) => {
+    const inDegree = new Map<string, number>();
+    const outgoing = new Map<string, string[]>();
+    const incoming = new Map<string, string[]>();
+    for (const p of bucket.points) {
+      inDegree.set(p.id, 0);
+      outgoing.set(p.id, []);
+      incoming.set(p.id, []);
+    }
+    for (const e of inLaneEdgesByBucket.get(bucket.taskId) ?? []) {
+      outgoing.get(e.fromPointId)!.push(e.toPointId);
+      incoming.get(e.toPointId)!.push(e.fromPointId);
+      inDegree.set(e.toPointId, (inDegree.get(e.toPointId) ?? 0) + 1);
+    }
+
+    // Kahn's topological order breaking ties by creation order (deterministicCompare),
+    // so appending a newer node never shifts already-placed nodes' rows.
+    const ready = bucket.points.filter((p) => (inDegree.get(p.id) ?? 0) === 0);
+    for (const p of ready) depth.set(p.id, 0);
+    const visited = new Set<string>();
+    const order: Point[] = [];
+
+    while (ready.length > 0) {
+      let bestIdx = 0;
+      for (let i = 1; i < ready.length; i++) {
+        if (deterministicCompare(ready[i]!, ready[bestIdx]!) < 0) bestIdx = i;
+      }
+      const cur = ready.splice(bestIdx, 1)[0]!;
+      if (visited.has(cur.id)) continue;
+      visited.add(cur.id);
+      order.push(cur);
+      const curDepth = depth.get(cur.id) ?? 0;
+
+      for (const nextId of outgoing.get(cur.id) ?? []) {
+        const nextDepth = Math.max(depth.get(nextId) ?? 0, curDepth + 1);
+        depth.set(nextId, nextDepth);
+        const nextDeg = (inDegree.get(nextId) ?? 1) - 1;
+        inDegree.set(nextId, nextDeg);
+        if (nextDeg <= 0) {
+          const nextPoint = pointById.get(nextId);
+          if (nextPoint) ready.push(nextPoint);
+        }
+      }
+    }
+
+    // Fallback for any nodes trapped in a cycle
+    for (const p of bucket.points) {
+      if (!visited.has(p.id)) {
+        if (!depth.has(p.id)) depth.set(p.id, 0);
+        order.push(p);
+      }
+    }
+
+    // Within a Task, a source node with outgoing edges sits right before the earliest node it feeds.
+    for (const p of bucket.points) {
+      const next = outgoing.get(p.id)!;
+      if (visited.has(p.id) && next.length > 0 && incoming.get(p.id)!.length === 0) {
+        depth.set(p.id, Math.max(0, Math.min(...next.map((id) => depth.get(id) ?? 0)) - 1));
+      }
+    }
+
+    for (const p of bucket.points) {
+      const d = depth.get(p.id) ?? 0;
+      if (d > maxCol) maxCol = d;
+    }
+
+    // Assign stable integer rows: start at the parent's row (or 0 for roots) and walk downward
+    // to the first free row in the same column, so nothing drifts to the center or shifts existing nodes.
+    const takenByCol = new Map<number, Set<number>>();
+    const rowByPoint = new Map<string, number>();
+    let maxRowInLane = 0;
+    for (const point of order) {
+      const col = depth.get(point.id) ?? 0;
+      let taken = takenByCol.get(col);
+      if (!taken) {
+        taken = new Set();
+        takenByCol.set(col, taken);
+      }
+      const parentRows: number[] = [];
+      for (const parentId of incoming.get(point.id) ?? []) {
+        const parentRow = rowByPoint.get(parentId);
+        if (parentRow !== undefined) parentRows.push(parentRow);
+      }
+      let row = parentRows.length > 0 ? Math.min(...parentRows) : 0;
+      while (taken.has(row)) row++;
+      taken.add(row);
+      rowByPoint.set(point.id, row);
+      if (row > maxRowInLane) maxRowInLane = row;
+    }
+
+    return { bucket, rowByPoint, rowCount: maxRowInLane + 1 };
+  });
+
+  // Widen only the gutters with archived inputs, keeping columns aligned across all lanes.
+  const badgeSpace = (id: string) => {
+    const count = archivedInputs.get(id)?.length ?? 0;
+    return count ? (count > 1 ? 220 : 128) : 0;
+  };
   const gutters = Array<number>(maxCol + 1).fill(COL_GAP);
   gutters[0] = LANE_PADDING_X;
-  for (const [id, inputs] of archivedInputs) {
+  for (const id of archivedInputs.keys()) {
     const col = depth.get(id);
     if (col === undefined) continue;
-    const badgeWidth = inputs.length > 1 ? 220 : 128;
-    gutters[col] = Math.max(gutters[col], badgeWidth + LANE_PADDING_X);
+    gutters[col] = Math.max(gutters[col]!, badgeSpace(id) + LANE_PADDING_X);
   }
   let laneWidth = 0;
-  const columnX = gutters.map(gap => {
+  const columnX = gutters.map((gap) => {
     const x = CANVAS_PAD + laneWidth + gap;
     laneWidth += gap + NODE_WIDTH;
     return x;
@@ -599,29 +673,16 @@ export function computeGraphLayout(
   const nodesById = new Map<string, LayoutNode>();
   const lanes: LayoutLane[] = [];
 
+  // Stack every Task as a full-width, left-aligned horizontal swimlane.
   let cursorY = CANVAS_PAD;
-
-  for (const bucket of laneBuckets) {
-    // Group bucket points by topological column
-    const cols = new Map<number, Point[]>();
-    for (const p of bucket.points) {
-      const col = depth.get(p.id) ?? 0;
-      const list = cols.get(col);
-      if (list) list.push(p);
-      else cols.set(col, [p]);
-    }
-
-    let maxRowsInLane = 1;
-    for (const list of cols.values()) {
-      if (list.length > maxRowsInLane) maxRowsInLane = list.length;
-    }
-
+  for (const { bucket, rowByPoint, rowCount } of lanePlans) {
     const contentHeight =
       bucket.points.length === 0
         ? 64
-        : maxRowsInLane * NODE_HEIGHT +
-          Math.max(0, maxRowsInLane - 1) * ROW_GAP;
+        : rowCount * NODE_HEIGHT + Math.max(0, rowCount - 1) * ROW_GAP;
     const laneHeight = LANE_PADDING_TOP + contentHeight + LANE_PADDING_BOTTOM;
+    const laneY = cursorY;
+    cursorY += laneHeight + LANE_GAP;
 
     lanes.push({
       taskId: bucket.taskId,
@@ -629,34 +690,34 @@ export function computeGraphLayout(
       description: bucket.description,
       isVirtual: bucket.isVirtual,
       x: CANVAS_PAD,
-      y: cursorY,
+      y: laneY,
       width: laneWidth,
       height: laneHeight,
       pointCount: bucket.points.length,
       doneCount: bucket.points.filter((p) => p.status === 'done').length,
     });
 
-    for (const [col, list] of cols.entries()) {
-      list.forEach((point, rowIdx) => {
-        const x = columnX[col];
-        const y =
-          cursorY + LANE_PADDING_TOP + rowIdx * (NODE_HEIGHT + ROW_GAP);
-        const node: LayoutNode = {
-          point,
-          taskId: bucket.taskId,
-          col,
-          rowInCol: rowIdx,
-          x,
-          y,
-          width: NODE_WIDTH,
-          height: NODE_HEIGHT,
-        };
-        nodes.push(node);
-        nodesById.set(point.id, node);
-      });
+    const orderedNodes = [...bucket.points].sort((a, b) => {
+      const colDiff = (depth.get(a.id) ?? 0) - (depth.get(b.id) ?? 0);
+      if (colDiff !== 0) return colDiff;
+      return (rowByPoint.get(a.id) ?? 0) - (rowByPoint.get(b.id) ?? 0);
+    });
+    for (const point of orderedNodes) {
+      const col = depth.get(point.id) ?? 0;
+      const row = rowByPoint.get(point.id) ?? 0;
+      const node: LayoutNode = {
+        point,
+        taskId: bucket.taskId,
+        col,
+        rowInCol: row,
+        x: columnX[col]!,
+        y: laneY + LANE_PADDING_TOP + row * (NODE_HEIGHT + ROW_GAP),
+        width: NODE_WIDTH,
+        height: NODE_HEIGHT,
+      };
+      nodes.push(node);
+      nodesById.set(point.id, node);
     }
-
-    cursorY += laneHeight + LANE_GAP;
   }
 
   // Index observed cross-session reads by (targetPointId => callerPointId)
@@ -674,17 +735,33 @@ export function computeGraphLayout(
 
   // ONE crisp structural edge per linked (fromPointId, toPointId) pair
   const layoutEdges: LayoutEdge[] = [];
-  for (const edge of uniqueEdges) {
+  const links = uniqueEdges.flatMap(edge => {
     const from = nodesById.get(edge.fromPointId);
     const to = nodesById.get(edge.toPointId);
-    if (!from || !to) continue;
-    const geom = buildEdgePath(from, to);
+    return from && to ? [{ id: edge.id, edge, from, to }] : [];
+  });
+  const lanesByTaskId = new Map(lanes.map(l => [l.taskId, l]));
+  const routes = routeEdges(links.filter(l => l.to.col > l.from.col), nodes, lanes, columnX);
+  for (const { edge, from, to } of links) {
     const pairKey = `${edge.fromPointId}=>${edge.toPointId}`;
+    let path = routes.get(edge.id);
+    if (!path && from.taskId !== to.taskId) {
+      const fromLane = lanesByTaskId.get(from.taskId);
+      const toLane = lanesByTaskId.get(to.taskId);
+      if (fromLane && toLane) {
+        path = buildCrossTaskReturnPath(
+          from,
+          to,
+          fromLane,
+          toLane,
+          gutters[from.col + 1] ?? LANE_PADDING_X,
+          gutters[to.col] ?? LANE_PADDING_X,
+        );
+      }
+    }
     layoutEdges.push({
       edge,
-      path: geom.path,
-      labelX: geom.labelX,
-      labelY: geom.labelY,
+      path: path ?? buildEdgePath(from, to),
       crossReadCount: crossByPair.get(pairKey)?.length ?? 0,
     });
   }
@@ -714,7 +791,7 @@ export function computeGraphLayout(
   }
 
   const totalWidth = CANVAS_PAD * 2 + laneWidth;
-  const totalHeight = Math.max(360, cursorY - LANE_GAP + CANVAS_PAD);
+  const totalHeight = lanes.length > 0 ? cursorY - LANE_GAP + CANVAS_PAD : CANVAS_PAD * 2;
 
   return {
     nodes,
@@ -725,77 +802,4 @@ export function computeGraphLayout(
     width: totalWidth,
     height: totalHeight,
   };
-}
-
-export interface ViewportTransform {
-  x: number;
-  y: number;
-  scale: number;
-}
-
-export const MIN_VIEWPORT_SCALE = 0.35;
-export const MAX_VIEWPORT_SCALE = 1.8;
-export const READABLE_MIN_SCALE = 0.85;
-
-/**
- * Fit the graph or center a focus node within the unobstructed canvas area.
- * When a right-hand drawer overlays the canvas, keep the target clear of it
- * unless the remaining strip would be narrower than 200px (e.g. mobile).
- */
-export function computeFitViewport({
-  viewportWidth,
-  viewportHeight,
-  rightInset = 0,
-  layoutWidth,
-  layoutHeight,
-  focusNode,
-  mode = 'readable',
-}: {
-  viewportWidth: number;
-  viewportHeight: number;
-  rightInset?: number;
-  layoutWidth: number;
-  layoutHeight: number;
-  focusNode?: Pick<LayoutNode, 'x' | 'y' | 'width' | 'height'>;
-  mode?: 'readable' | 'overview';
-}): ViewportTransform {
-  const visibleW =
-    rightInset > 0 && viewportWidth - rightInset >= 200
-      ? viewportWidth - rightInset
-      : viewportWidth;
-  const pad = visibleW < 640 ? 8 : 16;
-  const availW = Math.max(120, visibleW - pad * 2);
-  const availH = Math.max(120, viewportHeight - pad * 2);
-  // The world already includes CANVAS_PAD on each side of the lanes.
-  const contentW = Math.max(1, layoutWidth - 2 * CANVAS_PAD);
-  const contentH = Math.max(1, layoutHeight - 2 * CANVAS_PAD);
-  const rawFitScale = Math.min(availW / contentW, availH / contentH);
-  const floor = mode === 'overview' ? MIN_VIEWPORT_SCALE : READABLE_MIN_SCALE;
-  const scale = Math.min(1, Math.max(floor, rawFitScale));
-
-  const minX = visibleW - pad - (layoutWidth - CANVAS_PAD) * scale;
-  const maxX = pad - CANVAS_PAD * scale;
-  let x: number;
-  if (contentW * scale <= availW) {
-    x = Math.round((visibleW - layoutWidth * scale) / 2);
-  } else if (focusNode) {
-    const centered = visibleW / 2 - (focusNode.x + focusNode.width / 2) * scale;
-    x = Math.round(Math.min(maxX, Math.max(minX, centered)));
-  } else {
-    x = Math.round(maxX);
-  }
-
-  const minY = viewportHeight - pad - (layoutHeight - CANVAS_PAD) * scale;
-  const maxY = pad - CANVAS_PAD * scale;
-  let y: number;
-  if (contentH * scale <= availH) {
-    y = Math.round(Math.max(maxY, Math.min(48, (viewportHeight - layoutHeight * scale) / 2)));
-  } else if (focusNode) {
-    const centered = viewportHeight * 0.42 - (focusNode.y + focusNode.height / 2) * scale;
-    y = Math.round(Math.min(maxY, Math.max(minY, centered)));
-  } else {
-    y = Math.round(maxY);
-  }
-
-  return { x, y, scale };
 }

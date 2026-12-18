@@ -4295,6 +4295,19 @@ test('Workers can create tasks only within their active Goal with graph_op audit
   });
   assert.equal(badDesc.status, 400);
 
+  // Operators without --goal or TRIFOLD_GOAL_ID are rejected rather than silently picking the first Goal.
+  const beforePrimary = store.listTasks(goalId).length;
+  await assert.rejects(
+    cli(['create-task', '--title', 'Ambiguous'], { TRIFOLD_API_URL: apiUrl }),
+    /goalId is required/,
+  );
+  delete process.env.TRIFOLD_GOAL_ID;
+  delete process.env.TRIFOLD_POINT_ID;
+  delete process.env.TRIFOLD_RUN_ID;
+  await assert.rejects(callTool('trifold_create_task', { title: 'Ambiguous MCP' }), /goalId is required/);
+  assert.equal(store.listTasks(goalId).length, beforePrimary);
+  assert.equal(store.listTasks(otherGoal.id).length, beforeOther);
+
   // Operators without worker identity can still create tasks on any Goal without emitting graph_op.
   const manual = JSON.parse((await cli(
     ['create-task', '--goal', otherGoal.id, '--title', 'Operator Lane'],

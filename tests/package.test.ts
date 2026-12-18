@@ -104,6 +104,7 @@ test('npm tarball installs offline and serves the UI, CLI, MCP and Skill without
   for (const { path } of pack.files) {
     if (required.delete(path)) continue;
     if (/^server\/src\/(?:\w+\/)?[\w-]+\.js$/.test(path)) continue;
+    if (/^dist\/web\/harness\/(?:\w+\.svg|LICENSE\.txt)$/.test(path)) continue;
     assert.match(path, /^dist\/web\/assets\/[\w.-]+\.(?:js|css|woff2?|ttf)$/);
   }
   assert.deepEqual([...required], []);

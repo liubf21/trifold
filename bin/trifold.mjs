@@ -163,6 +163,9 @@ export async function callTool(name, args = {}) {
       return request(`points/${id(caller)}/agent/${name === 'trifold_commit' ? 'commit' : 'ask-human'}`, { ...args, runId });
     }
     default: {
+      if (name === 'trifold_create_task' && !(args.goalId?.trim() || process.env.TRIFOLD_GOAL_ID?.trim())) {
+        throw new Error('goalId is required');
+      }
       const goal = id(await resolveGoal(args, caller));
       if (name === 'trifold_graph') return request(`goals/${goal}/graph`);
       const { goalId, ...body } = args;

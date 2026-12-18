@@ -285,7 +285,7 @@ The card reports the conclusion and event count. Index searches signals (220-cha
 
 ### 2.4 MCP Stdio Server Contract
 
-`trifold mcp` speaks newline-delimited JSON-RPC 2.0 on stdio. Configure the same server and worker environment. The [registry](../bin/trifold.mjs) exposes only `trifold_graph`, `trifold_read_session`, `trifold_spawn_point`, `trifold_link_points`, `trifold_archive_task`, `trifold_restore_task`, `trifold_ask_human` and `trifold_commit`. Discover arguments with `tools/list`. Use native arrays and camelCase keys such as `effort`, not delimited CLI strings. Other operator commands are not MCP tools.
+`trifold mcp` speaks newline-delimited JSON-RPC 2.0 on stdio. Configure the same server and worker environment. The [registry](../bin/trifold.mjs) exposes only `trifold_graph`, `trifold_read_session`, `trifold_spawn_point`, `trifold_link_points`, `trifold_create_task`, `trifold_archive_task`, `trifold_restore_task`, `trifold_ask_human` and `trifold_commit`. Discover arguments with `tools/list`. Use native arrays and camelCase keys such as `effort`, not delimited CLI strings. Other operator commands are not MCP tools.
 
 ### 2.5 Worker Completion & Lock Rules
 
