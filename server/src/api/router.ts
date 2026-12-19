@@ -1000,8 +1000,14 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             return sendError(res, 400, 'previewId must be a string');
           }
           const ops = body.ops as GraphPatchOp[];
-          if (sub === 'preview-patch') return sendJson(res, 200, previewGraphPatch(store, goalId, ops));
-          const resPatch = applyGraphPatch(store, goalId, ops, body.reason || '应用图谱改动预览', body.previewId);
+          // A launch that has not reached the store yet also blocks a delete.
+          const doomed = () => ops.flatMap(op => op.op === 'delete_point' ? store.getPoint(op.pointId) ?? [] : []);
+          if (sub === 'preview-patch') {
+            // Checked on its own: inside another transaction the preview could not roll back.
+            deleteIdle(doomed, () => null);
+            return sendJson(res, 200, previewGraphPatch(store, goalId, ops));
+          }
+          const resPatch = deleteIdle(doomed, () => applyGraphPatch(store, goalId, ops, body.reason || '应用图谱改动预览', body.previewId as string | undefined));
           eventBus.publish({ type: 'graph.changed', goalId });
           const snapshot = store.getGoalGraphSnapshot(goalId, runner.getLiveRunIds()) || undefined;
           sendJson(res, 200, { ...resPatch, snapshot });
@@ -1023,7 +1029,8 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           });
           let staledPointIds: string[] = [];
           let createdPointIds: string[] = [];
-          const applied = Boolean(body.apply);
+          // A plan that deletes is never applied unseen: the caller reviews it and sends it to apply-patch.
+          const applied = Boolean(body.apply) && !plan.ops.some(op => op.op === 'delete_point' || op.op === 'remove_edge');
           if (applied && plan.ops.length > 0) {
             const resPatch = applyGraphPatch(store, goalId, plan.ops, `自然语言改图: ${body.instruction.trim().slice(0, 60)}`);
             staledPointIds = resPatch.staledPointIds;
@@ -1031,10 +1038,13 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             eventBus.publish({ type: 'graph.changed', goalId });
           }
           let previewId: string | undefined, problem: string | undefined;
+          let removal = {};
           if (!applied) {
             // The plan is paid for: return it with the reason instead of failing the request.
             try {
-              ({ staledPointIds, previewId } = previewGraphPatch(store, goalId, plan.ops));
+              let preview;
+              ({ staledPointIds, previewId, ...preview } = previewGraphPatch(store, goalId, plan.ops));
+              removal = preview;
             } catch (error) {
               problem = error instanceof Error ? error.message : String(error);
             }
@@ -1050,6 +1060,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             snapshot,
             previewId,
             problem,
+            ...removal,
           });
           return;
         }

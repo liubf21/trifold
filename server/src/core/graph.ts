@@ -297,6 +297,8 @@ export const graphPatchFields: Record<GraphPatchOp['op'], { required: string[]; 
   create_point: { required: ['taskId', 'title', 'prompt'], optional: ['tempId', 'harness', 'model', 'effort', 'dependsOn'] },
   update_point: { required: ['pointId'], optional: ['title', 'prompt', 'harness', 'model', 'effort'] },
   add_edge: { required: ['fromPointId', 'toPointId'], optional: [] },
+  remove_edge: { required: ['fromPointId', 'toPointId'], optional: [] },
+  delete_point: { required: ['pointId'], optional: [] },
 };
 
 function opProblem(value: unknown): string | null {
@@ -335,16 +337,20 @@ export class InvalidPatchError extends Error {}
 const PREVIEW_CHANGED = 'The graph changed after this preview. Preview the change again before applying it';
 class Rollback extends Error {}
 
-function previewId(ops: GraphPatchOp[], basis: unknown[], staledPointIds: string[]): string {
-  return 'v_' + createHash('sha256').update(JSON.stringify([ops, basis, [...staledPointIds].sort()])).digest('base64url');
+type PatchEffect = { staledPointIds: string[]; inputLostPointIds: string[]; deletedRunCount: number };
+
+function previewId(ops: GraphPatchOp[], basis: unknown[], e: PatchEffect): string {
+  const effect = [[...e.staledPointIds].sort(), [...e.inputLostPointIds].sort(), e.deletedRunCount];
+  return 'v_' + createHash('sha256').update(JSON.stringify([ops, basis, ...effect])).digest('base64url');
 }
 
 /** What the effect of a patch depends on, besides the finished Points it would outdate. */
 function patchBasis(store: StoreLike, goalId: string, ops: GraphPatchOp[]): unknown[] {
   const ids = new Set(ops.flatMap(op => op.op === 'create_point' ? [op.taskId, ...op.dependsOn ?? []]
-    : op.op === 'update_point' ? [op.pointId] : op.op === 'add_edge' ? [op.fromPointId, op.toPointId] : []));
-  // Changing a Point while it runs outdates that run, which is not finished and so not in the stale list.
-  const changed = new Set(ops.map(op => op.op === 'update_point' ? op.pointId : op.op === 'add_edge' ? op.toPointId : null));
+    : op.op === 'update_point' || op.op === 'delete_point' ? [op.pointId]
+    : op.op === 'add_edge' || op.op === 'remove_edge' ? [op.fromPointId, op.toPointId] : []));
+  // Changing a Point while it runs outdates that run, which is not finished and so not in the stale list. A running Point cannot be deleted.
+  const changed = new Set(ops.map(op => op.op === 'update_point' || op.op === 'delete_point' ? op.pointId : op.op === 'add_edge' ? op.toPointId : null));
   const named = [...ids].sort().map(id => {
     const point = store.getPoint(id);
     if (point) return [id, point.taskId, point.title, point.prompt, point.harness, point.model, point.effort, point.lockedByHuman,
@@ -357,15 +363,16 @@ function patchBasis(store: StoreLike, goalId: string, ops: GraphPatchOp[]): unkn
 }
 
 /** Applies the patch and rolls it back, so the preview follows exactly the rules of the real change. */
-export function previewGraphPatch(store: TransactionalStore, goalId: string, ops: GraphPatchOp[]): {
-  staledPointIds: string[]; previewId: string;
+export function previewGraphPatch(store: TransactionalStore, goalId: string, ops: GraphPatchOp[]): PatchEffect & {
+  deletedPointIds: string[]; previewId: string;
 } {
   let preview: ReturnType<typeof previewGraphPatch> | undefined;
   try {
     store.transaction(() => {
       const basis = patchBasis(store, goalId, ops);
-      const { staledPointIds } = applyGraphPatch(store, goalId, ops);
-      preview = { staledPointIds, previewId: previewId(ops, basis, staledPointIds) };
+      const { staledPointIds, deletedPointIds, inputLostPointIds, deletedRunCount } = applyGraphPatch(store, goalId, ops);
+      const effect = { staledPointIds, inputLostPointIds, deletedRunCount };
+      preview = { ...effect, deletedPointIds, previewId: previewId(ops, basis, effect) };
       throw new Rollback();
     });
   } catch (error) {
@@ -376,12 +383,16 @@ export function previewGraphPatch(store: TransactionalStore, goalId: string, ops
 
 export function applyGraphPatch(
   store: TransactionalStore, goalId: string, ops: GraphPatchOp[], reason = 'Graph updated', expectedPreviewId?: string,
-): { createdTaskIds: string[]; createdPointIds: string[]; staledPointIds: string[] } {
+): PatchEffect & { createdTaskIds: string[]; createdPointIds: string[]; deletedPointIds: string[] } {
   return store.transaction(() => {
     const basis = expectedPreviewId === undefined ? [] : patchBasis(store, goalId, ops);
     if (!store.getGoal(goalId)) throw new Error(`Goal not found: ${goalId}`);
     const createdTaskIds: string[] = [];
     const createdPointIds: string[] = [];
+    const deletedPointIds: string[] = [];
+    // Points left with one input fewer, and the Run records deleted with their Points.
+    const inputLost = new Set<string>();
+    let deletedRunCount = 0;
     const staled = new Set<string>();
     const tempIds = new Map<string, string>();
     const resolve = (id: string) => tempIds.get(id) ?? id;
@@ -437,6 +448,29 @@ export function applyGraphPatch(
           }
           break;
         }
+        // Both follow the person's own DELETE routes: nothing downstream is marked stale.
+        case 'remove_edge': {
+          const from = resolve(op.fromPointId), to = resolve(op.toPointId);
+          const edge = store.listEdges(goalId).find(e => e.fromPointId === from && e.toPointId === to);
+          if (!edge) throw new InvalidPatchError('Edge not found');
+          store.deleteEdge(edge.id);
+          inputLost.add(to);
+          break;
+        }
+        case 'delete_point': {
+          const point = store.getPoint(resolve(op.pointId));
+          if (point?.goalId !== goalId) throw new InvalidPatchError(`Point not found in this goal: ${op.pointId}`);
+          if (point.lockedByHuman) throw new EdgeConflictError(`"${point.title}" is locked by a person and cannot be deleted by a plan`);
+          if (point.activeRunId || point.status === 'running') {
+            throw new EdgeConflictError(`"${point.title}" is running. Stop it before deleting`);
+          }
+          for (const e of store.listEdges(goalId)) if (e.fromPointId === point.id) inputLost.add(e.toPointId);
+          deletedRunCount += store.listRunsForPoint(point.id).length;
+          store.deletePoint(point.id);
+          deletedPointIds.push(point.id);
+          staled.delete(point.id);
+          break;
+        }
         default:
           throw new Error('Unsupported graph operation');
       }
@@ -453,10 +487,14 @@ export function applyGraphPatch(
         throw error;
       }
     }
-    const staledPointIds = [...staled];
-    if (expectedPreviewId !== undefined && expectedPreviewId !== previewId(ops, basis, staledPointIds)) {
+    const effect = {
+      staledPointIds: [...staled],
+      inputLostPointIds: [...inputLost].filter(id => !deletedPointIds.includes(id)),
+      deletedRunCount,
+    };
+    if (expectedPreviewId !== undefined && expectedPreviewId !== previewId(ops, basis, effect)) {
       throw new PreviewChangedError(PREVIEW_CHANGED);
     }
-    return { createdTaskIds, createdPointIds, staledPointIds };
+    return { createdTaskIds, createdPointIds, deletedPointIds, ...effect };
   });
 }

@@ -428,6 +428,8 @@ function describeOps(ops: GraphPatchOp[], { tasks, points }: GoalGraphSnapshot):
           (ignored.length ? ` (locked: ${ignored.join(' and ')} stay as they are)` : '');
       }
       case 'add_edge': return `  ${name(op.fromPointId)} -> ${name(op.toPointId)}`;
+      case 'remove_edge': return `  - ${name(op.fromPointId)} -> ${name(op.toPointId)}`;
+      case 'delete_point': return `  - Point ${name(op.pointId)}, with its edges and run history`;
     }
   });
 }
@@ -448,23 +450,32 @@ async function apply(argv: string[]) {
   if (!Array.isArray(ops)) throw new CliError('Expected a JSON array of operations.', EXIT.usage);
   const path = `goals/${id(values.goal)}`;
   if (values.preview) {
-    const { staledPointIds, previewId } = await request<{ staledPointIds: string[]; previewId: string }>(`${path}/preview-patch`, { ops });
+    const { staledPointIds, inputLostPointIds, deletedRunCount, previewId } = await request<{
+      staledPointIds: string[]; inputLostPointIds: string[]; deletedRunCount: number; previewId: string;
+    }>(`${path}/preview-patch`, { ops });
     const graph = await request<GoalGraphSnapshot>(`${path}/graph`);
     const stale = graph.points.filter(p => staledPointIds.includes(p.id));
-    return showPreview(values.json, { previewId, operations: ops.length, stale: stale.map(summary) }, [
+    const inputLost = graph.points.filter(p => inputLostPointIds.includes(p.id));
+    return showPreview(values.json, {
+      previewId, operations: ops.length, stale: stale.map(summary), inputLost: inputLost.map(summary), deletedRunCount,
+    }, [
       `Would apply ${ops.length} operations:`, ...describeOps(ops, graph),
       ...(stale.length ? ['These finished Points would become stale or ask for a decision again:',
         ...stale.map(p => `  ${p.id} ${p.title}`)] : []),
+      ...(inputLost.length ? ['These Points would lose an input and stay as they are:',
+        ...inputLost.map(p => `  ${p.id} ${p.title}`)] : []),
+      ...(deletedRunCount ? [`${deletedRunCount} run records would be deleted with their Points.`] : []),
     ], `To apply exactly this, use --preview-id ${previewId} instead of --preview.`);
   }
-  const { createdTaskIds, createdPointIds, staledPointIds, snapshot } = await request<{
-    createdTaskIds: string[]; createdPointIds: string[]; staledPointIds: string[]; snapshot: GoalGraphSnapshot;
+  const { createdTaskIds, createdPointIds, staledPointIds, deletedPointIds, snapshot } = await request<{
+    createdTaskIds: string[]; createdPointIds: string[]; staledPointIds: string[]; deletedPointIds: string[]; snapshot: GoalGraphSnapshot;
   }>(`${path}/apply-patch`, { ops, previewId: values['preview-id'] });
   const tasks = snapshot.tasks.filter(t => createdTaskIds.includes(t.id)).map(({ id, title }) => ({ id, title }));
   const points = snapshot.points.filter(p => createdPointIds.includes(p.id)).map(summary);
-  if (values.json) return printJson({ tasks, points, staledPointIds });
+  if (values.json) return printJson({ tasks, points, staledPointIds, deletedPointIds });
   console.log([
     `Applied ${ops.length} operations. Nothing was started.`,
+    ...deletedPointIds.map(id => `  Deleted Point ${id}`),
     ...tasks.map(t => `  Task ${t.id} ${t.title}`), ...points.map(p => `  Point ${p.id} ${p.title} [${p.harness}]`),
   ].join('\n') + staleNote(staledPointIds));
 }

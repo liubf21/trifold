@@ -453,7 +453,10 @@ export type GraphPatchOp =
       op: 'add_edge';
       fromPointId: string;
       toPointId: string;
-    };
+    }
+  | { op: 'remove_edge'; fromPointId: string; toPointId: string }
+  /** Removes the Point with its edges and Run history. Refused for a human-locked or running Point. */
+  | { op: 'delete_point'; pointId: string };
 
 export interface PlanResult {
   summary: string;
@@ -462,6 +465,10 @@ export interface PlanResult {
   applied: boolean;
   /** Without `apply`, what applying the plan now would outdate. */
   staledPointIds: string[];
+  /** Without `apply`: Points the plan deletes, Points left with one input fewer, and Run records deleted with them. */
+  deletedPointIds?: string[];
+  inputLostPointIds?: string[];
+  deletedRunCount?: number;
   createdPointIds: string[];
   snapshot?: GoalGraphSnapshot;
   /** Send it when applying: the server refuses if the previewed change no longer has the same effect. */
