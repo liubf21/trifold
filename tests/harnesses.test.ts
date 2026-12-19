@@ -2222,6 +2222,38 @@ send({type:'result',is_error:false,result:'Release blocked.\\nTests passed.'});
     ['Task started.', 'Release blocked.', 'Tests passed.'],
   );
   assert.equal(store.getPoint(secondPoint.id)?.conclusion?.summary, 'Release blocked.\nTests passed.');
+
+  // Repeated identical non-final replies across tool calls stay intact, and raw \n\n joins with trailing newlines dedupe cleanly.
+  writePortableNodeStub(bin, `
+const send = row => console.log(JSON.stringify(row));
+send({type:'system',subtype:'init',session_id:'claude-repeat-raw-join',model:'stub'});
+send({type:'assistant',message:{content:[{type:'text',text:'Checking...'},{type:'tool_use',id:'t1',name:'Bash',input:{command:'pwd'}}]}});
+send({type:'user',message:{content:[{type:'tool_result',tool_use_id:'t1',content:'ok'}]}});
+send({type:'assistant',message:{content:[{type:'text',text:'Checking...'},{type:'tool_use',id:'t2',name:'Bash',input:{command:'ls'}}]}});
+send({type:'user',message:{content:[{type:'tool_result',tool_use_id:'t2',content:'ok'}]}});
+send({type:'assistant',message:{content:[{type:'text',text:'Release blocked.\\n'},{type:'text',text:'Tests passed.'}]}});
+send({type:'result',is_error:false,result:'Release blocked.\\n\\n\\nTests passed.'});
+`);
+  const thirdPoint = store.createPoint({ goalId, taskId, title: 'Claude repeat and raw join', prompt: 'Check', harness: 'claude' }).point;
+  const thirdDone = new Promise<void>(resolve => {
+    const publish = bus.publish.bind(bus);
+    bus.publish = event => {
+      publish(event);
+      if (event.type === 'run.completed' && event.pointId === thirdPoint.id) {
+        bus.publish = publish;
+        resolve();
+      }
+    };
+  });
+  const { run: thirdRun } = await runner.startPointRun({ pointId: thirdPoint.id });
+  await thirdDone;
+  const thirdSaved = store.getRun(thirdRun.id)!;
+  assert.equal(thirdSaved.status, 'done', thirdSaved.error ?? '');
+  assert.deepEqual(
+    bus.readSessionEvents(thirdSaved.eventsPath).filter(e => e.kind === 'message').map(e => e.text),
+    ['Checking...', 'Checking...', 'Release blocked.\n', 'Tests passed.'],
+  );
+  assert.equal(store.getPoint(thirdPoint.id)?.conclusion?.summary, 'Release blocked.\n\n\nTests passed.');
 });
 
 test('Cursor deduplicates concatenated final result while still rejecting empty final text', async t => {
@@ -2300,6 +2332,38 @@ emit({type:'result', subtype:'success', is_error:false, result:'Release blocked.
   assert.equal(empty.run.status, 'failed');
   assert.equal(empty.point.status, 'failed');
   assert.equal(empty.point.conclusion, null);
+
+  // Repeated identical non-final Cursor replies across a tool call are not dropped and still deduplicate a concatenated result.
+  writePortableNodeStub(bin, `
+const args = process.argv.slice(2);
+if (args[0] === '--help') { console.log('Cursor Agent --print --output-format stream-json --sandbox --mode --resume'); process.exit(0); }
+const emit = row => console.log(JSON.stringify({ session_id: 'chat-repeat', ...row }));
+emit({type:'system', subtype:'init'});
+emit({type:'assistant', message:{content:[{type:'text',text:'Checking...\\n'}]}});
+emit({type:'tool_call', subtype:'started', tool_call:{shellToolCall:{args:{command:'pwd'}}}});
+emit({type:'tool_call', subtype:'completed', tool_call:{shellToolCall:{result:{success:{stdout:'ok'}}}}});
+emit({type:'assistant', message:{content:[{type:'text',text:'Checking...\\n'}]}});
+emit({type:'result', subtype:'success', is_error:false, result:'Checking...\\nChecking...\\n'});
+`);
+  const repeatPointId = create('Cursor repeat');
+  const repeatDone = new Promise<void>(resolve => {
+    const publish = bus.publish.bind(bus);
+    bus.publish = event => {
+      publish(event);
+      if (event.type === 'run.completed' && event.pointId === repeatPointId) {
+        bus.publish = publish;
+        resolve();
+      }
+    };
+  });
+  const { run: repeatRun } = await runner.startPointRun({ pointId: repeatPointId, harness: 'cursor' });
+  await repeatDone;
+  assert.equal(store.getRun(repeatRun.id)?.status, 'done');
+  assert.deepEqual(
+    bus.readSessionEvents(repeatRun.eventsPath).filter(e => e.kind === 'message').map(e => e.text),
+    ['Checking...\n', 'Checking...\n'],
+  );
+  assert.equal(store.getPoint(repeatPointId)?.conclusion?.summary, 'Checking...');
 });
 
 function setPlatform(t: TestContext, value: NodeJS.Platform) {

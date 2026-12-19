@@ -362,13 +362,17 @@ function command(args: Invocation, plain: boolean, noEphemeral = false) {
     '--skip-git-repo-check', '--json', '-C', cwd, '-'];
 }
 
-function matchJoined(parts: string[], target: string): '' | '\n' | '\n\n' | null {
+function matchJoined(parts: string[], target: string): ((slice: string[]) => string) | null {
   if (!parts.length) return null;
-  if (target === parts.join('').trim()) return '';
-  const nonEmpty = parts.map(part => part.trim()).filter(Boolean);
-  if (nonEmpty.length <= 1) return null;
-  if (target === nonEmpty.join('\n')) return '\n';
-  if (target === nonEmpty.join('\n\n')) return '\n\n';
+  if (target === parts.join('').trim()) return slice => slice.join('');
+  const raw = parts.filter(part => part.trim());
+  if (raw.length <= 1) return null;
+  for (const sep of ['\n', '\n\n'] as const) {
+    if (target === raw.join(sep).trim()) return slice => slice.filter(part => part.trim()).join(sep);
+    if (target === raw.map(part => part.trim()).join(sep)) {
+      return slice => slice.map(part => part.trim()).filter(Boolean).join(sep);
+    }
+  }
   return null;
 }
 
@@ -421,14 +425,12 @@ function stream(args: Invocation, markFirstEvent: () => void) {
       result.message = text;
       return true;
     }
-    const allJoin = matchJoined(messages, trimmed);
-    if (allJoin !== null) {
+    const joiner = matchJoined(messages, trimmed);
+    if (joiner) {
       if (args.planning) {
         result.message = text;
       } else if (turn.length) {
-        const joined = allJoin === ''
-          ? turn.join('')
-          : turn.map(part => part.trim()).filter(Boolean).join(allJoin);
+        const joined = joiner(turn);
         if (joined.trim()) result.message = joined;
       }
       return true;
@@ -503,9 +505,7 @@ function stream(args: Invocation, markFirstEvent: () => void) {
     if (frame.finalMessage !== undefined || frame.failure) pending.forEach((_, index) => flush(index));
     const isFinal = frame.finalMessage !== undefined;
     for (const e of frame.events) {
-      if (trackMessages && e.kind === 'message') {
-        if (isFinal ? dedupeFinal(e.text) : e.text === result.message) continue;
-      }
+      if (trackMessages && isFinal && e.kind === 'message' && dedupeFinal(e.text)) continue;
       emit(e);
     }
     if (isFinal && trackMessages) turnEnded = true;
