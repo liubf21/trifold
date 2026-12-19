@@ -1910,6 +1910,10 @@ function createPageChecks(fixture, width, height) {
       replying: false, reads: 0, pastReads: 0, prompt, answer: undefined,
       // Set to add one more run after the answer, as a later Run would.
       rerun: false,
+      // Milliseconds an earlier Run's replies take to come back.
+      pastDelay: 0,
+      // Answers as another window would: this page only learns that the graph changed.
+      elsewhere: text => { answer = state.answer = text; state.emit('graph.changed'); },
       // The page reloads the real graph, so the gate asks again.
       restore: () => { window.fetch = fetch; state.emit('graph.changed'); },
       // Replays a server event through the page's live connection.
@@ -1938,6 +1942,7 @@ function createPageChecks(fixture, width, height) {
         const runId = new URL(path, location.href).searchParams.get('runId');
         state.reads++;
         if (answer && runId !== 'continued') state.pastReads++;
+        if (runId !== 'continued' && state.pastDelay) await new Promise(resolve => setTimeout(resolve, state.pastDelay));
         if (state.replying) await frame(); // Let the scroll event during loading fire before the replies arrive.
         const length = runId === 'continued' && !state.replying ? 1 : 12;
         const events = Array.from({ length }, (_, index) => ({
@@ -2102,6 +2107,33 @@ function createPageChecks(fixture, width, height) {
       const reopened = $('.tf-session');
       check(answerInView(reopened) && reopened.scrollTop + reopened.clientHeight < reopened.scrollHeight - 48,
         'reopened replies must show the answer, scrollTop=' + reopened.scrollTop);
+      await closeDrawer();
+    } finally { session.restore(); }
+  });
+
+  scenarios.set('answered in another window', async () => {
+    const session = continueAfterAnswer();
+    try {
+      await drawer(fixture.gate);
+      await click('.tf-drawer [role="tab"]', '轨迹');
+      await click('.tf-timeline-tools button', '只看回复');
+      // The scenario before this one answered the gate; start once it asks again.
+      await wait(() => !!$('.tf-decision-bar') && all('.tf-turn').length === 1, 'one turn waiting for an answer');
+      await click('button.tf-turn-head', '第 1 轮');
+      await wait(() => all('.tf-reply-card').length > 1, 'first turn replies');
+      const panel = $('.tf-session');
+      panel.scrollTop = panel.scrollHeight;
+      await frame();
+      // Without leaving the session, the open turn becomes an earlier one whose replies would come back late.
+      session.pastDelay = 450;
+      session.elsewhere('Approve');
+      await wait(() => !!find('[data-latest] .tf-reply-user-text', 'Approve'), 'new turn after an answer elsewhere');
+      await new Promise(resolve => setTimeout(resolve, 600));
+      check($('.tf-turn:not([data-latest]) > button').ariaExpanded === 'false' && !$('.tf-turn:not([data-latest]) .tf-timeline'),
+        'the turn that became an earlier one must fold');
+      const head = $('[data-latest] > button').getBoundingClientRect();
+      check(head.top >= $('.tf-timeline-tools').getBoundingClientRect().bottom - 1 && head.bottom <= panel.getBoundingClientRect().bottom,
+        'the new turn must stay in view, top=' + head.top);
       await closeDrawer();
     } finally { session.restore(); }
   });

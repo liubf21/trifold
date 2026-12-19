@@ -2,7 +2,7 @@ import type { Navigation } from '../lib/navigation.ts';
 import { HarnessIcon } from './HarnessIcon.tsx';
 import { PointEffort } from './PointEffort.tsx';
 import { decisionKey, DecisionForm, type AnswerPoint } from './DecisionForm.tsx';
-import { diagnostic, EVENT_KIND_LABEL, SOURCE_LABEL, terminalResumeCommand } from '../lib/diagnostics.ts';
+import { diagnostic, editedConclusion, EVENT_KIND_LABEL, SOURCE_LABEL, terminalResumeCommand } from '../lib/diagnostics.ts';
 import { displayTasks, goalLabel } from '../lib/starter.ts';
 import { language, tr, type Message } from '../lib/i18n.ts';
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
@@ -453,17 +453,7 @@ export function PointDrawer({
     if (savingConclusion) return;
     setSavingConclusion(true);
     try {
-      const nextSummary = conclusionDraft.trim();
-      const nextConclusion: PointConclusion | null = nextSummary
-        ? {
-            summary: nextSummary,
-            artifacts: original.conclusion?.artifacts ?? [],
-            highlights: original.conclusion?.highlights ?? [],
-            updatedAt: new Date().toISOString(),
-            source: 'human_edit',
-          }
-        : null;
-      await onUpdatePoint(point.id, { conclusion: nextConclusion });
+      await onUpdatePoint(point.id, { conclusion: editedConclusion(original.conclusion, conclusionDraft.trim()) });
       setEditingConclusion(false);
     } finally {
       setSavingConclusion(false);
@@ -863,7 +853,6 @@ export function PointDrawer({
                 >
                   {tr('意图与要求')}
                 </label>
-                <span className="tf-meta tf-version">v{point.version}</span>
               </div>
               <button type="button" className="tf-switch tf-lock-toggle" aria-pressed={point.lockedByHuman}
                 title={tr('AI 规划不会静默改写此探索点的标题和意图与要求，不影响编辑和运行。')}
@@ -1521,6 +1510,12 @@ function SessionPanel({
     setAutoOpened(runningId);
     toggleTurn(runningId, true);
   }
+  // When a new turn starts, the one before it folds, or its replies could load late and push the new turn out of view.
+  const [latestId, setLatestId] = useState(runs[0]?.id);
+  if (runs[0]?.id !== latestId) {
+    setLatestId(runs[0]?.id);
+    if (latestId) toggleTurn(latestId, false);
+  }
   // A folded turn reads nothing until it is opened, as earlier turns do.
   const timeline = useSessionTimeline(
     point.id, run?.id, scope, query, refresh + (run?.id === runs[0]?.id ? liveEventTick : 0),
@@ -1543,9 +1538,11 @@ function SessionPanel({
     setCopiedCmd(false);
   }, [run?.id]);
 
-  // A search with every turn folded would find nothing, so it opens the latest turn.
+  // A search with every turn folded would find nothing, so it opens the latest turn and shows it from its start.
   useEffect(() => {
-    if (query && replies && runs[0] && !runs.some(r => openTurns.has(r.id))) toggleTurn(runs[0].id, true);
+    if (!query || !replies || !runs[0] || runs.some(r => openTurns.has(r.id))) return;
+    toggleTurn(runs[0].id, true);
+    positionedRun.current = undefined;
   }, [query, replies]);
 
   const stream = useSyncExternalStore(liveStream.subscribe, liveStream.getSnapshot);

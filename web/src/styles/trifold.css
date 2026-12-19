@@ -3561,7 +3561,6 @@ button.tf-turn-head:hover strong { color: var(--color-link); }
   background: var(--color-faint);
 }
 
-.tf-turn-head [data-status="done"]::before { background: var(--color-done); }
 .tf-turn-head [data-status="failed"]::before { background: var(--color-danger); }
 .tf-turn-head [data-status="waiting"]::before { background: var(--color-warning); }
 .tf-turn-head [data-status="running"]::before { background: var(--color-running); }
