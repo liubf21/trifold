@@ -299,6 +299,7 @@ export const graphPatchFields: Record<GraphPatchOp['op'], { required: string[]; 
   add_edge: { required: ['fromPointId', 'toPointId'], optional: [] },
   remove_edge: { required: ['fromPointId', 'toPointId'], optional: [] },
   delete_point: { required: ['pointId'], optional: [] },
+  move_point: { required: ['pointId', 'taskId'], optional: [] },
 };
 
 function opProblem(value: unknown): string | null {
@@ -347,10 +348,11 @@ function previewId(ops: GraphPatchOp[], basis: unknown[], e: PatchEffect): strin
 /** What the effect of a patch depends on, besides the finished Points it would outdate. */
 function patchBasis(store: StoreLike, goalId: string, ops: GraphPatchOp[]): unknown[] {
   const ids = new Set(ops.flatMap(op => op.op === 'create_point' ? [op.taskId, ...op.dependsOn ?? []]
-    : op.op === 'update_point' || op.op === 'delete_point' ? [op.pointId]
+    : op.op === 'update_point' || op.op === 'delete_point' ? [op.pointId] : op.op === 'move_point' ? [op.pointId, op.taskId]
     : op.op === 'add_edge' || op.op === 'remove_edge' ? [op.fromPointId, op.toPointId] : []));
   // Changing a Point while it runs outdates that run, which is not finished and so not in the stale list. A running Point cannot be deleted.
-  const changed = new Set(ops.map(op => op.op === 'update_point' || op.op === 'delete_point' ? op.pointId : op.op === 'add_edge' ? op.toPointId : null));
+  const changed = new Set(ops.map(op => op.op === 'update_point' || op.op === 'delete_point' || op.op === 'move_point' ? op.pointId
+    : op.op === 'add_edge' ? op.toPointId : null));
   const named = [...ids].sort().map(id => {
     const point = store.getPoint(id);
     if (point) return [id, point.taskId, point.title, point.prompt, point.harness, point.model, point.effort, point.lockedByHuman,
@@ -469,6 +471,16 @@ export function applyGraphPatch(
           store.deletePoint(point.id);
           deletedPointIds.push(point.id);
           staled.delete(point.id);
+          break;
+        }
+        // Same rules as a same-Goal POST /api/points/:pointId/move: edges stay and nothing is marked stale.
+        case 'move_point': {
+          const point = store.getPoint(resolve(op.pointId));
+          if (point?.goalId !== goalId) throw new InvalidPatchError(`Point not found in this goal: ${op.pointId}`);
+          const taskId = resolve(op.taskId);
+          if (store.getTask(taskId)?.goalId !== goalId) throw new InvalidPatchError(`Task not found in this goal: ${op.taskId}`);
+          if (point.activeRunId || point.status === 'running') throw new EdgeConflictError(`"${point.title}" is running. Stop it before moving`);
+          store.updatePoint(point.id, { taskId });
           break;
         }
         default:

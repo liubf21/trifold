@@ -456,7 +456,9 @@ export type GraphPatchOp =
     }
   | { op: 'remove_edge'; fromPointId: string; toPointId: string }
   /** Removes the Point with its edges and Run history. Refused for a human-locked or running Point. */
-  | { op: 'delete_point'; pointId: string };
+  | { op: 'delete_point'; pointId: string }
+  /** Moves the Point to another Task of the same Goal, keeping its edges. Refused for a running Point. */
+  | { op: 'move_point'; pointId: string; taskId: string };
 
 export interface PlanResult {
   summary: string;

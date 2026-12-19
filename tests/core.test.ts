@@ -1920,7 +1920,7 @@ test('a patch preview changes nothing, predicts the result and binds the apply t
     [[ops[0], { op: 'add_edge', fromPointId: a.id, toPointId: b.id }], 409, /^Operation 2 \(add_edge\): Duplicate/],
     [[ops[0], { op: 'create_point', taskId: task.id, title: 'N' }], 400, /operation 2: create_point needs prompt/],
     [[{ op: 'update_point', pointId: a.id, why: 'x' }], 400, /operation 1: update_point has no field why/],
-    [[{ op: 'move_point' }], 400, /operation 1: op must be one of/], ['x', 400, /ops must be an array/],
+    [[{ op: 'delete_task' }], 400, /operation 1: op must be one of/], ['x', 400, /ops must be an array/],
   ] as [unknown, number, RegExp][]) {
     for (const route of ['preview-patch', 'apply-patch']) assert.match((await request('POST', path + route, { ops: bad }, status)).error, message);
   }
@@ -1980,6 +1980,38 @@ test('a removal preview writes nothing, names lost inputs and run records, and i
   assert.equal(store.getPoint(a.id), null);
   assert.deepEqual([b, c].map(p => store.getPoint(p.id)?.status), ['done', 'done']);
   assert.deepEqual(store.listEdges(goalId), []);
+});
+
+test('a plan moves Points within the Goal, into a new Task too, keeping edges and finished work', async t => {
+  const { store, goalId, task, point, request } = apiFixture(t);
+  const a = point('A'), b = point('B', a), busy = point('Busy');
+  for (const p of [a, b]) store.updatePoint(p.id, { status: 'done', conclusion });
+  store.updatePoint(busy.id, { status: 'running' });
+  const path = `goals/${goalId}/`, graph = () => store.getGoalGraphSnapshot(goalId, []);
+  const split = [{ op: 'create_task', tempId: 't', title: 'Verification' }, { op: 'move_point', pointId: b.id, taskId: 't' }];
+  const before = graph(), preview = await request('POST', path + 'preview-patch', { ops: split });
+  assert.deepEqual([preview.staledPointIds, preview.inputLostPointIds], [[], []]);
+  assert.deepEqual(graph(), before);
+
+  // A move is refused, with everything before it, when the Point runs or the Task is elsewhere.
+  const elsewhere = store.createTask({ goalId: store.createGoal({ title: 'Other', cwd: store.dataDir }).id, title: 'Far' });
+  for (const [move, status, message] of [
+    [{ op: 'move_point', pointId: busy.id, taskId: 't' }, 409, /Operation 2 \(move_point\): "Busy" is running/],
+    [{ op: 'move_point', pointId: a.id, taskId: elsewhere.id }, 400, /Operation 2 \(move_point\): Task not found in this goal/],
+  ] as const) {
+    assert.match((await request('POST', path + 'apply-patch', { ops: [split[0], move] }, status)).error, message);
+  }
+  assert.deepEqual(graph(), before);
+  // Moving a Point that started running after the preview is refused too.
+  const { previewId } = await request('POST', path + 'preview-patch', { ops: [{ op: 'move_point', pointId: a.id, taskId: task.id }] });
+  store.updatePoint(a.id, { status: 'running' });
+  await request('POST', path + 'apply-patch', { ops: [{ op: 'move_point', pointId: a.id, taskId: task.id }], previewId }, 409);
+  store.updatePoint(a.id, { status: 'done' });
+
+  const applied = await request('POST', path + 'apply-patch', { ops: split, previewId: preview.previewId });
+  const moved = store.getPoint(b.id)!;
+  assert.equal(moved.taskId, applied.createdTaskIds[0]);
+  assert.deepEqual([moved.status, store.listEdges(goalId).map(e => [e.fromPointId, e.toPointId])], ['done', [[a.id, b.id]]]);
 });
 
 test('session kinds filter composes with pagination, search, and rejects invalid values', async t => {
