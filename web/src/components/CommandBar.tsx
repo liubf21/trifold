@@ -42,7 +42,8 @@ interface RunActionsProps {
 interface PlanDraft {
   instruction: string;
   harness?: HarnessKind;
-  preview?: { plan: PlanResult; instruction: string };
+  /** `earlier` holds the instructions behind the plan this one revised, oldest first. */
+  preview?: { plan: PlanResult; instruction: string; earlier?: string[] };
   busy?: 'planning' | 'applying';
 }
 
@@ -62,6 +63,11 @@ export function createPlanDrafts() {
     update(id: string, changes: Partial<PlanDraft>) {
       drafts.set(id, { ...get(id), ...changes });
       notify();
+    },
+    /** Drops the preview and gives back the words it started from, unless new ones were typed. */
+    dismiss(id: string) {
+      const { preview, instruction } = get(id);
+      if (preview) this.update(id, { preview: undefined, instruction: instruction.trim() ? instruction : preview.earlier?.[0] ?? preview.instruction });
     },
     delete(id: string) {
       if (drafts.delete(id)) notify();
@@ -290,7 +296,7 @@ export function CommandBar({
                 {reviewOpen ? tr('收起明细') : tr('改动明细')}
               </button>
             )}
-            <button type="button" className="tf-btn" onClick={() => drafts.update(goal.id, { preview: undefined })} disabled={applyingPreview}>
+            <button type="button" className="tf-btn" onClick={() => drafts.dismiss(goal.id)} disabled={applyingPreview}>
               <X size={14} />
               <span>{tr('取消')}</span>
             </button>
@@ -327,7 +333,7 @@ export function CommandBar({
               void handlePlan();
             }
           }}
-          placeholder={tr('想做什么？比如写份周报')}
+          placeholder={previewPlan ? tr('接着说，比如：不要第二步') : tr('想做什么？比如写份周报')}
           aria-label={tr('告诉 AI 你想完成什么，或想怎样调整计划')}
         />
         <label className="tf-command-harness">
@@ -352,10 +358,12 @@ export function CommandBar({
           type="submit"
           className="tf-btn tf-btn-primary"
           disabled={!canSubmit}
-          title={tr('让 AI 拆成探索点或调整计划。预览会消耗额度，确认前不会改动计划。')}
+          title={previewPlan
+            ? tr('让 AI 按这句话修改当前计划，没被否定的部分保留。会再消耗一次额度，确认前不会改动图。')
+            : tr('让 AI 拆成探索点或调整计划。预览会消耗额度，确认前不会改动计划。')}
         >
           {planning ? <Loader2 size={16} className="animate-spin" /> : <ArrowUp size={16} />}
-          <span>{tr('生成改动预览')}</span>
+          <span>{previewPlan ? tr('修改计划') : tr('生成改动预览')}</span>
         </button>
       </form>
     </div>

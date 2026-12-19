@@ -458,6 +458,14 @@ export type GraphPatchOp =
   /** Removes the Point with its edges and Run history. Refused for a human-locked or running Point. */
   | { op: 'delete_point'; pointId: string };
 
+/** A plan not yet applied, sent back with a follow-up instruction so the planner revises it instead of starting over. */
+export interface PreviousPlan {
+  /** Every instruction behind the plan, oldest first. */
+  instructions: string[];
+  summary: string;
+  ops: GraphPatchOp[];
+}
+
 export interface PlanResult {
   summary: string;
   ops: GraphPatchOp[];

@@ -7,6 +7,7 @@ import type {
   GoalGraphSnapshot,
   GoalRemoteConfig,
   GraphPatchOp,
+  PreviousPlan,
   HarnessKind,
   HarnessStatus,
   NativeSessionSummary,
@@ -240,6 +241,7 @@ export interface HarnessRunnerLike {
     goalId: string;
     instruction: string;
     harness?: HarnessKind;
+    previous?: PreviousPlan;
   }): Promise<{ summary: string; ops: GraphPatchOp[]; plannerHarness: HarnessKind }>;
   listNativeSessions(args?: {
     harness?: 'all' | HarnessKind;
