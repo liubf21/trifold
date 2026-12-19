@@ -1,0 +1,70 @@
+import type { Edge, HarnessKind, PlanResult, Point, Task } from '../../../shared/types.ts';
+
+export interface PlanPreviewGraph {
+  tasks: Task[];
+  points: Point[];
+  edges: Edge[];
+  /** IDs of Points and edges that exist only in the plan. */
+  added: Set<string>;
+  /** IDs of existing Points the plan edits. */
+  changed: Set<string>;
+  /** IDs of Points and edges the plan removes. They stay in the drawing so the loss is visible. */
+  removed: Set<string>;
+  /** IDs of finished Points the server says would become stale or ask for a decision again. */
+  stale: Set<string>;
+  /** IDs of Points left with one input fewer. They are not marked stale. */
+  inputLost: Set<string>;
+}
+
+/** The graph as it would look after the plan, for drawing only. The server stays the judge of what applies. */
+export function previewGraph(
+  goalId: string, tasks: Task[], points: Point[], edges: Edge[], plan: PlanResult, defaultHarness: HarnessKind,
+): PlanPreviewGraph {
+  const { ops } = plan;
+  const next = {
+    tasks: [...tasks], points: [...points], edges: [...edges], added: new Set<string>(), changed: new Set<string>(), removed: new Set<string>(),
+    stale: new Set(plan.staledPointIds), inputLost: new Set(plan.inputLostPointIds),
+  };
+  const at = '';
+  const link = (fromPointId: string, toPointId: string) => {
+    const known = (id: string) => next.points.some(p => p.id === id);
+    if (!known(fromPointId) || !known(toPointId)) return;
+    const id = `preview ${fromPointId} ${toPointId}`;
+    next.edges.push({ id, goalId, fromPointId, toPointId, createdAt: at });
+    next.added.add(id);
+  };
+  ops.forEach((op, index) => {
+    if (op.op === 'create_task') {
+      next.tasks.push({
+        id: op.tempId ?? `preview task ${index}`, goalId, title: op.title, description: op.description ?? '',
+        archived: false, position: next.tasks.length, createdAt: at, updatedAt: at,
+      });
+    } else if (op.op === 'create_point') {
+      if (!next.tasks.some(t => t.id === op.taskId)) return;
+      const id = op.tempId ?? `preview point ${index}`;
+      next.points.push({
+        id, goalId, taskId: op.taskId, title: op.title, prompt: op.prompt, lockedByHuman: false,
+        harness: op.harness ?? defaultHarness, model: op.model ?? null, effort: op.effort ?? null,
+        status: 'pending', conclusion: null, pendingQuestion: null, staleReason: null, staleCodes: [], version: 1,
+        activeRunId: null, lastRunId: null, spawnedByRunId: null, nativeSessionId: null, nativeSessionPath: null,
+        sessionVersion: null, createdAt: at, updatedAt: at,
+      });
+      next.added.add(id);
+      for (const from of op.dependsOn ?? []) link(from, id);
+    } else if (op.op === 'update_point') {
+      const { op: _, pointId, ...fields } = op;
+      next.points = next.points.map(p => p.id === pointId
+        ? { ...p, ...(p.lockedByHuman ? { ...fields, title: p.title, prompt: p.prompt } : fields) } : p);
+      next.changed.add(pointId);
+    } else if (op.op === 'add_edge') {
+      link(op.fromPointId, op.toPointId);
+    } else {
+      const gone = (e: Edge) => op.op === 'delete_point'
+        ? e.fromPointId === op.pointId || e.toPointId === op.pointId
+        : e.fromPointId === op.fromPointId && e.toPointId === op.toPointId;
+      if (op.op === 'delete_point') next.removed.add(op.pointId);
+      for (const e of next.edges) if (gone(e)) next.removed.add(e.id);
+    }
+  });
+  return next;
+}

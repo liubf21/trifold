@@ -2461,7 +2461,7 @@ function createPageChecks(fixture, width, height) {
 
   function planResponse(title, previewId) {
     return Response.json({
-      summary: 'Split', plannerHarness: 'codex', applied: false, staledPointIds: [], createdPointIds: [],
+      summary: title, plannerHarness: 'codex', applied: false, staledPointIds: [], createdPointIds: [],
       ops: [{ op: 'create_task', title }], previewId,
     });
   }
@@ -2481,7 +2481,8 @@ function createPageChecks(fixture, width, height) {
       if (url.endsWith('/preview-patch')) return Promise.resolve(Response.json(recheck, { status: recheck.error ? 409 : 200 }));
       return fetch(url, init);
     };
-    const preview = '[aria-label="图谱改动预览"]';
+    // The bar holds the outcome and the buttons; the side panel lists the changes.
+    const preview = '.tf-plan-bar';
     const main = $(nav + ' button[aria-current="true"]').title;
     try {
       const input = $('.tf-command-form textarea');
@@ -2519,7 +2520,7 @@ function createPageChecks(fixture, width, height) {
     const { fetch } = window;
     const main = $(nav + ' button[aria-current="true"]').title;
     const input = () => $('.tf-command-form textarea');
-    const preview = '.tf-plan-preview';
+    const preview = '.tf-plan-bar';
     window.fetch = (url, init) => url.endsWith('/plan')
       ? Promise.resolve(planResponse(JSON.parse(init.body).instruction)) : fetch(url, init);
     async function generate(title) {
@@ -2551,7 +2552,7 @@ function createPageChecks(fixture, width, height) {
     const { fetch } = window;
     const main = $(nav + ' button[aria-current="true"]').title;
     const input = () => $('.tf-command-form textarea');
-    const preview = '.tf-plan-preview';
+    const preview = '.tf-plan-bar';
     const first = Promise.withResolvers();
     const second = Promise.withResolvers();
     const firstUrl = '/api/goals/' + fixture.session.goalId + '/plan';
@@ -2607,27 +2608,123 @@ function createPageChecks(fixture, width, height) {
     try {
       setVal(input(), ' Apply me ');
       await click('.tf-command-form button', '生成改动预览');
-      await click('.tf-plan-preview button', '应用改动');
+      await click('.tf-plan-bar button', '应用改动');
       await wait(() => find('.tf-toast', 'Test apply failure'), 'failed apply notification');
-      check(input().value === ' Apply me ' && find('.tf-plan-preview', 'Apply me'), 'failed apply lost the draft or preview');
+      check(input().value === ' Apply me ' && find('.tf-plan-bar', 'Apply me'), 'failed apply lost the draft or preview');
       find('.tf-toast', 'Test apply failure').querySelector('button').click();
-      await click('.tf-plan-preview button', '应用改动');
+      await click('.tf-plan-bar button', '应用改动');
       await goal(fixture.target.title);
       await wait(() => input() && !input().disabled, 'other composer');
       setVal(input(), 'Other draft');
       await goal(main);
-      await audit('applying after return', () => cards() === fixture.count && !!$('.tf-plan-preview .tf-btn-primary:disabled'));
+      await audit('applying after return', () => cards() === fixture.count && !!$('.tf-plan-bar .tf-btn-primary:disabled'));
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
       await frame();
-      check($('.tf-plan-preview') && attempts === 2, 'Escape dismissed a pending apply or the retry ran twice');
+      check($('.tf-plan-bar') && attempts === 2, 'Escape dismissed a pending apply or the retry ran twice');
       reply.resolve(Response.json({ staledPointIds: [] }));
-      await wait(() => !$('.tf-plan-preview'), 'delayed apply completed');
+      await wait(() => !$('.tf-plan-bar'), 'delayed apply completed');
       check(input().value === '', 'the remounted composer kept the applied draft');
       await goal(fixture.target.title);
       await wait(() => input()?.value === 'Other draft', 'other draft preserved');
       setVal(input(), '');
       await goal(main);
       await wait(() => cards() === fixture.count, 'back to main goal');
+    } finally { window.fetch = fetch; }
+  });
+
+  // Opens the itemised plan if the layout starts with it closed, as a keyboard user would with the bar's button.
+  async function openReview() {
+    const closed = !$('.tf-plan-review');
+    if (closed) await click('.tf-plan-bar button', '改动明细');
+    await wait(() => $('.tf-plan-review'), 'plan details');
+    if (closed) check(document.activeElement?.closest('.tf-plan-review'), 'opening the details left the keyboard focus behind them');
+    for (const el of all('.tf-plan-review button')) {
+      check(el.tabIndex >= 0, describe(el) + ' cannot be reached with Tab');
+      await reachable(el);
+    }
+  }
+  async function closeReview() {
+    if (innerWidth >= 780) return;
+    await click('.tf-plan-review button[aria-label="收起明细"]');
+    check(document.activeElement?.closest('.tf-plan-bar'), 'closing the details lost the keyboard focus');
+  }
+  function planned(body) {
+    return Response.json({ summary: 'Tidy up', plannerHarness: 'codex', applied: false, staledPointIds: [], createdPointIds: [], ...body });
+  }
+
+  scenarios.set('plan removal preview', async () => {
+    const { fetch } = window;
+    const { rich, spawned, blocked, gate, session } = fixture;
+    const applied = [];
+    const ops = [
+      { op: 'delete_point', pointId: rich.id },
+      { op: 'remove_edge', fromPointId: gate.id, toPointId: blocked.id },
+      { op: 'update_point', pointId: spawned.id, title: 'Renamed' },
+    ];
+    window.fetch = (url, init) => {
+      if (url.endsWith('/plan')) {
+        return Promise.resolve(planned({ ops, staledPointIds: [session.id], inputLostPointIds: [spawned.id, blocked.id], deletedRunCount: 1, previewId: 'v_rm' }));
+      }
+      if (url.endsWith('/apply-patch')) {
+        applied.push(JSON.parse(init.body).previewId);
+        return Promise.resolve(Response.json({ staledPointIds: [session.id], deletedPointIds: [rich.id] }));
+      }
+      return fetch(url, init);
+    };
+    const card = id => $(`.tf-node-card[data-point-id="${id}"]`);
+    try {
+      setVal($('.tf-command-form textarea'), 'Drop the review');
+      await click('.tf-command-form button', '生成改动预览');
+      await audit('removal on the graph', () => card(rich.id)?.dataset.preview === 'removed');
+      check(card(spawned.id).dataset.preview === 'changed' && card(spawned.id).dataset.previewEffect === 'input-lost',
+        'the locked point is not marked as changed and losing an input');
+      check(card(blocked.id).dataset.effectLabel === '少一个输入', 'a point losing an input is not labelled');
+      check(card(session.id).dataset.previewEffect === 'stale' && card(session.id).dataset.effectLabel === '将过期',
+        'a point that would go stale is not marked on the graph');
+      check(all('.tf-canvas-viewport [stroke-dasharray="2 5"]').length >= 3, 'removed dependencies are not drawn as removed');
+      check(cards() === fixture.count, 'a removed point left the graph before applying');
+      check(find('.tf-plan-bar', '−2') && find('.tf-plan-bar', '~1') && find('.tf-plan-bar', '应用后有 1 个'), 'bar counts or stale note missing');
+      await openReview();
+      await click('.tf-plan-rows button', 'Exposure limits');
+      await wait(() => find('.tf-plan-detail', '1 条运行记录'), 'deletion names the run records it takes');
+      await click('.tf-plan-rows button', 'Verify revised limits');
+      await audit('removal details', () => !!find('.tf-plan-detail', '已锁定，标题和要求不会被改'));
+      check(find('.tf-plan-effects', '将过期') && find('.tf-plan-effects', '少一个输入'), 'effects list missing');
+      await closeReview();
+      await reachable(find('.tf-plan-bar button', '应用改动'));
+      await click('.tf-plan-bar button', '应用改动');
+      await wait(() => !$('.tf-plan-bar'), 'removal applied');
+      check(JSON.stringify(applied) === '["v_rm"]', 'applied with the wrong preview: ' + applied);
+      setVal($('.tf-command-form textarea'), '');
+    } finally { window.fetch = fetch; }
+  });
+
+  scenarios.set('refused plan', async () => {
+    const { fetch } = window;
+    const { rich, spawned } = fixture;
+    let applies = 0;
+    window.fetch = (url, init) => {
+      if (url.endsWith('/plan')) {
+        return Promise.resolve(planned({
+          ops: [{ op: 'update_point', pointId: rich.id, prompt: 'Shorter' }, { op: 'delete_point', pointId: spawned.id }],
+          problem: 'Operation 2 (delete_point): "Verify revised limits" is locked by a person and cannot be deleted by a plan',
+        }));
+      }
+      if (url.endsWith('/apply-patch')) applies++;
+      return fetch(url, init);
+    };
+    try {
+      setVal($('.tf-command-form textarea'), 'Drop the locked check');
+      await click('.tf-command-form button', '生成改动预览');
+      await audit('refused plan', () => !!find('.tf-plan-bar', '这份计划不能应用') && !!find('.tf-plan-bar button', '重新检查'));
+      check(find('.tf-plan-bar', 'locked by a person'), 'the reason is not shown');
+      await openReview();
+      check(find('.tf-plan-refused', '已锁定'), 'the refused deletion is not marked in the details');
+      await closeReview();
+      await click('.tf-plan-bar button', '取消');
+      await wait(() => !$('.tf-plan-bar'), 'refused plan dismissed');
+      check(applies === 0, 'a refused plan was sent to apply');
+      setVal($('.tf-command-form textarea'), '');
     } finally { window.fetch = fetch; }
   });
 

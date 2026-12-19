@@ -25,6 +25,7 @@ import {
 } from '../../../shared/types.ts';
 import { isActiveHumanGate } from '../../../shared/human-gate.ts';
 import { getHarnessShortName } from '../lib/layout.ts';
+import { planCounts } from './PlanReview.tsx';
 
 interface RunActionsProps {
   disabled: boolean;
@@ -81,6 +82,8 @@ interface CommandBarProps extends Pick<RunActionsProps, 'disabled' | 'goal' | 'h
   onOpenHarnesses: () => void;
   pointsById: Map<string, Point>;
   edges: Edge[];
+  reviewOpen: boolean;
+  onToggleReview: () => void;
   onPlan: (instruction: string, harness: HarnessKind) => Promise<void>;
   onApplyPreview: (plan: PlanResult) => Promise<void>;
   onOpenInbox?: () => void;
@@ -164,6 +167,8 @@ export function CommandBar({
   onOpenHarnesses,
   pointsById,
   edges,
+  reviewOpen,
+  onToggleReview,
   onPlan,
   onApplyPreview,
   onOpenInbox,
@@ -182,6 +187,7 @@ export function CommandBar({
     !available.some(h => h.kind === pointsById.get(id)?.harness),
   );
 
+  const counts = planCounts(previewPlan?.ops ?? []);
   const gates = points.filter((p) => isActiveHumanGate(p, pointsById, edges));
   // Mirrors maybeAutoAdvance on the server: only failures pause new automatic starts Goal-wide.
   const failures = points.filter((p) => p.status === 'failed').length;
@@ -248,139 +254,56 @@ export function CommandBar({
         </div>
       )}
 
-      {/* Plan Preview Drawer — Appears ONLY when a preview plan exists */}
+      {/* The plan itself is drawn on the graph and itemised in the side panel. This bar stays put. */}
       {previewPlan && (
-        <div
-          role="region"
-          aria-label={tr('图谱改动预览')}
-          className="tf-plan-preview"
-        >
-          <div
-            style={{
-              display: 'flex',
-              flexWrap: 'wrap',
-              alignItems: 'flex-start',
-              justifyContent: 'space-between',
-              gap: 12,
-            }}
-          >
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <span style={{ fontWeight: 600 }}>{tr('计划预览 · 尚未应用')}</span>
-                <span className="tf-badge tf-mono">
-                  <HarnessIcon kind={previewPlan.plannerHarness} />{getHarnessShortName(previewPlan.plannerHarness)}
-                </span>
-                <span
-                  className="tf-mono tf-tabular"
-                  style={{
-                    fontSize: 'var(--text-caption)',
-                    color: 'var(--color-muted)',
-                  }}
-                >
-                  {tr('{0} 项操作', previewPlan.ops.length)}
-                </span>
-              </div>
-              {previewPlan.summary && (
-                <p
-                  style={{
-                    margin: 0,
-                    color: 'var(--color-body)',
-                    lineHeight: 'var(--leading-prose)',
-                  }}
-                >
-                  {previewPlan.summary}
-                </p>
-              )}
-            </div>
-
-            <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexShrink: 0 }}>
-              <button
-                type="button"
-                className="tf-btn"
-                onClick={() => drafts.update(goal.id, { preview: undefined })}
-                disabled={applyingPreview}
-              >
-                <X size={14} />
-                <span>{tr('取消')}</span>
-              </button>
-              <button
-                type="button"
-                className="tf-btn tf-btn-primary"
-                disabled={!!busy || previewPlan.ops.length === 0}
-                onClick={() => void onApplyPreview(previewPlan)}
-              >
-                {applyingPreview ? (
-                  <Loader2 size={13} className="animate-spin" />
-                ) : (
-                  <Check size={13} />
-                )}
-                <span>{previewPlan.problem ? tr('重新检查') : tr('应用改动')}</span>
-              </button>
-            </div>
-          </div>
-
+        <div role="region" aria-label={tr('计划预览 · 尚未应用')} className="tf-plan-bar">
+          <span style={{ fontWeight: 600 }}>{tr('计划预览 · 尚未应用')}</span>
+          {previewPlan.summary && <span className="tf-plan-bar-summary" title={previewPlan.summary}>{previewPlan.summary}</span>}
           {previewPlan.ops.length === 0 ? (
-            <div
-              style={{
-                fontSize: 'var(--text-caption)',
-                color: 'var(--color-muted)',
-              }}
-            >
-              {tr('计划没有变化。试试说得更具体，例如「写完初稿后，增加一步检查错别字」。')}
-            </div>
+            <span className="tf-plan-bar-note">{tr('计划没有变化。试试说得更具体，例如「写完初稿后，增加一步检查错别字」。')}</span>
           ) : (
-            <ul
-              style={{
-                margin: 0,
-                padding: 0,
-                listStyle: 'none',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 6,
-              }}
-            >
-              {previewPlan.ops.map((op, idx) => (
-                <li
-                  key={idx}
-                  style={{
-                    display: 'flex',
-                    alignItems: 'baseline',
-                    gap: 8,
-                    padding: '6px 10px',
-                    borderRadius: 'var(--radius-tight)',
-                    border: '1px solid var(--color-border)',
-                    background: 'var(--color-surface)',
-                    fontSize: 'var(--text-caption)',
-                  }}
-                >
-                  <PlanOpSummary op={op} pointsById={pointsById} />
-                </li>
-              ))}
-            </ul>
+            <span className="tf-plan-counts tf-mono tf-tabular">
+              {(['added', 'changed', 'removed'] as const).map(kind => counts[kind] > 0 &&
+                <span key={kind} data-kind={kind}>{{ added: '+', changed: '~', removed: '−' }[kind]}{counts[kind]}</span>)}
+            </span>
           )}
-
           {previewPlan.problem && (
-            <div role="alert" style={{ fontSize: 'var(--text-caption)', color: 'var(--color-stale)' }}>
+            <span role="alert" className="tf-plan-bar-note" style={{ color: 'var(--color-stale)' }}>
               {tr('这份计划不能应用：{0}', previewPlan.problem)}
-            </div>
+            </span>
           )}
-
           {previewPlan.staledPointIds.length > 0 && (
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: 6,
-                fontSize: 'var(--text-caption)',
-                color: 'var(--color-stale)',
-              }}
-            >
-              <AlertTriangle size={14} style={{ flexShrink: 0 }} />
-              <span>
-                {tr('应用后有 {0} 个已完成的步骤会过期或需要重新拍板。', previewPlan.staledPointIds.length)}
-              </span>
-            </div>
+            <span className="tf-plan-bar-note" style={{ color: 'var(--color-stale)' }}>
+              <AlertTriangle size={14} />
+              {tr('应用后有 {0} 个已完成的步骤会过期或需要重新拍板。', previewPlan.staledPointIds.length)}
+            </span>
           )}
+          {goal.autoAdvance && previewPlan.ops.some(op => op.op === 'create_point') && (
+            <span className="tf-plan-bar-note" style={{ color: 'var(--color-stale)' }}>
+              <AlertTriangle size={14} />
+              {tr('自动推进已开启：新点就绪后可能自动启动，可能消耗额度。')}
+            </span>
+          )}
+          <span className="tf-plan-bar-actions">
+            {previewPlan.ops.length > 0 && (
+              <button type="button" className="tf-btn" aria-pressed={reviewOpen} onClick={onToggleReview}>
+                {reviewOpen ? tr('收起明细') : tr('改动明细')}
+              </button>
+            )}
+            <button type="button" className="tf-btn" onClick={() => drafts.update(goal.id, { preview: undefined })} disabled={applyingPreview}>
+              <X size={14} />
+              <span>{tr('取消')}</span>
+            </button>
+            <button
+              type="button"
+              className="tf-btn tf-btn-primary"
+              disabled={!!busy || previewPlan.ops.length === 0}
+              onClick={() => void onApplyPreview(previewPlan)}
+            >
+              {applyingPreview ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />}
+              <span>{previewPlan.problem ? tr('重新检查') : tr('应用改动')}</span>
+            </button>
+          </span>
         </div>
       )}
       <form
@@ -437,80 +360,4 @@ export function CommandBar({
       </form>
     </div>
   );
-}
-
-function PlanOpSummary({
-  op,
-  pointsById,
-}: {
-  op: GraphPatchOp;
-  pointsById: Map<string, Point>;
-}) {
-  switch (op.op) {
-    case 'create_task':
-      return (
-        <>
-          <span className="tf-badge tf-mono">{tr('+ 任务')}</span>
-          <span style={{ fontWeight: 500, color: 'var(--color-ink)' }}>
-            {op.title}
-          </span>
-          {op.description && (
-            <span className="tf-clamp-1" style={{ color: 'var(--color-muted)' }}>
-              {op.description}
-            </span>
-          )}
-        </>
-      );
-
-    case 'create_point':
-      return (
-        <>
-          <span className="tf-badge tf-mono">{tr('+ 探索点')}</span>
-          <span style={{ fontWeight: 500, color: 'var(--color-ink)' }}>
-            {op.title}
-          </span>
-          {op.harness && (
-            <span className="tf-mono" style={{ color: 'var(--color-muted)' }}>
-              [{getHarnessShortName(op.harness)}]
-            </span>
-          )}
-          {op.dependsOn && op.dependsOn.length > 0 && (
-            <span style={{ color: 'var(--color-muted)' }}>
-              {tr('上游 {0} 项', op.dependsOn.length)}
-            </span>
-          )}
-        </>
-      );
-
-    case 'update_point': {
-      const target = pointsById.get(op.pointId);
-      const changes: string[] = [];
-      if (op.title) changes.push(tr('标题 → {0}', op.title));
-      if (op.prompt) changes.push(tr('更新意图与要求'));
-      if (op.harness) changes.push(tr('执行器 → {0}', getHarnessShortName(op.harness)));
-      if (op.model) changes.push(tr('模型 → {0}', op.model));
-      return (
-        <>
-          <span className="tf-badge tf-badge-stale tf-mono">{tr('~ 更新点')}</span>
-          <span style={{ fontWeight: 500, color: 'var(--color-ink)' }}>
-            {target?.title ?? op.pointId}
-          </span>
-          <span style={{ color: 'var(--color-body)' }}>{changes.join(' · ')}</span>
-        </>
-      );
-    }
-
-    case 'add_edge': {
-      const fromTitle = pointsById.get(op.fromPointId)?.title ?? op.fromPointId;
-      const toTitle = pointsById.get(op.toPointId)?.title ?? op.toPointId;
-      return (
-        <>
-          <span className="tf-badge tf-mono">{tr('→ 关联')}</span>
-          <span style={{ color: 'var(--color-ink)' }}>{fromTitle}</span>
-          <ArrowRight size={12} style={{ color: 'var(--color-muted)', flexShrink: 0 }} />
-          <span style={{ color: 'var(--color-ink)' }}>{toTitle}</span>
-        </>
-      );
-    }
-  }
 }

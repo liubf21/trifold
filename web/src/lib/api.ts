@@ -456,7 +456,7 @@ export function applyGoalPatch(
 
 export function previewGoalPatch(
   goalId: string, ops: GraphPatchOp[],
-): Promise<{ staledPointIds: string[]; previewId: string }> {
+): Promise<Pick<PlanResult, 'staledPointIds' | 'previewId' | 'deletedPointIds' | 'inputLostPointIds' | 'deletedRunCount'>> {
   return requestJson(`/api/goals/${encodeURIComponent(goalId)}/preview-patch`, {
     method: 'POST',
     body: JSON.stringify({ ops }),

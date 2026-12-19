@@ -35,10 +35,13 @@ if (prompt.includes('Propose a minimal graph patch only.')) {
   say(instruction.includes('[失败]') ? 'This is not a plan.' : JSON.stringify({
     summary: `[合成规划] ${instruction}`,
     ops: tasks.length === 0 ? [] : [
-      { op: 'create_point', tempId: 'n1', taskId: tasks[0].id, title: '核查：' + instruction.slice(0, 16), prompt: instruction,
+      { op: 'create_point', tempId: 'n1', taskId: tasks[0].id, title: '核查：' + instruction, prompt: instruction,
         ...(points[0] && { dependsOn: [points[0].id] }) },
       { op: 'create_point', taskId: tasks[0].id, title: '汇总核查结果', prompt: '用三句话总结核查结果。', dependsOn: ['n1'] },
       ...(draft ? [{ op: 'update_point', pointId: draft.id, prompt: draft.prompt + ' 同时说明依据。' }] : []),
+      // "[删除]" in the instruction also removes the last unlocked Point that is not running.
+      ...(instruction.includes('[删除]') ? points.filter(p => !p.lockedByHuman && p.status !== 'running' && p !== draft).slice(-1)
+        .map(p => ({ op: 'delete_point', pointId: p.id })) : []),
     ],
   }));
   finish();

@@ -28,6 +28,7 @@ import type {
   Point,
   Task,
 } from '../../../shared/types.ts';
+import type { PlanPreviewGraph } from '../lib/plan-preview.ts';
 import {
   BADGE_CLEARANCE,
   CANVAS_PAD,
@@ -72,6 +73,8 @@ interface GraphCanvasProps {
   onSelectPoint: (pointId: string, tab?: 'overview' | 'session') => void;
   onOpenCreatePoint: (taskId?: string) => void;
   onContinuePoint: (point: Point) => void;
+  /** A plan drawn on the graph before it is applied. */
+  preview?: Pick<PlanPreviewGraph, 'added' | 'changed' | 'removed' | 'stale' | 'inputLost'> | null;
 }
 
 /** Dots at fixed places on the canvas. Zooming out drops every other one, so they never crowd together. */
@@ -226,6 +229,7 @@ export function GraphCanvas({
   onSelectPoint,
   onOpenCreatePoint,
   onContinuePoint,
+  preview,
 }: GraphCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const worldRef = useRef<HTMLDivElement | null>(null);
@@ -887,8 +891,10 @@ export function GraphCanvas({
             const raised: ReactNode[] = [];
             const base = layout.edges.map(({ edge, path, crossTaskReturn }) => {
               if (crossTaskReturn) return null;
-              const highlight = edgeHighlightStyle(edge, focusLineage, isHoverFocus);
-              const dimmed = focusLineage !== null && highlight === null;
+              // A dependency the plan removes keeps that look, even on the focused card's lineage.
+              const removed = preview?.removed.has(edge.id) ?? false;
+              const highlight = removed ? null : edgeHighlightStyle(edge, focusLineage, isHoverFocus);
+              const dimmed = !removed && focusLineage !== null && highlight === null;
               // The steps of one Task are the main line. What a Task takes from another stays quieter until asked for.
               const crossTask = layout.nodesById.get(edge.fromPointId)?.taskId !== layout.nodesById.get(edge.toPointId)?.taskId;
               const baseOpacity = dimmed ? (isHoverFocus ? 0.16 : 0.42) : (crossTask ? 0.6 : 0.95);
@@ -928,6 +934,8 @@ export function GraphCanvas({
                   strokeLinecap="round"
                   markerEnd="url(#tf-arrow-default)"
                   opacity={highlight !== null ? 0 : baseOpacity}
+                  {...(preview?.added.has(edge.id) && { strokeDasharray: '6 4', strokeWidth: 2 })}
+                  {...(removed && { strokeDasharray: '2 5', stroke: 'var(--color-danger)', markerEnd: undefined })}
                   style={{ transition: 'opacity 160ms ease' }}
                 />
               );
@@ -986,7 +994,8 @@ export function GraphCanvas({
             !isBlast &&
             !isUnlinkedReadSource;
 
-          const continueVisible = hoveredPointId === point.id || selected;
+          const planned = preview?.added.has(point.id) ?? false;
+          const continueVisible = !planned && (hoveredPointId === point.id || selected);
 
           return (
             <div key={point.id} style={{ display: 'contents' }}>
@@ -995,6 +1004,10 @@ export function GraphCanvas({
                 className="tf-node-card"
                 data-point-id={point.id}
                 data-status={notDue ? 'pending' : point.status}
+                data-preview={planned ? 'new' : preview?.removed.has(point.id) ? 'removed' : preview?.changed.has(point.id) ? 'changed' : undefined}
+                data-preview-effect={preview?.stale.has(point.id) ? 'stale' : preview?.inputLost.has(point.id) ? 'input-lost' : undefined}
+                data-effect-label={preview?.stale.has(point.id) ? (point.pendingQuestion ? tr('要重新拍板') : tr('将过期'))
+                  : preview?.inputLost.has(point.id) ? tr('少一个输入') : undefined}
                 data-live={live ? 'true' : 'false'}
                 data-selected={selected ? 'true' : 'false'}
                 data-dimmed={isDimmed ? 'true' : 'false'}
@@ -1152,7 +1165,7 @@ export function GraphCanvas({
               }}
             >
               {arcs.map(({ edge, path }) => {
-                const highlight = edgeHighlightStyle(edge, focusLineage, isHoverFocus);
+                const highlight = !preview?.removed.has(edge.id) && edgeHighlightStyle(edge, focusLineage, isHoverFocus);
                 if (!highlight) return null;
                 return (
                   <Fragment key={edge.id}>

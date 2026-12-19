@@ -84,6 +84,8 @@ import { RunProgressProvider } from './components/RunProgress.tsx';
 import { ImportSessionModal, type ImportMode, type ImportSelection } from './components/ImportSessionModal.tsx';
 import { CreatePointModal } from './components/CreatePointModal.tsx';
 import { SettingsModal, type SettingsTab } from './components/SettingsModal.tsx';
+import { previewGraph } from './lib/plan-preview.ts';
+import { PlanReview } from './components/PlanReview.tsx';
 
 type ViewMode = 'graph' | 'inbox' | 'list' | 'global';
 
@@ -507,6 +509,29 @@ export function App() {
     () => projectTasks(tasks, points, edges),
     [tasks, points, edges],
   );
+  // Only the preview, not the words being typed, so App does not render on each keystroke.
+  const previewPlan = useSyncExternalStore(planDrafts.subscribe,
+    () => (selectedGoalId ? planDrafts.get(selectedGoalId).preview?.plan : undefined) ?? null);
+  const planGraph = useMemo(
+    () => previewPlan && snapshot?.goal.id === selectedGoalId
+      ? previewGraph(snapshot.goal.id, activeTasks, activePoints, edges, previewPlan, health?.settings?.defaultHarness ?? 'codex')
+      : null,
+    [previewPlan, snapshot, selectedGoalId, activeTasks, activePoints, health?.settings?.defaultHarness],
+  );
+  const planPoints = useMemo(() => planGraph && new Map(planGraph.points.map(p => [p.id, p])), [planGraph]);
+  // Which change the panel has open and the graph keeps in view. A new plan starts with its panel open.
+  const [planFocus, setPlanFocus] = useState<string | null>(null);
+  const [planOpen, setPlanOpen] = useState(true);
+  // Below 780px the panel covers the whole workspace, the bar with Apply included, so it starts closed there.
+  useEffect(() => { setPlanFocus(null); setPlanOpen(!matchMedia('(width < 780px)').matches); }, [previewPlan]);
+  // Opened or closed with a button, the panel takes or returns the keyboard focus. On a narrow screen it covers the bar.
+  const movePlanFocus = useRef(false);
+  const togglePlan = (open: boolean) => { movePlanFocus.current = true; setPlanOpen(open); };
+  useEffect(() => {
+    if (!movePlanFocus.current) return;
+    movePlanFocus.current = false;
+    document.querySelector<HTMLElement>(planOpen ? '.tf-plan-review button' : '.tf-plan-bar-actions button')?.focus();
+  }, [planOpen]);
   useEffect(() => {
     if (focusedTaskId && archivedTasks.some(g => g.task.id === focusedTaskId)) setFocusedTaskId(null);
   }, [focusedTaskId, archivedTasks]);
@@ -1011,7 +1036,7 @@ export function App() {
       const checked = await previewGoalPatch(goalId, plan.ops).catch(error => {
         // Any other failure says nothing about the plan.
         if (!(error instanceof ApiError) || ![400, 409].includes(error.status)) throw error;
-        return { staledPointIds: [], previewId: undefined, problem: getErrorMessage(error) };
+        return { staledPointIds: [], inputLostPointIds: [], deletedRunCount: 0, previewId: undefined, problem: getErrorMessage(error) };
       });
       if (planDrafts.get(goalId).preview === preview) {
         planDrafts.update(goalId, { preview: { ...preview, plan: { ...plan, problem: undefined, ...checked } } });
@@ -1429,18 +1454,19 @@ export function App() {
                   goalId={snapshot.goal.id}
                   harnesses={health?.harnesses}
                   viewports={viewports}
-                  pointsById={pointsById}
+                  pointsById={planPoints ?? pointsById}
                   archivedInputs={archivedInputs}
                   onArchiveTask={handleArchiveTask}
                   runsByPoint={runsByPoint}
-                  tasks={activeTasks}
-                  points={activePoints}
-                  edges={edges}
+                  tasks={planGraph?.tasks ?? activeTasks}
+                  points={planGraph?.points ?? activePoints}
+                  edges={planGraph?.edges ?? edges}
+                  preview={planGraph}
                   crossReads={crossReads}
                   liveRunIds={liveRunIds}
-                  selectedPointId={selectedPointId}
+                  selectedPointId={planGraph ? planFocus : selectedPointId}
                   focusedTaskId={focusedTaskId}
-                  onSelectPoint={(id, tab) => handleSelectPoint(id, tab)}
+                  onSelectPoint={(id, tab) => planGraph ? (setPlanFocus(id), setPlanOpen(true)) : handleSelectPoint(id, tab)}
                   onOpenCreatePoint={(taskId) =>
                     setCreatePointModal({ open: true, taskId })
                   }
@@ -1503,6 +1529,8 @@ export function App() {
                 onOpenHarnesses={() => setSettingsTab('harnesses')}
                 pointsById={pointsById}
                 edges={edges}
+                reviewOpen={planOpen}
+                onToggleReview={() => togglePlan(!planOpen)}
                 onPlan={handlePlan}
                 onApplyPreview={handleApplyPreview}
                 defaultHarness={health?.settings?.defaultHarness}
@@ -1516,7 +1544,12 @@ export function App() {
               </div>
 
               {/* Right Point Microscope Drawer — Opens cleanly on selection */}
-              {selectedPoint && (
+              {planGraph && planPoints && previewPlan && planOpen && previewPlan.ops.length > 0 && (
+                <PlanReview plan={previewPlan} before={pointsById} after={planPoints} tasks={planGraph.tasks} edges={edges} runsByPoint={runsByPoint}
+                  defaultHarness={health?.settings?.defaultHarness ?? 'codex'}
+                  focus={planFocus} onFocus={setPlanFocus} onClose={() => togglePlan(false)} />
+              )}
+              {!planGraph && selectedPoint && (
                 <PointDrawer
                   usage={ledger && ledger.byPoint[selectedPoint.id]}
                   point={selectedPoint}

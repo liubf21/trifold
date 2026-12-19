@@ -1814,6 +1814,320 @@ pre {
   box-shadow: 0 0 0 1px var(--color-accent), var(--shadow-card);
 }
 
+/* A plan drawn before it is applied. Line style and a sign tell the three apart; status colours keep their meaning. */
+.tf-node-card[data-preview]::after {
+  position: absolute;
+  top: -9px;
+  left: -9px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--color-ink);
+  color: var(--color-surface);
+  font: 600 13px/18px var(--font-mono, monospace);
+  text-align: center;
+}
+
+.tf-node-card[data-preview="new"] {
+  border: 1.5px dashed var(--color-ink);
+}
+
+.tf-node-card[data-preview="new"]::after {
+  content: "+";
+}
+
+.tf-node-card[data-preview="changed"] {
+  border: 1.5px solid var(--color-ink);
+}
+
+.tf-node-card[data-preview="changed"]::after {
+  content: "~";
+}
+
+.tf-node-card[data-preview="removed"] {
+  border: 1.5px solid var(--color-danger);
+}
+
+.tf-node-card[data-preview="removed"] > * {
+  opacity: 0.5;
+}
+
+.tf-node-card[data-preview="removed"] .tf-node-title {
+  text-decoration: line-through;
+}
+
+.tf-node-card[data-preview="removed"]::after {
+  content: "−";
+  background: var(--color-danger);
+}
+
+/* What the plan does to Points it does not touch: named in words at the top right, so colour is not the only signal. */
+.tf-node-card[data-preview-effect] {
+  outline: 2px dashed var(--color-stale);
+  outline-offset: 3px;
+}
+
+.tf-node-card[data-preview-effect="input-lost"] {
+  outline: 1.5px dotted var(--color-muted);
+}
+
+.tf-node-card[data-preview-effect]::before {
+  content: attr(data-effect-label);
+  position: absolute;
+  top: -11px;
+  right: 10px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--color-stale-soft);
+  color: var(--color-stale);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.tf-node-card[data-preview-effect="input-lost"]::before {
+  background: var(--color-surface-soft);
+  color: var(--color-body);
+}
+
+/* The bar under the graph while a plan waits. */
+.tf-plan-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px 10px 16px;
+  border: 1px solid var(--color-lane-border);
+  border-radius: 14px;
+  background: var(--color-surface);
+}
+
+.tf-plan-bar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.tf-plan-bar-summary {
+  min-width: 0;
+  max-width: 48ch;
+  overflow: hidden;
+  color: var(--color-body);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tf-plan-bar-note {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--color-muted);
+  font-size: var(--text-caption);
+}
+
+.tf-plan-counts {
+  display: inline-flex;
+  gap: 10px;
+  color: var(--color-body);
+}
+
+.tf-plan-counts [data-kind="removed"] {
+  color: var(--color-danger);
+}
+
+/* The itemised plan, in the place of the Point panel. */
+.tf-plan-review {
+  overflow-y: auto;
+}
+
+.tf-plan-review-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 16px 12px 20px;
+  border-bottom: 1px solid var(--color-border);
+}
+
+.tf-plan-review-head h2 {
+  margin: 0;
+  font-size: var(--text-lead);
+  font-weight: 600;
+}
+
+.tf-plan-review-head p {
+  margin: 4px 0 0;
+  color: var(--color-body);
+}
+
+.tf-plan-rows {
+  margin: 0;
+  padding: 8px 12px 20px;
+  list-style: none;
+}
+
+.tf-plan-rows > li {
+  border-radius: 10px;
+}
+
+.tf-plan-rows > li[data-open="true"] {
+  background: var(--color-surface-soft);
+}
+
+.tf-plan-rows > li > button {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  width: 100%;
+  padding: 9px 8px;
+  border: 0;
+  border-radius: 10px;
+  background: none;
+  color: var(--color-ink);
+  text-align: left;
+  cursor: pointer;
+}
+
+.tf-plan-rows > li > button:hover {
+  background: var(--color-surface-hover);
+}
+
+.tf-plan-sign {
+  flex: none;
+  width: 14px;
+  font-family: var(--font-mono, monospace);
+  font-weight: 600;
+  text-align: center;
+}
+
+.tf-plan-rows > li[data-sign="−"] .tf-plan-sign {
+  color: var(--color-danger);
+}
+
+.tf-plan-kind {
+  flex: none;
+  color: var(--color-muted);
+  font-size: var(--text-caption);
+}
+
+.tf-plan-name {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-weight: 500;
+}
+
+.tf-plan-rows > li[data-sign="−"] .tf-plan-name {
+  text-decoration: line-through;
+}
+
+.tf-plan-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 2px 12px 14px 32px;
+  color: var(--color-body);
+}
+
+.tf-plan-field > span {
+  display: block;
+  margin-bottom: 2px;
+  color: var(--color-muted);
+  font-size: var(--text-caption);
+}
+
+.tf-plan-field > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  line-height: var(--leading-prose);
+}
+
+.tf-plan-field p,
+.tf-plan-note {
+  margin: 0;
+  white-space: pre-wrap;
+}
+
+.tf-plan-field del,
+.tf-plan-field ins {
+  display: block;
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: 6px;
+  white-space: pre-wrap;
+  text-decoration: none;
+}
+
+.tf-plan-field del {
+  background: var(--color-danger-soft);
+  color: var(--color-muted);
+  text-decoration: line-through;
+}
+
+.tf-plan-field ins {
+  background: var(--color-done-soft);
+}
+
+.tf-plan-effects {
+  margin: 0 12px 20px;
+  padding-top: 12px;
+  border-top: 1px solid var(--color-border);
+}
+
+.tf-plan-effects h3 {
+  margin: 0 8px 6px;
+  color: var(--color-muted);
+  font-size: var(--text-caption);
+  font-weight: 500;
+}
+
+.tf-plan-effects ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.tf-plan-effects button {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  width: 100%;
+  padding: 7px 8px;
+  border: 0;
+  border-radius: 10px;
+  background: none;
+  color: var(--color-ink);
+  text-align: left;
+  cursor: pointer;
+}
+
+.tf-plan-effects button:hover,
+.tf-plan-effects button[aria-pressed="true"] {
+  background: var(--color-surface-hover);
+}
+
+.tf-plan-effect-label {
+  flex: none;
+  color: var(--color-stale);
+  font-size: var(--text-caption);
+}
+
+.tf-plan-effects [data-kind="input-lost"] .tf-plan-effect-label {
+  color: var(--color-muted);
+}
+
+.tf-plan-refused {
+  margin: 0 8px 8px 32px;
+  color: var(--color-danger);
+  font-size: var(--text-caption);
+}
+
 .tf-node-top {
   display: flex;
   align-items: center;
