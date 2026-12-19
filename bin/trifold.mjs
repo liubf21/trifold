@@ -42,14 +42,16 @@ const usage = `Usage: trifold [--host <host>] [--port <port>] [--data-dir <dir>]
        Pass on a decision the user made
   run <pointId> [--mode auto|fresh|resume] [--harness <kind>] [--model <id>] [--effort <level>]
                 [--extra '...'] [--yes]  Start or rerun one Point
-  run-ready --goal <id> [--include-stale] [--max 3] [--yes]  Start the Points whose inputs are done
+  run-ready --goal <id> [--include-stale] [--max N] [--yes]  Start the Points whose inputs are done
   auto <goalId> on|off [--yes]  Start every later Point automatically, or stop doing so
   stop <pointId>  Stop a live run
        run, run-ready and auto on use quota. Without --yes they only show what would start.
   create-goal --title '...' --cwd <dir> [--ssh <target> --remote-cwd <dir>] [--description '...'] [--max-auto-spawns N]
+              [--max-concurrency N]
   apply --goal <id> --file <ops.json | -> [--preview | --preview-id <id>]  Change the graph in one step
        --preview only shows the effect. --preview-id applies it, unless the graph has changed since.
-  edit <goalId> [--title] [--description] [--max-auto-spawns N] [--archive | --no-archive] [--pin | --no-pin] [--cwd <dir>]
+  edit <goalId> [--title] [--description] [--max-auto-spawns N] [--max-concurrency N] [--archive | --no-archive]
+                [--pin | --no-pin] [--cwd <dir>]
   archive-task <taskId> | restore-task <taskId>
   edit <taskId> [--title] [--description]
   edit <pointId> [--title] [--prompt] [--harness] [--model] [--effort <level|default>] [--lock | --no-lock]
@@ -59,6 +61,7 @@ const usage = `Usage: trifold [--host <host>] [--port <port>] [--data-dir <dir>]
   fork <pointId> [--title] [--prompt] [--harness] [--model] [--effort <level|default>]  Copy a Point with its dependencies
   delete <goalId | taskId | pointId> [--yes]  Show what would be lost, or delete it with --yes
   settings [--model <harness>=<model>]... [--effort <level>] [--default-harness <kind>] [--max-auto-spawns N]
+           [--max-concurrency N]
   graph [--goal <id>]
   read-session <pointId> [--level card|index|slice] [--from 0] [--limit 30] [--query '...']
                          [--max-chars N] [--event-index N] [--include-raw]

@@ -1,6 +1,6 @@
 import { tr } from './i18n.ts';
 import { useEffect, useRef, useState } from 'react';
-import type { MovePointInput, MovePointResult, UpdateGoalInput, UpdateSettingsInput, UpdateTaskInput } from '../../../shared/interfaces.ts';
+import type { MovePointInput, MovePointResult, RunReadyResult, UpdateGoalInput, UpdateSettingsInput, UpdateTaskInput } from '../../../shared/interfaces.ts';
 import type {
   CommitOrganizedGoalsResult,
   Edge,
@@ -103,7 +103,7 @@ export function fetchHealth(opts?: { refresh?: boolean }): Promise<HealthRespons
   return requestJson<HealthResponse>(opts?.refresh ? '/api/health?refresh=true' : '/api/health');
 }
 
-export type SettingsPatch = UpdateSettingsInput & { maxAutoSpawns?: number };
+export type SettingsPatch = UpdateSettingsInput & { maxAutoSpawns?: number; maxConcurrency?: number };
 
 export function updateSettings(body: SettingsPatch): Promise<{ settings: TrifoldSettings; harnesses: HarnessStatus[] }> {
   return requestJson<{ settings: TrifoldSettings; harnesses: HarnessStatus[] }>(
@@ -396,8 +396,8 @@ export function stopPoint(
 export function runReadyPoints(
   goalId: string,
   body?: { includeStale?: boolean },
-): Promise<{ startedRuns: Run[]; skippedPointIds: string[] }> {
-  return requestJson<{ startedRuns: Run[]; skippedPointIds: string[] }>(
+): Promise<RunReadyResult> {
+  return requestJson<RunReadyResult>(
     `/api/goals/${encodeURIComponent(goalId)}/run-ready`,
     {
       method: 'POST',

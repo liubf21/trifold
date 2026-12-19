@@ -2743,6 +2743,51 @@ test('ready runs honor slots and stopping restores stale state', async t => {
   assert.deepEqual(runner.getLiveRunIds(), []);
 });
 
+test('run-ready starts every ready Point while auto-advance is off, unless a limit is passed', async t => {
+  const { goalId, store, bin, runner, create } = fixture(t);
+  writeFileSync(bin, '#!/usr/bin/env node\nsetInterval(() => {}, 5000);', { mode: 0o755 });
+  const points = ['A', 'B', 'C', 'D', 'E'].map(title => create(title));
+  store.updateGoal(goalId, { maxConcurrency: 2 });
+  try {
+    const one = await runner.runReadyPoints({ goalId, maxConcurrency: 1 });
+    assert.deepEqual([one.startedRuns.map(r => r.pointId), one.skippedPointIds, one.maxConcurrency, one.runningCount, one.queuedCount],
+      [[points[0]], points.slice(1), 1, 0, 0]);
+    const all = await runner.runReadyPoints({ goalId });
+    assert.deepEqual([all.startedRuns.map(r => r.pointId), all.skippedPointIds, all.maxConcurrency, all.runningCount, all.queuedCount],
+      [points.slice(1), [], null, 1, 0]);
+  } finally {
+    for (const id of points) await runner.stopPointRun(id);
+  }
+});
+
+test('run-ready and auto-advance fill the Goal run limit while auto-advance is on', async t => {
+  const { goalId, store, bin, runner, create } = fixture(t);
+  writeFileSync(bin, '#!/usr/bin/env node\nsetInterval(() => {}, 5000);', { mode: 0o755 });
+  const [a, b, c, d, stale] = ['A', 'B', 'C', 'D', 'Stale'].map(title => create(title));
+  store.updatePoint(stale, { status: 'stale', staleReason: 'changed', staleCodes: ['goal_description_changed'] });
+  store.updateGoal(goalId, { autoAdvance: true, maxConcurrency: 2 });
+  const brief = (r: Awaited<ReturnType<typeof runner.runReadyPoints>>) =>
+    [r.startedRuns.map(run => run.pointId), r.skippedPointIds, r.maxConcurrency, r.runningCount, r.queuedCount];
+  try {
+    // Room for two. The stale Point is skipped but not queued: auto-advance never starts stale work.
+    assert.deepEqual(brief(await runner.runReadyPoints({ goalId, includeStale: true })), [[a, b], [c, d, stale], 2, 0, 2]);
+    // Full: nothing starts, and the reply says why.
+    assert.deepEqual(brief(await runner.runReadyPoints({ goalId })), [[], [c, d], 2, 2, 2]);
+    assert.deepEqual((await runner.maybeAutoAdvance(goalId)).startedRuns, []);
+    // A higher limit frees a slot for the next automatic wave; an explicit one overrides the Goal's for one request.
+    store.updateGoal(goalId, { maxConcurrency: 3 });
+    assert.deepEqual((await runner.maybeAutoAdvance(goalId)).startedRuns.map(r => r.pointId), [c]);
+    // A failure pauses auto-advance, so what is left is no longer queued.
+    const failed = create('Failed');
+    store.updatePoint(failed, { status: 'failed' });
+    assert.deepEqual(brief(await runner.runReadyPoints({ goalId })), [[], [d], 3, 3, 0]);
+    assert.deepEqual(brief(await runner.runReadyPoints({ goalId, maxConcurrency: 4 })), [[d], [], 4, 3, 0]);
+  } finally {
+    store.updateGoal(goalId, { autoAdvance: false });
+    for (const id of [a, b, c, d]) await runner.stopPointRun(id);
+  }
+});
+
 test('failed resume preserves prior staleCodes so the next retry still refreshes context', async t => {
   const { goalId, taskId, store, bin, runner, completed } = fixture(t);
   store.updateGoal(goalId, { description: 'REVISED_AFTER_STALE' });
@@ -4015,7 +4060,7 @@ test('SSH waves recheck automatic dispatch and new dependencies before starting 
   const manual = runner.runReadyPoints({ goalId });
   const input = create('New input');
   store.createEdge({ goalId, fromPointId: input, toPointId: pointId });
-  assert.deepEqual(await manual, { startedRuns: [], skippedPointIds: [pointId] });
+  assert.deepEqual(await manual, { startedRuns: [], skippedPointIds: [pointId], maxConcurrency: null, runningCount: 0, queuedCount: 0 });
   assert.deepEqual(store.listRunsForGoal(goalId), []);
 });
 

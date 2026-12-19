@@ -37,6 +37,7 @@ export interface CreateGoalInput {
   cwd?: string;
   remote?: GoalRemoteConfig | null;
   maxAutoSpawns?: number;
+  maxConcurrency?: number;
 }
 
 export interface UpdateGoalInput {
@@ -46,8 +47,20 @@ export interface UpdateGoalInput {
   remote?: GoalRemoteConfig | null;
   autoAdvance?: boolean;
   maxAutoSpawns?: number;
+  maxConcurrency?: number;
   pinned?: boolean;
   archived?: boolean;
+}
+
+export interface RunReadyResult {
+  startedRuns: Run[];
+  skippedPointIds: string[];
+  /** The limit this request ran under; null when it had none. */
+  maxConcurrency: number | null;
+  /** Points of the Goal with a live worker before this request started any. */
+  runningCount: number;
+  /** Ready Points left over that auto-advance starts by itself as slots free up. */
+  queuedCount: number;
 }
 
 export interface CreateTaskInput {
@@ -234,8 +247,9 @@ export interface HarnessRunnerLike {
   runReadyPoints(args: {
     goalId: string;
     includeStale?: boolean;
+    /** Omitted: the Goal's own limit while it auto-advances, and no limit otherwise. */
     maxConcurrency?: number;
-  }): Promise<{ startedRuns: Run[]; skippedPointIds: string[] }>;
+  }): Promise<RunReadyResult>;
   maybeAutoAdvance(goalId: string): Promise<{ startedRuns: Run[]; pausedReason?: string }>;
   withoutAutoAdvance?<T>(goalId: string, work: () => Promise<T>): Promise<T>;
   planGraph(args: {

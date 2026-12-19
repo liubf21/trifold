@@ -2,7 +2,7 @@ import { readFileSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
-import { archivedTaskIds, AUTO_SPAWNS, HARNESSES, parseAutoSpawnLimit, REASONING_EFFORTS } from '../../../shared/types.ts';
+import { archivedTaskIds, AUTO_SPAWNS, CONCURRENCY, HARNESSES, parseAutoSpawnLimit, parseConcurrencyLimit, REASONING_EFFORTS } from '../../../shared/types.ts';
 import type {
   Edge, Goal, GoalGraphSnapshot, GraphPatchOp, GoalUsageSummary, HarnessKind, Point, PointContextPlan, Run, Task, TrifoldSettings,
 } from '../../../shared/types.ts';
@@ -304,7 +304,10 @@ async function run(argv: string[]) {
 }
 
 /** The Points one wave would start, as in runReadyPoints. */
-function nextWave(graph: GoalGraphSnapshot, includeStale = false, max = 3, automatic = false): Point[] {
+function nextWave(
+  graph: GoalGraphSnapshot, includeStale = false,
+  max = graph.goal.autoAdvance ? graph.goal.maxConcurrency : Infinity, automatic = false,
+): Point[] {
   const live = new Set(graph.liveRunIds);
   const busy = new Set(graph.points.filter(p => graph.runsByPoint[p.id]?.some(r => live.has(r.id))).map(p => p.id));
   const archived = archivedTaskIds(graph.tasks);
@@ -319,8 +322,7 @@ async function runReady(argv: string[]) {
     args: argv, options: { goal: string, 'include-stale': boolean, max: string, yes: boolean, json: boolean },
   });
   if (!values.goal) throw new CliError('run-ready requires --goal <id>.', EXIT.usage);
-  const max = Number(values.max ?? 3);
-  if (!Number.isInteger(max) || max < 1) throw new CliError('--max must be a whole number above 0.', EXIT.usage);
+  const max = concurrencyLimit('max', values.max);
   const path = `goals/${id(values.goal)}`;
   const includeStale = values['include-stale'];
   if (values.yes) {
@@ -352,12 +354,12 @@ async function auto(argv: string[]) {
     if (graph.goal.archived) throw new CliError('This Goal is archived. Restore it first.', EXIT.error);
     const view = assessGoal(graph);
     const blocked = view.failed.length > 0 || view.resuming.length > 0;
-    const plan = await launchPlan(graph.goal, blocked ? [] : nextWave(graph, false, 3, true));
+    const plan = await launchPlan(graph.goal, blocked ? [] : nextWave(graph, false, graph.goal.maxConcurrency, true));
     return showPreview(values.json, { ...plan, blocked }, [
       blocked ? 'A failure pauses new waves, but an eligible worker can resume automatically.'
         : plan.points.length ? 'Would start now:' : 'Nothing is ready to start now.',
       ...launchLines(plan, graph),
-      'Ready waves fill up to three slots. Decisions block only downstream work. Archived Tasks and manually stopped Points are excluded.',
+      `Ready waves fill up to ${graph.goal.maxConcurrency} slots. Decisions block only downstream work. Archived Tasks and manually stopped Points are excluded.`,
       'A server restart can start paid work. Temporary failures or interruptions can trigger up to two automatic resumes.',
     ]);
   }
@@ -386,13 +388,23 @@ function spawnLimit(value: string | undefined): number | undefined {
   return limit;
 }
 
+function concurrencyLimit(flag: string, value: string | undefined): number | undefined {
+  if (value === undefined) return undefined;
+  const limit = parseConcurrencyLimit(value);
+  if (limit === undefined) {
+    throw new CliError(`--${flag} must be a whole number from ${CONCURRENCY.min} to ${CONCURRENCY.max}.`, EXIT.usage);
+  }
+  return limit;
+}
+
 async function createGoal(argv: string[]) {
   const { values } = parseArgs({
-    args: argv, options: { title: string, cwd: string, ssh: string, 'remote-cwd': string, description: string, 'max-auto-spawns': string, json: boolean },
+    args: argv, options: { title: string, cwd: string, ssh: string, 'remote-cwd': string, description: string, 'max-auto-spawns': string,
+      'max-concurrency': string, json: boolean },
   });
   // The server would fall back to its own folder, which is rarely the intended workspace.
   if (!values.title?.trim() || !values.cwd?.trim()) {
-    throw new CliError("Usage: trifold create-goal --title '...' --cwd <dir> [--description '...'] [--max-auto-spawns N]", EXIT.usage);
+    throw new CliError("Usage: trifold create-goal --title '...' --cwd <dir> [--description '...'] [--max-auto-spawns N] [--max-concurrency N]", EXIT.usage);
   }
   if (Boolean(values.ssh) !== Boolean(values['remote-cwd'])) {
     throw new CliError('Pass --ssh and --remote-cwd together.', EXIT.usage);
@@ -405,6 +417,7 @@ async function createGoal(argv: string[]) {
     remote: values.ssh ? { sshTarget: values.ssh, remoteCwd: values['remote-cwd'] } : undefined,
     title: values.title, cwd, description: values.description && readText(values.description),
     maxAutoSpawns: spawnLimit(values['max-auto-spawns']),
+    maxConcurrency: concurrencyLimit('max-concurrency', values['max-concurrency']),
   });
   if (values.json) return printJson({ goal: { id: goal.id, title: goal.title, cwd: goal.cwd } });
   console.log(`Created ${goal.title} (${goal.id}) in ${goal.cwd}.`);
@@ -486,7 +499,7 @@ async function apply(argv: string[]) {
 }
 
 const EDITS = {
-  goal: ['title', 'description', 'max-auto-spawns', 'archive', 'pin', 'cwd'],
+  goal: ['title', 'description', 'max-auto-spawns', 'max-concurrency', 'archive', 'pin', 'cwd'],
   task: ['title', 'description'],
   point: ['title', 'prompt', 'harness', 'model', 'effort', 'lock', 'gate', 'question', 'options'],
 };
@@ -502,7 +515,7 @@ async function edit(argv: string[]) {
   const { values, positionals } = parseArgs({
     args: argv, allowPositionals: true, allowNegative: true,
     options: {
-      title: string, description: string, prompt: string, 'max-auto-spawns': string, archive: boolean, pin: boolean, cwd: string, effort: string,
+      title: string, description: string, prompt: string, 'max-auto-spawns': string, 'max-concurrency': string, archive: boolean, pin: boolean, cwd: string, effort: string,
       harness: string, model: string, lock: boolean, gate: boolean, question: string, options: string, json: boolean,
     },
   });
@@ -523,6 +536,7 @@ async function edit(argv: string[]) {
     description: values.description && readText(values.description),
     prompt: values.prompt && readText(values.prompt),
     maxAutoSpawns: spawnLimit(values['max-auto-spawns']),
+    maxConcurrency: concurrencyLimit('max-concurrency', values['max-concurrency']),
     cwd: values.cwd === undefined ? undefined : resolve(values.cwd),
     pinned: values.pin, effort: values.effort === 'default' ? null : oneOf('effort', values.effort, REASONING_EFFORTS),
     archived: values.archive, lockedByHuman: values.lock,
@@ -642,8 +656,9 @@ async function remove(argv: string[]) {
 
 async function settings(argv: string[]) {
   const { values } = parseArgs({ args: argv, options: { model: { type: 'string', multiple: true }, effort: string,
-    'max-auto-spawns': string, 'default-harness': string, json: boolean } });
+    'max-auto-spawns': string, 'max-concurrency': string, 'default-harness': string, json: boolean } });
   const maxAutoSpawns = spawnLimit(values['max-auto-spawns']);
+  const maxConcurrency = concurrencyLimit('max-concurrency', values['max-concurrency']);
   const defaultHarness = oneOf('default-harness', values['default-harness'], HARNESSES);
   const defaultEffort = oneOf('effort', values.effort, REASONING_EFFORTS);
   const defaultModels = values.model && Object.fromEntries(values.model.map(pair => {
@@ -653,14 +668,14 @@ async function settings(argv: string[]) {
     refuseOverride(kind, model);
     return [kind, model === 'default' ? null : model];
   }));
-  const write = defaultEffort || defaultModels || defaultHarness || maxAutoSpawns !== undefined;
+  const write = defaultEffort || defaultModels || defaultHarness || maxAutoSpawns !== undefined || maxConcurrency !== undefined;
   const { settings } = await request<{ settings: TrifoldSettings }>('settings',
-    write ? { defaultEffort, defaultModels, defaultHarness, maxAutoSpawns } : undefined, undefined,
+    write ? { defaultEffort, defaultModels, defaultHarness, maxAutoSpawns, maxConcurrency } : undefined, undefined,
     // The server checks every harness again after a change.
     write ? { ...PATCH, timeoutMs: 60000 } : {});
   if (values.json) return printJson({ settings });
   console.log([
-    `Default harness: ${settings.defaultHarness}, new Goal spawn limit: ${settings.maxAutoSpawns}`,
+    `Default harness: ${settings.defaultHarness}, new Goal spawn limit: ${settings.maxAutoSpawns}, run limit: ${settings.maxConcurrency}`,
     `Default effort: ${settings.defaultEffort}`, `Permission: ${settings.permissionMode} (change it in the web UI)`,
     ...HARNESSES.map(harness => `Default model for ${harness}: ${settings.defaultModels[harness] ?? 'default'}`),
   ].join('\n'));

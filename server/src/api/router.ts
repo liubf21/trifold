@@ -10,7 +10,7 @@ import type {
   UpdateGoalInput, UpdatePointInput, UpdateTaskInput,
 } from '../../../shared/interfaces.ts';
 import {
-  AUTO_SPAWNS, isAutoSpawnLimit, isHarness, isReasoningEffort, isStaleCode, PERMISSION_MODES, POINT_STATUSES, REASONING_EFFORTS, SESSION_EVENT_KINDS,
+  AUTO_SPAWNS, CONCURRENCY, isAutoSpawnLimit, isConcurrencyLimit, isHarness, isReasoningEffort, isStaleCode, PERMISSION_MODES, POINT_STATUSES, REASONING_EFFORTS, SESSION_EVENT_KINDS,
   type Edge, type GraphPatchOp, type Point, type PointConclusion, type PreviousPlan, type PointQuestion, type GoalRemoteConfig, type HarnessKind, type OrganizedGoalDraft, type PointStatus, type ReasoningEffort,
   type Run, type SessionEvent, type SessionEventKind, type SshHostEntry, type SshTestResult, type StaleCode,
 } from '../../../shared/types.ts';
@@ -291,6 +291,13 @@ function validateAutoSpawnLimit(value: number | undefined): void {
   const { min, max } = AUTO_SPAWNS;
   if (value !== undefined && !isAutoSpawnLimit(value)) {
     throw new InvalidRequestError(`maxAutoSpawns must be an integer from ${min} to ${max}`);
+  }
+}
+
+function validateConcurrencyLimit(value: number | undefined): void {
+  const { min, max } = CONCURRENCY;
+  if (value !== undefined && !isConcurrencyLimit(value)) {
+    throw new InvalidRequestError(`maxConcurrency must be an integer from ${min} to ${max}`);
   }
 }
 
@@ -591,6 +598,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
       if (method === 'PATCH' && pathname === '/api/settings') {
         const body = await readJsonBody<Parameters<TrifoldStore['updateSettings']>[0]>(req);
         validateAutoSpawnLimit(body.maxAutoSpawns);
+        validateConcurrencyLimit(body.maxConcurrency);
         if (body.defaultHarness !== undefined && !isHarness(body.defaultHarness)) {
           return sendError(res, 400, 'Invalid defaultHarness');
         }
@@ -723,6 +731,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
       if (method === 'POST' && pathname === '/api/goals') {
         const body = await readJsonBody<CreateGoalInput>(req);
         validateAutoSpawnLimit(body.maxAutoSpawns);
+        validateConcurrencyLimit(body.maxConcurrency);
         if (!body.title?.trim()) {
           sendError(res, 400, 'title is required');
           return;
@@ -734,6 +743,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           cwd: body.cwd?.trim() || undefined,
           remote,
           maxAutoSpawns: body.maxAutoSpawns,
+          maxConcurrency: body.maxConcurrency,
         });
         // Create one default task so users can add points immediately without ceremony.
         store.createTask({ goalId: goal.id, title: '主线任务', description: '' });
@@ -783,6 +793,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             return sendError(res, 400, 'Expected a goal patch object');
           }
           validateAutoSpawnLimit(body.maxAutoSpawns);
+          validateConcurrencyLimit(body.maxConcurrency);
           for (const key of ['autoAdvance', 'pinned', 'archived'] as const) {
             if (body[key] !== undefined && typeof body[key] !== 'boolean') {
               return sendError(res, 400, `${key} must be a boolean`);
@@ -980,10 +991,11 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
         if (sub === 'run-ready' && method === 'POST') {
           if (!store.getGoal(goalId)) return sendError(res, 404, 'Goal not found');
           const body = await readJsonBody<{ includeStale?: boolean; maxConcurrency?: number }>(req);
+          validateConcurrencyLimit(body.maxConcurrency);
           const result = await runner.runReadyPoints({
             goalId,
             includeStale: Boolean(body.includeStale),
-            maxConcurrency: body.maxConcurrency ?? 3,
+            maxConcurrency: body.maxConcurrency,
           });
           eventBus.publish({ type: 'graph.changed', goalId });
           sendJson(res, 200, result);

@@ -1454,6 +1454,51 @@ test('settings CLI reads and updates the global spawn limit', async t => {
   assert.equal(store.getSettings().maxAutoSpawns, 0);
 });
 
+test('maxConcurrency migrates to 3, follows the settings default and rejects invalid values without partial writes', async t => {
+  const { goal, store, request, runner, handle } = apiFixture(t);
+  t.mock.method(runner, 'detectHarnesses', async () => []);
+  assert.deepEqual([goal.maxConcurrency, store.getSettings().maxConcurrency], [3, 3]);
+  const path = 'goals/' + goal.id;
+  for (const maxConcurrency of [0, 17, 1.5, '4', true, null, [], {}]) {
+    await request('POST', 'goals', { title: 'Invalid', maxConcurrency }, 400);
+    await request('PATCH', path, { title: 'Invalid', maxConcurrency }, 400);
+    await request('PATCH', 'settings', { defaultHarness: 'agy', maxConcurrency }, 400);
+    await request('POST', path + '/run-ready', { maxConcurrency }, 400);
+  }
+  assert.deepEqual([store.listGoals(), store.getSettings().defaultHarness], [[goal], 'codex']);
+  assert.throws(() => store.updateSettings({ maxConcurrency: 17 }), /maxConcurrency/);
+  assert.throws(() => store.updateGoal(goal.id, { maxConcurrency: 17 }), /CHECK/);
+
+  assert.equal((await request('PATCH', path, { maxConcurrency: 16 })).goal.maxConcurrency, 16);
+  assert.equal((await request('PATCH', 'settings', { maxConcurrency: 5 })).settings.maxConcurrency, 5);
+  const inherited = (await request('POST', 'goals', { title: 'Inherits' }, 201)).goal;
+  const explicit = (await request('POST', 'goals', { title: 'Explicit', maxConcurrency: 1 }, 201)).goal;
+  assert.deepEqual([inherited.maxConcurrency, explicit.maxConcurrency, store.getGoal(goal.id)?.maxConcurrency], [5, 1, 16]);
+
+  const apiUrl = await serveApi(t, handle);
+  const cli = async (...args: string[]) => JSON.parse((await promisify(execFile)(
+    process.execPath, ['bin/trifold.mjs', 'settings', '--json', ...args], { env: { TRIFOLD_API_URL: apiUrl } })).stdout).settings;
+  assert.equal((await cli('--max-concurrency', '7')).maxConcurrency, 7);
+  for (const invalid of ['', '0', '1.5', '17']) await assert.rejects(cli('--max-concurrency', invalid), /from 1 to 16/);
+  assert.equal(store.getSettings().maxConcurrency, 7);
+  store.close();
+
+  // A database from before the setting: its Goals keep the three slots they always had.
+  const db = new DatabaseSync(join(store.dataDir, 'trifold.sqlite'));
+  try {
+    db.exec('ALTER TABLE goals DROP COLUMN maxConcurrency');
+  } finally {
+    db.close();
+  }
+  const migrated = new TrifoldStore(store.dataDir);
+  try {
+    assert.deepEqual(migrated.listGoals().map(g => g.maxConcurrency), [3, 3, 3]);
+    assert.equal(migrated.createGoal({ title: 'New' }).maxConcurrency, 7);
+  } finally {
+    migrated.close();
+  }
+});
+
 test('point creation rejects malformed insertBefore lists before creating a default task', async t => {
   const { store, goalId, task, request } = apiFixture(t);
   store.deleteTask(task.id);

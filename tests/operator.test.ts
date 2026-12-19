@@ -403,7 +403,7 @@ console.log(JSON.stringify({ type: 'item.completed', item: { id: '1', type: 'age
   for (const args of [['run', a, '--effort', 'huge'], ['run', a, '--mode', 'x'], ['run'], ['run-ready'],
     ['run', a, '--mode', 'resume'], ['run', a, '--harness', 'dsh', '--effort', 'low'],
     ['run', a, '--harness', 'cursor', '--effort', 'low'],
-    ['run-ready', '--goal', goalId, '--max', '0'], ['auto', goalId], ['stop']]) {
+    ['run-ready', '--goal', goalId, '--max', '0'], ['run-ready', '--goal', goalId, '--max', '17'], ['auto', goalId], ['stop']]) {
     assert.equal((await cli(args)).code, 2, args.join(' '));
   }
   assert.equal((await json('run', a, '--mode', 'resume', '--yes')).code, 2, 'the same checks apply with --yes');
@@ -415,6 +415,16 @@ console.log(JSON.stringify({ type: 'item.completed', item: { id: '1', type: 'age
 
   const full = await json('run-ready', '--goal', store.createGoal({ title: 'Empty', cwd: dir }).id);
   assert.deepEqual([full.code, full.points], [3, []], 'an empty preview is still a preview');
+  // Five ready Points against a limit of 2: the limit holds only while the Goal auto-advances, or when --max sets one.
+  const wide = store.createGoal({ title: 'Wide', cwd: dir, maxConcurrency: 2 });
+  const lane = store.createTask({ goalId: wide.id, title: 'Task' }).id;
+  for (let i = 0; i < 5; i++) store.createPoint({ goalId: wide.id, taskId: lane, title: 'P' + i, prompt: 'P' });
+  const previewed = async (...args: string[]) => (await json('run-ready', '--goal', wide.id, ...args)).points.length;
+  assert.deepEqual([await previewed(), await previewed('--max', '4')], [5, 4]);
+  store.updateGoal(wide.id, { autoAdvance: true });
+  assert.deepEqual([await previewed(), await previewed('--max', '4'), (await json('auto', wide.id, 'on')).points.length], [2, 4, 2]);
+  assert.match((await cli(['auto', wide.id, 'on'])).stdout, /fill up to 2 slots/);
+  store.updateGoal(wide.id, { autoAdvance: false });
   store.updateGoal(goalId, { archived: true });
   assert.equal((await json('auto', goalId, 'on')).code, 1);
   store.updateGoal(goalId, { archived: false });
@@ -438,8 +448,8 @@ test('graph commands build and change a Goal without starting anything', async t
     assert.equal(code, 0, stderr);
     return JSON.parse(stdout);
   };
-  const { goal } = await json(['create-goal', '--title', 'Import', '--cwd', dir, '--description', '-'], 'Brief');
-  assert.deepEqual([store.getGoal(goal.id)?.cwd, store.getGoal(goal.id)?.description], [dir, 'Brief']);
+  const { goal } = await json(['create-goal', '--title', 'Import', '--cwd', dir, '--description', '-', '--max-concurrency', '5'], 'Brief');
+  assert.deepEqual([store.getGoal(goal.id)?.cwd, store.getGoal(goal.id)?.description, store.getGoal(goal.id)?.maxConcurrency], [dir, 'Brief', 5]);
   const ops = [
     { op: 'create_task', tempId: 't', title: 'Work' },
     { op: 'create_point', tempId: 'plan', taskId: 't', title: 'Plan', prompt: 'Plan it', harness: 'claude', model: 'm1' },
@@ -477,8 +487,8 @@ test('graph commands build and change a Goal without starting anything', async t
   assert.equal(moved.removedEdgeCount, 1);
   await json(['edit', goal.id, '--archive']);
   assert.equal(store.getGoal(goal.id)?.archived, true);
-  await json(['edit', goal.id, '--no-archive', '--max-auto-spawns', '0']);
-  assert.deepEqual([store.getGoal(goal.id)?.archived, store.getGoal(goal.id)?.maxAutoSpawns], [false, 0]);
+  await json(['edit', goal.id, '--no-archive', '--max-auto-spawns', '0', '--max-concurrency', '16']);
+  assert.deepEqual([store.getGoal(goal.id)?.archived, store.getGoal(goal.id)?.maxAutoSpawns, store.getGoal(goal.id)?.maxConcurrency], [false, 0, 16]);
   assert.equal(store.listRunsForGoal(goal.id).length, 0);
 
   const before = store.getGoalGraphSnapshot(goal.id, []);
@@ -492,6 +502,8 @@ test('graph commands build and change a Goal without starting anything', async t
     [['edit', plan, '--question', 'x'], 2, /needs --gate/],
     [['edit', plan, '--gate', '--question', ' '], 2, /needs --gate/],
     [['edit', goal.id, '--max-auto-spawns', '201'], 2, /from 0 to 200/],
+    [['edit', goal.id, '--max-concurrency', '0'], 2, /from 1 to 16/],
+    [['create-goal', '--title', 'X', '--cwd', dir, '--max-concurrency', '17'], 2, /from 1 to 16/],
     [['edit', plan, '--gate', '--question', 'x'], 4, /while it is done/],
     [['edit', 'x_1', '--title', 'x'], 2, /g_\.\.\./],
     [['move', plan], 2, /Usage/],
@@ -524,7 +536,7 @@ test('delete shows what would be lost and settings changes the defaults', async 
 
   const { permissionMode } = store.getSettings();
   assert.deepEqual((await json('settings', '--effort', 'low', '--model', 'codex=m1', '--model', 'claude=m=2')).settings,
-    { defaultHarness: 'codex', maxAutoSpawns: 20, defaultEffort: 'low', defaultModels: { codex: 'm1', claude: 'm=2' }, permissionMode });
+    { defaultHarness: 'codex', maxAutoSpawns: 20, maxConcurrency: 3, defaultEffort: 'low', defaultModels: { codex: 'm1', claude: 'm=2' }, permissionMode });
   await json('settings', '--model', 'codex=default');
   assert.deepEqual((await json('settings')).settings.defaultModels, { claude: 'm=2' });
   for (const args of [['--effort', 'x'], ['--model', 'm1'], ['--model', 'x=m1'], ['--model', 'dsh=m1']]) {

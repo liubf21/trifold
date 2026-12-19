@@ -19,6 +19,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Stop an AI plan while it is being generated: the planner process is killed and no preview is left. A preview shows how long the plan took and the tokens and cost the harness reported; counts it did not report are left out, not shown as zero.
 - A plan preview opens with its list of changes closed, so the graph has the whole width, and the view moves to the Points the plan touches. The list is narrower, has a width of its own that can be dragged, and the bar says how many Points a plan deletes and how many Tasks it archives.
 - A graph patch can delete a Task with `delete_task`: the Task goes with every Point in it, their edges and Run history, under the rules of `delete_point`. One human-locked, running or launching Point refuses the patch, a plan that deletes a Task is never applied without a preview, and a preview is refused once the Task's Points change. The planner deletes when asked to delete and archives when asked to archive. The graph, the bar and the list of changes name what is deleted and say it cannot be restored.
+- A Goal has a run limit: how many of its Points run at once while it auto-advances, 1 to 16, 3 by default and for existing Goals. Set it in Goal settings, with `trifold edit <goalId> --max-concurrency N` or `maxConcurrency` on `POST` and `PATCH /api/goals`. New Goals take the value in Settings (`trifold settings --max-concurrency N`).
 
 ### Changed
 - The Point panel is quieter. Details and Session are text tabs with a line under the current one, and Replies, Key steps and All events are a row of text. Section headings are smaller, with a thin line between sections.
@@ -27,8 +28,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - A result no longer lists its highlights under its text, in the details, in a decision's inputs to review or in the session. Highlights are still recorded and passed to downstream agents.
 - A decision waiting for you is a white card with a thin border and a small orange dot, in the details, the goal inbox and the overview. Beside the session it is one line that leads to the details, where it is answered. The note about a decision you just saved has a grey background instead of a dashed border.
 - Errors in a graph patch name the operation and the field, instead of only `Invalid graph patch`.
+- Run ready follows auto-advance. With auto-advance off it starts every ready Point, like running them one by one; before, it stopped at three. With auto-advance on it fills the Goal's run limit and the rest start as runs finish. `run-ready` without `--max`, and `POST /api/goals/:goalId/run-ready` without `maxConcurrency`, follow the same rule; an explicit value must be 1 to 16. The response adds `maxConcurrency`, `runningCount` and `queuedCount`.
 
 ### Fixed
+- Run ready no longer says no Point is ready when every slot is taken. The button is disabled and shows how many are running against the limit, and after a click the notice says how many started and how many are queued.
 - Suppress duplicate terminal assistant messages in streaming sessions while retaining the final answer across trailing tools and interleaved steps, and preserve complete planner responses.
 - After you answer a decision, its details show the saved decision once, noting that it was added to the brief. Before, it appeared in both the result and its highlights.
 - Answering a decision keeps your answer in view while the run resumes, including the moment its first reply is saved. Before, the session jumped to the end and showed the waiting hint again. After a reconnect the session also reloads replies it missed.

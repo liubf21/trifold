@@ -31,6 +31,8 @@ export interface TrifoldSettings {
   permissionMode: PermissionMode;
   /** Copied into new Goals unless explicitly overridden. */
   maxAutoSpawns: number;
+  /** Copied into new Goals unless explicitly overridden. */
+  maxConcurrency: number;
 }
 
 export const POINT_STATUSES = [
@@ -98,6 +100,19 @@ export function parseAutoSpawnLimit(text: string | undefined): number | undefine
   return isAutoSpawnLimit(limit) ? limit : undefined;
 }
 
+/** How many Points of one Goal run at once while it auto-advances. */
+export const CONCURRENCY = { min: 1, default: 3, max: 16 } as const;
+
+export function isConcurrencyLimit(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= CONCURRENCY.min && value <= CONCURRENCY.max;
+}
+
+export function parseConcurrencyLimit(text: string | undefined): number | undefined {
+  if (!text || !/^\d+$/.test(text)) return undefined;
+  const limit = Number(text);
+  return isConcurrencyLimit(limit) ? limit : undefined;
+}
+
 export interface Goal {
   id: string;
   title: string;
@@ -106,6 +121,7 @@ export interface Goal {
   remote: GoalRemoteConfig | null;
   autoAdvance: boolean;
   maxAutoSpawns: number;
+  maxConcurrency: number;
   pinned: boolean;
   archived: boolean;
   createdAt: string;

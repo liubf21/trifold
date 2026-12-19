@@ -97,7 +97,7 @@ Trifold 的设计建立在下面四个判断上：
 
 ### 自动推进与可移植 Skill
 
-[自动推进](./docs/agent-playbook.md#13-operator-execution-pattern-parallel-waves--gates)**默认关闭**，开启时或开启后重启服务均可能产生费用。临时失败或中断后，支持的执行器最多可[自动续跑两次](./docs/agent-playbook.md#unattended-recovery)。归档任务和手动停止的探索点不会自动重启。它无需调用规划模型，每个目标最多并发运行三个就绪的 `pending` 探索点。未归档任务中有探索点执行失败时，整个目标暂停自动启动新步骤；人工决策关卡（`needs_human`）仅阻断其下游步骤，无关分支可继续推进；正在运行的步骤不受影响。
+[自动推进](./docs/agent-playbook.md#13-operator-execution-pattern-parallel-waves--gates)**默认关闭**，开启时或开启后重启服务均可能产生费用。临时失败或中断后，支持的执行器最多可[自动续跑两次](./docs/agent-playbook.md#unattended-recovery)。归档任务和手动停止的探索点不会自动重启。它无需调用规划模型，每个目标默认最多同时运行三个就绪的 `pending` 探索点，可在目标设置里改成 1 到 16。未归档任务中有探索点执行失败时，整个目标暂停自动启动新步骤；人工决策关卡（`needs_human`）仅阻断其下游步骤，无关分支可继续推进；正在运行的步骤不受影响。
 
 `trifold archive-task "$task"` 让任务退出规划和就绪调度，不停止已有运行，不删除历史，依赖仍然有效。用 `trifold restore-task "$task"` 恢复。`trifold edit "$point" --effort medium` 设置单个探索点的思考强度偏好，`--effort default` 恢复默认。Cursor 和 DSH 不支持单独设置强度。
 

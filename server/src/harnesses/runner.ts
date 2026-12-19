@@ -1251,8 +1251,9 @@ export class HarnessRunner implements HarnessRunnerLike {
     return this.checking.has(pointId);
   }
 
-  selectWave({ goalId, includeStale, maxConcurrency = 3 }: Args<'runReadyPoints'>, automatic = false) {
+  selectWave({ goalId, includeStale, maxConcurrency }: Args<'runReadyPoints'>, automatic = false) {
     const { store } = this.options;
+    const goal = store.getGoal(goalId);
     const points = store.listPoints(goalId);
     const edges = store.listEdges(goalId);
     const tasks = store.listTasks(goalId);
@@ -1261,7 +1262,7 @@ export class HarnessRunner implements HarnessRunnerLike {
     const ready = getReadyPoints(points, edges, includeStale).filter(p => !archived.has(p.taskId));
     const failed = points.filter(p => !archived.has(p.taskId) && p.status === 'failed');
     const pausedReason = automatic && failed.length ? 'failed' : undefined;
-    const paused = automatic && (pausedReason || !store.getGoal(goalId)?.autoAdvance);
+    const paused = automatic && (pausedReason || !goal?.autoAdvance);
     // A worker that committed early runs on with its Point `done`, and can outlive a server that crashed: its run is
     // then `interrupted`. Unattended dispatch must not build on its session until that process group is known gone.
     const mayStillRun = (id: string) => {
@@ -1270,31 +1271,44 @@ export class HarnessRunner implements HarnessRunnerLike {
       return run?.status === 'interrupted' && !workerExited(run);
     };
     const waitingForExit = (p: Point) => edges.some(e => e.toPointId === p.id && mayStillRun(e.fromPointId));
-    const slots = Math.max(0, Math.floor(maxConcurrency) - points.filter(p => this.activeProcesses.has(p.id)).length);
+    // The Goal's limit paces auto-advance. With that off, starting every ready Point is one decision by a person,
+    // the same as running them one by one, so nothing is held back for a later wave that would never come.
+    const limit = maxConcurrency ?? (goal?.autoAdvance ? goal.maxConcurrency : Infinity);
+    const running = points.filter(p => this.activeProcesses.has(p.id)).length;
     // A Point whose last run a person stopped waits for a person: auto-advance must not start it again, now or after a restart.
     const stopped = (p: Point) => automatic && stoppedByPerson(store.listRunsForPoint(p.id)[0]);
-    const candidates = paused ? [] : ready.filter(p => !waitingForExit(p) && !stopped(p)).slice(0, slots);
-    return { ready, candidates, pausedReason, points, edges, archived, failed, tasks };
+    const eligible = paused ? [] : ready.filter(p => !waitingForExit(p) && !stopped(p));
+    const candidates = eligible.slice(0, Math.max(0, limit - running));
+    return { ready, eligible, candidates, pausedReason, points, edges, archived, failed, tasks, limit, running };
   }
 
   async runReadyPoints(
-    { goalId, includeStale, maxConcurrency = 3 }: Args<'runReadyPoints'>, automatic = false,
+    { goalId, includeStale, maxConcurrency }: Args<'runReadyPoints'>, automatic = false,
   ) {
     const { store } = this.options;
     this.checkDispatch();
     const goal = store.getGoal(goalId);
     if (!goal) throw new Error('Goal not found');
     const select = () => this.selectWave({ goalId, includeStale, maxConcurrency }, automatic);
-    const { ready, candidates, pausedReason } = select();
-    let eligible = candidates;
-    if (goal.remote && candidates.length) {
+    let wave = select();
+    const { ready } = wave;
+    const report = (startedRuns: Run[]) => {
+      const started = new Set(startedRuns.map(run => run.pointId));
+      return {
+        startedRuns, skippedPointIds: ready.filter(p => !started.has(p.id)).map(p => p.id),
+        ...(wave.pausedReason && { pausedReason: wave.pausedReason }),
+        maxConcurrency: Number.isFinite(wave.limit) ? wave.limit : null, runningCount: wave.running,
+        // Not every skipped Point is queued: auto-advance leaves out stale and manually stopped ones, and waits on a failure.
+        queuedCount: this.selectWave({ goalId }, true).eligible.length,
+      };
+    };
+    let eligible = wave.candidates;
+    if (goal.remote && eligible.length) {
       // One SSH check per workspace. Never widen the requested wave while waiting.
-      const checked = await this.preflight(goal.remote, candidates);
-      const current = select();
-      if (current.pausedReason) {
-        return { startedRuns: [], skippedPointIds: ready.map(p => p.id), pausedReason: current.pausedReason };
-      }
-      const ids = new Set(current.candidates.map(p => p.id));
+      const checked = await this.preflight(goal.remote, eligible);
+      wave = select();
+      if (wave.pausedReason) return report([]);
+      const ids = new Set(wave.candidates.map(p => p.id));
       eligible = checked.filter(p => ids.has(p.id));
     }
     const startedRuns: Run[] = [];
@@ -1306,9 +1320,7 @@ export class HarnessRunner implements HarnessRunnerLike {
         console.error('Auto-advance failed to start point', point.id, error);
       }
     }
-    const startedIds = new Set(startedRuns.map(run => run.pointId));
-    const skippedPointIds = ready.filter(p => !startedIds.has(p.id)).map(p => p.id);
-    return { startedRuns, skippedPointIds, ...(pausedReason && { pausedReason }) };
+    return report(startedRuns);
   }
 
   async planGraph({ goalId, instruction, harness = this.options.store.getSettings().defaultHarness, previous, signal }: Args<'planGraph'>) {

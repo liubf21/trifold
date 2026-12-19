@@ -9,7 +9,8 @@ import type {
   UpdateGoalInput, UpdatePointInput, UpdatePointRuntimeInput, UpdateRunInput, UpdateSettingsInput,
 } from '../../../shared/interfaces.ts';
 import {
-  AUTO_SPAWNS, HARNESSES, isAutoSpawnLimit, isHarness, isReasoningEffort, parseAutoSpawnLimit, PERMISSION_MODES, supportsSeparateEffort,
+  AUTO_SPAWNS, CONCURRENCY, HARNESSES, isAutoSpawnLimit, isConcurrencyLimit, isHarness, isReasoningEffort, parseAutoSpawnLimit,
+  parseConcurrencyLimit, PERMISSION_MODES, supportsSeparateEffort,
   type CrossReadRecord, type Edge, type Goal, type GoalGraphSnapshot, type GoalUsageLedger, type GoalUsageSummary,
   type HarnessKind, type PermissionMode, type Point, type ReasoningEffort, type Run, type StaleCode, type Task, type TrifoldSettings, type UsageSummary,
 } from '../../../shared/types.ts';
@@ -51,6 +52,8 @@ const goalFlags = ['autoAdvance', 'pinned', 'archived'] as const;
 const harnessCheck = `CHECK(harness IN (${HARNESSES.map(kind => `'${kind}'`).join(',')}))`;
 const spawnLimitColumn = `maxAutoSpawns INTEGER NOT NULL DEFAULT ${AUTO_SPAWNS.default}
   CHECK(maxAutoSpawns BETWEEN ${AUTO_SPAWNS.min} AND ${AUTO_SPAWNS.max})`;
+const concurrencyColumn = `maxConcurrency INTEGER NOT NULL DEFAULT ${CONCURRENCY.default}
+  CHECK(maxConcurrency BETWEEN ${CONCURRENCY.min} AND ${CONCURRENCY.max})`;
 const permissionModeSet = new Set<string>(PERMISSION_MODES);
 
 function parseEffort(value: unknown): ReasoningEffort | null {
@@ -251,6 +254,8 @@ export class TrifoldStore implements StoreLike {
         ALTER TABLE goals DROP COLUMN oldMaxAutoSpawns;
       `);
     }
+    // Goals from before the setting keep the three slots they always had.
+    if (!goalColumns.has('maxConcurrency')) this.db.exec(`ALTER TABLE goals ADD COLUMN ${concurrencyColumn}`);
     if (!goalColumns.has('remote')) this.db.exec('ALTER TABLE goals ADD COLUMN remote TEXT');
     if (goalColumns.has('version')) this.db.exec('ALTER TABLE goals DROP COLUMN version');
     // Legacy databases stored pinned as a bare 1 flag; assign distinct pin ranks preserving current order.
@@ -505,6 +510,7 @@ export class TrifoldStore implements StoreLike {
     const defaultEffort = parseEffort(map.get('defaultEffort')) ?? defaultEnvEffort();
     const permissionMode = parsePermissionMode(map.get('permissionMode')) ?? defaultEnvPermissionMode();
     const maxAutoSpawns = parseAutoSpawnLimit(map.get('maxAutoSpawns')) ?? AUTO_SPAWNS.default;
+    const maxConcurrency = parseConcurrencyLimit(map.get('maxConcurrency')) ?? CONCURRENCY.default;
     const defaultModels: Partial<Record<HarnessKind, string>> = {};
     const rawModels = map.get('defaultModels');
     if (rawModels) {
@@ -516,10 +522,10 @@ export class TrifoldStore implements StoreLike {
         }
       } catch { /* Ignore corrupted setting JSON and fall back cleanly. */ }
     }
-    return { defaultHarness, defaultEffort, defaultModels, permissionMode, maxAutoSpawns };
+    return { defaultHarness, defaultEffort, defaultModels, permissionMode, maxAutoSpawns, maxConcurrency };
   }
 
-  updateSettings(input: UpdateSettingsInput & { maxAutoSpawns?: number }): TrifoldSettings {
+  updateSettings(input: UpdateSettingsInput & { maxAutoSpawns?: number; maxConcurrency?: number }): TrifoldSettings {
     return this.transaction(() => {
       const current = this.getSettings();
       const timestamp = now();
@@ -544,6 +550,10 @@ export class TrifoldStore implements StoreLike {
       if (input.maxAutoSpawns !== undefined) {
         if (!isAutoSpawnLimit(input.maxAutoSpawns)) throw new Error('Invalid maxAutoSpawns');
         upsert.run('maxAutoSpawns', String(input.maxAutoSpawns), timestamp);
+      }
+      if (input.maxConcurrency !== undefined) {
+        if (!isConcurrencyLimit(input.maxConcurrency)) throw new Error('Invalid maxConcurrency');
+        upsert.run('maxConcurrency', String(input.maxConcurrency), timestamp);
       }
       if (input.defaultModels !== undefined) {
         const next: Partial<Record<HarnessKind, string>> = { ...current.defaultModels };
@@ -594,10 +604,12 @@ export class TrifoldStore implements StoreLike {
     const goalId = id('g');
     const remote = normalizeGoalRemote(input.remote);
     const cwd = input.cwd?.trim() || (remote ? this.remoteScratch(goalId) : process.cwd());
+    const settings = this.getSettings();
     return this.one<Goal>(`
-      INSERT INTO goals (id, title, description, cwd, remote, createdAt, updatedAt, maxAutoSpawns)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`, goalId, input.title, input.description ?? '',
-      cwd, remote ? JSON.stringify(remote) : null, timestamp, timestamp, input.maxAutoSpawns ?? this.getSettings().maxAutoSpawns)!;
+      INSERT INTO goals (id, title, description, cwd, remote, createdAt, updatedAt, maxAutoSpawns, maxConcurrency)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`, goalId, input.title, input.description ?? '',
+      cwd, remote ? JSON.stringify(remote) : null, timestamp, timestamp,
+      input.maxAutoSpawns ?? settings.maxAutoSpawns, input.maxConcurrency ?? settings.maxConcurrency)!;
   }
 
   updateGoal(key: string, input: UpdateGoalInput): Goal | null {
@@ -611,7 +623,7 @@ export class TrifoldStore implements StoreLike {
     } else {
       patch.cwd = cwd || undefined;
     }
-    return this.update<Goal>('goals', key, patch, ['title', 'description', 'cwd', 'remote', 'maxAutoSpawns', ...goalFlags]);
+    return this.update<Goal>('goals', key, patch, ['title', 'description', 'cwd', 'remote', 'maxAutoSpawns', 'maxConcurrency', ...goalFlags]);
   }
 
   private deleteWithRuns(table: 'goals' | 'tasks' | 'points', key: string): boolean {

@@ -4,6 +4,7 @@ import { isActiveHumanGate } from '../../../shared/human-gate.ts';
 import { decisionKey, DecisionForm, type AnswerPoint } from './DecisionForm.tsx';
 import { diagnostic, failureMessage } from '../lib/diagnostics.ts';
 import { tr } from '../lib/i18n.ts';
+import { RunLimitFull, runWithStaleTitle } from './CommandBar.tsx';
 import { useMemo, useState } from 'react';
 import {
   AlertCircle,
@@ -26,6 +27,9 @@ import {
 interface InboxViewProps {
   pointsById: ReadonlyMap<string, Point>;
   autoAdvance?: boolean;
+  /** Null while the Goal has no limit, as `runLimit` gives it. */
+  runLimit: number | null;
+  runningCount: number;
   tasks: Task[];
   points: Point[];
   edges: Edge[];
@@ -42,6 +46,8 @@ interface InboxViewProps {
 export function InboxView({
   pointsById,
   autoAdvance,
+  runLimit,
+  runningCount,
   tasks,
   points,
   edges,
@@ -55,6 +61,7 @@ export function InboxView({
   onReturnToGraph,
 }: InboxViewProps) {
   const taskMap = useMemo(() => new Map(tasks.map((t) => [t.id, t])), [tasks]);
+  const runFull = runLimit !== null && runningCount >= runLimit;
 
   const needsHumanPoints = useMemo(
     () => points.filter((p) => isActiveHumanGate(p, pointsById, edges)),
@@ -193,8 +200,8 @@ export function InboxView({
                 <button
                   type="button"
                   className="tf-btn tf-btn-sm"
-                  disabled={rerunningAllStale}
-                  title={tr('运行所有就绪的待执行点（含曾人工停止的点）和就绪的过期点，最多同时运行 3 个，可能消耗额度')}
+                  disabled={rerunningAllStale || runFull}
+                  title={runWithStaleTitle(runLimit, runningCount)}
                   onClick={async () => {
                     setRerunningAllStale(true);
                     try {
@@ -210,6 +217,7 @@ export function InboxView({
                     <RefreshCw size={13} />
                   )}
                   <span>{tr('运行就绪点（含过期点）')}</span>
+                  {runFull && <RunLimitFull limit={runLimit} running={runningCount} />}
                 </button>
               )}
             </div>

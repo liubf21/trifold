@@ -8,13 +8,14 @@ test('run-ready-with-stale labels and tooltip describe full dispatch scope', () 
   assert.equal(dict['运行就绪点（含过期点 {0}）'], 'Run ready (incl. {0} stale)');
   assert.equal(dict['运行就绪点（含过期点）'], 'Run ready (incl. stale)');
 
-  const tooltipKey = '运行所有就绪的待执行点（含曾人工停止的点）和就绪的过期点，最多同时运行 3 个，可能消耗额度';
-  const tooltipEn = dict[tooltipKey];
-  assert.ok(tooltipEn, 'missing English translation for run-ready-with-stale tooltip');
-  assert.match(tooltipEn, /pending/i);
-  assert.match(tooltipEn, /stopped manually/i);
-  assert.match(tooltipEn, /stale/i);
-  assert.match(tooltipEn, /3/);
+  // The limit is the Goal's, so no tooltip names a fixed number.
+  for (const key of ['运行所有就绪的待执行点和就绪的过期点，可能消耗额度', '运行所有就绪的待执行点和就绪的过期点，最多同时运行 {0} 个，可能消耗额度']) {
+    const tooltipEn = dict[key];
+    assert.ok(tooltipEn, 'missing English translation for run-ready-with-stale tooltip');
+    assert.match(tooltipEn, /pending/i);
+    assert.match(tooltipEn, /stale/i);
+  }
+  assert.deepEqual(Object.keys(dict).filter(key => /同时运行 3 个/.test(key)), []);
 
   assert.equal('重跑过期点 ({0})' in dict, false);
   assert.equal('重跑所有就绪的过期点' in dict, false);

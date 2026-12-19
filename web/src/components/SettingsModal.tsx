@@ -1,12 +1,14 @@
 import { HarnessIcon } from './HarnessIcon.tsx';
 import { PathField } from './PathField.tsx';
 import { languagePreference, setLanguage, tr, type Message } from '../lib/i18n.ts';
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ChangeEvent, type KeyboardEvent, type ReactNode } from 'react';
 import { Database, Palette, Play, RefreshCw, Terminal, X } from 'lucide-react';
 import {
   AUTO_SPAWNS,
+  CONCURRENCY,
   HARNESSES,
   parseAutoSpawnLimit,
+  parseConcurrencyLimit,
   PERMISSION_MODES,
   REASONING_EFFORTS,
   type HarnessKind,
@@ -67,6 +69,54 @@ interface SettingsModalProps {
   onUpdateSettings: (body: SettingsPatch) => Promise<boolean>;
 }
 
+/** A number input that saves on blur or Enter. Returns the props for that input. */
+function useLimitField(
+  open: boolean, saved: number | undefined,
+  parse: (text: string | undefined) => number | undefined, save: (value: number) => Promise<boolean>,
+) {
+  const [draft, setDraftState] = useState<string | null>(null);
+  const draftRef = useRef<string | null>(null);
+  const pendingRef = useRef<{ value: number; seq: number } | null>(null);
+  const seqRef = useRef(0);
+  const savedRef = useRef(saved);
+  savedRef.current = saved;
+  const setDraft = (value: string | null) => {
+    draftRef.current = value;
+    setDraftState(value);
+  };
+  // Not through handleSaveSettings: that disables the form, and would swallow the click that took the focus away.
+  const commit = () => {
+    const draft = draftRef.current;
+    if (draft === null) return;
+    const parsed = parse(draft);
+    const pending = pendingRef.current;
+    const targetBase = pending?.value ?? savedRef.current;
+    if (parsed === undefined) {
+      setDraft(pending ? String(pending.value) : null);
+      return;
+    }
+    if (parsed === targetBase) {
+      if (!pending) setDraft(null);
+      return;
+    }
+    const seq = ++seqRef.current;
+    pendingRef.current = { value: parsed, seq };
+    void save(parsed).then((ok) => {
+      if (pendingRef.current?.seq === seq) pendingRef.current = null;
+      if (ok && parse(draftRef.current ?? undefined) === parsed) {
+        setDraft(null);
+      }
+    });
+  };
+  // Escape closes the dialog without a blur.
+  useEffect(() => { if (!open) commit(); }, [open]);
+  return {
+    value: draft ?? saved ?? '', onBlur: commit,
+    onChange: (e: ChangeEvent<HTMLInputElement>) => setDraft(e.target.value),
+    onKeyDown: (e: KeyboardEvent) => { if (e.key === 'Enter') commit(); },
+  };
+}
+
 export function SettingsModal({
   tab,
   connected,
@@ -82,43 +132,10 @@ export function SettingsModal({
 }: SettingsModalProps) {
   const open = tab !== null;
   const [savingSettings, setSavingSettings] = useState(false);
-  const [defaultDraft, setDefaultDraft] = useState<string | null>(null);
-  const defaultDraftRef = useRef<string | null>(null);
-  const pendingLimitRef = useRef<{ value: number; seq: number } | null>(null);
-  const limitCommitSeqRef = useRef(0);
-  const defaultLimit = health?.settings?.maxAutoSpawns;
-  const defaultLimitRef = useRef(defaultLimit);
-  defaultLimitRef.current = defaultLimit;
-  const setLimitDraft = (value: string | null) => {
-    defaultDraftRef.current = value;
-    setDefaultDraft(value);
-  };
-  // Not through handleSaveSettings: that disables the form, and would swallow the click that took the focus away.
-  const commitLimit = () => {
-    const draft = defaultDraftRef.current;
-    if (draft === null) return;
-    const parsed = parseAutoSpawnLimit(draft);
-    const pending = pendingLimitRef.current;
-    const targetBase = pending?.value ?? defaultLimitRef.current;
-    if (parsed === undefined) {
-      setLimitDraft(pending ? String(pending.value) : null);
-      return;
-    }
-    if (parsed === targetBase) {
-      if (!pending) setLimitDraft(null);
-      return;
-    }
-    const seq = ++limitCommitSeqRef.current;
-    pendingLimitRef.current = { value: parsed, seq };
-    void onUpdateSettings({ maxAutoSpawns: parsed }).then((ok) => {
-      if (pendingLimitRef.current?.seq === seq) pendingLimitRef.current = null;
-      if (ok && parseAutoSpawnLimit(defaultDraftRef.current ?? undefined) === parsed) {
-        setLimitDraft(null);
-      }
-    });
-  };
-  // Escape closes the dialog without a blur.
-  useEffect(() => { if (!open) commitLimit(); }, [open]);
+  const spawnLimit = useLimitField(open, health?.settings?.maxAutoSpawns, parseAutoSpawnLimit,
+    maxAutoSpawns => onUpdateSettings({ maxAutoSpawns }));
+  const runLimit = useLimitField(open, health?.settings?.maxConcurrency, parseConcurrencyLimit,
+    maxConcurrency => onUpdateSettings({ maxConcurrency }));
   const harnesses = HARNESSES.map(kind => ({
     kind, label: getHarnessShortName(kind), info: health?.harnesses.find(h => h.kind === kind),
   }));
@@ -232,9 +249,13 @@ export function SettingsModal({
                 hint={tr('新目标默认允许自动派生的探索点上限，{0}–{1}，设为 0 禁止。现有目标在「目标设置」中调整。', AUTO_SPAWNS.min, AUTO_SPAWNS.max)}>
                 <input id="settings-default-limit" className="tf-input tf-mono tf-stepper-input"
                   type="number" inputMode="numeric" min={AUTO_SPAWNS.min} max={AUTO_SPAWNS.max} step={1}
-                  disabled={settingsBusy || defaultLimit === undefined}
-                  value={defaultDraft ?? defaultLimit ?? ''} onChange={e => setLimitDraft(e.target.value)}
-                  onBlur={commitLimit} onKeyDown={e => { if (e.key === 'Enter') commitLimit(); }} />
+                  disabled={settingsBusy || !settingsLoaded} {...spawnLimit} />
+              </Row>
+              <Row title={tr('新目标同时运行上限')} labelFor="settings-default-concurrency"
+                hint={tr('新目标开启自动推进时最多同时运行的点数，{0}–{1}。现有目标在「目标设置」中调整。', CONCURRENCY.min, CONCURRENCY.max)}>
+                <input id="settings-default-concurrency" className="tf-input tf-mono tf-stepper-input"
+                  type="number" inputMode="numeric" min={CONCURRENCY.min} max={CONCURRENCY.max} step={1}
+                  disabled={settingsBusy || !settingsLoaded} {...runLimit} />
               </Row>
             </div>
 

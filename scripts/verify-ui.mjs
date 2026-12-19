@@ -1268,6 +1268,22 @@ function createPageChecks(fixture, width, height) {
       await click('.tf-sidebar button[aria-label="打开设置"]');
       await wait(() => $(spawnLimit + ':enabled')?.value === value, 'saved limit shown again');
     }
+    // The run limit for new Goals sits under the spawn limit and saves the same way.
+    const runLimit = dialog + ' #settings-default-concurrency';
+    const savedRunLimit = async () => (await (await fetch('/api/health')).json()).settings.maxConcurrency;
+    check($(runLimit)?.value === '3' && $(runLimit).min === '1' && $(runLimit).max === '16' &&
+      !!find(dialog, '新目标开启自动推进时最多同时运行的点数，1–16。现有目标在「目标设置」中调整。') &&
+      $(spawnLimit).compareDocumentPosition($(runLimit)) & Node.DOCUMENT_POSITION_FOLLOWING,
+      'the run limit for new goals should start at 3, state its range and follow the spawn limit');
+    for (const value of ['5', '3']) {
+      $(runLimit).focus();
+      setVal($(runLimit), value);
+      $(runLimit).dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      for (let i = 0; i < 40 && await savedRunLimit() !== Number(value); i++) await new Promise(r => setTimeout(r, 50));
+      check(await savedRunLimit() === Number(value), 'the run limit for new goals was not saved as ' + value);
+      await wait(() => $(runLimit + ':enabled')?.value === value, 'saved run limit shown');
+    }
+    await audit('run limit for new goals', () => visible($(runLimit)));
     const defaults = dialog + ' [aria-label="默认执行器"]';
     check($(defaults)?.value === 'codex', 'default harness should not follow alphabetical order');
     choose(defaults, 'cursor');
@@ -1316,6 +1332,20 @@ function createPageChecks(fixture, width, height) {
       check($(save).disabled, `limit "${bad}" must not be saved`);
     }
     setVal($(limit), '200');
+    // The run limit sits under it, with one line of help.
+    const concurrency = '.tf-goal-form #goal-concurrency';
+    check($(concurrency)?.value === '3' && !!find('.tf-goal-form small', '范围 1–16。只在开启自动推进时生效。') &&
+      $(limit).compareDocumentPosition($(concurrency)) & Node.DOCUMENT_POSITION_FOLLOWING &&
+      $(concurrency).getBoundingClientRect().width === $(limit).getBoundingClientRect().width,
+      'goal settings should offer the run limit under the spawn limit, at 3');
+    check(all('.tf-goal-form .tf-field > span').some(el => el.textContent === '工作目录'), 'the working directory label should be plain');
+    for (const bad of ['', '0', '17', '1.5']) {
+      setVal($(concurrency), bad);
+      await frame();
+      check($(save).disabled, `run limit "${bad}" must not be saved`);
+    }
+    setVal($(concurrency), '5');
+    await audit('goal run limit', () => !$(save).disabled);
     await click(save);
     await wait(() => !$(limit), 'goal limit saved');
     await closeSidebar();
@@ -2392,8 +2422,8 @@ function createPageChecks(fixture, width, height) {
       resume(failed);
       const staleBulk = find(stale + ' button', '运行就绪点（含过期点）');
       check(!!staleBulk && !find(stale + ' button', '重跑所有就绪的过期点') &&
-        ['待执行点', '人工停止', '过期点', '3'].every(term => staleBulk.title.includes(term)),
-        'inbox stale bulk action should describe running ready pending, stopped, and stale points with concurrency cap');
+        ['待执行点', '过期点'].every(term => staleBulk.title.includes(term)) && !/[（(]|\d/.test(staleBulk.title),
+        'inbox stale bulk action should describe running ready pending and stale points, with no aside and no limit while auto-advance is off');
       const blockedCard = stale + ` article[aria-label="${fixture.blocked.title}"]`;
       const blocked = find(blockedCard + ' button', '仍要重跑');
       const reason = $(blockedCard).innerText;
@@ -2481,6 +2511,103 @@ function createPageChecks(fixture, width, height) {
     await wait(() => cards() === fixture.count, 'graph');
   });
 
+  scenarios.set('run limit', async () => {
+    // What "Run ready" says and does follows auto-advance and the Goal's limit. The page is shown each state by
+    // rewriting what it reads; nothing is started.
+    const { fetch } = window;
+    const goalId = fixture.rich.goalId;
+    const path = '/api/goals/' + goalId;
+    const { title } = (await (await fetch('/api/goals')).json()).goals.find(g => g.id === goalId);
+    const actions = '.tf-graph-actions button';
+    const ready = () => find(actions, '运行就绪点');
+    const withStale = () => find(actions, '运行就绪点（含过期点');
+    const inboxStale = () => find('section[aria-label="受上游更新影响的过期点"] button', '运行就绪点（含过期点）');
+    const count = () => Number(/\((\d+)\)/.exec(ready().textContent)?.[1]);
+    const toast = text => all('.tf-toast').some(el => el.innerText.trim().startsWith(text));
+    const faint = getComputedStyle(Object.assign(document.body.appendChild(document.createElement('i')), { style: 'color: var(--color-faint)' })).color;
+    const sent = [];
+    let auto = false, live = 0, reply;
+    const patch = goal => Object.assign(goal, { autoAdvance: auto, maxConcurrency: 2 });
+    window.fetch = async (url, init) => {
+      if (url === path + '/run-ready') {
+        sent.push(JSON.parse(init.body));
+        return Response.json(reply);
+      }
+      const response = await fetch(url, init);
+      if ((init?.method ?? 'GET') !== 'GET' || !response.ok) return response;
+      if (url === '/api/goals') {
+        const body = await response.json();
+        patch(body.goals.find(g => g.id === goalId));
+        return Response.json(body);
+      }
+      if (url !== path + '/graph') return response;
+      const graph = await response.json();
+      patch(graph.goal);
+      // A worker that committed early still holds a slot, so finished Points can stand in for live ones.
+      for (const p of graph.points.filter(p => p.status === 'done').slice(0, live)) {
+        p.activeRunId = 'r_live_' + p.id;
+        graph.liveRunIds.push(p.activeRunId);
+      }
+      return Response.json(graph);
+    };
+    const show = async (next, shown) => {
+      ({ auto, live } = next);
+      await fetch(path, { method: 'PATCH', body: JSON.stringify({ title }) });
+      await wait(shown, 'run limit state ' + JSON.stringify(next));
+    };
+    const run = async (button, response, expected) => {
+      reply = { skippedPointIds: [], ...response, startedRuns: Array(response.started).fill({}) };
+      // An earlier notice must not pass for this one.
+      for (const close of all('.tf-toast button')) close.click();
+      await wait(() => !$('.tf-toast'), 'earlier notices dismissed');
+      button.click();
+      await wait(() => toast(expected), 'notice "' + expected + '", got ' + all('.tf-toast').map(el => el.innerText.trim()).join(' | '));
+      await wait(() => !ready().querySelector('.animate-spin'), 'run request settled');
+    };
+    try {
+      await show({ auto: false, live: 0 }, () => ready()?.title.startsWith('启动全部'));
+      const n = count();
+      check(n > 0 && ready().title === `启动全部 ${n} 个就绪点，可能消耗额度` && !ready().disabled &&
+        withStale().title === '运行所有就绪的待执行点和就绪的过期点，可能消耗额度' && !withStale().disabled,
+        'with auto-advance off both buttons should offer every ready point: ' + ready().title + ' / ' + withStale().title);
+      await run(ready(), { started: n, maxConcurrency: null, runningCount: 0, queuedCount: 0 }, `已启动 ${n} 个就绪点`);
+      check(sent.length === 1 && !('maxConcurrency' in sent[0]), 'the page must leave the limit to the server: ' + JSON.stringify(sent));
+      await audit('run ready with auto-advance off');
+
+      await show({ auto: true, live: 1 }, () => ready()?.title.startsWith('最多同时运行'));
+      check(ready().title === '最多同时运行 2 个，其余排队，跑完一个自动补上。可能消耗额度' && !ready().disabled &&
+        withStale().title === '运行所有就绪的待执行点和就绪的过期点，最多同时运行 2 个，可能消耗额度' && !withStale().disabled &&
+        !find(actions, '已满'), 'with a free slot both buttons should name the limit: ' + ready().title + ' / ' + withStale().title);
+      await run(ready(), { started: 1, maxConcurrency: 2, runningCount: 1, queuedCount: 4 }, '已启动 1 个，4 个在排队，跑完一个会自动补上');
+      // Stale Points left over are not queued, so the notice must not promise them.
+      await run(withStale(), { started: 1, maxConcurrency: 2, runningCount: 1, queuedCount: 0 }, '已启动 1 个就绪点');
+      // The last slot can go between drawing the button and pressing it.
+      await run(ready(), { started: 0, maxConcurrency: 2, runningCount: 2, queuedCount: 4 },
+        '已有 2 个在运行，达到上限 2。跑完一个会自动补上，可在目标设置中调整上限');
+      check(!toast('当前没有可立即启动的就绪探索点'), 'a full goal must not be reported as having nothing ready');
+      await audit('run ready with a free slot');
+
+      await show({ auto: true, live: 2 }, () => ready()?.disabled && ready().textContent.includes('已满'));
+      const mark = button => [...button.querySelectorAll('span')].find(el => el.textContent === '· 已满 2/2');
+      check(ready().textContent.replace(/\s+/g, '') === `运行就绪点(${count()})·已满2/2` && getComputedStyle(mark(ready())).color === faint &&
+        ready().title === '已有 2 个在运行，达到上限 2。跑完一个会自动补上，可在目标设置中调整上限',
+        'a full goal should disable Run ready and say why: ' + ready().textContent + ' / ' + ready().title);
+      check(withStale().disabled && !!mark(withStale()) && withStale().title === '已有 2 个在运行，达到上限 2，可在目标设置中调整上限',
+        'a full goal should disable the stale variant too: ' + withStale().textContent + ' / ' + withStale().title);
+      await audit('run ready when full');
+      await view('待处理');
+      await audit('run ready when full in the inbox', () => inboxStale()?.disabled && !!mark(inboxStale()));
+      check(inboxStale().title === withStale().title, 'the inbox button should explain the limit like the command bar: ' + inboxStale().title);
+      await show({ auto: false, live: 0 }, () => inboxStale() && !inboxStale().disabled);
+      check(inboxStale().title === '运行所有就绪的待执行点和就绪的过期点，可能消耗额度', 'inbox button with auto-advance off: ' + inboxStale().title);
+      await view('图谱');
+    } finally {
+      window.fetch = fetch;
+      await fetch(path, { method: 'PATCH', body: JSON.stringify({ title }) });
+    }
+    await wait(() => ready() && !ready().disabled && !find(actions, '已满'), 'run actions restored');
+  });
+
   scenarios.set('run actions keep their place', async () => {
     // "Run ready" disables itself once pressed. A second click at the same spot must not reach the auto-advance switch.
     const { fetch } = window;
@@ -2489,8 +2616,8 @@ function createPageChecks(fixture, width, height) {
       const ready = find('.tf-graph-actions button', '运行就绪点');
       const staleAction = find('.tf-graph-actions button', '运行就绪点（含过期点');
       check(!!staleAction && !find('.tf-graph-actions button', '重跑过期点') &&
-        ['待执行点', '人工停止', '过期点', '3'].every(term => staleAction.title.includes(term)),
-        'command bar stale action should describe running ready pending, stopped, and stale points with concurrency cap');
+        ['待执行点', '过期点'].every(term => staleAction.title.includes(term)) && !/[（(]|\d/.test(staleAction.title),
+        'command bar stale action should describe running ready pending and stale points, with no aside and no limit while auto-advance is off');
       const { left, top, width, height } = ready.getBoundingClientRect();
       ready.click();
       await wait(() => ready.disabled, 'run request in flight');
@@ -4766,8 +4893,8 @@ fi
     for (const problem of problems) report(problem);
     if (requested.has('settings & auto-spawn quota')) {
       const updated = store.getGoal(fixture.spawned.goalId);
-      if (updated?.maxAutoSpawns !== 200 || updated.autoAdvance) {
-        report('Auto-spawn quota was not persisted independently of autoAdvance');
+      if (updated?.maxAutoSpawns !== 200 || updated.maxConcurrency !== 5 || updated.autoAdvance) {
+        report('Auto-spawn quota and run limit were not persisted independently of autoAdvance');
       }
       if (width === 1440) {
         await verifySettingsResilience(send, navigate, url, store, report);
