@@ -9,7 +9,7 @@ import { ResizeHandle } from './ResizeHandle.tsx';
 /** The card a change is about, so the graph can bring it into view. */
 export function planTarget(op: GraphPatchOp, index: number): string | null {
   switch (op.op) {
-    case 'create_task': case 'update_task': case 'archive_task': return null;
+    case 'create_task': case 'update_task': case 'archive_task': case 'delete_task': return null;
     case 'create_point': return op.tempId ?? `preview point ${index}`;
     case 'update_point': case 'delete_point': case 'move_point': return op.pointId;
     default: return op.toPointId;
@@ -18,7 +18,7 @@ export function planTarget(op: GraphPatchOp, index: number): string | null {
 
 const SIGN = {
   create_task: '+', create_point: '+', add_edge: '+', update_point: '~', move_point: '~', update_task: '~',
-  remove_edge: '−', delete_point: '−', archive_task: '−',
+  remove_edge: '−', delete_point: '−', archive_task: '−', delete_task: '−',
 } as const;
 
 export function planCounts(ops: GraphPatchOp[]) {
@@ -61,9 +61,12 @@ function Change({ label, before, after }: { label: string; before: string; after
 }
 
 export function PlanReview({
-  plan, items, removed, checking, onAdjust, before, after, tasksBefore, tasks, edges, runsByPoint, defaultHarness, focus, onFocus, onClose,
+  plan, instructions, adjusted, items, removed, checking, onAdjust, before, after, tasksBefore, tasks, edges, runsByPoint, defaultHarness, focus, onFocus, onClose,
 }: {
   plan: PlanResult;
+  /** What the person asked for, oldest first, to read against what the plan does. */
+  instructions: string[];
+  adjusted: boolean;
   /** The planner's items with the person's edits, and which are taken out. `plan.ops` are the rest. */
   items: GraphPatchOp[];
   removed: RemovedItems;
@@ -168,13 +171,38 @@ export function PlanReview({
         };
       }
       case 'archive_task': {
-        const inside = [...after.values()].filter(p => p.taskId === op.taskId);
+        // Deleted Points stay in the drawing, but they do not come back with the Task.
+        const deleted = new Set(plan.ops.flatMap(o => o.op === 'delete_point' ? [o.pointId] : []));
+        const all = [...after.values()].filter(p => p.taskId === op.taskId);
+        const inside = all.filter(p => !deleted.has(p.id));
         return {
           name: taskTitle(op.taskId),
-          detail: <p className="tf-plan-note">
-            {inside.length ? tr('这 {0} 个点会随任务一起收起，之后可以恢复：{1}', inside.length, inside.map(p => p.title).join(tr('、')))
-              : tr('任务会被收起，之后可以恢复。')}
-          </p>,
+          detail: <>
+            <p className="tf-plan-note">
+              {inside.length ? tr('这 {0} 个点会随任务一起收起，之后可以恢复：{1}', inside.length, inside.map(p => p.title).join(tr('、')))
+                : tr('任务会被收起，之后可以恢复。')}
+            </p>
+            {all.length > inside.length && <p className="tf-plan-note">{tr('这个任务里另有 {0} 个点会被这份计划删除，不能恢复。', all.length - inside.length)}</p>}
+          </>,
+        };
+      }
+      case 'delete_task': {
+        // As the server takes it: every Point in the Task at that moment, with its edges and Run records.
+        const inside = [...after.values()].filter(p => p.taskId === op.taskId);
+        const ids = new Set(inside.map(p => p.id));
+        const blocked = inside.find(p => p.lockedByHuman) ?? inside.find(running);
+        return {
+          name: taskWas(op.taskId)?.title ?? taskTitle(op.taskId),
+          detail: <>
+            <p className="tf-plan-note">{inside.length
+              ? tr('任务和里面的 {0} 个点一起删除，不能恢复：{1}', inside.length, inside.map(p => p.title).join(tr('、')))
+              : tr('任务会被删除，不能恢复。里面没有点。')}</p>
+            {inside.length > 0 && <p className="tf-plan-note">{tr('连同 {0} 条连线和 {1} 条运行记录一起删除，不能恢复。',
+              edges.filter(e => ids.has(e.fromPointId) || ids.has(e.toPointId)).length,
+              inside.reduce((n, p) => n + (runsByPoint[p.id]?.length ?? 0), 0))}</p>}
+          </>,
+          refused: blocked && (blocked.lockedByHuman ? tr('「{0}」已锁定，计划不能删它。应用会被拒绝。', blocked.title)
+            : tr('「{0}」正在运行，应用会被拒绝。先停止它。', blocked.title)),
         };
       }
       default:
@@ -191,6 +219,11 @@ export function PlanReview({
         <h2>{tr('计划的改动')}</h2>
         <button type="button" className="tf-icon-btn" aria-label={tr('收起明细')} title={tr('收起明细')} onClick={onClose}><X size={16} /></button>
       </header>
+      <section className="tf-plan-asked" aria-label={tr('要求和说明')}>
+        <Field label={tr('你的要求')}>{instructions.map((text, i) => <p key={i}>{text}</p>)}</Field>
+        {plan.summary && <Field label={tr('AI 的说明')}><p>{plan.summary}</p></Field>}
+        {adjusted && plan.summary && <p className="tf-plan-note">{tr('这句说明写于你调整之前，以明细为准。')}</p>}
+      </section>
       <ol className="tf-plan-rows">
         {items.map((op, index) => {
           const out = index in removed;
@@ -198,7 +231,7 @@ export function PlanReview({
           const target = out ? null : planTarget(op, index);
           const { name, detail, refused } = row(op, index);
           const open = target !== null && target === focus;
-          const kind = op.op === 'add_edge' || op.op === 'remove_edge' ? tr('连线') : op.op === 'create_task' || op.op === 'update_task' || op.op === 'archive_task' ? tr('任务') : tr('点');
+          const kind = op.op === 'add_edge' || op.op === 'remove_edge' ? tr('连线') : op.op === 'create_task' || op.op === 'update_task' || op.op === 'archive_task' || op.op === 'delete_task' ? tr('任务') : tr('点');
           return (
             <li key={index} data-sign={SIGN[op.op]} data-open={open} data-removed={out}>
               <div className="tf-plan-row">

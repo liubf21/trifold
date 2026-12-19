@@ -1942,6 +1942,14 @@ pre {
   border: 1.5px dashed var(--color-muted);
 }
 
+.tf-lane[data-preview="deleted"] {
+  border: 1.5px dashed var(--color-danger);
+}
+
+.tf-lane[data-preview="deleted"] .tf-lane-title {
+  text-decoration: line-through;
+}
+
 .tf-lane[data-preview="archived"] > :not(.tf-lane-header),
 .tf-lane[data-preview="archived"] .tf-lane-title {
   opacity: 0.55;
@@ -1979,12 +1987,24 @@ pre {
 }
 
 .tf-plan-bar-summary {
+  display: -webkit-box;
   min-width: 0;
-  max-width: 48ch;
+  max-width: 72ch;
   overflow: hidden;
   color: var(--color-body);
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+}
+
+.tf-plan-asked {
+  display: grid;
+  gap: 8px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--color-lane-border);
+}
+
+.tf-plan-asked .tf-plan-field > div {
+  display: block;
 }
 
 .tf-plan-bar-note {

@@ -527,6 +527,12 @@ export function App() {
   const planPoints = useMemo(() => planGraph && new Map(planGraph.points.map(p => [p.id, p])), [planGraph]);
   // Which change the panel has open and the graph keeps in view. A new plan starts with its panel closed, so the
   // graph has the whole width; the bar or a click on a card opens it.
+  // A reload drops a plan that is not applied: the browser asks first.
+  useEffect(() => {
+    const warn = (e: BeforeUnloadEvent) => { if (planDrafts.unsaved()) e.preventDefault(); };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [planDrafts]);
   const [planFocus, setPlanFocus] = useState<string | null>(null);
   const [planOpen, setPlanOpen] = useState(false);
   // Only a new plan resets the panel. Adjusting one keeps it as it is.
@@ -1056,7 +1062,7 @@ export function App() {
     const { items, removed } = change(current.preview.items, current.preview.removed);
     const ops = keptOps(items, removed);
     const next = {
-      ...current.preview, items, removed, checking: true,
+      ...current.preview, items, removed, checking: true, adjusted: true,
       plan: { ...current.preview.plan, ops, previewId: undefined, problem: undefined },
     };
     planDrafts.update(goalId, { preview: next });
@@ -1594,8 +1600,8 @@ export function App() {
               </div>
 
               {/* Right Point Microscope Drawer — Opens cleanly on selection */}
-              {planGraph && planPoints && previewPlan && planOpen && previewPlan.ops.length > 0 && (
-                <PlanReview plan={previewPlan} items={planPreview!.items} removed={planPreview!.removed} checking={!!planPreview!.checking}
+              {planGraph && planPoints && previewPlan && planOpen && planPreview!.items.length > 0 && (
+                <PlanReview plan={previewPlan} instructions={[...planPreview!.earlier ?? [], planPreview!.instruction]} adjusted={!!planPreview!.adjusted} items={planPreview!.items} removed={planPreview!.removed} checking={!!planPreview!.checking}
                   onAdjust={handleAdjustPreview} before={pointsById} after={planPoints} tasksBefore={activeTasks} tasks={planGraph.tasks} edges={edges} runsByPoint={runsByPoint}
                   defaultHarness={health?.settings?.defaultHarness ?? 'codex'}
                   focus={planFocus} onFocus={setPlanFocus} onClose={() => togglePlan(false)} />

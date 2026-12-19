@@ -434,6 +434,7 @@ function describeOps(ops: GraphPatchOp[], { tasks, points }: GoalGraphSnapshot):
       case 'update_task': return `  ~ Task ${name(op.taskId)}: ${[op.title !== undefined && 'title', op.description !== undefined && 'description']
         .filter(Boolean).join(', ') || 'no change'}`;
       case 'archive_task': return `  - Task ${name(op.taskId)} (archived)`;
+      case 'delete_task': return `  - Task ${name(op.taskId)}, with its points, their edges and run history`;
     }
   });
 }

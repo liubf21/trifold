@@ -59,6 +59,8 @@ interface PlanDraft {
     checking?: boolean;
     /** Tells a new plan from an adjusted one. */
     createdAt: number;
+    /** An item was taken out or rewritten since the planner wrote its summary. */
+    adjusted?: boolean;
   };
   busy?: 'planning' | 'applying';
 }
@@ -88,6 +90,8 @@ export function createPlanDrafts() {
     delete(id: string) {
       if (drafts.delete(id)) notify();
     },
+    /** A plan that a reload would lose: one being generated, or a preview not applied yet. */
+    unsaved: () => [...drafts.values()].some(d => d.preview || d.busy),
     prune(goals: Goal[]) {
       const ids = new Set(goals.map(g => g.id));
       for (const id of drafts.keys()) if (!ids.has(id)) this.delete(id);
@@ -284,8 +288,13 @@ export function CommandBar({
         <div role="region" aria-label={tr('计划预览 · 尚未应用')} className="tf-plan-bar">
           <span style={{ fontWeight: 600 }}>{tr('计划预览 · 尚未应用')}</span>
           {previewPlan.summary && <span className="tf-plan-bar-summary" title={previewPlan.summary}>{previewPlan.summary}</span>}
+          {preview?.adjusted && previewPlan.summary && (
+            <span className="tf-plan-bar-note">{tr('这句说明写于你调整之前，以明细为准。')}</span>
+          )}
           {previewPlan.ops.length === 0 ? (
-            <span className="tf-plan-bar-note">{tr('计划没有变化。试试说得更具体，例如「写完初稿后，增加一步检查错别字」。')}</span>
+            <span className="tf-plan-bar-note">{preview?.items.length
+              ? tr('所有条目都已去掉。打开改动明细可以恢复，或者取消这份计划。')
+              : tr('计划没有变化。试试说得更具体，例如「写完初稿后，增加一步检查错别字」。')}</span>
           ) : (
             <span className="tf-plan-counts tf-mono tf-tabular">
               {(['added', 'changed', 'removed'] as const).map(kind => counts[kind] > 0 &&
@@ -314,6 +323,12 @@ export function CommandBar({
                 : tr('会删除 {0} 个点，不能恢复。', previewPlan.deletedPointIds.length)}
             </span>
           )}
+          {previewPlan.ops.some(op => op.op === 'delete_task') && (
+            <span className="tf-plan-bar-note" style={{ color: 'var(--color-danger)' }}>
+              <AlertTriangle size={14} />
+              {tr('会删除 {0} 个任务，不能恢复。', previewPlan.ops.filter(op => op.op === 'delete_task').length)}
+            </span>
+          )}
           {previewPlan.ops.some(op => op.op === 'archive_task') && (
             <span className="tf-plan-bar-note">
               {tr('会归档 {0} 个任务，之后可以恢复。', previewPlan.ops.filter(op => op.op === 'archive_task').length)}
@@ -327,7 +342,7 @@ export function CommandBar({
           )}
           {previewPlan.usage && <PlanUsage usage={previewPlan.usage} />}
           <span className="tf-plan-bar-actions">
-            {previewPlan.ops.length > 0 && (
+            {!!preview?.items.length && (
               <button type="button" className="tf-btn" aria-pressed={reviewOpen} onClick={onToggleReview}>
                 {reviewOpen ? tr('收起明细') : tr('改动明细')}
               </button>
@@ -391,7 +406,8 @@ export function CommandBar({
           <ChevronDown size={14} aria-hidden="true" />
         </label>
         {planning ? (
-          <button type="button" className="tf-btn" onClick={onCancelPlan} title={tr('停止规划，不留预览，不再消耗额度。')}>
+          // Its own key: reused as the submit button, the node would submit the form with the same click.
+          <button key="stop" type="button" className="tf-btn" onClick={onCancelPlan} title={tr('停止规划，不留预览，不再消耗额度。')}>
             <Loader2 size={16} className="animate-spin" />
             <span>{tr('取消生成')}</span>
           </button>

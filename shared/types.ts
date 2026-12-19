@@ -461,7 +461,9 @@ export type GraphPatchOp =
   | { op: 'move_point'; pointId: string; taskId: string }
   /** A new description outdates the Task's finished Points, as a manual edit does. */
   | { op: 'update_task'; taskId: string; title?: string; description?: string }
-  | { op: 'archive_task'; taskId: string };
+  | { op: 'archive_task'; taskId: string }
+  /** Removes the Task with its Points, their edges and Run history. Refused if one of them is human-locked or running. */
+  | { op: 'delete_task'; taskId: string };
 
 /** A plan not yet applied, sent back with a follow-up instruction so the planner revises it instead of starting over. */
 export interface PreviousPlan {

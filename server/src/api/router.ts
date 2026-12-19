@@ -1001,7 +1001,15 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           }
           const ops = body.ops as GraphPatchOp[];
           // A launch that has not reached the store yet also blocks a delete.
-          const doomed = () => ops.flatMap(op => op.op === 'delete_point' ? store.getPoint(op.pointId) ?? [] : []);
+          const doomed = () => {
+            const tasks = new Set(ops.flatMap(op => op.op === 'delete_task' ? [op.taskId] : []));
+            return [
+              ...ops.flatMap(op => op.op === 'delete_point' ? store.getPoint(op.pointId) ?? [] : []),
+              ...tasks.size ? store.listPoints(goalId).filter(p => tasks.has(p.taskId)) : [],
+              // A Point moved into a Task that the same patch deletes goes with it.
+              ...ops.flatMap(op => op.op === 'move_point' && tasks.has(op.taskId) ? store.getPoint(op.pointId) ?? [] : []),
+            ];
+          };
           if (sub === 'preview-patch') {
             // Checked on its own: inside another transaction the preview could not roll back.
             deleteIdle(doomed, () => null);

@@ -76,7 +76,7 @@ interface GraphCanvasProps {
   onOpenCreatePoint: (taskId?: string) => void;
   onContinuePoint: (point: Point) => void;
   /** A plan drawn on the graph before it is applied. */
-  preview?: Pick<PlanPreviewGraph, 'added' | 'changed' | 'removed' | 'stale' | 'inputLost' | 'movedFrom' | 'changedTasks' | 'archivedTasks'> | null;
+  preview?: Pick<PlanPreviewGraph, 'added' | 'changed' | 'removed' | 'stale' | 'inputLost' | 'movedFrom' | 'changedTasks' | 'archivedTasks' | 'deletedTasks'> | null;
   /** Changes with each new plan preview; the view then moves to what the plan changes. */
   previewKey?: number;
 }
@@ -844,7 +844,7 @@ export function GraphCanvas({
         {/* 1. Task Swimlanes */}
         {layout.lanes.map((lane) => {
           const isFocused = focusedTaskId === lane.taskId;
-          const lanePreview = preview?.added.has(lane.taskId) ? 'new' : preview?.archivedTasks.has(lane.taskId) ? 'archived'
+          const lanePreview = preview?.added.has(lane.taskId) ? 'new' : preview?.deletedTasks.has(lane.taskId) ? 'deleted' : preview?.archivedTasks.has(lane.taskId) ? 'archived'
             : preview?.changedTasks.has(lane.taskId) ? 'changed' : undefined;
           return (
             <div
@@ -864,7 +864,7 @@ export function GraphCanvas({
                 <span className="tf-lane-title tf-clamp-1" title={lane.title}>{lane.title}</span>
                 {lanePreview && (
                   <span className="tf-lane-preview">
-                    {lanePreview === 'new' ? tr('新任务') : lanePreview === 'archived' ? tr('将归档') : tr('有改动')}
+                    {lanePreview === 'new' ? tr('新任务') : lanePreview === 'deleted' ? tr('将删除，不能恢复') : lanePreview === 'archived' ? tr('将归档') : tr('有改动')}
                   </span>
                 )}
                 <span className="tf-lane-count tf-tabular">{lane.doneCount}/{lane.pointCount}</span>
@@ -1037,12 +1037,14 @@ export function GraphCanvas({
           const planned = preview?.added.has(point.id) ?? false;
           // What the plan does to this card besides the sign: the strongest effect sets the outline, every one is named.
           const effect = preview?.stale.has(point.id) ? 'stale' : preview?.inputLost.has(point.id) ? 'input-lost'
-            : preview?.movedFrom.has(point.id) || preview?.archivedTasks.has(point.taskId) ? 'note' : undefined;
+            : preview?.movedFrom.has(point.id) || preview?.archivedTasks.has(point.taskId) || preview?.deletedTasks.has(point.taskId) ? 'note' : undefined;
           const effectLabel = effect && [
             preview?.stale.has(point.id) && (point.pendingQuestion ? tr('要重新拍板') : tr('将过期')),
             preview?.inputLost.has(point.id) && tr('少一个输入'),
             preview?.movedFrom.has(point.id) && tr('原在「{0}」', preview.movedFrom.get(point.id)!),
-            preview?.archivedTasks.has(point.taskId) && tr('随任务归档'),
+            // A deleted Point does not come back with its Task.
+            preview?.deletedTasks.has(point.taskId) ? tr('随任务删除，不能恢复')
+              : preview?.archivedTasks.has(point.taskId) && (preview.removed.has(point.id) ? tr('将删除，不能恢复') : tr('随任务归档')),
           ].filter(Boolean).join(' · ');
           // The row of badges above a card fills the gap to the card before it, so a label there joins the row.
           const hasBadges = archivedInputs.has(point.id) || crossTaskReturns.inputs.has(point.id) || crossTaskReturns.outputs.has(point.id);

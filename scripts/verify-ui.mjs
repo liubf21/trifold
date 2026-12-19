@@ -2780,6 +2780,32 @@ function createPageChecks(fixture, width, height) {
     } finally { window.fetch = fetch; }
   });
 
+  scenarios.set('plan deletes a task', async () => {
+    const { fetch } = window;
+    const { delivery, gate } = fixture;
+    window.fetch = (url, init) => url.endsWith('/plan')
+      ? Promise.resolve(planned({ ops: [{ op: 'delete_task', taskId: delivery.id }], previewId: 'v_task', deletedPointIds: [gate.id] }))
+      : fetch(url, init);
+    const lane = title => all('.tf-lane').find(el => el.querySelector('.tf-lane-title')?.textContent === title);
+    try {
+      setVal($('.tf-command-form textarea'), 'Delete the release checks task');
+      await click('.tf-command-form button', '生成改动预览');
+      await audit('deleted task on the graph', () => lane('Release checks')?.dataset.preview === 'deleted');
+      const card = $(`.tf-node-card[data-point-id="${gate.id}"]`);
+      check(cards() === fixture.count && card.dataset.preview === 'removed' && card.dataset.effectLabel === '随任务删除，不能恢复',
+        'the points of the deleted task are not marked as deleted');
+      check(find('.tf-lane-preview', '将删除，不能恢复') && find('.tf-plan-bar', '会删除 1 个任务，不能恢复。') && find('.tf-plan-bar', '−1'),
+        'the task or the bar does not say the task is deleted for good');
+      await openReview();
+      await audit('deleted task details', () => !!find('.tf-plan-detail', gate.title) && !!find('.tf-plan-detail', '一起删除，不能恢复') &&
+        !!find('.tf-plan-detail', '条运行记录') && !find('.tf-plan-detail', '随任务一起收起'));
+      await closeReview();
+      await click('.tf-plan-bar button', '取消');
+      await wait(() => !$('.tf-plan-bar') && !lane('Release checks')?.dataset.preview, 'plan cancelled');
+      setVal($('.tf-command-form textarea'), '');
+    } finally { window.fetch = fetch; }
+  });
+
   scenarios.set('adjust plan items', async () => {
     const { fetch } = window;
     const { rich, blocked, failed, spawned } = fixture;

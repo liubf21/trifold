@@ -16,11 +16,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Say more to a plan preview: with a preview on screen, a new sentence revises that plan instead of starting over, keeping what it does not reject (`previous` on `POST /api/goals/:goalId/plan`). Each follow-up is one more planner call. Cancel gives back the words the plan started from.
 - Stop an AI plan while it is being generated: the planner process is killed and no preview is left. A preview shows how long the plan took and the tokens and cost the harness reported; counts it did not report are left out, not shown as zero.
 - A plan preview opens with its list of changes closed, so the graph has the whole width, and the view moves to the Points the plan touches. The list is narrower, has a width of its own that can be dragged, and the bar says how many Points a plan deletes and how many Tasks it archives.
+- A graph patch can delete a Task with `delete_task`: the Task goes with every Point in it, their edges and Run history, under the rules of `delete_point`. One human-locked, running or launching Point refuses the patch, a plan that deletes a Task is never applied without a preview, and a preview is refused once the Task's Points change. The planner deletes when asked to delete and archives when asked to archive. The graph, the bar and the list of changes name what is deleted and say it cannot be restored.
 
 ### Changed
 - Errors in a graph patch name the operation and the field, instead of only `Invalid graph patch`.
 
 ### Fixed
+- Stopping a plan while it is generated no longer starts it again. The Stop button became the submit button under the same click, so the form was sent a second time and a preview still arrived.
+- A plan that archives a Task and deletes Points of it no longer says those Points can be restored. The graph and the list say which go with the Task and which are deleted.
+- With every change of a plan taken out, the list of changes stays open so one can be restored. Before, it closed and the plan could only be cancelled.
+- The plan's own summary is shown in full, next to what was asked, and is marked as written earlier once a change is taken out or rewritten. The planner is told to say first what it left out and where it did something other than asked.
+- The browser asks before a reload drops a plan that is being generated or is not applied yet.
 - A selected Point draws the dependencies that lead away from it in the downstream colour, as hovering does. Before, both directions had one colour, so two Points on one chain highlighted the same lines the same way.
 - A click on the empty canvas clears the selection and closes the Point's panel. Before, it did nothing while the panel was open, so the highlighted lineage could only be cleared with the panel's Close button or Esc.
 - A plan preview in the web UI now says how many finished Points it would outdate, and why a plan cannot be applied. Before, the first was always empty and the second only appeared after clicking Apply.

@@ -19,6 +19,8 @@ export interface PlanPreviewGraph {
   /** IDs of existing Tasks the plan renames or describes anew, and of those it archives. */
   changedTasks: Set<string>;
   archivedTasks: Set<string>;
+  /** IDs of Tasks the plan deletes. Their Points are in `removed`. */
+  deletedTasks: Set<string>;
 }
 
 /** The graph as it would look after the plan, for drawing only. The server stays the judge of what applies. */
@@ -29,7 +31,7 @@ export function previewGraph(
   const next = {
     tasks: [...tasks], points: [...points], edges: [...edges], added: new Set<string>(), changed: new Set<string>(), removed: new Set<string>(),
     stale: new Set(plan.staledPointIds), inputLost: new Set(plan.inputLostPointIds),
-    movedFrom: new Map<string, string>(), changedTasks: new Set<string>(), archivedTasks: new Set<string>(),
+    movedFrom: new Map<string, string>(), changedTasks: new Set<string>(), archivedTasks: new Set<string>(), deletedTasks: new Set<string>(),
   };
   const taskTitle = (id: string) => next.tasks.find(t => t.id === id)?.title;
   const at = '';
@@ -81,6 +83,12 @@ export function previewGraph(
     } else if (op.op === 'archive_task') {
       // Drawn until applied, so the reader sees what goes away with it.
       next.archivedTasks.add(op.taskId);
+    } else if (op.op === 'delete_task') {
+      // Drawn until applied as well, with every Point in it marked as deleted.
+      next.deletedTasks.add(op.taskId);
+      const gone = new Set(next.points.filter(p => p.taskId === op.taskId).map(p => p.id));
+      for (const id of gone) next.removed.add(id);
+      for (const e of next.edges) if (gone.has(e.fromPointId) || gone.has(e.toPointId)) next.removed.add(e.id);
     } else {
       const gone = (e: Edge) => op.op === 'delete_point'
         ? e.fromPointId === op.pointId || e.toPointId === op.pointId
@@ -105,7 +113,7 @@ const names = (op: GraphPatchOp): string[] => op.op === 'create_task' ? []
   : op.op === 'create_point' ? [op.taskId, ...op.dependsOn ?? []]
   : op.op === 'update_point' || op.op === 'delete_point' ? [op.pointId]
   : op.op === 'move_point' ? [op.pointId, op.taskId]
-  : op.op === 'update_task' || op.op === 'archive_task' ? [op.taskId] : [op.fromPointId, op.toPointId];
+  : op.op === 'update_task' || op.op === 'archive_task' || op.op === 'delete_task' ? [op.taskId] : [op.fromPointId, op.toPointId];
 
 /**
  * Removes an item and every item that names something it creates. Kept, those would fail, or a planned
