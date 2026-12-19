@@ -287,14 +287,11 @@ export function PointDrawer({
     setEditingBrief(false);
   }, [point.id, original.prompt]);
   const promptDirty = promptDraft !== original.prompt;
-  const brief = useMemo(() => {
-    const asked = point.pendingQuestion;
-    return splitBrief(point.prompt, {
-      runs: runs.map(r => ({ prompt: r.compiledPrompt, answer: r.answer?.text })),
-      kept: asked ?? undefined,
-      lines: point.conclusion?.highlights,
-    });
-  }, [point.prompt, point.pendingQuestion, point.conclusion, runs]);
+  const brief = useMemo(() => splitBrief(point.prompt, {
+    kept: point.pendingQuestion,
+    lines: point.conclusion?.highlights,
+    answers: runs.flatMap(r => r.answer?.text ?? []),
+  }), [point.prompt, point.pendingQuestion, point.conclusion, runs]);
   const runLabel = latestRun ? tr('重跑') : tr('运行');
   const savingLabel = language() === 'en' ? tr('保存…') : '保存中…';
   const actionLabel = savingPrompt ? savingLabel : !promptDirty ? runLabel
@@ -948,7 +945,8 @@ export function PointDrawer({
             >
               <span className="tf-section-title">
                 {tr('当前结论')}
-                {point.conclusion && <span className="tf-meta tf-version">v{point.version}</span>}
+                {/* A stale result was written for an earlier version. */}
+                {point.conclusion && point.status !== 'stale' && <span className="tf-meta tf-version">v{point.version}</span>}
               </span>
               {point.conclusion && !editingConclusion && (
                 <span className="tf-mono tf-result-meta">
