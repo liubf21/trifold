@@ -1585,6 +1585,17 @@ function createPageChecks(fixture, width, height) {
       '.tf-drawer: missing question or option');
     const details = $('.tf-drawer-body');
     check($(decision).parentElement === details, 'the question should scroll away with the details');
+    // Once the question scrolls away, the action bar offers a way back to it.
+    check(!$('.tf-back-to-question'), 'no way back while the question is in view');
+    details.scrollTop = details.scrollHeight;
+    const questionBottom = () => $(decision).getBoundingClientRect().bottom - details.getBoundingClientRect().top;
+    if (questionBottom() <= 0) {
+      await audit('question out of view', () => !!find('.tf-point-actions .tf-back-to-question', '回到问题'));
+      $('.tf-back-to-question').click();
+      await wait(() => !$('.tf-back-to-question') && document.activeElement === $(decision + ' textarea') &&
+        questionBottom() > 0, 'back to the question');
+    }
+    details.scrollTop = 0;
     // A person at a gate reads what a downstream agent would be given.
     const post = { method: 'POST', headers: { 'content-type': 'application/json' } };
     const edges = [];

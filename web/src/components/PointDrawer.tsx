@@ -30,6 +30,7 @@ import {
   Trash2,
   X,
   LockKeyhole,
+  ArrowUp,
 } from 'lucide-react';
 import { archivedTaskIds, HARNESSES, supportsSeparateEffort } from '../../../shared/types.ts';
 import type {
@@ -221,6 +222,25 @@ export function PointDrawer({
 
   const notDue = isFutureHumanGate(point, pointsById, edges);
   const needsDecision = gated && !notDue;
+  // The question scrolls away with the details; offer a way back while it is out of view.
+  const detailsBody = useRef<HTMLDivElement>(null);
+  const [questionHidden, setQuestionHidden] = useState(false);
+  const questionKey = needsDecision && tab === 'overview' ? decisionKey(point) : null;
+  useEffect(() => {
+    setQuestionHidden(false);
+    const form = questionKey && detailsBody.current?.querySelector('.tf-point-decision');
+    if (!form) return;
+    const observer = new IntersectionObserver(([entry]) => setQuestionHidden(!entry.isIntersecting),
+      { root: detailsBody.current });
+    observer.observe(form);
+    return () => observer.disconnect();
+  }, [questionKey]);
+  const backToQuestion = () => {
+    const form = detailsBody.current?.querySelector<HTMLFormElement>('.tf-point-decision');
+    const smooth = !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    form?.scrollIntoView({ block: 'start', behavior: smooth ? 'smooth' : 'auto' });
+    form?.querySelector('textarea')?.focus({ preventScroll: true });
+  };
   const statusMeta = getStatusPresentation(point.status, live, notDue);
 
   // Downstream stale blast radius
@@ -787,7 +807,7 @@ export function PointDrawer({
 
       {/* Tab 1: Details */}
       {tab === 'overview' && (
-        <div className="tf-drawer-body" key={point.id}>
+        <div className="tf-drawer-body" key={point.id} ref={detailsBody}>
           {needsDecision && (
             <ReviewInputs inputs={directInputs(point.id, upstreamEdges, pointsById)}
               onOpen={input => onNavigatePoint(input.id, 'overview', true)} />
@@ -1205,6 +1225,12 @@ export function PointDrawer({
       )}
       {(tab === 'overview' || live) && (
         <div className="tf-point-actions">
+          {questionHidden && (
+            <button type="button" className="tf-btn tf-btn-ghost tf-back-to-question" onClick={backToQuestion}>
+              <ArrowUp size={16} />
+              <span>{tr('回到问题')}</span>
+            </button>
+          )}
           {canStop ? (
             <button
               type="button"
