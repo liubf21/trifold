@@ -1,4 +1,5 @@
-import { ArrowRight, X } from 'lucide-react';
+import { ArrowRight, RotateCcw, X } from 'lucide-react';
+import { dropItem, restoreItem, type RemovedItems } from '../lib/plan-preview.ts';
 import type { Edge, GraphPatchOp, HarnessKind, PlanResult, Point, Run, Task } from '../../../shared/types.ts';
 import { tr } from '../lib/i18n.ts';
 import { getHarnessShortName } from '../lib/layout.ts';
@@ -25,6 +26,27 @@ function Field({ label, children }: { label: string; children: React.ReactNode }
   return <div className="tf-plan-field"><span>{label}</span><div>{children}</div></div>;
 }
 
+/** Text the person can rewrite. Saved when the field loses focus, so typing does not recheck the plan on each key. */
+function Editable({ label, before, value, multiline, onSave }: {
+  label: string; before?: string; value: string; multiline?: boolean; onSave: (value: string) => void;
+}) {
+  const props = {
+    key: value, defaultValue: value, 'aria-label': label, className: 'tf-plan-edit',
+    onBlur: (e: React.FocusEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+      const next = e.target.value.trim();
+      // A Point needs a title and a brief: an emptied field goes back to what it was.
+      if (!next) e.target.value = value;
+      else if (next !== value) onSave(next);
+    },
+  };
+  return (
+    <Field label={label}>
+      {before !== undefined && before !== value && <del>{before || tr('（空）')}</del>}
+      {multiline ? <textarea rows={3} {...props} /> : <input {...props} />}
+    </Field>
+  );
+}
+
 function Change({ label, before, after }: { label: string; before: string; after: string }) {
   return (
     <Field label={label}>
@@ -35,9 +57,14 @@ function Change({ label, before, after }: { label: string; before: string; after
 }
 
 export function PlanReview({
-  plan, before, after, tasks, edges, runsByPoint, defaultHarness, focus, onFocus, onClose,
+  plan, items, removed, checking, onAdjust, before, after, tasks, edges, runsByPoint, defaultHarness, focus, onFocus, onClose,
 }: {
   plan: PlanResult;
+  /** The planner's items with the person's edits, and which are taken out. `plan.ops` are the rest. */
+  items: GraphPatchOp[];
+  removed: RemovedItems;
+  checking: boolean;
+  onAdjust: (change: (items: GraphPatchOp[], removed: RemovedItems) => { items: GraphPatchOp[]; removed: RemovedItems }) => void;
   /** Points as they are now, and as the plan would leave them (planned ones included). */
   before: Map<string, Point>;
   after: Map<string, Point>;
@@ -50,7 +77,10 @@ export function PlanReview({
   onFocus: (pointId: string | null) => void;
   onClose: () => void;
 }) {
-  const title = (id: string) => after.get(id)?.title ?? id;
+  const title = (id: string) => after.get(id)?.title ?? items.flatMap(op =>
+    (op.op === 'create_point' || op.op === 'create_task') && op.tempId === id ? [op.title] : [])[0] ?? id;
+  const edit = (index: number, change: Partial<Record<'title' | 'prompt', string | undefined>>) =>
+    onAdjust((items, removed) => ({ items: items.map((op, i) => i === index ? { ...op, ...change } as GraphPatchOp : op), removed }));
   // Points the plan leaves alone but still affects. The server works these out; the graph marks them too.
   const effects = [
     ...plan.staledPointIds.map(id => ({ id, kind: 'stale', label: before.get(id)?.pendingQuestion ? tr('要重新拍板') : tr('将过期') })),
@@ -58,7 +88,7 @@ export function PlanReview({
   ];
   const harness = (kind: HarnessKind) => <><HarnessIcon kind={kind} />{getHarnessShortName(kind)}</>;
 
-  const row = (op: GraphPatchOp): { name: React.ReactNode; detail: React.ReactNode; refused?: string } => {
+  const row = (op: GraphPatchOp, index: number): { name: React.ReactNode; detail: React.ReactNode; refused?: string } => {
     switch (op.op) {
       case 'create_task':
         return { name: op.title, detail: op.description && <Field label={tr('说明')}>{op.description}</Field> };
@@ -71,7 +101,8 @@ export function PlanReview({
               {harness(op.harness ?? defaultHarness)}{!op.harness && <> {tr('（默认）')}</>}{op.model && <> / {op.model}</>}{op.effort && <> / {op.effort}</>}
             </Field>
             {op.dependsOn?.length ? <Field label={tr('前置')}>{op.dependsOn.map(title).join('、')}</Field> : null}
-            <Field label={tr('意图与要求')}><p>{op.prompt}</p></Field>
+            <Editable label={tr('标题')} value={op.title} onSave={title => edit(index, { title })} />
+            <Editable label={tr('意图与要求')} value={op.prompt} multiline onSave={prompt => edit(index, { prompt })} />
           </>,
         };
       case 'update_point': {
@@ -81,8 +112,13 @@ export function PlanReview({
           name: was?.title ?? op.pointId,
           detail: <>
             {locked && (op.title || op.prompt) && <p className="tf-plan-note">{tr('这个点已锁定，标题和要求不会被改。')}</p>}
-            {!locked && op.title && op.title !== was?.title && <Change label={tr('标题')} before={was?.title ?? ''} after={op.title} />}
-            {!locked && op.prompt && op.prompt !== was?.prompt && <Change label={tr('意图与要求')} before={was?.prompt ?? ''} after={op.prompt} />}
+            {!locked && was && <>
+              {/* Writing back what the Point already says drops that change from the plan. */}
+              <Editable label={tr('标题')} before={was.title} value={op.title ?? was.title}
+                onSave={title => edit(index, { title: title === was.title ? undefined : title })} />
+              <Editable label={tr('意图与要求')} before={was.prompt} value={op.prompt ?? was.prompt} multiline
+                onSave={prompt => edit(index, { prompt: prompt === was.prompt ? undefined : prompt })} />
+            </>}
             {op.harness && op.harness !== was?.harness && <Change label={tr('执行器')} before={was ? getHarnessShortName(was.harness) : ''} after={getHarnessShortName(op.harness)} />}
             {op.model && op.model !== was?.model && <Change label={tr('模型')} before={was?.model ?? ''} after={op.model} />}
             {op.effort !== undefined && op.effort !== was?.effort && <Change label={tr('思考强度')} before={was?.effort ?? ''} after={op.effort ?? tr('默认值')} />}
@@ -115,21 +151,40 @@ export function PlanReview({
         <button type="button" className="tf-icon-btn" aria-label={tr('收起明细')} title={tr('收起明细')} onClick={onClose}><X size={16} /></button>
       </header>
       <ol className="tf-plan-rows">
-        {plan.ops.map((op, index) => {
-          const target = planTarget(op, index);
-          const { name, detail, refused } = row(op);
+        {items.map((op, index) => {
+          const out = index in removed;
+          const cause = removed[index];
+          const target = out ? null : planTarget(op, index);
+          const { name, detail, refused } = row(op, index);
           const open = target !== null && target === focus;
+          const kind = op.op === 'add_edge' || op.op === 'remove_edge' ? tr('连线') : op.op === 'create_task' ? tr('任务') : tr('点');
           return (
-            <li key={index} data-sign={SIGN[op.op]} data-open={open}>
-              <button type="button" aria-expanded={open} onClick={() => onFocus(open ? null : target)}>
-                <span className="tf-plan-sign" aria-hidden="true">{SIGN[op.op]}</span>
-                <span className="tf-plan-kind">
-                  {op.op === 'add_edge' || op.op === 'remove_edge' ? tr('连线') : op.op === 'create_task' ? tr('任务') : tr('点')}
-                </span>
-                <span className="tf-plan-name">{name}</span>
-              </button>
-              {refused && <p className="tf-plan-refused">{refused}</p>}
-              {(open || target === null) && detail ? <div className="tf-plan-detail">{detail}</div> : null}
+            <li key={index} data-sign={SIGN[op.op]} data-open={open} data-removed={out}>
+              <div className="tf-plan-row">
+                <button type="button" aria-expanded={out ? undefined : open} disabled={out} onClick={() => onFocus(open ? null : target)}>
+                  <span className="tf-plan-sign" aria-hidden="true">{SIGN[op.op]}</span>
+                  <span className="tf-plan-kind">{kind}</span>
+                  <span className="tf-plan-name">{name}</span>
+                </button>
+                <button
+                  type="button" className="tf-btn tf-btn-sm tf-btn-ghost"
+                  onClick={() => onAdjust((items, removed) => ({
+                    items, removed: index in removed ? restoreItem(items, removed, index) : dropItem(items, removed, index),
+                  }))}
+                  aria-label={out ? tr('恢复这一项') : tr('去掉这一项')}
+                >
+                  {out ? <><RotateCcw size={13} />{tr('恢复')}</> : <><X size={13} />{tr('去掉')}</>}
+                </button>
+              </div>
+              {out ? (
+                <p className="tf-plan-note tf-plan-out">
+                  {cause === null ? tr('已去掉，应用时不包括这一项。')
+                    : tr('它用到了已去掉的「{0}」，所以一起去掉。', String(row(items[cause], cause).name))}
+                </p>
+              ) : <>
+                {refused && <p className="tf-plan-refused">{refused}</p>}
+                {(open || target === null) && detail ? <div className="tf-plan-detail">{detail}</div> : null}
+              </>}
             </li>
           );
         })}

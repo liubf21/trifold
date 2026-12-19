@@ -1,4 +1,4 @@
-import type { Edge, HarnessKind, PlanResult, Point, Task } from '../../../shared/types.ts';
+import type { Edge, GraphPatchOp, HarnessKind, PlanResult, Point, Task } from '../../../shared/types.ts';
 
 export interface PlanPreviewGraph {
   tasks: Task[];
@@ -68,3 +68,49 @@ export function previewGraph(
   });
   return next;
 }
+
+/** Each removed item, by its index in the planner's list: the item whose removal took it along, or null if removed itself. */
+export type RemovedItems = Record<number, number | null>;
+
+/** Gives every created Task and Point a tempId, so the items that use it can be found whatever is removed. */
+export function withTempIds(ops: GraphPatchOp[]): GraphPatchOp[] {
+  return ops.map((op, i) => (op.op === 'create_task' || op.op === 'create_point') && !op.tempId ? { ...op, tempId: `~${i + 1}` } : op);
+}
+
+const created = (op: GraphPatchOp) => op.op === 'create_task' || op.op === 'create_point' ? op.tempId : undefined;
+const names = (op: GraphPatchOp): string[] => op.op === 'create_task' ? []
+  : op.op === 'create_point' ? [op.taskId, ...op.dependsOn ?? []]
+  : op.op === 'update_point' || op.op === 'delete_point' ? [op.pointId] : [op.fromPointId, op.toPointId];
+
+/**
+ * Removes an item and every item that names something it creates. Kept, those would fail, or a planned
+ * step would lose its input and become ready too early.
+ */
+export function dropItem(ops: GraphPatchOp[], removed: RemovedItems, index: number): RemovedItems {
+  const next: RemovedItems = { ...removed, [index]: null };
+  for (let changed = true; changed;) {
+    changed = false;
+    const gone = new Map(ops.flatMap((op, i) => i in next && created(op) ? [[created(op)!, i] as const] : []));
+    ops.forEach((op, i) => {
+      const cause = names(op).find(id => gone.has(id));
+      if (!(i in next) && cause !== undefined) { next[i] = gone.get(cause)!; changed = true; }
+    });
+  }
+  return next;
+}
+
+/** Brings an item back with what it needs and with what was removed only because of it. */
+export function restoreItem(ops: GraphPatchOp[], removed: RemovedItems, index: number): RemovedItems {
+  const next = { ...removed };
+  const restore = (i: number) => {
+    if (!(i in next)) return;
+    delete next[i];
+    const needs = new Set(names(ops[i]));
+    ops.forEach((op, j) => { if (needs.has(created(op) ?? '')) restore(j); });
+    for (const [j, cause] of Object.entries(next)) if (cause === i) restore(Number(j));
+  };
+  restore(index);
+  return next;
+}
+
+export const keptOps = (ops: GraphPatchOp[], removed: RemovedItems) => ops.filter((_, i) => !(i in removed));

@@ -26,6 +26,7 @@ import {
 import { isActiveHumanGate } from '../../../shared/human-gate.ts';
 import { getHarnessShortName } from '../lib/layout.ts';
 import { planCounts } from './PlanReview.tsx';
+import type { RemovedItems } from '../lib/plan-preview.ts';
 
 interface RunActionsProps {
   disabled: boolean;
@@ -42,7 +43,18 @@ interface RunActionsProps {
 interface PlanDraft {
   instruction: string;
   harness?: HarnessKind;
-  preview?: { plan: PlanResult; instruction: string };
+  preview?: {
+    /** `plan.ops` are the items still in it, as sent to the server. */
+    plan: PlanResult;
+    instruction: string;
+    /** The planner's items with the person's edits, removed ones included, and which are removed. */
+    items: GraphPatchOp[];
+    removed: RemovedItems;
+    /** A recheck of the current items is under way: their preview ID is not known yet. */
+    checking?: boolean;
+    /** Tells a new plan from an adjusted one. */
+    createdAt: number;
+  };
   busy?: 'planning' | 'applying';
 }
 
@@ -272,6 +284,9 @@ export function CommandBar({
               {tr('这份计划不能应用：{0}', previewPlan.problem)}
             </span>
           )}
+          {preview?.checking && (
+            <span role="status" className="tf-plan-bar-note"><Loader2 size={14} className="animate-spin" />{tr('正在重新核对改动…')}</span>
+          )}
           {previewPlan.staledPointIds.length > 0 && (
             <span className="tf-plan-bar-note" style={{ color: 'var(--color-stale)' }}>
               <AlertTriangle size={14} />
@@ -297,7 +312,7 @@ export function CommandBar({
             <button
               type="button"
               className="tf-btn tf-btn-primary"
-              disabled={!!busy || previewPlan.ops.length === 0}
+              disabled={!!busy || !!preview?.checking || previewPlan.ops.length === 0}
               onClick={() => void onApplyPreview(previewPlan)}
             >
               {applyingPreview ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />}
