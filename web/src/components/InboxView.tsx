@@ -515,8 +515,9 @@ export function NeedsHumanCard({
   if (open) {
     return (
       <div className="tf-point-decision">
+        <div className="tf-decision-kicker">{tr('待拍板')}</div>
         {heading}
-        <div>{point.pendingQuestion?.question || tr('请输入你的决定。')}</div>
+        <div className="tf-decision-question">{point.pendingQuestion?.question || tr('请输入你的决定。')}</div>
         <span className="tf-status" style={{ color: 'var(--color-accent)' }}>{tr('已在详情面板中打开，请在面板中回答')}<ArrowRight size={14} /></span>
       </div>
     );

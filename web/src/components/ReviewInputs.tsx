@@ -37,7 +37,7 @@ export function ReviewInputs({ inputs, onOpen, collapsible = false }: {
   );
 }
 
-/** What a Point concluded: the text, its highlights and the files it names.
+/** What a Point concluded: the text and the files it names. Its highlights are for the next agent and stay unseen.
  * `preview` caps the text at a few lines so a long upstream does not push the question away; the files stay visible. */
 export function ConclusionContent({ conclusion, preview = false }: { conclusion: PointConclusion; preview?: boolean }) {
   const text = useRef<HTMLDivElement>(null);
@@ -52,30 +52,7 @@ export function ConclusionContent({ conclusion, preview = false }: { conclusion:
     observer.observe(el);
     return () => observer.disconnect();
   }, [preview, full, conclusion]);
-  const highlights = newHighlights(conclusion);
-  const body = (
-    <>
-      <MarkdownView text={conclusion.summary} />
-
-      {highlights.length > 0 && (
-        <ul
-          style={{
-            margin: 0,
-            paddingLeft: 18,
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 4,
-            color: 'var(--color-body)',
-            lineHeight: 1.55,
-          }}
-        >
-          {highlights.map((h, i) => (
-            <li key={i}>{h}</li>
-          ))}
-        </ul>
-      )}
-    </>
-  );
+  const body = <MarkdownView text={conclusion.summary} />;
   return (
     <>
       {preview ? (
@@ -109,12 +86,4 @@ export function ConclusionContent({ conclusion, preview = false }: { conclusion:
       )}
     </>
   );
-}
-
-// The server appends the latest decision as a whole paragraph and keeps earlier answers in highlights.
-export function newHighlights({ source, summary, highlights }: PointConclusion) {
-  const latest = highlights.at(-1);
-  if (source !== 'human_edit' || !latest || (summary !== latest && !summary.endsWith('\n\n' + latest))) return highlights;
-  const prefix = latest.match(/^(?:.*? → )?拍板决定：/s)?.[0];
-  return prefix ? highlights.filter(h => !h.startsWith(prefix)) : highlights;
 }

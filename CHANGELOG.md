@@ -21,12 +21,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - A graph patch can delete a Task with `delete_task`: the Task goes with every Point in it, their edges and Run history, under the rules of `delete_point`. One human-locked, running or launching Point refuses the patch, a plan that deletes a Task is never applied without a preview, and a preview is refused once the Task's Points change. The planner deletes when asked to delete and archives when asked to archive. The graph, the bar and the list of changes name what is deleted and say it cannot be restored.
 
 ### Changed
-- The session view separates turns: each instruction or answer is followed by the replies it led to.
+- The Point panel is quieter. Details and Session are text tabs with a line under the current one, and Replies, Key steps and All events are a row of text. Section headings are smaller, with a thin line between sections.
+- The Replies view of a session is grouped by turn: each instruction or answer is followed by the replies it led to. A turn opens and closes from its heading, which gives its number, duration and time, and a status only while it runs, waits for you or did not finish. Turns start closed; the one that is running opens by itself, and a search with all turns closed opens the latest. A message has one line with who spoke, its number, its time and raw JSON, and what you said sits in a grey block.
+- Once you have answered decisions on a Point, its brief shows what you first asked for and lists your decisions under it, newest first, each with its question in grey. The latest three are shown and earlier ones open in place. A long one shows one line of its question and three of its answer until you click its row. Edit opens the whole brief as before. The stored brief and what an agent is sent are unchanged.
+- The brief and the current result show the Point's version beside their headings. The result's source and time moved to the right of its heading.
+- A result no longer lists its highlights under its text, in the details, in a decision's inputs to review or in the session. Highlights are still recorded and passed to downstream agents.
+- A decision waiting for you is a white card with a thin border and a small orange dot, in the details, the goal inbox and the overview. Beside the session it is one line that leads to the details, where it is answered. The note about a decision you just saved has a grey background instead of a dashed border.
 - Errors in a graph patch name the operation and the field, instead of only `Invalid graph patch`.
 
 ### Fixed
 - Suppress duplicate terminal assistant messages in streaming sessions while retaining the final answer across trailing tools and interleaved steps, and preserve complete planner responses.
-- After you answer a decision, its details show the saved decision once, noting that it was added to the brief. Before, it appeared in both the result and its highlights. Agent highlights that also occur in the text stay visible.
+- After you answer a decision, its details show the saved decision once, noting that it was added to the brief. Before, it appeared in both the result and its highlights.
 - Answering a decision keeps your answer in view while the run resumes, including the moment its first reply is saved. Before, the session jumped to the end and showed the waiting hint again. After a reconnect the session also reloads replies it missed.
 - Long inputs to review in a decision open as a short preview that you can expand, so the question stays close. The files they name stay visible.
 - Stopping a plan while it is generated no longer starts it again. The Stop button became the submit button under the same click, so the form was sent a second time and a preview still arrived.

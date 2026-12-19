@@ -86,6 +86,7 @@ export function DecisionForm({
         void submit(workerQuestion);
       }}
     >
+      <div className="tf-decision-kicker">{tr('待拍板')}</div>
       {children}
       <div className="tf-decision-question">
         {question?.question || tr('请输入你的决定。')}

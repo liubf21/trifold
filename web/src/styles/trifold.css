@@ -167,6 +167,21 @@ pre {
   font-variant-numeric: tabular-nums;
 }
 
+/* Small monospace facts beside a heading: a version, a duration, a time. */
+.tf-meta {
+  font-family: var(--font-mono);
+  font-size: var(--text-caption);
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+  color: var(--color-muted);
+}
+
+.tf-version {
+  padding: 1px 5px;
+  border-radius: var(--radius-tight);
+  background: var(--color-surface-soft);
+}
+
 .tf-tabular {
   font-variant-numeric: tabular-nums;
 }
@@ -1427,6 +1442,33 @@ pre {
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
 }
 
+/* Text tabs: a row of labels with the current one in ink. */
+.tf-tabs {
+  display: flex;
+  gap: 22px;
+}
+
+.tf-tabs > button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  color: var(--color-muted);
+  font-size: 0.8125rem;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color 140ms ease;
+}
+
+.tf-tabs > button:hover {
+  color: var(--color-ink);
+}
+
+.tf-tabs > button[data-active="true"] {
+  color: var(--color-ink);
+  font-weight: 500;
+}
+
 /* Status Dots & Badges — Color ONLY for real semantic state */
 .tf-dot {
   width: 8px;
@@ -2446,7 +2488,7 @@ pre {
 .tf-drawer-header {
   flex-shrink: 0;
   border-bottom: 1px solid var(--color-border);
-  padding: 12px 16px 9px;
+  padding: 12px 16px 0;
 }
 
 .tf-drawer-task {
@@ -2500,14 +2542,18 @@ pre {
   }
 }
 
+/* The current tab's line sits on the header's own. */
 .tf-drawer-tabs {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  margin: 8px 0 6px;
+  margin: 4px 4px -1px;
 }
 
-.tf-drawer-tabs .tf-segmented-item {
-  justify-content: center;
+.tf-drawer-tabs > button {
+  min-height: 36px;
+  border-bottom: 2px solid transparent;
+}
+
+.tf-drawer-tabs > button[data-active="true"] {
+  border-bottom-color: var(--color-ink);
 }
 
 .tf-drawer-body {
@@ -2516,7 +2562,7 @@ pre {
   overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: 30px;
+  gap: 20px;
   padding: 19px 20px 36px;
 }
 
@@ -2535,7 +2581,7 @@ pre {
 }
 
 .tf-point-reason {
-  margin: -14px 0 0;
+  margin: -8px 0 0;
   color: var(--color-body);
   font-size: var(--text-body);
   overflow-wrap: anywhere;
@@ -2555,21 +2601,156 @@ pre {
 
 .tf-section + .tf-section,
 .tf-open-session + .tf-section {
-  padding-top: 28px;
+  padding-top: 18px;
   border-top: 1px solid var(--color-border);
 }
 
 .tf-section-title {
-  font-size: var(--text-lead);
-  line-height: var(--leading-lead);
-  font-weight: 500;
+  font-size: 0.8125rem;
+  line-height: var(--leading-body);
+  font-weight: 600;
   color: var(--color-ink);
 }
 
+.tf-section-title > .tf-version {
+  margin-left: 8px;
+}
+
+/* Where a result came from and when, at the right of its heading. */
+.tf-result-meta {
+  margin-left: auto;
+  margin-right: 6px;
+  font-size: var(--text-caption);
+  color: var(--color-muted);
+  white-space: nowrap;
+}
+
 .tf-section .tf-md,
+.tf-brief-text,
 .tf-quiet {
   font-size: 0.9375rem;
   line-height: 1.4375rem;
+}
+
+/* The brief as it was asked. The decisions made since are listed under it. */
+.tf-brief-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--color-ink);
+}
+
+.tf-brief-label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--text-caption);
+  color: var(--color-muted);
+}
+
+.tf-brief-label .tf-btn {
+  margin-left: auto;
+}
+
+.tf-brief-decisions {
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-tight);
+  overflow: hidden;
+}
+
+.tf-brief-decisions ol {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.tf-brief-decisions li {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 9px 12px;
+  line-height: 1.55;
+  color: var(--color-ink);
+}
+
+.tf-brief-decisions :is(li + li, details, details > ol) {
+  border-top: 1px solid var(--color-border);
+}
+
+.tf-brief-decisions li[data-foldable] {
+  cursor: pointer;
+}
+
+.tf-brief-decisions li[data-foldable]:hover {
+  background: var(--color-surface-hover);
+}
+
+.tf-brief-decisions li > .tf-meta {
+  flex: none;
+  min-width: 2ch;
+  text-align: right;
+}
+
+.tf-brief-decisions li > div {
+  flex: 1;
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.tf-brief-question {
+  font-size: var(--text-caption);
+  color: var(--color-muted);
+}
+
+/* A long decision shows one line of its question and three of its answer until the row is opened. */
+.tf-brief-decisions li:not([data-open]) :is(.tf-brief-question, .tf-brief-answer) {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 1;
+  overflow: hidden;
+}
+
+.tf-brief-decisions li:not([data-open]) .tf-brief-answer {
+  -webkit-line-clamp: 3;
+}
+
+.tf-brief-decisions li[data-open] .tf-brief-question + .tf-brief-answer {
+  margin-top: 8px;
+}
+
+.tf-brief-decisions li > button {
+  flex: none;
+  align-self: flex-start;
+  width: 22px;
+  height: 22px;
+  color: var(--color-muted);
+}
+
+.tf-brief-decisions li[data-open] > button svg {
+  transform: rotate(180deg);
+}
+
+.tf-brief-decisions summary {
+  padding: 8px 12px;
+  text-align: center;
+  font-size: var(--text-caption);
+  color: var(--color-muted);
+  cursor: pointer;
+  list-style: none;
+}
+
+.tf-brief-decisions summary::-webkit-details-marker {
+  display: none;
+}
+
+.tf-brief-decisions summary:hover {
+  color: var(--color-ink);
+}
+
+/* Many earlier decisions scroll in place, so the result below stays near. */
+.tf-brief-decisions details > ol {
+  max-height: min(22rem, 45dvh);
+  overflow-y: auto;
 }
 
 /* Reads as text until the pointer or the keyboard reaches it. */
@@ -2756,31 +2937,64 @@ pre {
 }
 
 .tf-inbox-card,
-.tf-inbox-view .tf-point-decision {
+.tf-point-decision {
   padding: 16px 18px;
   border-radius: var(--radius-card);
-  border: 1px solid var(--color-lane-border);
+  border: 1px solid var(--color-border-strong);
   background: var(--color-surface);
+  box-shadow: var(--shadow-card);
 }
 
 .tf-drawer .tf-point-decision {
   flex-shrink: 0;
   gap: 10px;
   margin: 12px 16px 0;
-  padding: 14px;
-  border-radius: 10px;
-  background: var(--color-warning-soft);
+  padding: 16px;
   max-height: 50%;
   overflow-y: auto;
 }
 
+/* What was just saved is a note, not something to act on. */
 .tf-drawer .tf-saved-decision {
   gap: 4px;
   padding: 10px 14px;
-  border: 1px dashed var(--color-border-strong);
-  background: transparent;
+  border: 0;
+  background: var(--color-panel);
+  box-shadow: none;
   white-space: pre-wrap;
   max-height: min(25%, 8rem);
+}
+
+/* Beside the session a waiting decision is one line that leads to the details, where it is answered. */
+.tf-decision-bar {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 36px;
+  margin: 10px 16px 0;
+  padding: 6px 12px;
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-tight);
+  background: var(--color-surface);
+  font-size: var(--text-caption);
+  color: var(--color-ink);
+  text-align: left;
+  cursor: pointer;
+}
+
+.tf-decision-bar:hover {
+  background: var(--color-surface-hover);
+}
+
+.tf-decision-bar > .tf-clamp-1 {
+  flex: 1;
+  min-width: 0;
+}
+
+.tf-decision-bar > :is(.tf-decision-kicker, svg) {
+  flex: none;
+  color: var(--color-muted);
 }
 
 .tf-drawer-body > .tf-point-decision {
@@ -2795,10 +3009,6 @@ pre {
   field-sizing: content;
   min-height: 68px;
   max-height: min(420px, 50dvh);
-}
-
-.tf-drawer > .tf-point-decision .tf-textarea {
-  max-height: min(240px, 30dvh);
 }
 
 /* Inputs to review: a few lines each so the question stays near; the rest is one click away. */
@@ -2837,9 +3047,36 @@ pre {
   border-color: var(--color-border);
 }
 
+/* Says what kind of card this is, in the place the orange fill used to. */
+.tf-decision-kicker {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--text-caption);
+  font-weight: 500;
+  color: var(--color-muted);
+}
+
+.tf-decision-kicker::before {
+  content: "";
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--color-warning);
+}
+
+.tf-decision-note {
+  font-size: var(--text-caption);
+  color: var(--color-stale);
+}
+
 .tf-decision-question {
   white-space: pre-wrap;
-  line-height: var(--leading-prose);
+  font-size: 0.9375rem;
+  line-height: 1.5;
+  font-weight: 500;
+  color: var(--color-ink);
 }
 
 .tf-decision-previous {
@@ -3269,12 +3506,7 @@ pre {
 
 .tf-scope {
   flex: 1 0 100%;
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-}
-
-.tf-scope .tf-segmented-item {
-  justify-content: center;
+  gap: 16px;
 }
 
 .tf-timeline-tools .tf-btn,
@@ -3425,7 +3657,7 @@ pre.tf-raw {
   align-items: center;
   gap: 4px 9px;
   width: 100%;
-  min-height: 34px;
+  min-height: 40px;
   font-size: var(--text-caption);
   font-variant-numeric: tabular-nums;
   color: var(--color-muted);
@@ -3460,32 +3692,31 @@ button.tf-turn-head:hover strong { color: var(--color-link); }
   margin-inline: 0;
 }
 
-.tf-reply-card {
-  margin: 8px 0 16px;
+/* The messages of a turn hang under its heading without a frame. */
+.tf-turn > :is(.tf-timeline, .tf-live-text) {
+  margin-left: 22px;
 }
 
-.tf-reply-card[data-role="user"] {
-  border-left: 3px solid var(--color-accent);
-  border-radius: 0 var(--radius-tight) var(--radius-tight) 0;
-  background: var(--color-accent-soft);
-  padding: 8px 12px 10px;
+.tf-reply-card {
+  margin: 0 0 14px;
 }
 
 .tf-reply-header {
   display: flex;
   align-items: center;
   gap: 8px;
+  margin-bottom: 3px;
   font-size: var(--text-caption);
   color: var(--color-muted);
+  white-space: nowrap;
 }
 
 .tf-reply-header strong {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   color: var(--color-ink);
   font-weight: 600;
-}
-
-.tf-reply-card[data-role="user"] :is(strong, summary, .tf-reply-body > button) {
-  color: var(--color-link);
 }
 
 .tf-reply-body :is(summary, button:not(.tf-btn)) {
@@ -3494,29 +3725,27 @@ button.tf-turn-head:hover strong { color: var(--color-link); }
   margin-top: 4px;
 }
 
-.tf-reply-card[data-role="assistant"] + [data-role="assistant"] .tf-reply-header strong {
-  display: none;
-}
-
 .tf-reply-meta {
   margin-left: auto;
+  flex-shrink: 0;
 }
 
 .tf-reply-meta .tf-btn {
   height: 26px;
   padding: 0 6px;
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .tf-reply-card:not(:hover, :focus-within) .tf-reply-meta button[aria-pressed="false"] {
-    opacity: 0;
-  }
+  color: var(--color-muted);
 }
 
 .tf-reply-body {
-  padding-top: 4px;
   color: var(--color-body);
   overflow-wrap: anywhere;
+}
+
+/* What a person said is set apart from the replies. */
+.tf-reply-card[data-role="user"] .tf-reply-body {
+  padding: 8px 12px;
+  border-radius: var(--radius-tight);
+  background: var(--color-panel);
 }
 
 .tf-reply-user-text {

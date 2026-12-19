@@ -1610,8 +1610,8 @@ function createPageChecks(fixture, width, height) {
       }
       await audit('inputs to review', () => !!find('.tf-drawer-body > .tf-section:first-child button', fixture.rich.title) &&
         !!find('.tf-drawer-body > .tf-section:first-child .tf-md', 'Position limits') && !!$(decision));
-      check(all('.tf-drawer-body li').some(li => li.textContent === 'exposure'),
-        'keep an agent highlight even when it also occurs in a sentence');
+      check(!all('.tf-drawer-body li').some(li => li.textContent === 'exposure'),
+        'an upstream result shows its text and files, not its highlights');
       // A long upstream opens as a few lines, so the question stays near; a short one needs no toggle.
       const inputs = '.tf-drawer-body > .tf-section:first-child';
       const [long, short] = all(inputs + ' .tf-conclusion-preview');
@@ -1641,8 +1641,9 @@ function createPageChecks(fixture, width, height) {
         check(!find('form', 'Publish the notes?').querySelector('button[aria-expanded]'), 'no inputs to review');
         toggle.click();
         await audit(name + ' inputs to review', () => toggle.ariaExpanded === 'true' && form.textContent.includes('trials.csv'));
-        check([fixture.rich.title, 'Position limits', fixture.session.title, 'Trials complete', 'No limit breaches']
+        check([fixture.rich.title, 'Position limits', fixture.session.title, 'Trials complete']
           .every(text => form.innerText.includes(text)), name + ' missing input details');
+        check(!form.innerText.includes('No limit breaches'), name + ' should not list highlights');
         check(form.scrollWidth <= form.clientWidth + 1, name + ' inputs overflow the card');
         const expand = form.querySelector('.tf-conclusion-preview[data-clipped] + .tf-conclusion-toggle');
         check(expand?.ariaExpanded === 'false', name + ' long input should open as a short preview');
@@ -1679,25 +1680,23 @@ function createPageChecks(fixture, width, height) {
     const capped = box.getBoundingClientRect();
     check(capped.height <= Math.min(420, innerHeight * 0.5) + 1 && box.scrollHeight > box.clientHeight,
       `decision textarea should cap and scroll: height=${capped.height} scroll=${box.scrollHeight}/${box.clientHeight}`);
+    // Beside the session the decision is one line that leads back to the form, however long the question.
     await click('.tf-drawer [role="tab"]', '轨迹');
-    await wait(() => $(decision)?.parentElement === $('.tf-drawer'), 'decision pinned above session');
-    const pinnedBox = $(decision + ' textarea');
-    const pinnedCapped = pinnedBox.getBoundingClientRect();
-    check(pinnedCapped.height <= Math.min(240, innerHeight * 0.3) + 1 && pinnedBox.scrollHeight > pinnedBox.clientHeight,
-      `pinned decision textarea should cap over session: height=${pinnedCapped.height}`);
-    const qEl = $(decision + ' .tf-decision-question');
-    const origQuestion = qEl.textContent;
-    try {
-      qEl.textContent = Array.from({ length: 40 }, (_, i) => `Long question paragraph ${i + 1}`).join('\n');
-      setVal(pinnedBox, '');
-      await frame();
-      check(pinnedBox.getBoundingClientRect().height >= 66,
-        `pinned decision textarea must not shrink under a long question: ${pinnedBox.getBoundingClientRect().height}`);
-    } finally {
-      qEl.textContent = origQuestion;
-    }
-    await click('.tf-drawer [role="tab"]', '详情');
-    await wait(() => $(decision)?.parentElement === $('.tf-drawer-body'), 'decision back in details');
+    await audit('decision line above session', () => $('.tf-decision-bar')?.parentElement === $('.tf-drawer') && !$(decision));
+    const bar = $('.tf-decision-bar');
+    const asked = bar.querySelector('.tf-clamp-1');
+    check(bar.textContent === '待拍板Approve the revised risk budget?', 'the line names the waiting decision: ' + bar.textContent);
+    checkTarget(bar);
+    const line = bar.getBoundingClientRect().height;
+    asked.textContent = 'Long question paragraph '.repeat(40);
+    check(bar.getBoundingClientRect().height === line && asked.scrollWidth > asked.clientWidth,
+      'a long question must stay on one line beside the session');
+    asked.textContent = 'Approve the revised risk budget?';
+    bar.click();
+    await wait(() => $(decision)?.parentElement === $('.tf-drawer-body') && $(decision + ' textarea').value.startsWith('Decision line 1'),
+      'decision back in details with its draft');
+    check(getComputedStyle($(decision)).borderTopWidth === '1px' && $(decision + ' .tf-decision-kicker')?.textContent === '待拍板',
+      'the decision is a bordered card that says it is waiting');
     await click(decision + ' button', 'Approve');
     await audit('decision selected', () => $(decision + ' textarea')?.value === 'Approve');
     check(!find('.tf-point-actions button', '重跑') && !find('.tf-point-actions button', '运行') &&
@@ -1960,6 +1959,15 @@ function createPageChecks(fixture, width, height) {
     return panel.scrollTop > 0 && latest.getBoundingClientRect().top >= $('.tf-timeline-tools').getBoundingClientRect().bottom &&
       !!find('[data-latest] .tf-reply-user-text', 'Approve') && reply.getBoundingClientRect().bottom <= panel.getBoundingClientRect().bottom;
   }
+  // A decision is answered in the details. Beside the session one line leads there.
+  async function answerFromSession(option) {
+    await wait(() => !!$('.tf-decision-bar'), 'decision line');
+    check(!$('.tf-drawer form textarea'), 'the session must not hold the decision form');
+    $('.tf-decision-bar').click();
+    await click('.tf-drawer-body form button', option);
+    await click('.tf-drawer-body form button[type="submit"]');
+    await click('.tf-drawer [role="tab"]', '轨迹');
+  }
   scenarios.set('session after answer', async () => {
     const session = continueAfterAnswer();
     const { prompt } = session;
@@ -1967,14 +1975,20 @@ function createPageChecks(fixture, width, height) {
       await drawer(fixture.gate);
       await click('.tf-drawer [role="tab"]', '轨迹');
       await click('.tf-timeline-tools button', '只看回复');
+      // Every turn starts folded, the one waiting for an answer included.
+      await wait(() => $('[data-latest] > button.tf-turn-head')?.ariaExpanded === 'false', 'folded turns');
+      check(!$('.tf-reply-card') && $('.tf-turn-head').textContent.startsWith('第 1 轮等你回答'), 'a waiting turn should be folded and say so');
+      await click('button.tf-turn-head', '第 1 轮');
       await wait(() => !!find('.tf-reply-card', 'Check the budget'), 'initial conversation');
-      const panel = $('.tf-session');
-      panel.scrollTop = panel.scrollHeight;
-      await click('.tf-drawer form button', 'Approve');
-      check(panel.scrollTop > 0, 'expected a scrolled conversation before answering');
-      await click('.tf-drawer form button[type="submit"]');
+      const first = find('.tf-reply-card', 'Reviewing risk limit 1');
+      check(first.querySelector('.tf-reply-header strong').textContent && first.querySelector('.tf-reply-header .tf-meta').textContent.startsWith('#1 · ') &&
+        getComputedStyle(first).borderTopWidth === '0px' &&
+        visible(find(first.tagName + ' button', '原始 JSON')), 'each reply says who spoke, its number and raw JSON, without a frame');
+      await answerFromSession('Approve');
+      // Back beside the session, the turn that is now running is open and earlier ones are folded again.
       await audit('answer received', () => !!find('[data-latest] .tf-reply-user-text', 'Approve') &&
         !!find('.tf-reply-empty', '正在执行中'));
+      const panel = $('.tf-session');
       const { answer } = session;
       const saved = $('.tf-drawer > .tf-saved-decision');
       check(saved?.innerText.includes('Approve the revised risk budget?') && saved.innerText.split('\n').includes(answer),
@@ -1983,16 +1997,19 @@ function createPageChecks(fixture, width, height) {
       await click('.tf-timeline-tools button[aria-label="刷新轨迹"]');
       await audit('continued conversation', () => !!find('.tf-reply-card', 'Reviewing risk limit 1'));
       const [past, latest] = all('.tf-turn');
-      check(!$('.tf-run-select') && session.pastReads === 0 && !past.querySelector('.tf-timeline') &&
-        past.textContent.includes('第 1 轮') && past.textContent.includes('已回答') &&
-        latest.textContent.includes('第 2 轮') && latest.hasAttribute('data-latest'), 'ordered turns, lazy history');
-      const [user, reply] = all('.tf-reply-card .tf-reply-body');
-      check(all('.tf-reply-card[data-role="user"]').length === 1 &&
+      // The running turn opens by itself. An answered turn has no status.
+      check(!$('.tf-run-select') && !past.querySelector('.tf-timeline') &&
+        past.textContent.includes('第 1 轮') && !past.querySelector('.tf-turn-head [data-status]') &&
+        latest.querySelector('.tf-turn-head').textContent.startsWith('第 2 轮运行中') && latest.hasAttribute('data-latest'), 'ordered turns');
+      const [user, reply] = all('[data-latest] .tf-reply-card .tf-reply-body');
+      check(all('[data-latest] .tf-reply-card[data-role="user"]').length === 1 &&
         user.querySelector('.tf-reply-user-text').textContent === 'Approve' && !user.querySelector('details').open &&
-        user.closest('article').querySelector('strong').textContent === '你', 'show the answer once above the folded prompt');
-      const code = $('.tf-turn .tf-md-pre');
+        user.closest('article').querySelector('.tf-reply-header strong').textContent === '你' &&
+        getComputedStyle(user).backgroundColor === getComputedStyle($('.tf-drawer > .tf-saved-decision')).backgroundColor,
+        'show the answer once above the folded prompt, set apart from the replies');
+      const code = $('[data-latest] .tf-md-pre');
       check(code.scrollWidth > code.clientWidth && panel.scrollWidth <= panel.clientWidth + 1 &&
-        getComputedStyle($('.tf-turn .tf-md-h2')).fontSize === '15px', 'code scrolls inside the turn and headings stay compact');
+        getComputedStyle($('[data-latest] .tf-md-h2')).fontSize === '15px', 'code scrolls inside the turn and headings stay compact');
       check(panel.scrollTop > 0 && latest.getBoundingClientRect().top >= $('.tf-timeline-tools').getBoundingClientRect().bottom &&
         reply.getBoundingClientRect().bottom <= panel.getBoundingClientRect().bottom,
         'keep the answer and start of the reply in view, scrollTop=' + panel.scrollTop);
@@ -2008,8 +2025,9 @@ function createPageChecks(fixture, width, height) {
       await audit('full prompt', () => !!find('.tf-turn details[open] .tf-reply-user-text', prompt));
       await click('button.tf-turn-head', '第 1 轮');
       await audit('earlier conversation', () => !!find('.tf-turn:not([data-latest]) .tf-reply-card', 'Check the budget'));
-      check(session.pastReads === 1 && latest.isConnected, 'only load the expanded turn');
       await click('button.tf-turn-head', '第 1 轮');
+      await click('button.tf-turn-head', '第 2 轮');
+      await audit('folded turns', () => !$('.tf-reply-card') && !$('.tf-live-text') && latest.isConnected);
       await click('.tf-timeline-tools button', '全部轨迹');
 
       // Manual navigation keeps the run selector visible, even when returning to a live run.
@@ -2042,17 +2060,22 @@ function createPageChecks(fixture, width, height) {
       await drawer(fixture.gate);
       await click('.tf-drawer [role="tab"]', '轨迹');
       await click('.tf-timeline-tools button', '关键步骤');
-      await click('.tf-drawer form button', 'Approve');
-      await click('.tf-drawer form button[type="submit"]');
+      await answerFromSession('Approve');
       await audit('answered from key steps', () => !!find('.tf-resume-anchor button', '查看前序轨迹'));
-      await click('.tf-drawer [role="tab"]', '详情');
-      await click('.tf-drawer [role="tab"]', '轨迹');
       await click('.tf-timeline-tools button', '只看回复');
       await audit('replies after answering', () => !!find('[data-latest] .tf-reply-user-text', 'Approve') &&
         !!find('.tf-reply-empty', '正在执行中'));
+      check(session.pastReads === 0 && !$('.tf-turn:not([data-latest]) .tf-timeline'), 'earlier turns stay folded and unread');
       // Streamed text replaces the waiting notice before the reply is saved.
       session.emit('run.delta', 'Drafting the risk summary');
       await audit('streaming reply', () => !!find('[data-latest] .tf-live-text', 'Drafting') && !$('.tf-reply-empty'));
+      // Folding the running turn by hand sticks while it keeps streaming.
+      await click('button.tf-turn-head', '第 2 轮');
+      session.emit('run.delta', ' in detail');
+      await frame();
+      check(!$('.tf-live-text') && !$('.tf-reply-card'), 'a turn folded by hand must stay folded');
+      await click('button.tf-turn-head', '第 2 轮');
+      await wait(() => !!find('[data-latest] .tf-live-text', 'in detail'), 'reopened running turn');
       session.replying = true;
       session.emit('run.event', { kind: 'message' });
       await audit('reply after answering elsewhere', () => !!find('.tf-reply-card', 'Reviewing risk limit 1'));
@@ -2084,6 +2107,9 @@ function createPageChecks(fixture, width, height) {
     await click('.tf-drawer [role="tab"]', '轨迹');
     const anchor = '.tf-resume-anchor';
     await audit('resume anchor', () => visible($(anchor)) && !!find('.tf-timeline', '200 / 204'));
+    const result = $('.tf-session-card').textContent;
+    check(result.includes('Trials complete') && result.includes('trials.csv') && !result.includes('No limit breaches'),
+      'the current result shows its text and files, not its highlights');
     check($('.tf-session').scrollTop === 0, 'a different Point should open at the top');
     const bar = $(anchor);
     const rect = bar.getBoundingClientRect();
@@ -2134,7 +2160,14 @@ function createPageChecks(fixture, width, height) {
 
     // The latest run has no user event. Its prompt still precedes the replies.
     await click('.tf-timeline-tools button', '只看回复');
-    await audit('latest replies', () => !!find('[data-latest] .tf-reply-card', 'Checked trial 1'));
+    // Searching with every turn folded opens the latest one.
+    await wait(() => all('button.tf-turn-head[aria-expanded="false"]').length === fixture.history.length + 2, 'folded turns');
+    const search = $('.tf-timeline-search input');
+    setVal(search, 'trial 1');
+    await wait(() => !!find('[data-latest] .tf-reply-card', 'Checked trial 1') &&
+      all('button.tf-turn-head[aria-expanded="true"]').length === 1, 'search opens the latest turn');
+    setVal(search, '');
+    await audit('latest replies', () => !!find('[data-latest] .tf-reply-user-text', fixture.session.prompt));
     check(!!find('[data-latest] .tf-reply-user-text', fixture.session.prompt), 'missing prompt without user event');
     const past = '.tf-turn:not([data-latest]) ';
     const reply = past + '.tf-reply-card[data-role="assistant"]';
@@ -2161,6 +2194,7 @@ function createPageChecks(fixture, width, height) {
     await drawer(fixture.rich);
     await click('.tf-drawer [role="tab"]', '轨迹');
     await click('.tf-timeline-tools button', '只看回复');
+    await click('[data-latest] > button.tf-turn-head');
     await audit('replies empty state', () => !!find('.tf-reply-empty', '本次运行暂无文本回复') &&
       !!find('.tf-reply-empty button', '查看关键步骤'));
     await click('.tf-reply-empty button', '查看关键步骤');
@@ -2789,13 +2823,33 @@ function createPageChecks(fixture, width, height) {
     await click('.tf-drawer form button[type="submit"]');
     await audit('revised decision', () => !!find('.tf-saved-decision', 'Wait until Monday'));
     check(find('.tf-drawer-body .tf-md', 'Wait until Monday') && !find('.tf-drawer-body', 'Publish today') &&
-      find('.tf-drawer-body li', 'Notes') && !find('.tf-drawer-body li', '拍板决定'),
-      'show only the new decision in the current result and preserve unrelated highlights');
+      !all('.tf-drawer-body li').some(li => li.textContent === 'Notes'),
+      'show only the new decision in the current result, without the highlights');
+    const [row, ...others] = all('.tf-brief-decisions li');
+    check(!others.length && row.textContent === '1Publish the notes?Wait until Monday' && !$('#drawer-prompt') &&
+      !$('.tf-brief-text').textContent.includes('Wait until Monday'),
+      'the brief shows what was asked for and lists the decision apart from it');
+    // A long answer shows three lines until its row is opened, by pointer or by its button.
+    const answer = row.querySelector('.tf-brief-answer');
+    check(!row.hasAttribute('data-foldable') && !row.querySelector('button'), 'a short decision needs no toggle');
+    answer.textContent = 'A long answer line.\n'.repeat(12);
+    await wait(() => row.hasAttribute('data-foldable'), 'long decision folds');
+    const folded = row.getBoundingClientRect().height;
+    check(folded < 120 && row.querySelector('button').ariaExpanded === 'false', 'a long decision should open as three lines: ' + folded);
+    row.click();
+    await audit('long decision opened', () => row.querySelector('button')?.ariaExpanded === 'true' && row.getBoundingClientRect().height > folded + 80);
+    row.querySelector('button').click();
+    await wait(() => row.querySelector('button')?.ariaExpanded === 'false' && Math.abs(row.getBoundingClientRect().height - folded) < 1, 'long decision folded again');
+    answer.textContent = 'Wait until Monday';
+    await wait(() => !row.hasAttribute('data-foldable'), 'short decision again');
     await drawer(fixture.session);
     check(!$('.tf-saved-decision'), 'do not carry a decision to another Point');
     await drawer(notes);
     check(!$('.tf-saved-decision'), 'returning to the Point must not restore the confirmation');
     // Restore the brief so this human gate is open again for subsequent scenarios.
+    await click('.tf-brief-label button', '编辑');
+    await wait(() => document.activeElement === $('#drawer-prompt') && $('#drawer-prompt').value.endsWith('拍板决定：Wait until Monday'),
+      'edit the whole brief');
     setVal($('#drawer-prompt'), prompt);
     await click('.tf-drawer section button', '保存');
     await wait(() => !!find('.tf-drawer form', 'Publish the notes?'), 'reopen gate after brief edit');
@@ -3855,8 +3909,7 @@ function createPageChecks(fixture, width, height) {
     await drawer({ title: 'Budget check' });
     await click('.tf-drawer [role="tab"]', '轨迹');
     await click('.tf-timeline-tools button', '只看回复');
-    await click('.tf-drawer form button', 'Approve');
-    await click('.tf-drawer form button[type="submit"]');
+    await answerFromSession('Approve');
     await audit('long live reply', () => !!find('.tf-live-text', 'Stress case'));
     const panel = $('.tf-session');
     const answer = find('.tf-reply-card[data-role="user"]', 'Approve');

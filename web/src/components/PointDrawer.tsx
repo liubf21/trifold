@@ -3,6 +3,7 @@ import { HarnessIcon } from './HarnessIcon.tsx';
 import { PointEffort } from './PointEffort.tsx';
 import { decisionKey, DecisionForm, type AnswerPoint } from './DecisionForm.tsx';
 import { diagnostic, EVENT_KIND_LABEL, SOURCE_LABEL, terminalResumeCommand } from '../lib/diagnostics.ts';
+import { splitBrief } from '../lib/decisions.ts';
 import { displayTasks, goalLabel } from '../lib/starter.ts';
 import { language, tr, type Message } from '../lib/i18n.ts';
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
@@ -61,7 +62,8 @@ import {
 } from '../lib/api.ts';
 import { COST_NOTE, formatCost, SESSION_STRATEGY_LABEL, UsagePanel, zeroOutput } from './UsagePanel.tsx';
 import { markdownPreview, MarkdownView, MessagePreview } from './MarkdownView.tsx';
-import { ConclusionContent, newHighlights, ReviewInputs } from './ReviewInputs.tsx';
+import { BriefDecisions } from './BriefDecisions.tsx';
+import { ConclusionContent, ReviewInputs } from './ReviewInputs.tsx';
 import { RunProgress } from './RunProgress.tsx';
 import { ResizeHandle } from './ResizeHandle.tsx';
 import { StatusLabel } from './StatusIcon.tsx';
@@ -278,10 +280,22 @@ export function PointDrawer({
   const [promptDraft, setPromptDraft] = useState(original.prompt);
   const [savingPrompt, setSavingPrompt] = useState(false);
   const [togglingLock, setTogglingLock] = useState(false);
+  // Decisions that answering appended to the brief are listed apart from it. What is stored and sent stays as it is.
+  const [editingBrief, setEditingBrief] = useState(false);
   useEffect(() => {
     setPromptDraft(original.prompt);
+    setEditingBrief(false);
   }, [point.id, original.prompt]);
   const promptDirty = promptDraft !== original.prompt;
+  const brief = useMemo(() => {
+    const asked = point.pendingQuestion;
+    return splitBrief(point.prompt, {
+      answers: [...runs.flatMap(r => r.answer?.text ?? []), ...(asked?.answer ? [asked.answer] : [])],
+      questions: asked ? [asked.question] : [],
+      lines: point.conclusion?.highlights,
+      firstPrompt: runs.at(-1)?.compiledPrompt,
+    });
+  }, [point.prompt, point.pendingQuestion, point.conclusion, runs]);
   const runLabel = latestRun ? tr('重跑') : tr('运行');
   const savingLabel = language() === 'en' ? tr('保存…') : '保存中…';
   const actionLabel = savingPrompt ? savingLabel : !promptDirty ? runLabel
@@ -294,7 +308,9 @@ export function PointDrawer({
       placeholder={tr('描述这个探索点的目标、边界要求与期望产出…')}
       value={promptDraft}
       disabled={savingPrompt}
+      autoFocus={editingBrief}
       onChange={(e) => setPromptDraft(e.target.value)}
+      onBlur={() => { if (!promptDirty) setEditingBrief(false); }}
     />
   );
 
@@ -528,10 +544,7 @@ export function PointDrawer({
         }
       }}
     >
-      <div style={{ fontWeight: 600, fontSize: 'var(--text-caption)', color: 'var(--color-stale)' }}>
-        {tr('待拍板')}
-        {promptDirty && <div>{tr('请先撤销或保存意图与要求修改再拍板。保存修改后请重新核对问题。')}</div>}
-      </div>
+      {promptDirty && <div className="tf-decision-note">{tr('请先撤销或保存意图与要求修改再拍板。保存修改后请重新核对问题。')}</div>}
     </DecisionForm>
   ) : currentDecision && (!selectedRunId || selectedRunId === runId) && (
     <div
@@ -640,12 +653,11 @@ export function PointDrawer({
           </button>
         </div>
         {runningId && <RunProgress runId={runningId} />}
-        <div className="tf-segmented tf-drawer-tabs" role="tablist" aria-label={tr('探索点视角切换')}>
-          <button type="button" role="tab" className="tf-segmented-item" aria-selected={tab === 'overview'} data-active={tab === 'overview'} onClick={() => setTab('overview')}>
+        <div className="tf-tabs tf-drawer-tabs" role="tablist" aria-label={tr('探索点视角切换')}>
+          <button type="button" role="tab" aria-selected={tab === 'overview'} data-active={tab === 'overview'} onClick={() => setTab('overview')}>
             {tr('详情')}
           </button>
-          <button type="button" role="tab" className="tf-segmented-item" aria-selected={tab === 'session'} data-active={tab === 'session'} onClick={() => setTab('session')}>
-            <History size={16} aria-hidden="true" />
+          <button type="button" role="tab" aria-selected={tab === 'session'} data-active={tab === 'session'} onClick={() => setTab('session')}>
             <span>{tr('轨迹')}</span>
             {runningId && <span className="tf-dot tf-dot-running-live" />}
           </button>
@@ -724,7 +736,14 @@ export function PointDrawer({
         </div>
       )}
 
-      {tab !== 'overview' && decision}
+      {/* The form lives in the details. Beside the session, one line says a decision is waiting and leads there. */}
+      {tab !== 'overview' && (needsDecision ? (
+        <button type="button" className="tf-decision-bar" onClick={() => setTab('overview')}>
+          <span className="tf-decision-kicker">{tr('待拍板')}</span>
+          <span className="tf-clamp-1">{point.pendingQuestion?.question}</span>
+          <ArrowRight size={14} aria-hidden="true" />
+        </button>
+      ) : decision)}
 
       {point.status === 'failed' && (() => {
         const interrupted = latestRun?.status === 'interrupted';
@@ -860,6 +879,7 @@ export function PointDrawer({
                 >
                   {tr('意图与要求')}
                 </label>
+                <span className="tf-meta tf-version">v{point.version}</span>
               </div>
               <button type="button" className="tf-switch tf-lock-toggle" aria-pressed={point.lockedByHuman}
                 title={tr('AI 规划不会静默改写此探索点的标题和意图与要求，不影响编辑和运行。')}
@@ -874,7 +894,7 @@ export function PointDrawer({
                     type="button"
                     className="tf-btn tf-btn-sm tf-btn-ghost"
                     disabled={savingPrompt}
-                    onClick={() => setPromptDraft(original.prompt)}
+                    onClick={() => { setPromptDraft(original.prompt); setEditingBrief(false); }}
                   >
                     {tr('撤销')}
                   </button>
@@ -889,7 +909,20 @@ export function PointDrawer({
                 </div>
               )}
             </div>
-            {original.prompt === point.prompt ? promptEditor : (
+            {brief.decisions.length > 0 && !editingBrief && !promptDirty ? (
+              <>
+                {brief.brief && <div className="tf-brief-text">{brief.brief}</div>}
+                <div className="tf-brief-label">
+                  <span>{tr('你的决定')}</span>
+                  <span className="tf-meta">{brief.decisions.length}</span>
+                  <button type="button" className="tf-btn tf-btn-sm tf-btn-ghost" onClick={() => setEditingBrief(true)}>
+                    <Pencil size={12} />
+                    <span>{tr('编辑')}</span>
+                  </button>
+                </div>
+                <BriefDecisions decisions={brief.decisions} />
+              </>
+            ) : original.prompt === point.prompt ? promptEditor : (
               <>
                 <div>{point.prompt}</div>
                 <details>
@@ -914,7 +947,15 @@ export function PointDrawer({
                 justifyContent: 'space-between',
               }}
             >
-              <span className="tf-section-title">{tr('当前结论')}</span>
+              <span className="tf-section-title">
+                {tr('当前结论')}
+                {point.conclusion && <span className="tf-meta tf-version">v{point.version}</span>}
+              </span>
+              {point.conclusion && !editingConclusion && (
+                <span className="tf-mono tf-result-meta">
+                  {tr(SOURCE_LABEL[point.conclusion.source])} · {formatRelativeTime(point.conclusion.updatedAt)}
+                </span>
+              )}
               <button
                 type="button"
                 className="tf-btn tf-btn-sm tf-btn-ghost"
@@ -957,17 +998,6 @@ export function PointDrawer({
             ) : point.conclusion ? (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                 <ConclusionContent conclusion={point.conclusion} />
-
-                <div
-                  className="tf-mono"
-                  style={{
-                    fontSize: 'var(--text-caption)',
-                    color: 'var(--color-muted)',
-                  }}
-                >
-                  {tr('来源：{0}', tr(SOURCE_LABEL[point.conclusion.source]))} {tr('· 更新于')}{' '}
-                  {formatRelativeTime(point.conclusion.updatedAt)}
-                </div>
               </div>
             ) : (
               <div
@@ -1506,6 +1536,19 @@ function SessionPanel({
   // Replies always open at the latest turn's start; other scopes keep their place.
   const positionedRun = useRef(scope === 'replies' ? undefined : run?.id);
   const live = run?.id === runningId;
+  const [openTurns, setOpenTurns] = useState<ReadonlySet<string>>(() => new Set());
+  const toggleTurn = (id: string, open: boolean) => setOpenTurns(prev => {
+    const next = new Set(prev);
+    if (open) next.add(id); else next.delete(id);
+    return next;
+  });
+  // Turns start folded. A running turn opens once, so folding it by hand sticks.
+  // Decided while rendering: a folded first paint would be positioned as a short page.
+  const [autoOpened, setAutoOpened] = useState<string | null>(null);
+  if (runningId && runningId !== autoOpened) {
+    setAutoOpened(runningId);
+    toggleTurn(runningId, true);
+  }
   const timeline = useSessionTimeline(
     point.id, run?.id, scope, query, refresh + (run?.id === runs[0]?.id ? liveEventTick : 0), deleting,
   );
@@ -1525,6 +1568,11 @@ function SessionPanel({
   useEffect(() => {
     setCopiedCmd(false);
   }, [run?.id]);
+
+  // A search with every turn folded would find nothing, so it opens the latest turn.
+  useEffect(() => {
+    if (query && replies && runs[0] && !runs.some(r => openTurns.has(r.id))) toggleTurn(runs[0].id, true);
+  }, [query, replies]);
 
   const stream = useSyncExternalStore(liveStream.subscribe, liveStream.getSnapshot);
   const current = stream?.runId === run?.id && run === runs[0] ? stream : null;
@@ -1581,7 +1629,6 @@ function SessionPanel({
   }, [crossReads, point.id]);
 
   const answered = useMemo(() => new Set(runs.map(r => r.answer?.runId)), [runs]);
-  const highlights = point.conclusion ? newHighlights(point.conclusion) : [];
   const resumeCliCmd = terminalResumeCommand(run);
 
   const handleCopyCmd = async () => {
@@ -1638,9 +1685,6 @@ function SessionPanel({
         {point.conclusion && (
           <div className="tf-session-conclusion">
             <MarkdownView text={point.conclusion.summary} />
-            {highlights.length > 0 && (
-              <ul>{highlights.map((h, i) => <li key={i}>{h}</li>)}</ul>
-            )}
             {point.conclusion.artifacts.map((a, i) => (
               <span key={i} className="tf-badge tf-mono">{a}</span>
             ))}
@@ -1770,12 +1814,11 @@ function SessionPanel({
       )}
 
       <div className="tf-timeline-tools">
-        <div className="tf-segmented tf-scope" role="group" aria-label={tr('时间线范围')}>
+        <div className="tf-tabs tf-scope" role="group" aria-label={tr('时间线范围')}>
           {TIMELINE_SCOPES.map(item => (
             <button
               key={item.id}
               type="button"
-              className="tf-segmented-item"
               aria-pressed={scope === item.id}
               data-active={scope === item.id}
               onClick={() => {
@@ -1817,16 +1860,24 @@ function SessionPanel({
           key={past.id} run={past} number={index + 1} answered={answered.has(past.id)}
           query={query} refresh={refresh} deleting={deleting}
           pointsById={pointsById} onNavigatePoint={onNavigatePoint}
-          onOpen={() => setFollow(false)}
+          open={openTurns.has(past.id)}
+          onToggle={open => {
+            if (open) setFollow(false);
+            toggleTurn(past.id, open);
+          }}
           onSwitchToIndex={() => { selectRun(past.id); onScopeChange('index'); }}
         />
       ))}
       {replies && run ? (
         <section key={run.id} className="tf-turn" data-latest="">
-          <div className="tf-turn-head">
+          <button
+            type="button" className="tf-turn-head" aria-expanded={openTurns.has(run.id)}
+            onClick={() => toggleTurn(run.id, !openTurns.has(run.id))}
+          >
+            <ChevronRight size={14} aria-hidden="true" />
             <TurnHeading run={run} number={runs.length} waiting={point.pendingQuestion?.runId === run.id} />
-          </div>
-          {content}
+          </button>
+          {openTurns.has(run.id) && content}
         </section>
       ) : content}
     </div>
@@ -1921,27 +1972,24 @@ function TurnHeading({ run, number, answered, waiting }: {
   return (
     <>
       <strong>{tr('第 {0} 轮', number)}</strong>
-      <span>{getHarnessShortName(run.harness)}</span>
-      <span data-status={waiting ? 'waiting' : run.status}>
-        {tr(waiting ? '等你回答' : answered ? '已回答' : runLabels[run.status])}
+      {(waiting || (run.status !== 'done' && !answered)) && (
+        <span data-status={waiting ? 'waiting' : run.status}>{tr(waiting ? '等你回答' : runLabels[run.status])}</span>
+      )}
+      <span className="tf-meta">
+        {run.usage?.durationMs != null && formatDuration(run.usage.durationMs) + ' · '}<TurnTime iso={run.startedAt} />
       </span>
-      {run.usage?.durationMs != null && <span>{formatDuration(run.usage.durationMs)}</span>}
-      <TurnTime iso={run.startedAt} />
     </>
   );
 }
 
-function PastTurn({ run, number, answered, query, refresh, deleting, onOpen, ...props }: {
-  run: Run; number: number; answered: boolean; refresh: number; deleting: boolean; onOpen: () => void;
+function PastTurn({ run, number, answered, query, refresh, deleting, open, onToggle, ...props }: {
+  run: Run; number: number; answered: boolean; refresh: number; deleting: boolean;
+  open: boolean; onToggle: (open: boolean) => void;
 } & Pick<React.ComponentProps<typeof SessionTimeline>, 'query' | 'pointsById' | 'onNavigatePoint' | 'onSwitchToIndex'>) {
-  const [open, setOpen] = useState(false);
   const timeline = useSessionTimeline(run.pointId, run.id, 'replies', query, refresh, deleting || !open);
   return (
     <section className="tf-turn">
-      <button type="button" className="tf-turn-head" aria-expanded={open} onClick={() => {
-        if (!open) onOpen();
-        setOpen(!open);
-      }}>
+      <button type="button" className="tf-turn-head" aria-expanded={open} onClick={() => onToggle(!open)}>
         <ChevronRight size={14} aria-hidden="true" />
         <TurnHeading run={run} number={number} answered={answered} />
       </button>
@@ -1969,7 +2017,7 @@ function TurnPrompt({ run }: { run: Run }) {
     <article className="tf-reply-card" data-role="user">
       <header className="tf-reply-header">
         <strong>{tr(run.answer ? '你' : '提示')}</strong>
-        <TurnTime iso={run.startedAt} />
+        <span className="tf-meta"><TurnTime iso={run.startedAt} /></span>
       </header>
       <div className="tf-reply-body">
         <div ref={preview} className="tf-reply-user-text" data-clamped={!expanded}>{text}</div>
@@ -2119,7 +2167,7 @@ function SessionReplyCard({
     <article className="tf-reply-card" data-role={isUser ? 'user' : 'assistant'}>
       <header className="tf-reply-header">
         <strong>{isUser ? tr('你') : agent ?? tr('回复')}</strong>
-        <TurnTime iso={event.timestamp} />
+        <span className="tf-meta">#{event.index} · <TurnTime iso={event.timestamp} /></span>
         <div className="tf-reply-meta">
           <button
             type="button"
