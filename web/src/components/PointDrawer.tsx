@@ -76,7 +76,7 @@ import {
 
 export interface LiveStream {
   subscribe: (listener: () => void) => () => void;
-  getSnapshot: () => { runId: string; text: string } | null;
+  getSnapshot: () => { runId: string; text: string; pending?: Pick<SessionEvent, 'index' | 'text'> } | null;
 }
 
 interface PointDrawerProps {
@@ -1433,6 +1433,7 @@ function SessionPanel({
   const [refresh, setRefresh] = useState(0);
   const [follow, setFollow] = useState(true);
   const viewport = useRef<HTMLDivElement>(null);
+  const lastScrollTop = useRef(0);
   const positionedRun = useRef(run?.id);
   const live = run?.id === runningId;
   const timeline = useSessionTimeline(
@@ -1456,8 +1457,12 @@ function SessionPanel({
   }, [run?.id]);
 
   const stream = useSyncExternalStore(liveStream.subscribe, liveStream.getSnapshot);
-  const liveText = stream && stream.runId === point.activeRunId ? stream.text : '';
-  const showLiveText = live && run.id === runs[0].id && !query && !!liveText;
+  const current = stream?.runId === run?.id && run === runs[0] ? stream : null;
+  const pending = current?.pending;
+  const savedText = pending && (live || timeline.view) &&
+    pending.index > (timeline.view?.events.at(-1)?.index ?? -1) ? pending.text : '';
+  const liveText = savedText + (live && current ? current.text : '');
+  const showLiveText = !query && !!liveText;
   const count = timeline.view?.events.length ?? 0;
   useLayoutEffect(() => {
     const panel = viewport.current;
@@ -1525,8 +1530,10 @@ function SessionPanel({
       onScroll={({ currentTarget: el }) => {
         const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < FOLLOW_DISTANCE;
         if (!nearBottom) positionedRun.current = run?.id;
-        // Returning to the top during a manual switch can also be at the bottom while loading.
-        setFollow(nearBottom && el.scrollTop > 0);
+        // A shorter page can clamp scrollTop upward to the bottom without the reader scrolling down.
+        if (!nearBottom || el.scrollTop <= 0) setFollow(false);
+        else if (el.scrollTop > lastScrollTop.current) setFollow(true);
+        lastScrollTop.current = el.scrollTop;
       }}
     >
       <details className="tf-session-card">
@@ -1712,6 +1719,7 @@ function SessionPanel({
         scope={scope}
         query={query}
         live={live}
+        streaming={showLiveText}
         runStatus={run?.status}
         pointsById={pointsById}
         onSwitchToIndex={() => onScopeChange('index')}
@@ -1792,13 +1800,14 @@ async function fetchFullSessionEvent(
 }
 
 function SessionTimeline({
-  timeline, pointId, scope, query, live, runStatus, pointsById, onSwitchToIndex, onNavigatePoint,
+  timeline, pointId, scope, query, live, streaming, runStatus, pointsById, onSwitchToIndex, onNavigatePoint,
 }: {
   timeline: ReturnType<typeof useSessionTimeline>;
   pointId: string;
   scope: TimelineScope;
   query: string;
   live: boolean;
+  streaming: boolean;
   runStatus?: Run['status'];
   pointsById: Map<string, Point>;
   onSwitchToIndex: () => void;
@@ -1814,7 +1823,7 @@ function SessionTimeline({
     <div className="tf-timeline" aria-busy={loading}>
       {error && <div role="alert">{tr('读取时间线失败：')}{error}</div>}
       {!view && loading && <span role="status">{tr('正在加载时间线…')}</span>}
-      {view && !count && !error && (
+      {view && !count && !error && !streaming && (
         repliesMode ? (
           <div className="tf-reply-empty">
             <span>

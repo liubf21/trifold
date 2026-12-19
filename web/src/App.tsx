@@ -27,6 +27,7 @@ import {
   type Point,
   type PointConclusion,
   type ReasoningEffort,
+  type SessionEvent,
   type Task,
   type TrifoldSseEvent,
 } from '../../shared/types.ts';
@@ -190,9 +191,10 @@ export function App() {
 
   const [liveEventTick, setLiveEventTick] = useState(0);
   const recordProgress = useRef<(event: TrifoldSseEvent) => void>(null);
-  const streamRef = useRef<{ runId: string; text: string } | null>(null);
+  type Stream = ReturnType<LiveStream['getSnapshot']>;
+  const streamRef = useRef<Stream>(null);
   const streamListeners = useRef(new Set<() => void>());
-  const setStream = useCallback((update: (prev: { runId: string; text: string } | null) => { runId: string; text: string } | null) => {
+  const setStream = useCallback((update: (prev: Stream) => Stream) => {
     const next = update(streamRef.current);
     if (next === streamRef.current) return;
     streamRef.current = next;
@@ -400,14 +402,22 @@ export function App() {
       if (ev.type === 'run.delta') {
         const { runId } = ev;
         if (runId && ev.pointId === selectedPointId && !pointDeleting) {
-          setStream(prev => ({ runId, text: (prev?.runId === runId ? prev.text : '') + String(ev.payload) }));
+          setStream(prev => prev?.runId === runId
+            ? { ...prev, text: prev.text + String(ev.payload) }
+            : { runId, text: String(ev.payload) });
         }
         return;
       }
 
       if (ev.type === 'run.event') {
         if (ev.pointId && ev.pointId === selectedPointId && !pointDeleting) {
-          setStream(prev => prev?.runId === ev.runId ? null : prev);
+          const event = ev.payload as SessionEvent | undefined;
+          // Keep the streamed block until the timeline catches up, even if the worker exits first.
+          if (event?.kind === 'message') {
+            setStream(prev => prev?.runId === ev.runId && prev?.text
+              ? { runId: prev.runId, text: '', pending: { index: event.index, text: prev.text } }
+              : prev);
+          }
           setLiveEventTick((n) => n + 1);
         }
         return;
@@ -416,7 +426,7 @@ export function App() {
       if (ev.type === 'run.completed' && ev.runId) {
         // An older graph must not resurrect the completed run during the debounce window.
         const { runId } = ev;
-        setStream(prev => prev?.runId === runId ? null : prev);
+        setStream(prev => prev?.runId === runId && !prev.pending ? null : prev);
         ++graphRequestSeqRef.current;
         setSnapshot(prev => prev?.liveRunIds.includes(runId)
           ? { ...prev, liveRunIds: prev.liveRunIds.filter(id => id !== runId) }
@@ -445,6 +455,7 @@ export function App() {
     if (wasReconnecting.current && sseState.connected) {
       scheduleGoalsRefresh();
       refreshInbox.current?.();
+      setLiveEventTick(n => n + 1);
       if (selectedGoalId) scheduleSilentRefresh(selectedGoalId);
     }
     wasReconnecting.current = sseState.reconnecting;

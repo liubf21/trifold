@@ -149,10 +149,23 @@ function seed({ store, eventBus }) {
 
   let runNumber = 0;
   const run = (p, nativeSessionId, mode = 'fresh') => store.createRun({
-    goalId: main.id, pointId: p.id, harness: p.harness, mode, model: 'default',
+    goalId: p.goalId, pointId: p.id, harness: p.harness, mode, model: 'default',
     sessionStrategy: mode === 'resume' ? 'resume_self' : null,
     nativeSessionId, compiledPrompt: p.prompt, eventsPath: join(store.runsDir, p.id, `${++runNumber}.jsonl`),
   });
+  if (requested.has('streamed reply after answer')) {
+    const goal = store.createGoal({ title: 'Streaming', cwd: store.dataDir });
+    const step = store.createPoint({
+      goalId: goal.id, taskId: task(goal, 'Review').id, title: 'Budget check', prompt: 'Check limits', harness: 'agy',
+    }).point;
+    const prior = run(step, null);
+    store.updateRun(prior.id, { status: 'done', endedAt: now });
+    store.updatePointRuntime(step.id, { lastRunId: prior.id });
+    store.updatePoint(step.id, {
+      status: 'needs_human',
+      pendingQuestion: { question: 'Proceed?', options: ['Approve'], askedAt: now, runId: prior.id },
+    });
+  }
   // A worker's question can be answered even while an input is unfinished.
   const askingRun = run(asking, null);
   store.updateRun(askingRun.id, { status: 'done', endedAt: now });
@@ -3600,6 +3613,32 @@ function createPageChecks(fixture, width, height) {
     await click('.tf-import-footer button', '完成');
     await audit('single imports done', () => !$(modal) && cards() === 3);
   });
+  scenarios.set('streamed reply after answer', async () => {
+    await goal('Streaming');
+    await drawer({ title: 'Budget check' });
+    await click('.tf-drawer [role="tab"]', '轨迹');
+    await click('.tf-timeline-tools button', '只看回复');
+    await click('.tf-drawer form button', 'Approve');
+    await click('.tf-drawer form button[type="submit"]');
+    await audit('long live reply', () => !!find('.tf-live-text', 'Stress case'));
+    const panel = $('.tf-session');
+    const answer = find('.tf-reply-card[data-role="user"]', 'Approve');
+    const top = answer.getBoundingClientRect().top;
+    check(top >= $('.tf-timeline-tools').getBoundingClientRect().bottom - 1 &&
+      panel.scrollHeight - panel.scrollTop - panel.clientHeight > 100, 'expected answer above a long stream');
+    const observer = new MutationObserver(() => {
+      check(panel.textContent.includes('Stress case') && !$('.tf-reply-empty'), 'lost reply during save');
+    });
+    observer.observe(panel, { childList: true, subtree: true });
+    try {
+      await audit('saved reply', () => !!find('.tf-reply-card[data-role="assistant"]', 'Stress case') && !$('.tf-live-text'));
+      const shift = answer.getBoundingClientRect().top - top;
+      check(Math.abs(shift) <= 1, 'answer shifted by ' + shift + 'px on save');
+      await wait(() => !$('.tf-drawer .tf-dot-running-live'), 'worker exit');
+      check(!!find('.tf-reply-card[data-role="assistant"]', 'Base case'), 'missing first chunk after worker exit');
+    } finally { observer.disconnect(); }
+    await closeDrawer();
+  });
   async function run(names) {
     await audit('initial graph', () => cards() === fixture.count && !!find(...fitAll));
     check(innerWidth === width && innerHeight === height, `unexpected viewport ${innerWidth}x${innerHeight}`);
@@ -4310,6 +4349,7 @@ fi
     console.log(`${width}x${height}: audited ${states.length} states`);
     await navigate('about:blank');
   } finally {
+    await runner.shutdown();
     server.close();
     server.closeAllConnections();
     store.close();
@@ -4338,6 +4378,19 @@ async function main() {
     const stub = join(home, 'unexpected-planner');
     writeFileSync(stub, '#!/usr/bin/env node\nprocess.exit(1);\n', { mode: 0o755 });
     for (const kind of HARNESSES) process.env['TRIFOLD_' + kind.toUpperCase() + '_BIN'] = stub;
+    if (requested.has('streamed reply after answer')) {
+      process.env.TRIFOLD_AGY_BIN = join(home, 'streaming-agy');
+      writeFileSync(process.env.TRIFOLD_AGY_BIN, `#!/usr/bin/env node
+if (!process.env.TRIFOLD_RUN_ID || !process.argv.at(-1).includes('Approve')) process.exit(1);
+const step = (step_index, step_type, state, text_delta) =>
+  console.log(JSON.stringify({ event: 'step_update', step_update: { step_index, step_type, state, text_delta } }));
+step(0, 'user_input', 'DONE', 'Approve');
+step(1, 'agent_response', 'ACTIVE', 'Base case\\n\\n');
+setTimeout(() => step(1, 'agent_response', 'ACTIVE', 'Stress case\\n\\n'.repeat(60)), 200);
+setTimeout(() => step(1, 'agent_response', 'DONE', ''), 900);
+setTimeout(() => process.exit(0), 1600);
+`, { mode: 0o755 });
+    }
     browser = spawn(chrome, [
       '--headless=new',
       '--disable-gpu',
