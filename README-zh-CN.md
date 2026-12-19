@@ -1,5 +1,7 @@
 [English](./README.md) | **简体中文**
 
+![Trifold 横幅：Your agents, one graph. · npx trifold](https://raw.githubusercontent.com/liubf21/trifold/main/docs/assets/trifold-banner-light.webp)
+
 # Trifold
 
 > **打造硅基生命的启动程序。**
@@ -7,15 +9,30 @@
 [![MIT 许可证](https://img.shields.io/badge/license-MIT-171717.svg)](./LICENSE)
 [![CI](https://github.com/liubf21/trifold/actions/workflows/ci.yml/badge.svg)](https://github.com/liubf21/trifold/actions/workflows/ci.yml)
 
-**线性会话（Chat）是为人类的“单线程口语交流”设计的 UI，却成了 AI 推进复杂工作的最大瓶颈。**
+Trifold 把 Claude Code、Codex 等编程工具的本地会话连成一张任务图。Agent 拿到上游结论后，可以直接查阅另一款工具的原始输出。你改了一个决定，Trifold 会标出哪些工作需要重新检查。[观看演示](#操作演示)
 
-Trifold 把 Claude Code、Codex 等工具的本地会话连成一张任务图。
+## 用 Trifold 排查 Trifold 的画布卡顿
 
-在下面的演示中，Codex 审查 Webhook，Antigravity 同时压测结账流程。写迁移手册时，Codex 可以直接查阅 Antigravity 的压测记录，你也能从手册里的 `p99 = 318 ms` 追到原始输出。
+一张有 94 个探索点的任务图，拖起来明显卡顿。**我们就在这张图上，让两个 Agent 查原因。**
 
-![Billing v2 演示：查看迁移手册，跳转到压测会话，再修改 Webhook 审查要求](https://raw.githubusercontent.com/liubf21/trifold/main/docs/assets/trifold-demo.gif)
+Codex 在隔离实验中测出，`pointermove` 事件处理耗时的 **P95 只有 0.1 ms**。Antigravity 用 Chrome 追踪实际页面，再用 Trifold 的 `read-session` 查阅 Codex 的会话，对照两边的结果。慢的是浏览器反复重绘画布，而不是处理鼠标事件。
 
-*Billing v2 · 模拟数据* — 给 Webhook 审查加一句「24 小时后重试，会不会重复扣款？」Trifold 自动把审查和迁移手册标为「已过期」，**结账压测不用重跑。**
+维护者拍板后，[PR #94](https://github.com/liubf21/trifold/pull/94) 调整了画布的渲染方式，[只改了两个文件](https://github.com/liubf21/trifold/commit/81b67c2db021670c0c5eb03be0e70ce33a2d210f)，没有重写布局算法。
+
+<details>
+<summary>展开看实验：关掉点阵背景，拖动就流畅了吗？</summary>
+
+Antigravity 在 Chrome 中把实际页面缩放到 12.8%，模拟一次分 50 步的拖动。下表是本地排查时整次拖动的耗时，不是合入前后的性能基准。
+
+| 实验条件 | 拖动总耗时 |
+| --- | ---: |
+| 原始画布 | 4,036 ms |
+| 隐藏点阵背景 | 4,063 ms |
+| 隐藏点阵，并将任务图放到独立合成层 | 1,251 ms |
+
+单独隐藏点阵并没有改善。最终方案**保留了点阵**，让它[在独立的图层上移动](https://github.com/liubf21/trifold/blob/81b67c2db021670c0c5eb03be0e70ce33a2d210f/web/src/styles/trifold.css#L1611-L1622)。评审者随后追问：放大画布时文字会不会变糊？[查看截图对比结果](https://github.com/liubf21/trifold/pull/94#discussion_r4976293298)。
+
+</details>
 
 ## 快速开始
 
@@ -29,9 +46,9 @@ npx trifold
 
 浏览器会自动打开 [本地界面](http://127.0.0.1:4319)。保持终端运行，按 Ctrl+C 停止服务。
 
-启动时若没有目标，Trifold 会自动创建「**新手示例 · 给待办清单加功能**」。点 **先做选择** → 选一个功能 → **确认决定**。看到 **运行就绪步骤 (2)**，就可以并行设计操作流程和编写测试用例了。到这里无需安装 AI 工具，也不会调用模型。
+启动时若没有目标，Trifold 会自动创建「**新手示例 · 给待办清单加功能**」。点 **先做选择** → 选一个功能 → **确认决定**。看到 **运行就绪点 (2)**，就可以并行设计操作流程和编写测试用例了。到这里无需安装 AI 工具，也不会调用模型。
 
-界面默认跟随浏览器语言，点侧栏顶部 **Trifold** 旁的语言图标可切换 English / 简体中文。
+界面默认跟随浏览器语言，点侧栏底部的语言图标（或在 **设置** 中）可切换 English / 简体中文。点侧栏顶部的 **总览** 可跨目标查看运行中、待拍板、失败及最近 1 小时完成的探索点。
 
 [**图文上手：跑完示例、新建自己的目标、排查工具离线**](./docs/getting-started.zh-CN.md) · [从源码启动](./CONTRIBUTING.md#run-a-local-checkout)
 
@@ -56,9 +73,17 @@ trifold wait --goal "$goal" --timeout 300
 - `npx trifold doctor` 检查本机环境，不启动服务、不验证账号。给 Agent 使用时加 `--json`。
 - `npx trifold install-skill` 将可选的 Skill 写入 `~/.agents/skills/trifold/SKILL.md`，会替换同名文件。用 `--dir <目录>` 指定存放 `SKILL.md` 的目录。
 - `npx trifold --no-open --host 127.0.0.1 --port 0 --data-dir ./demo-data` 不打开浏览器，自动分配端口并打印地址。默认数据目录为 `~/.trifold`。请保持本机访问，不要把服务暴露到公网。
-- 开发 Trifold 时，`npm start -- --watch`（或 `trifold serve --watch`）会等待执行器和规划器结束后再[更新后端](docs/agent-playbook.md#33-safe-rebuild--restart-after-code-edits)。仅用于可信代码；恢复自动推进可能产生费用。
+- 开发 Trifold 时，可用 `trifold serve --supervised` 启用显式平滑重载（通过 `trifold reload --yes` 触发，不监听文件变化），或用 `npm start -- --watch`（`trifold serve --watch`）等待执行器和规划器结束后再[更新后端](docs/agent-playbook.md#33-safe-rebuild--restart-after-code-edits)。仅用于可信代码；恢复自动推进可能产生费用。
 
 常用时可执行 `npm install -g trifold`，之后直接用 `trifold`、`trifold doctor` 和 `trifold install-skill`。`trifold serve` 仍只启动服务，不打开浏览器。
+
+## 操作演示
+
+**Billing v2 · 模拟数据。** Codex 根据 Antigravity 的压测结果编写迁移手册。从手册里的 `p99 = 318 ms` 追到压测原始输出，再修改 Webhook 审查要求。
+
+![Billing v2 演示：查看迁移手册，跳转到压测会话，再修改 Webhook 审查要求](https://raw.githubusercontent.com/liubf21/trifold/main/docs/assets/trifold-demo.gif)
+
+给 Webhook 审查加一句「24 小时后重试，会不会重复扣款？」Trifold 自动把审查和迁移手册标为「已过期」，**结账压测不用重跑。**
 
 ## 我们在押注什么
 
@@ -99,13 +124,13 @@ Trifold 的设计建立在下面四个判断上：
 
 [自动推进](./docs/agent-playbook.md#13-operator-execution-pattern-parallel-waves--gates)**默认关闭**，开启时或开启后重启服务均可能产生费用。临时失败或中断后，支持的执行器最多可[自动续跑两次](./docs/agent-playbook.md#unattended-recovery)。归档任务和手动停止的探索点不会自动重启。它无需调用规划模型，每个目标最多并发运行三个就绪的 `pending` 探索点。未归档任务中有探索点执行失败时，整个目标暂停自动启动新步骤；人工决策关卡（`needs_human`）仅阻断其下游步骤，无关分支可继续推进；正在运行的步骤不受影响。
 
-`trifold archive-task "$task"` 让任务退出规划和就绪调度，不停止已有运行，不删除历史，依赖仍然有效。用 `trifold restore-task "$task"` 恢复。`trifold edit "$point" --effort medium` 设置单个探索点的思考强度偏好，`--effort default` 恢复默认。Cursor 和 DSH 不支持单独设置强度。
+可用 `trifold create-task`、`trifold archive-task "$task"` 与 `trifold restore-task "$task"` 新建、归档或恢复任务（运行中的 Agent 也可在当前目标内按授权调用）。归档会让任务退出规划和就绪调度，不停止已有运行，不删除历史，依赖仍然有效。`trifold edit "$point" --effort medium` 设置单个探索点的思考强度偏好，`--effort default` 恢复默认。Cursor 和 DSH 不支持单独设置强度。
 
 [可移植 Skill](./skills/trifold/SKILL.md) 指导 Agent 按需取证、请求人工决策和提交结果。不同工具的安装目录见[各执行器的安装路径](./docs/agent-playbook.md#21-worker-skill-and-injected-environment-variables)。
 
 ### 导入原生 Session
 
-如果排查或开发已经进行到一半，可点击侧栏的 **导入本地会话**，把 Antigravity、Claude Code、Codex、Cursor 或 DSH 的可用历史会话整理为目标，回看记录或接着做。
+如果排查或开发已经进行到一半，可点击侧栏的 **导入原生 Session**，把 Antigravity、Claude Code、Codex、Cursor 或 DSH 的可用历史会话整理为目标，回看记录或接着做。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/liubf21/trifold/main/docs/assets/trifold-hero-dark.png">

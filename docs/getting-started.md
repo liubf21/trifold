@@ -24,28 +24,28 @@ At 1200–1439 pixels, opening details temporarily hides the sidebar. You can re
 
 ## 2. Write the development ticket with AI
 
-Check the top of the sidebar (open the top-left menu on mobile). **One configured tool is enough.** The screenshot uses sample tool data. If none are detected, select **Setup tips** or see [troubleshooting](#troubleshooting).
+Check **Harness** at the bottom of the sidebar (open the top-left menu on mobile). **One configured tool is enough.** The screenshot uses sample tool data. If none are detected, select **Setup tips** or see [troubleshooting](#troubleshooting).
 
-**Runs can use paid credits.** Switching the interface language does not translate saved work. The example asks agents to reply in the language of your chosen feature without accessing files or running commands. Expand **View or edit original instructions** to inspect the stored brief. These instructions don't enforce read-only permissions. Check that you trust the working directory before running.
+**Runs can use paid credits.** Switching the interface language does not translate saved work. The example asks agents to reply in the language of your chosen feature without accessing files or running commands. Expand **View or edit original prompt** to inspect the stored brief. These instructions don't enforce read-only permissions. Check that you trust the working directory before running.
 
 1. Click **Run ready (2)** to design the user flow and write test cases in parallel. To try just one, open its card and click **Run**.
 2. Once both finish, click **Run ready (1)** to combine both results into a ticket. Leave **Auto-advance** off for now. Enabling it can start paid work immediately.
-3. Open **Write the development ticket**. Look under **Details → Results & artifacts** for the draft. Open **Session** to inspect the work. If you see **Review**, answer the question first.
+3. Open **Write the development ticket**. Look under **Details → Current result** for the draft. Open **Session** to inspect the work. If you see **Review**, answer the question first.
 
 ## Start your own goal
 
 1. Choose **New goal** in the sidebar. Enter “Write a weekly update” and pick a trusted folder. An empty folder is fine. Put this week's actual work in **Goal background**, then click **Create**.
-2. In the top box, try: **Group the notes in the goal background into progress and risks, then use both to write a 100-word weekly update. Don't invent numbers.**
+2. In the planning bar at the bottom, try: **Group the notes in the goal background into progress and risks, then use both to write a 100-word weekly update. Don't invent numbers.**
 3. Click **Preview changes**. This calls AI and may use credits, but doesn't run the proposed steps. Check the order and tools, then choose **Apply changes** or **Cancel**. To plan by hand, use **New point**, enter the instructions and select **Create without running**.
 4. Open the first card, check its instructions and tool, then click **Run**. Steps that need its output wait for it to finish. If you later edit a completed step's instructions, affected results show **Stale**. Unrelated work can stand.
 
-Use **Background** beside the goal title to review or edit the instructions shared across steps. Before saving a change, check how many completed steps will become **Stale** and need to run again.
+Use **Goal settings** at the top right to review or edit the instructions shared across steps. Before saving a change, check how many completed steps will become **Stale** and need to run again.
 
 ### Before you run
 
 - **New point** and **Add next point** list only tools ready under the current permissions. If your tool or model disappears, choose again. With no ready tools you can still save a step. It defaults to Codex and won't run immediately.
 - **Check the primary button before pressing ⌘/Ctrl+Enter.** When adding a next point with a valid tool and finished inputs, the shortcut selects **Create & run**. Choose **Create without running** to save it instead.
-- **Run** in List and **Rerun** on a stale card in Review use automatic session selection. If Review lists unfinished inputs, finish them first. Running anyway can spend credits on another stale result.
+- **Run** in List and **Rerun** on a stale card in **Inbox** use automatic session selection. If **Inbox** lists unfinished inputs, finish them first. Running anyway can spend credits on another stale result.
 - The inbox and step details highlight the same action. For a planned approval, **Save decision** completes the step without running AI on it. When an agent asks a question mid-run, **Save & run** is primary. It continues the step with your answer and may use credits. Choose **Save & finish step** to record the answer without continuing.
 - **Auto-advance** starts existing ready steps, never creates new ones. Saving without running ends a branch that has no downstream steps. Other branches may still start.
 
@@ -63,8 +63,8 @@ To import into a specific task, use **Current goal**. Your search stays open unt
 
 Run `npx trifold doctor` to [check local prerequisites](agent-playbook.md#cold-start-and-handoff). From a source checkout, use `node bin/trifold.mjs doctor` instead. Neither command starts a model run or verifies your account balance.
 
-- **No tools detected:** Install and configure one of `claude`, `codex`, `agy`, `dsh` or `cursor-agent` on the machine running Trifold. Check it in your terminal, then go to **Settings → Local tools → Recheck**. Restart Trifold from a new terminal if you changed PATH or other environment variables.
-- **Tool blocked:** Check the reason in **Settings → Local tools**. Prefer fixing the setup over switching to **Full access**: this removes sandbox and approval protections for workers across all goals.
-- **Tool ready but a card is offline:** The example picks the first executable it finds in [detection order](../shared/types.ts), before checking permissions or versions. If it finds none, it uses Codex as a placeholder. Open each affected card and switch the tool at the top. The planning selector doesn't change existing cards.
+- **No tools detected:** Install and configure one of `claude`, `codex`, `agy`, `dsh` or `cursor-agent` on the machine running Trifold. Check it in your terminal, then go to **Settings → Harness and model → Recheck**. Restart Trifold from a new terminal if you changed PATH or other environment variables.
+- **Tool blocked:** Check the reason in **Settings → Harness and model**. Prefer fixing the setup over switching to **Full access**: this removes sandbox and approval protections for workers across all goals.
+- **Tool ready but a card is offline:** The example picks the first executable it finds in [detection order](../shared/types.ts), before checking permissions or versions. If it finds none, it uses Codex as a placeholder. Open each affected card and switch the tool under **Run settings**. The planning selector doesn't change existing cards.
 - **Tool detected but a run fails:** Check the card's error and your login. [Claude Code](agent-playbook.md#12-context-compilation--kv-cache-reuse-get-apipointsidcontext) requires macOS and version 2.1.314 or later in the default workspace-write mode. [DSH](agent-playbook.md#deepseek-harness-dsh) requires `@deepseek-ai/dsh` 0.2.2-rc.1 or later (0.3.0-rc.2 recommended) and uses its headless profile. The default route needs `DEEPSEEK_API_KEY` in the server environment. Never put keys in a card.
 - **[Cursor Agent](agent-playbook.md#cursor-agent):** Run `cursor-agent login`, check `cursor-agent status` and review the workspace trust prompt in Cursor CLI. If your Cursor executable has another name, set `TRIFOLD_CURSOR_BIN` to its path before starting Trifold. The editor alone is not enough.
