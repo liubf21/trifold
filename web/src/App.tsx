@@ -22,6 +22,7 @@ import {
   type GoalGraphSnapshot,
   type GoalRemoteConfig,
   type HarnessKind,
+  type GraphPatchOp,
   type PlanResult,
   type Point,
   type PointConclusion,
@@ -84,7 +85,7 @@ import { RunProgressProvider } from './components/RunProgress.tsx';
 import { ImportSessionModal, type ImportMode, type ImportSelection } from './components/ImportSessionModal.tsx';
 import { CreatePointModal } from './components/CreatePointModal.tsx';
 import { SettingsModal, type SettingsTab } from './components/SettingsModal.tsx';
-import { previewGraph } from './lib/plan-preview.ts';
+import { keptOps, previewGraph, withTempIds, type RemovedItems } from './lib/plan-preview.ts';
 import { PlanReview } from './components/PlanReview.tsx';
 
 type ViewMode = 'graph' | 'inbox' | 'list' | 'global';
@@ -462,6 +463,8 @@ export function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
       if (document.querySelector(':popover-open')) return;
+      // Escape while rewriting an item must not throw the whole plan away.
+      if (e.target instanceof Element && e.target.closest('.tf-plan-review')) return;
       if (importMode || goalModal) return; // The native dialog handles Escape and guards in-flight writes.
       if (settingsTab) {
         setSettingsTab(null);
@@ -510,8 +513,9 @@ export function App() {
     [tasks, points, edges],
   );
   // Only the preview, not the words being typed, so App does not render on each keystroke.
-  const previewPlan = useSyncExternalStore(planDrafts.subscribe,
-    () => (selectedGoalId ? planDrafts.get(selectedGoalId).preview?.plan : undefined) ?? null);
+  const planPreview = useSyncExternalStore(planDrafts.subscribe,
+    () => (selectedGoalId ? planDrafts.get(selectedGoalId).preview : undefined));
+  const previewPlan = planPreview?.plan ?? null;
   const planGraph = useMemo(
     () => previewPlan && snapshot?.goal.id === selectedGoalId
       ? previewGraph(snapshot.goal.id, activeTasks, activePoints, edges, previewPlan, health?.settings?.defaultHarness ?? 'codex')
@@ -523,7 +527,8 @@ export function App() {
   const [planFocus, setPlanFocus] = useState<string | null>(null);
   const [planOpen, setPlanOpen] = useState(true);
   // Below 780px the panel covers the whole workspace, the bar with Apply included, so it starts closed there.
-  useEffect(() => { setPlanFocus(null); setPlanOpen(!matchMedia('(width < 780px)').matches); }, [previewPlan]);
+  // Only a new plan resets the panel. Adjusting one keeps it as it is.
+  useEffect(() => { setPlanFocus(null); setPlanOpen(!matchMedia('(width < 780px)').matches); }, [planPreview?.createdAt, selectedGoalId]);
   // Opened or closed with a button, the panel takes or returns the keyboard focus. On a narrow screen it covers the bar.
   const movePlanFocus = useRef(false);
   const togglePlan = (open: boolean) => { movePlanFocus.current = true; setPlanOpen(open); };
@@ -1012,7 +1017,10 @@ export function App() {
         apply: false,
       });
       if (planDrafts.get(goalId).busy !== 'planning') return;
-      planDrafts.update(goalId, { preview: { plan: result, instruction }, busy: undefined });
+      const items = withTempIds(result.ops);
+      planDrafts.update(goalId, {
+        preview: { plan: { ...result, ops: items }, instruction, items, removed: {}, createdAt: Date.now() }, busy: undefined,
+      });
       if (goalId !== currentGoalId.current) {
         pushToast(tr('「{0}」的改动预览已生成，切回该目标查看', goalTitle ?? goalId));
       }
@@ -1020,6 +1028,30 @@ export function App() {
       if (planDrafts.get(goalId).busy !== 'planning') return;
       planDrafts.update(goalId, { busy: undefined });
       pushToast(tr('规划失败：{0}', getErrorMessage(err)), 'error');
+    }
+  };
+
+  // Taking out, restoring or editing an item checks the rest again at no model cost, for a new preview ID.
+  // The change works on the stored items, not on what was last drawn, so quick changes in a row all count.
+  type Adjust = (items: GraphPatchOp[], removed: RemovedItems) => { items: GraphPatchOp[]; removed: RemovedItems };
+  const handleAdjustPreview = async (change: Adjust) => {
+    const goalId = selectedGoalId;
+    const current = goalId ? planDrafts.get(goalId) : undefined;
+    if (!goalId || !current?.preview || current.busy) return;
+    const { items, removed } = change(current.preview.items, current.preview.removed);
+    const ops = keptOps(items, removed);
+    const next = {
+      ...current.preview, items, removed, checking: true,
+      plan: { ...current.preview.plan, ops, previewId: undefined, problem: undefined },
+    };
+    planDrafts.update(goalId, { preview: next });
+    const checked = ops.length === 0
+      ? { staledPointIds: [], inputLostPointIds: [], deletedPointIds: [], deletedRunCount: 0 }
+      : await previewGoalPatch(goalId, ops).catch(error => ({
+        staledPointIds: [], inputLostPointIds: [], deletedRunCount: 0, problem: getErrorMessage(error),
+      }));
+    if (planDrafts.get(goalId).preview === next) {
+      planDrafts.update(goalId, { preview: { ...next, checking: false, plan: { ...next.plan, ...checked } } });
     }
   };
 
@@ -1545,7 +1577,8 @@ export function App() {
 
               {/* Right Point Microscope Drawer — Opens cleanly on selection */}
               {planGraph && planPoints && previewPlan && planOpen && previewPlan.ops.length > 0 && (
-                <PlanReview plan={previewPlan} before={pointsById} after={planPoints} tasksBefore={activeTasks} tasks={planGraph.tasks} edges={edges} runsByPoint={runsByPoint}
+                <PlanReview plan={previewPlan} items={planPreview!.items} removed={planPreview!.removed} checking={!!planPreview!.checking}
+                  onAdjust={handleAdjustPreview} before={pointsById} after={planPoints} tasksBefore={activeTasks} tasks={planGraph.tasks} edges={edges} runsByPoint={runsByPoint}
                   defaultHarness={health?.settings?.defaultHarness ?? 'codex'}
                   focus={planFocus} onFocus={setPlanFocus} onClose={() => togglePlan(false)} />
               )}

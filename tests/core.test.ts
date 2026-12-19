@@ -22,13 +22,14 @@ import { HarnessRunner } from '../server/src/harnesses/runner.ts';
 import { listSshHosts } from '../server/src/harnesses/ssh.ts';
 import { InvalidEdgeEndpointError, TrifoldStore } from '../server/src/core/store.ts';
 import {
-  applyGraphPatch, EdgeConflictError, forkPoint, getDownstreamPointIds, getReadyPoints, GOAL_DESCRIPTION_CHANGED,
+  applyGraphPatch, EdgeConflictError, previewGraphPatch, forkPoint, getDownstreamPointIds, getReadyPoints, GOAL_DESCRIPTION_CHANGED,
   graphPatchProblem, propagateGoalStale, propagateStale, wouldCreateCycle,
 } from '../server/src/core/graph.ts';
 import { compilePointPrompt, isTrifoldSkillInstalled, planPointContext } from '../server/src/core/context-compiler.ts';
 import { TrifoldEventBus } from '../server/src/core/events.ts';
 import { buildDeterministicOrganizePlan, validateOrganizePlan } from '../server/src/core/session-organizer.ts';
 import { computeGraphLayout, projectTasks } from '../web/src/lib/layout.ts';
+import { dropItem, keptOps, restoreItem, withTempIds } from '../web/src/lib/plan-preview.ts';
 import {
   isRecentDone, RECENT_DONE_PREVIEW_LIMIT, RECENT_DONE_WINDOW_MS, selectGlobalInboxPoints, sortGlobalInboxSections,
 } from '../web/src/lib/global-inbox.ts';
@@ -1941,6 +1942,40 @@ test('a plan comes back with its effect, or with the reason it cannot be applied
   const bad = await plan();
   assert.deepEqual([bad.ops, bad.staledPointIds, bad.previewId], [ops, [], undefined]);
   assert.match(bad.problem, /^Operation 1 \(add_edge\): .*cycle/);
+});
+
+test('a plan with one item taken out still applies, and taking out a new item takes out what uses it', t => {
+  const { store, goalId, task, point } = fixture(t);
+  const a = point('A'), b = point('B');
+  const ops = withTempIds([
+    { op: 'create_task', title: 'Checks' },
+    { op: 'create_point', taskId: '~1', title: 'Draft', prompt: 'Write it', dependsOn: [a.id] },
+    { op: 'create_point', taskId: task.id, title: 'Review', prompt: 'Read it', dependsOn: ['~2'] },
+    { op: 'add_edge', fromPointId: '~2', toPointId: b.id },
+    { op: 'update_point', pointId: a.id, prompt: 'Sharper' },
+    { op: 'create_point', taskId: task.id, title: 'Notes', prompt: 'Note it' },
+    { op: 'add_edge', fromPointId: a.id, toPointId: b.id },
+    { op: 'update_point', pointId: b.id, title: 'B2' },
+  ]);
+  assert.deepEqual(ops.map(op => 'tempId' in op && op.tempId), ['~1', '~2', '~3', false, false, '~6', false, false]);
+
+  // Without the new Point, the step after it and the edge from it go too, or they would fail or start early.
+  const withoutDraft = dropItem(ops, {}, 1);
+  assert.deepEqual(withoutDraft, { 1: null, 2: 1, 3: 1 });
+  assert.deepEqual(dropItem(ops, {}, 0), { 0: null, 1: 0, 2: 1, 3: 1 });
+  // Bringing back a step brings back what it needs, and what went only because of that.
+  assert.deepEqual(restoreItem(ops, withoutDraft, 2), {});
+  assert.deepEqual(restoreItem(ops, { ...withoutDraft, 6: null }, 1), { 6: null });
+
+  // Seven of eight apply at once; an edited brief is what is written, and nothing gets locked.
+  const kept = keptOps(ops, dropItem(ops, {}, 5)).map(op => op.op === 'create_point' && op.tempId === '~2' ? { ...op, prompt: 'Edited' } : op);
+  assert.equal(kept.length, 7);
+  const preview = previewGraphPatch(store, goalId, kept);
+  const applied = applyGraphPatch(store, goalId, kept, 'Plan', preview.previewId);
+  const draft = store.getPoint(applied.createdPointIds[0]);
+  assert.deepEqual([draft?.title, draft?.prompt, draft?.lockedByHuman], ['Draft', 'Edited', false]);
+  assert.equal(store.getPoint(a.id)?.lockedByHuman, false);
+  assert.equal(applied.createdPointIds.length, 2);
 });
 
 test('a removal preview writes nothing, names lost inputs and run records, and is never applied unseen', async t => {

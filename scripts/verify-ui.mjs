@@ -2755,6 +2755,92 @@ function createPageChecks(fixture, width, height) {
     } finally { window.fetch = fetch; }
   });
 
+  scenarios.set('adjust plan items', async () => {
+    const { fetch } = window;
+    const { rich, blocked, failed, spawned } = fixture;
+    const goalId = rich.goalId, taskId = rich.taskId;
+    const ops = [
+      { op: 'create_point', tempId: 'n1', taskId, title: 'Draft memo', prompt: 'Write the memo', dependsOn: [rich.id] },
+      { op: 'create_point', taskId, title: 'Review memo', prompt: 'Read the memo', dependsOn: ['n1'] },
+      { op: 'add_edge', fromPointId: 'n1', toPointId: blocked.id },
+      { op: 'create_point', taskId, title: 'Side note', prompt: 'Note it' },
+      { op: 'update_point', pointId: failed.id, prompt: 'Load the data again' },
+      { op: 'update_point', pointId: spawned.id, title: 'Ignored' },
+      { op: 'create_task', tempId: 't1', title: 'Follow-up' },
+      { op: 'create_point', taskId: 't1', title: 'Plan follow-up', prompt: 'List next steps' },
+    ];
+    const sent = [];
+    let plans = 0;
+    // Only the planner is stubbed. Rechecks and the apply go to the real server.
+    window.fetch = (url, init) => {
+      if (url.endsWith('/plan')) { plans++; return Promise.resolve(planned({ ops, previewId: 'v_planner' })); }
+      if (url.endsWith('/preview-patch') || url.endsWith('/apply-patch')) sent.push([url.split('/').pop(), JSON.parse(init.body)]);
+      return fetch(url, init);
+    };
+    const row = name => all('.tf-plan-rows > li').find(li => li.querySelector('.tf-plan-name')?.textContent.includes(name));
+    const settled = () => !find('.tf-plan-bar', '正在重新核对') && $('.tf-plan-bar .tf-btn-primary:enabled');
+    async function toggle(name, label) {
+      const button = [...row(name).querySelectorAll('.tf-plan-row button')].find(b => b.textContent.includes(label));
+      await reachable(button);
+      button.click();
+      await frame();
+      await wait(settled, `${name} ${label}`);
+    }
+    async function rewrite(name, field, value) {
+      if (row(name).dataset.open !== 'true') row(name).querySelector('.tf-plan-row button').click();
+      await wait(() => row(name).querySelector(`.tf-plan-edit[aria-label="${field}"]`), `${name} ${field} field`);
+      const input = row(name).querySelector(`.tf-plan-edit[aria-label="${field}"]`);
+      setVal(input, value);
+      // Leaving the field saves it. Fired directly: a headless window may not have the focus to send it.
+      input.dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
+      await frame();
+      await wait(settled, `${name} rewritten`);
+    }
+    try {
+      setVal($('.tf-command-form textarea'), 'Write a memo');
+      await click('.tf-command-form button', '生成改动预览');
+      await wait(() => find('.tf-plan-bar', 'Tidy up'), 'plan');
+      await openReview();
+      // Without the new Point, the step after it and the edge from it go too, and the panel says why.
+      await toggle('Draft memo', '去掉');
+      await audit('item taken out', () => row('Review memo')?.dataset.removed === 'true');
+      check(row('Review memo').textContent.includes('一起去掉') && row('Review memo').textContent.includes('Draft memo'), 'no reason for the dependent removal');
+      check(row('memo') && all('.tf-plan-rows > li[data-removed="true"]').length === 3, 'wrong items removed with the new Point');
+      check(!all('.tf-node-card').some(c => c.textContent.includes('memo')), 'a removed item is still drawn');
+      await toggle('Review memo', '恢复');
+      check(!$('.tf-plan-rows > li[data-removed="true"]'), 'restoring a step did not bring back what it needs');
+      await rewrite('Draft memo', '意图与要求', 'Write a one-page memo');
+      await rewrite('Load market history', '意图与要求', 'Load the data twice');
+      await audit('items rewritten', () => row('Load market history')?.querySelector('del')?.textContent === failed.prompt);
+      row('Verify revised limits').querySelector('.tf-plan-row button').click();
+      await wait(() => find('.tf-plan-detail', '已锁定'), 'locked item details');
+      check(!row('Verify revised limits').querySelector('.tf-plan-edit'), 'a locked Point can be rewritten');
+      await toggle('Side note', '去掉');
+      await toggle('Load market history', '去掉');
+      check(plans === 1, 'adjusting the plan called the planner again');
+      const checks = sent.filter(([route]) => route === 'preview-patch');
+      check(checks.length === 6 && checks.at(-1)[1].ops.length === 6, 'each adjustment was not checked again: ' + checks.length);
+      await closeReview();
+      await click('.tf-plan-bar button', '应用改动');
+      await wait(() => !$('.tf-plan-bar'), 'adjusted plan applied');
+      const [, body] = sent.at(-1);
+      check(body.previewId && body.previewId !== 'v_planner' && body.ops.length === 6, 'applied without the new preview ID or with removed items');
+      const graph = await (await fetch(`/api/goals/${goalId}/graph`)).json();
+      const memo = graph.points.find(p => p.title === 'Draft memo');
+      check(memo?.prompt === 'Write a one-page memo' && memo.lockedByHuman === false, 'the edited brief was not written, or it was locked');
+      check(!graph.points.some(p => p.title === 'Side note') && graph.points.find(p => p.id === failed.id).prompt === failed.prompt,
+        'a removed item was applied');
+      // Put the fixture back for the scenarios after this one.
+      for (const p of graph.points.filter(p => ['Draft memo', 'Review memo'].includes(p.title))) {
+        await fetch('/api/points/' + p.id, { method: 'DELETE' });
+      }
+      const task = graph.tasks.find(t => t.title === 'Follow-up');
+      if (task) await fetch('/api/tasks/' + task.id, { method: 'DELETE' });
+      await wait(() => cards() === fixture.count, 'fixture restored');
+      setVal($('.tf-command-form textarea'), '');
+    } finally { window.fetch = fetch; }
+  });
+
   scenarios.set('refused plan', async () => {
     const { fetch } = window;
     const { rich, spawned } = fixture;
