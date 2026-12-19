@@ -47,7 +47,7 @@ trifold run-ready --goal "$goal"
 trifold wait --goal "$goal" --timeout 300
 ```
 
-`status` 列出运行中的工作、待拍板问题、失败节点和已上报的 Token、缓存及费用统计。`run-ready` **只预览**下一批就绪步骤（退出码 3）。核对工作目录与探索点后，执行 `trifold run-ready --goal "$goal" --yes` 才会启动。关闭自动推进时，`run-ready`（网页里的「运行就绪点」）会一次启动全部就绪点；开启时按目标的同时运行上限。`wait` 等待已有工作，`idle` 不代表全部完成，超时退出码为 124。
+`status` 列出运行中的工作、待拍板问题、失败节点和已上报的 Token、缓存及费用统计。`run-ready` **只预览**下一批就绪步骤（退出码 3）。核对工作目录与探索点后，执行 `trifold run-ready --goal "$goal" --yes` 才会启动。`wait` 等待已有工作，`idle` 不代表全部完成，超时退出码为 124。
 
 [建图示例（不调用模型）](./docs/agent-playbook.md#11-build-and-preview-a-graph) · [人工拍板或续跑](./docs/agent-playbook.md#answer-a-human-gate) · [查看用量账本](./docs/agent-playbook.md#read-the-ledger)
 
