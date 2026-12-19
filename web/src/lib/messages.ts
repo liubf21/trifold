@@ -238,6 +238,7 @@ export const english = {
   '开启或重启服务均可触发计费。失败暂停推进，临时失败或中断最多自动续跑两次。待拍板仅阻断下游，归档任务不自动运行。': 'May start paid work now or on restart. Failures pause dispatch. Temporary failures and interruptions allow up to two resumes. Decisions block only downstream points. Archived tasks do not run automatically.',
   '运行就绪点': 'Run ready',
   '启动全部 {0} 个就绪点，可能消耗额度': 'Start all {0} ready steps. May use credits.',
+  '最多同时运行 {0} 个。可能消耗额度': 'Up to {0} run at once. May use credits.',
   '最多同时运行 {0} 个，其余排队，跑完一个自动补上。可能消耗额度': 'Up to {0} run at once. The rest wait and start as runs finish. May use credits.',
   '最多同时运行 {0} 个。自动推进已暂停，处理完失败点才会继续补上。可能消耗额度': 'Up to {0} run at once. Auto-advance is paused and starts the rest only after the failed steps are handled. May use credits.',
   '已有 {0} 个在运行，达到上限 {1}。跑完一个会自动补上，可在目标设置中调整上限': '{0} running, at the limit of {1}. The next starts when one finishes. Change the limit in Goal settings.',

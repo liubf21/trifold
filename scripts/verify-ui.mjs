@@ -2526,7 +2526,7 @@ function createPageChecks(fixture, width, height) {
     const toast = text => all('.tf-toast').some(el => el.innerText.trim().startsWith(text));
     const faint = getComputedStyle(Object.assign(document.body.appendChild(document.createElement('i')), { style: 'color: var(--color-faint)' })).color;
     const sent = [];
-    let auto = false, live = 0, paused = false, reply;
+    let auto = false, live = 0, paused = false, stopped = false, reply;
     const patch = goal => Object.assign(goal, { autoAdvance: auto, maxConcurrency: 2 });
     window.fetch = async (url, init) => {
       if (url === path + '/run-ready') {
@@ -2550,10 +2550,15 @@ function createPageChecks(fixture, width, height) {
         p.activeRunId = 'r_live_' + p.id;
         graph.liveRunIds.push(p.activeRunId);
       }
+      // A person stopped the last run of every Point still to do, so auto-advance leaves them all alone.
+      const [anyRun] = Object.values(graph.runsByPoint).flat();
+      if (stopped) for (const p of graph.points.filter(p => p.status === 'pending')) {
+        graph.runsByPoint[p.id] = [{ ...anyRun, id: 'r_stopped_' + p.id, pointId: p.id, status: 'stopped', error: null }, ...graph.runsByPoint[p.id] ?? []];
+      }
       return Response.json(graph);
     };
     const show = async (next, shown) => {
-      ({ auto, live, paused = false } = next);
+      ({ auto, live, paused = false, stopped = false } = next);
       await fetch(path, { method: 'PATCH', body: JSON.stringify({ title }) });
       await wait(shown, 'run limit state ' + JSON.stringify(next));
     };
@@ -2588,6 +2593,7 @@ function createPageChecks(fixture, width, height) {
       await run(ready(), { started: 0, maxConcurrency: 2, runningCount: 2, queuedCount: 4 },
         '已有 2 个在运行，达到上限 2。跑完一个会自动补上，可在目标设置中调整上限');
       check(!toast('当前没有可立即启动的就绪探索点'), 'a full goal must not be reported as having nothing ready');
+      await run(ready(), { started: 0, maxConcurrency: 2, runningCount: 3, queuedCount: 4 }, '已有 3 个在运行，达到上限 2，可在目标设置中调整上限');
       await audit('run ready with a free slot');
 
       // A failed Point pauses auto-advance, so nothing left over starts by itself until it is handled.
@@ -2606,6 +2612,18 @@ function createPageChecks(fixture, width, height) {
       check(withStale().disabled && !!mark(withStale()) && withStale().title === '已有 2 个在运行，达到上限 2，可在目标设置中调整上限',
         'a full goal should disable the stale variant too: ' + withStale().textContent + ' / ' + withStale().title);
       await audit('run ready when full');
+
+      // Over the limit, one run finishing frees no slot, so neither the hover nor the notice may promise the next start.
+      await show({ auto: true, live: 3 }, () => ready()?.textContent.includes('已满 3/2'));
+      check(ready().disabled && ready().title === '已有 3 个在运行，达到上限 2，可在目标设置中调整上限',
+        'a goal over its limit must not promise the next start: ' + ready().title);
+      // Points a person stopped are started by pressing the button, never by auto-advance.
+      await show({ auto: true, live: 1, stopped: true }, () => ready()?.title === '最多同时运行 2 个。可能消耗额度');
+      check(!ready().disabled && count() > 0, 'manually stopped points stay startable by hand: ' + ready().textContent);
+      await show({ auto: true, live: 2, stopped: true }, () => ready()?.disabled && ready().textContent.includes('已满 2/2'));
+      check(ready().title === '已有 2 个在运行，达到上限 2，可在目标设置中调整上限',
+        'a full goal with only manually stopped points must not promise the next start: ' + ready().title);
+      await show({ auto: true, live: 2 }, () => ready()?.title.includes('跑完一个'));
       await view('待处理');
       await audit('run ready when full in the inbox', () => inboxStale()?.disabled && !!mark(inboxStale()));
       check(inboxStale().title === withStale().title, 'the inbox button should explain the limit like the command bar: ' + inboxStale().title);

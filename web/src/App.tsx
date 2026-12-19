@@ -68,7 +68,7 @@ import {
   type SettingsPatch,
 } from './lib/api.ts';
 import { TaskArchive } from './components/TaskArchive.tsx';
-import { getReadyPoints } from '../../shared/ready-points.ts';
+import { getReadyPoints, stoppedByPerson } from '../../shared/ready-points.ts';
 import { confirmAction } from './lib/confirm.ts';
 import { directInputs, projectTasks, getHarnessShortName, harnessStatusLabel, isPointLive } from './lib/layout.ts';
 import { GoalModal } from './components/GoalModal.tsx';
@@ -603,13 +603,14 @@ export function App() {
     (p.status === 'running' || p.status === 'needs_human') && p.activeRunId && liveRunIds.includes(p.activeRunId)
       ? [p.activeRunId] : []);
 
-  const [readyPointIds, readyWithStaleCount] = useMemo(
+  const [readyPointIds, readyWithStaleCount, refillable] = useMemo(
     () => {
       const active = new Set(activePoints);
       const ready = (includeStale: boolean) => getReadyPoints(points, edges, includeStale).filter(p => active.has(p));
-      return [ready(false).map(p => p.id), ready(true).length] as const;
+      // Auto-advance leaves a Point a person stopped to that person, so it is not waiting for a slot.
+      return [ready(false).map(p => p.id), ready(true).length, ready(false).some(p => !stoppedByPerson(runsByPoint[p.id]?.[0]))] as const;
     },
-    [points, edges, activePoints],
+    [points, edges, activePoints, runsByPoint],
   );
 
   // Action Handlers
@@ -1019,7 +1020,8 @@ export function App() {
           ? tr('已启动 {0} 个，{1} 个在排队，跑完一个会自动补上', started, res.queuedCount)
           : tr('已启动 {0} 个就绪点', started)
         : !full ? tr('当前没有可立即启动的就绪探索点')
-        : res.queuedCount
+        // Over the limit, one finishing frees no slot yet.
+        : res.queuedCount && res.runningCount === res.maxConcurrency
           ? tr('已有 {0} 个在运行，达到上限 {1}。跑完一个会自动补上，可在目标设置中调整上限', res.runningCount, res.maxConcurrency!)
           : tr('已有 {0} 个在运行，达到上限 {1}，可在目标设置中调整上限', res.runningCount, res.maxConcurrency!));
     } catch (err) {
@@ -1494,6 +1496,7 @@ export function App() {
                   readyWithStaleCount={readyWithStaleCount}
                   runningCount={livePointCount}
                   paused={selectedGoal.autoAdvance && activePoints.some(p => p.status === 'failed')}
+                  refillable={refillable}
                   runningReady={runningReady}
                   onRunReady={handleRunReady}
                 >

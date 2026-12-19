@@ -44,6 +44,8 @@ interface RunActionsProps {
   runningCount: number;
   /** Auto-advance is on but waits for a failed Point, so nothing left over starts by itself. */
   paused: boolean;
+  /** Some ready Point is one auto-advance would start by itself; a Point a person stopped is not. */
+  refillable: boolean;
   runningReady: boolean;
   onRunReady: (includeStale: boolean) => Promise<void>;
   children?: React.ReactNode;
@@ -141,7 +143,7 @@ export function RunLimitFull({ limit, running }: { limit: number; running: numbe
 
 /** Everything that starts work on the whole Goal, next to the view switch. */
 export function RunActions({
-  disabled, goal, onToggleAutoAdvance, harnesses, readyPointIds, staleCount, readyWithStaleCount, runningCount, paused,
+  disabled, goal, onToggleAutoAdvance, harnesses, readyPointIds, staleCount, readyWithStaleCount, runningCount, paused, refillable,
   runningReady, onRunReady, children,
 }: RunActionsProps) {
   const [savingAutoAdvance, setSavingAutoAdvance] = useState(false);
@@ -184,14 +186,17 @@ export function RunActions({
           readyCount === 0
             ? tr('没有就绪的探索点，请先完成上游')
             : full
-              ? paused
+              // Over the limit, one finishing frees no slot yet.
+              ? paused || !refillable || runningCount > limit
                 ? tr('已有 {0} 个在运行，达到上限 {1}，可在目标设置中调整上限', runningCount, limit)
                 : tr('已有 {0} 个在运行，达到上限 {1}。跑完一个会自动补上，可在目标设置中调整上限', runningCount, limit)
               : limit === null
                 ? tr('启动全部 {0} 个就绪点，可能消耗额度', readyCount)
                 : paused
                   ? tr('最多同时运行 {0} 个。自动推进已暂停，处理完失败点才会继续补上。可能消耗额度', limit)
-                  : tr('最多同时运行 {0} 个，其余排队，跑完一个自动补上。可能消耗额度', limit)
+                  : refillable
+                    ? tr('最多同时运行 {0} 个，其余排队，跑完一个自动补上。可能消耗额度', limit)
+                    : tr('最多同时运行 {0} 个。可能消耗额度', limit)
         }
       >
         {runningReady ? <Loader2 size={16} className="animate-spin" /> : <Play size={16} />}
