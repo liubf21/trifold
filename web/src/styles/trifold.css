@@ -2842,6 +2842,7 @@ pre {
 /* One line an event, so a long run can be scanned: number, kind, what happened, when. */
 .tf-event-row {
   width: 100%;
+  font-size: var(--text-body);
   display: grid;
   grid-template-columns: 14px 30px auto minmax(0, 1fr) auto;
   align-items: center;
@@ -2851,6 +2852,10 @@ pre {
   text-align: left;
   cursor: pointer;
   scroll-margin-top: 130px;
+}
+
+.tf-event-row::-webkit-details-marker {
+  display: none;
 }
 
 .tf-event-row > .tf-tabular,
@@ -2863,7 +2868,7 @@ pre {
   transition: transform 140ms ease;
 }
 
-.tf-event-row[aria-expanded="true"] > svg {
+.tf-event[open] > .tf-event-row > svg {
   transform: rotate(90deg);
 }
 
@@ -2872,7 +2877,7 @@ pre {
 }
 
 .tf-event-row:hover,
-.tf-event-row[aria-expanded="true"] {
+.tf-event[open] > .tf-event-row {
   background: var(--color-panel);
 }
 

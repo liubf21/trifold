@@ -58,7 +58,7 @@ import {
   getErrorMessage,
 } from '../lib/api.ts';
 import { COST_NOTE, formatCost, SESSION_STRATEGY_LABEL, UsagePanel, zeroOutput } from './UsagePanel.tsx';
-import { markdownPreview, MarkdownView } from './MarkdownView.tsx';
+import { markdownPreview, MarkdownView, MessagePreview } from './MarkdownView.tsx';
 import { ConclusionContent, ReviewInputs } from './ReviewInputs.tsx';
 import { RunProgress } from './RunProgress.tsx';
 import { ResizeHandle } from './ResizeHandle.tsx';
@@ -1980,9 +1980,9 @@ function SessionEventRow({
     }
   };
 
-  const toggle = () => {
-    setExpanded(!expanded);
-    if (expanded) {
+  const toggle = (open: boolean) => {
+    setExpanded(open);
+    if (!open) {
       setShowRaw(false);
       setError(null);
     } else if (current.truncated) {
@@ -1991,19 +1991,23 @@ function SessionEventRow({
   };
 
   return (
-    <div className="tf-event" data-tone={isError ? 'error' : isCrossRead ? 'cross-read' : undefined}>
-      <button type="button" className="tf-event-row" aria-expanded={expanded} onClick={toggle}>
+    <details
+      className="tf-event"
+      data-tone={isError ? 'error' : isCrossRead ? 'cross-read' : undefined}
+      onToggle={e => toggle(e.currentTarget.open)}
+    >
+      <summary className="tf-event-row">
         <ChevronRight size={14} aria-hidden="true" />
         <span className="tf-tabular">#{event.index}</span>
         <span className={`tf-badge ${badgeClass}`}>{label}</span>
         <span className="tf-clamp-1" title={title}>
           {title && <strong>{title}</strong>}
           {!expanded && preview && preview !== title && (
-            <> {event.kind === 'message' ? markdownPreview(preview) : preview}</>
+            <> {event.kind === 'message' ? <MessagePreview text={preview} truncated={event.truncated} /> : preview}</>
           )}
         </span>
         <time dateTime={event.timestamp}>{formatRelativeTime(event.timestamp)}</time>
-      </button>
+      </summary>
       {expanded && (
         <div className="tf-event-body">
           <div className="tf-event-actions">
@@ -2048,6 +2052,6 @@ function SessionEventRow({
           )}
         </div>
       )}
-    </div>
+    </details>
   );
 }

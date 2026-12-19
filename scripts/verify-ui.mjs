@@ -212,7 +212,8 @@ function seed({ store, eventBus }) {
     return [record.id, expected];
   });
   const prior = run(session, 'fixture-simulation');
-  const longReply = '**Checkpoint** ' + 'a'.repeat(4200);
+  const longReply = '[Docs](https://example.org/guide) http://a.test **Checkpoint** `https://code.test` ' +
+    'https://example.org/' + 'b'.repeat(200) + ' ' + 'a'.repeat(4200);
   eventBus.appendSessionEvent(prior.eventsPath, {
     timestamp: now, kind: 'user', title: '指令', text: 'Run simulation and summarize progress',
   });
@@ -1774,7 +1775,7 @@ function createPageChecks(fixture, width, height) {
     await click('.tf-event-row', 'Simulation output');
     const body = '.tf-event-body';
     await audit('full tool result', () => $(body + ' pre')?.textContent.length === fixture.size);
-    check(all('.tf-event-row[aria-expanded="true"]').length === 1, 'Expected one expanded .tf-event-row');
+    check(all('.tf-event[open]').length === 1, 'Expected one expanded .tf-event-row');
     await click(body + ' button', '原始 JSON');
     await audit('raw JSON', () => !!$(body + ' button[aria-pressed="true"]') && !!$(body + ' pre'));
     const event = JSON.parse($(body + ' pre').textContent);
@@ -1815,10 +1816,31 @@ function createPageChecks(fixture, width, height) {
       !!find('.tf-event-row', 'run_sim') && !!find('.tf-event-row', '--trials 200'),
       'duplicate label or missing title/preview: ' + prompt);
 
+    const row = find('.tf-event-row', 'Simulation checkpoint');
+    const links = [...row.querySelectorAll('a')];
+    check(links.length === 2 && links[0].href === 'https://example.org/guide' && links[1].href === 'http://a.test/' &&
+      links.every(a => a.target === '_blank' && a.relList.contains('noopener') && a.relList.contains('noreferrer')),
+      'Expected only complete external links in the collapsed reply');
+    const docs = links[0];
+    docs.scrollIntoView({ block: 'center' });
+    const { left, top } = docs.getBoundingClientRect();
+    check(document.elementFromPoint(left + 2, top + 2) === docs, 'Collapsed link is covered');
+    // Observe the click after app handlers, then keep verification offline.
+    let navigable = false;
+    window.addEventListener('click', e => {
+      navigable = !e.defaultPrevented;
+      e.preventDefault();
+    }, { once: true });
+    docs.click();
+    check(navigable && !row.closest('details').open, 'Link click swallowed or toggled the event');
+    await click('.tf-event-row', 'Simulation checkpoint');
+    await audit('expanded reply link', () => $('.tf-event-body a')?.href === docs.href);
+
     // Replies-only mode ("只看回复") shows user + message dialogue as readable Markdown cards.
     await click('.tf-timeline-tools button', '只看回复');
     await audit('replies view', () => all('.tf-reply-card').length === 2 &&
       !!$('.tf-reply-card[data-role="user"]') &&
+      $('.tf-reply-card[data-role="assistant"] a')?.href === docs.href &&
       !!$('.tf-reply-card[data-role="assistant"] .tf-md strong') &&
       !!find('.tf-timeline', '已展示 2 / 2 条对话'));
     const expandBtn = find('.tf-reply-card[data-role="assistant"] button', '展开全文');
