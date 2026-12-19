@@ -244,6 +244,8 @@ export interface Run {
   nativeSessionPath: string | null;
   eventsPath: string;
   compiledPrompt: string;
+  /** Only present when answering a gate launched this Run. */
+  answer?: { text: string; runId?: string | null } | null;
   error: string | null;
   usage: RunUsage | null;
   startedAt: string;
@@ -273,6 +275,8 @@ export interface SessionEvent {
   text: string;
   /** A completed, lossy native context compaction, not a request or progress update. */
   contextCompacted?: true;
+  /** Derived for previews before truncation, never written to the log. */
+  promptEcho?: true;
   truncated?: boolean;
   originalLength?: number;
   toolName?: string;

@@ -734,6 +734,16 @@ function event(kind: SessionEvent['kind'], text: string): Omit<SessionEvent, 'in
   return { kind, text, title: kind, timestamp: new Date().toISOString() };
 }
 
+test('session previews distinguish a prompt echo from a message with the same prefix and length', t => {
+  const { point, run } = fixture(t);
+  const p = point('A'), r = run(p);
+  const bus = new TrifoldEventBus();
+  bus.appendSessionEvent(r.eventsPath, event('user', r.compiledPrompt));
+  bus.appendSessionEvent(r.eventsPath, event('user', r.compiledPrompt.slice(0, -1) + '!'));
+  const view = bus.buildSessionView({ point: p, run: r, crossReads: [], level: 'slice', previewChars: 3 });
+  assert.deepEqual(view.events.map(e => e.promptEcho), [true, undefined]);
+});
+
 test('views keep cards small, index only signals, slice full matches and recover torn JSONL', t => {
   const { point, run } = fixture(t);
   const p = point('A'), r = run(p);
@@ -2427,8 +2437,8 @@ test('API locks prompt edits and decisions, supports explicit unlock and stales 
   assert.deepEqual((await request('PATCH', goalPath, { description: 'No network' })).staledPointIds, []);
   assert.deepEqual((await request('PATCH', goalPath, { description: '' })).staledPointIds, [a.id]);
   await request('PATCH', path, { lockedByHuman: false });
-  const startMock = t.mock.method(runner, 'startPointRun', async (_args: Parameters<HarnessRunner['startPointRun']>[0], applyAnswer: () => Point) =>
-    ({ point: applyAnswer(), run: null }));
+  const startMock = t.mock.method(runner, 'startPointRun', async (...[_, applyAnswer]: Parameters<HarnessRunner['startPointRun']>) =>
+    ({ point: applyAnswer!().point, run: null }));
   await request('POST', path + '/answer', { answer: 'No weekends', rerunPoint: true }, 409);
   assert.equal(startMock.mock.calls.length, 0, 'a settled Point does not start');
   store.updatePoint(a.id, { status: 'needs_human' });

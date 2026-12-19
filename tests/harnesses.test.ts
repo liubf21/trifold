@@ -1375,6 +1375,8 @@ test('answer-and-resume carries a revised Goal brief to the worker that asked', 
   await completed;
   const [resumed] = store.listRunsForPoint(pointId);
   assert.equal(resumed.sessionStrategy, 'resume_self');
+  assert.deepEqual(resumed.answer, { text: 'UTC', runId: run.id });
+  assert.equal(run.answer, null);
   assert.match(resumed.compiledPrompt, /Use the revised brief/);
   assert.match(resumed.compiledPrompt, /UTC/);
 });

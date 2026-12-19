@@ -224,7 +224,7 @@ function seed({ store, eventBus }) {
     store.updateRun(record.id, { status: 'done', endedAt: now });
     return [record.id, expected];
   });
-  const prior = run(session, 'fixture-simulation');
+  const prior = run({ ...session, prompt: 'Run simulation and summarize progress' }, 'fixture-simulation');
   const longReply = '[Docs](https://example.org/guide) http://a.test **Checkpoint** `https://code.test` ' +
     'https://example.org/' + 'b'.repeat(200) + ' ' + 'a'.repeat(4200);
   eventBus.appendSessionEvent(prior.eventsPath, {
@@ -1799,12 +1799,22 @@ function createPageChecks(fixture, width, height) {
     await closeDrawer();
   });
 
-  scenarios.set('session after answer', async () => {
+  // Answering the gate starts the live run "continued". Its replies arrive once `replying` is set.
+  function continueAfterAnswer() {
     const { fetch } = window;
-    const { id } = fixture.gate;
+    const { id, goalId } = fixture.gate;
     const url = '/api/points/' + id;
     let answer;
-    let replying = false;
+    const prompt = ['Continue the risk review.', 'Decision: Approve', 'Check all limits.', 'Report any exceptions.'].join('\n');
+    const state = {
+      replying: false, pastReads: 0, prompt,
+      // The page reloads the real graph, so the gate asks again.
+      restore: () => { window.fetch = fetch; state.emit('graph.changed'); },
+      // Replays a server event through the page's live connection.
+      emit: (type, payload) => window.__sse.dispatchEvent(new MessageEvent('message', {
+        data: JSON.stringify({ type, goalId, pointId: id, runId: 'continued', payload }),
+      })),
+    };
     window.fetch = async (path, init) => {
       if (path === url + '/answer') {
         answer = JSON.parse(init.body).answer;
@@ -1813,7 +1823,8 @@ function createPageChecks(fixture, width, height) {
       if (answer && path.endsWith('/graph')) {
         const graph = await (await fetch(path, init)).json();
         const runs = graph.runsByPoint[id];
-        runs.unshift({ ...runs[0], id: 'continued', status: 'running', mode: 'resume', sessionStrategy: 'resume_self' });
+        runs.unshift({ ...runs[0], id: 'continued', status: 'running', mode: 'resume',
+          sessionStrategy: 'resume_self', answer: { text: answer, runId: runs[0].id }, compiledPrompt: prompt });
         graph.liveRunIds.push('continued');
         Object.assign(graph.points.find(p => p.id === id), {
           status: 'running', activeRunId: 'continued', pendingQuestion: null,
@@ -1822,16 +1833,32 @@ function createPageChecks(fixture, width, height) {
       }
       if (path.startsWith(url + '/session?')) {
         const runId = new URL(path, location.href).searchParams.get('runId');
-        if (replying) await frame(); // Let the scroll event during loading fire before the replies arrive.
-        const length = runId === 'continued' && !replying ? 1 : 12;
+        if (answer && runId !== 'continued') state.pastReads++;
+        if (state.replying) await frame(); // Let the scroll event during loading fire before the replies arrive.
+        const length = runId === 'continued' && !state.replying ? 1 : 12;
         const events = Array.from({ length }, (_, index) => ({
           index, timestamp: new Date().toISOString(), title: '', kind: index ? 'message' : 'user',
-          text: index ? 'Reviewing risk limit ' + index : runId === 'continued' ? answer : 'Check the budget',
+          promptEcho: !index && runId === 'continued',
+          text: index === 0 ? (runId === 'continued' ? prompt : 'Check the budget')
+            : index === 2 ? ['## Risk summary', '', 'Both scenarios meet the budget.', '', '- Base case', '- Stress test',
+              '', '```', 'limits = ' + '1234567890'.repeat(10), '```'].join('\n') : 'Reviewing risk limit ' + index,
         }));
         return Response.json({ runId, events, totalEvents: events.length });
       }
       return fetch(path, init);
     };
+    return state;
+  }
+  // Answer and reply start must be visible below the sticky tools without following the stream.
+  function answerInView(panel) {
+    const latest = $('.tf-turn[data-latest]');
+    const reply = latest.querySelector('.tf-reply-card[data-role="assistant"] .tf-reply-body');
+    return panel.scrollTop > 0 && latest.getBoundingClientRect().top >= $('.tf-timeline-tools').getBoundingClientRect().bottom &&
+      !!find('[data-latest] .tf-reply-user-text', 'Approve') && reply.getBoundingClientRect().bottom <= panel.getBoundingClientRect().bottom;
+  }
+  scenarios.set('session after answer', async () => {
+    const session = continueAfterAnswer();
+    const { prompt } = session;
     try {
       await drawer(fixture.gate);
       await click('.tf-drawer [role="tab"]', '轨迹');
@@ -1842,31 +1869,93 @@ function createPageChecks(fixture, width, height) {
       await click('.tf-drawer form button', 'Approve');
       check(panel.scrollTop > 0, 'expected a scrolled conversation before answering');
       await click('.tf-drawer form button[type="submit"]');
-      await audit('answer received', () => !!find('.tf-reply-card', 'Approve'));
-      replying = true;
+      await audit('answer received', () => !!find('[data-latest] .tf-reply-user-text', 'Approve') &&
+        !!find('.tf-reply-empty', '正在执行中'));
+      session.replying = true;
       await click('.tf-timeline-tools button[aria-label="刷新轨迹"]');
       await audit('continued conversation', () => !!find('.tf-reply-card', 'Reviewing risk limit 1'));
+      const [past, latest] = all('.tf-turn');
+      check(!$('.tf-run-select') && session.pastReads === 0 && !past.querySelector('.tf-timeline') &&
+        past.textContent.includes('第 1 轮') && past.textContent.includes('已回答') &&
+        latest.textContent.includes('第 2 轮') && latest.hasAttribute('data-latest'), 'ordered turns, lazy history');
       const [user, reply] = all('.tf-reply-card .tf-reply-body');
-      check(panel.scrollTop > 0 && user.getBoundingClientRect().top >= $('.tf-timeline-tools').getBoundingClientRect().bottom &&
+      check(all('.tf-reply-card[data-role="user"]').length === 1 &&
+        user.querySelector('.tf-reply-user-text').textContent === 'Approve' && !user.querySelector('details').open &&
+        user.closest('article').querySelector('strong').textContent === '你', 'show the answer once above the folded prompt');
+      const code = $('.tf-turn .tf-md-pre');
+      check(code.scrollWidth > code.clientWidth && panel.scrollWidth <= panel.clientWidth + 1 &&
+        getComputedStyle($('.tf-turn .tf-md-h2')).fontSize === '15px', 'code scrolls inside the turn and headings stay compact');
+      check(panel.scrollTop > 0 && latest.getBoundingClientRect().top >= $('.tf-timeline-tools').getBoundingClientRect().bottom &&
         reply.getBoundingClientRect().bottom <= panel.getBoundingClientRect().bottom,
         'keep the answer and start of the reply in view, scrollTop=' + panel.scrollTop);
       await click('.tf-timeline-tools button', '跟随最新');
       await wait(() => panel.scrollTop + panel.clientHeight >= panel.scrollHeight - 1, 'follow latest after answer');
 
+      await click('.tf-turn summary', '查看发送的完整提示');
+      await audit('full prompt', () => !!find('.tf-turn details[open] .tf-reply-user-text', prompt));
+      await click('button.tf-turn-head', '第 1 轮');
+      await audit('earlier conversation', () => !!find('.tf-turn:not([data-latest]) .tf-reply-card', 'Check the budget'));
+      check(session.pastReads === 1 && latest.isConnected, 'only load the expanded turn');
+      await click('button.tf-turn-head', '第 1 轮');
+      await click('.tf-timeline-tools button', '全部轨迹');
+
       // Manual navigation keeps the run selector visible, even when returning to a live run.
       panel.scrollTop = 32;
       await click('.tf-resume-anchor button', '查看前序轨迹');
-      await audit('previous run via history', () => !!find('.tf-reply-card', 'Check the budget'));
+      await audit('previous run via history', () => !!find('.tf-event-row', 'Check the budget'));
       check(panel.scrollTop === 0, 'previous run should open at the top, scrollTop=' + panel.scrollTop);
       checkTarget($('.tf-run-select'));
       panel.scrollTop = 32;
       await frame();
       choose('.tf-run-select', '');
-      await audit('latest run via selector', () => !!find('.tf-reply-card', 'Approve'));
+      await audit('latest run via selector', () => !!find('.tf-event-row', 'Approve'));
       check(panel.scrollTop === 0, 'selected run should open at the top, scrollTop=' + panel.scrollTop);
       checkTarget($('.tf-run-select'));
       await closeDrawer();
-    } finally { window.fetch = fetch; }
+    } finally { session.restore(); }
+  });
+
+  scenarios.set('replies after answering elsewhere', async () => {
+    const session = continueAfterAnswer();
+    try {
+      await drawer(fixture.gate);
+      await click('.tf-drawer [role="tab"]', '轨迹');
+      await click('.tf-timeline-tools button', '关键步骤');
+      await click('.tf-drawer form button', 'Approve');
+      await click('.tf-drawer form button[type="submit"]');
+      await audit('answered from key steps', () => !!find('.tf-resume-anchor button', '查看前序轨迹'));
+      await click('.tf-drawer [role="tab"]', '详情');
+      await click('.tf-drawer [role="tab"]', '轨迹');
+      await click('.tf-timeline-tools button', '只看回复');
+      await audit('replies after answering', () => !!find('[data-latest] .tf-reply-user-text', 'Approve') &&
+        !!find('.tf-reply-empty', '正在执行中'));
+      // Streamed text replaces the waiting notice before the reply is saved.
+      session.emit('run.delta', 'Drafting the risk summary');
+      await audit('streaming reply', () => !!find('[data-latest] .tf-live-text', 'Drafting') && !$('.tf-reply-empty'));
+      session.replying = true;
+      session.emit('run.event', { kind: 'message' });
+      await audit('reply after answering elsewhere', () => !!find('.tf-reply-card', 'Reviewing risk limit 1'));
+      const panel = $('.tf-session');
+      check(answerInView(panel), 'entering replies must show the answer and reply start, scrollTop=' + panel.scrollTop);
+      for (let i = 0; i < 3; i++) {
+        session.emit('run.delta', 'More streamed detail.\n'.repeat(20));
+        await frame();
+      }
+      check(answerInView(panel) && panel.scrollTop + panel.clientHeight < panel.scrollHeight - 48,
+        'streaming must not move the answer out of view, scrollTop=' + panel.scrollTop);
+      await click('.tf-timeline-tools button', '跟随最新');
+      await wait(() => panel.scrollTop + panel.clientHeight >= panel.scrollHeight - 1, 'follow latest when chosen');
+      session.emit('run.delta', 'Final line.\n'.repeat(20));
+      await wait(() => panel.scrollTop + panel.clientHeight >= panel.scrollHeight - 1, 'keep following new text');
+      // Reopening the tab while on replies also lands on the latest turn.
+      await click('.tf-drawer [role="tab"]', '详情');
+      await click('.tf-drawer [role="tab"]', '轨迹');
+      await audit('reopened replies', () => !!find('.tf-reply-card', 'Reviewing risk limit 1') && !!find('[data-latest] .tf-live-text', 'Final line'));
+      const reopened = $('.tf-session');
+      check(answerInView(reopened) && reopened.scrollTop + reopened.clientHeight < reopened.scrollHeight - 48,
+        'reopened replies must show the answer, scrollTop=' + reopened.scrollTop);
+      await closeDrawer();
+    } finally { session.restore(); }
   });
 
   scenarios.set('session continuation', async () => {
@@ -1922,24 +2011,29 @@ function createPageChecks(fixture, width, height) {
     await click('.tf-event-row', 'Simulation checkpoint');
     await audit('expanded reply link', () => $('.tf-event-body a')?.href === docs.href);
 
-    // Replies-only mode ("只看回复") shows user + message dialogue as readable Markdown cards.
+    // The latest run has no user event. Its prompt still precedes the replies.
     await click('.tf-timeline-tools button', '只看回复');
-    await audit('replies view', () => all('.tf-reply-card').length === 2 &&
-      !!$('.tf-reply-card[data-role="user"]') &&
-      $('.tf-reply-card[data-role="assistant"] a')?.href === docs.href &&
-      !!$('.tf-reply-card[data-role="assistant"] .tf-md strong') &&
-      !!find('.tf-timeline', '已展示 2 / 2 条对话'));
-    const expandBtn = find('.tf-reply-card[data-role="assistant"] button', '展开全文');
+    await audit('latest replies', () => !!find('[data-latest] .tf-reply-card', 'Checked trial 1'));
+    check(!!find('[data-latest] .tf-reply-user-text', fixture.session.prompt), 'missing prompt without user event');
+    const past = '.tf-turn:not([data-latest]) ';
+    const reply = past + '.tf-reply-card[data-role="assistant"]';
+    await click('button.tf-turn-head', '第 ' + (fixture.history.length + 1) + ' 轮');
+    await audit('replies view', () => all(past + '.tf-reply-card').length === 2 &&
+      !!$(past + '.tf-reply-card[data-role="user"]') &&
+      $(reply + ' a')?.href === docs.href &&
+      !!$(reply + ' .tf-md strong') &&
+      !!find(past + '.tf-reply-user-text', 'Run simulation'));
+    const expandBtn = find(reply + ' button', '展开全文');
     check(!!expandBtn, 'Expected 展开全文 button for long reply');
-    await click('.tf-reply-card[data-role="assistant"] button', '展开全文');
-    await audit('reply expanded', () => !find('.tf-reply-card[data-role="assistant"] button', '展开全文') &&
-      ($('.tf-reply-card[data-role="assistant"] .tf-md')?.textContent?.length ?? 0) > 4200);
-    await click('.tf-reply-card[data-role="assistant"] button', '原始 JSON');
-    await audit('reply raw JSON', () => !!$('.tf-reply-card[data-role="assistant"] pre') &&
-      $('.tf-reply-card[data-role="assistant"] pre').textContent.includes('"checkpoint"'));
-    await click('.tf-reply-card[data-role="assistant"] button', '返回正文');
-    await audit('reply back to markdown', () => !$('.tf-reply-card[data-role="assistant"] pre') &&
-      !!$('.tf-reply-card[data-role="assistant"] .tf-md strong'));
+    await click(reply + ' button', '展开全文');
+    await audit('reply expanded', () => !find(reply + ' button', '展开全文') &&
+      ($(reply + ' .tf-md')?.textContent?.length ?? 0) > 4200);
+    await click(reply + ' button', '原始 JSON');
+    await audit('reply raw JSON', () => !!$(reply + ' pre') &&
+      $(reply + ' pre').textContent.includes('"checkpoint"'));
+    await click(reply + ' button', '返回正文');
+    await audit('reply back to markdown', () => !$(reply + ' pre') &&
+      !!$(reply + ' .tf-md strong'));
     await closeDrawer();
 
     // Empty replies state offers one-click switch back to 关键步骤.
@@ -4283,6 +4377,11 @@ fi
     const userAgent = (await send('Browser.getVersion')).userAgent;
     const acceptLanguage = width === 390 ? 'zh-CN' : width === 1080 ? 'fr-FR' : 'en-US';
     await send('Emulation.setUserAgentOverride', { userAgent, acceptLanguage });
+    // Lets scenarios replay server events through the page's own live connection.
+    await send('Page.addScriptToEvaluateOnNewDocument', { source: `{
+      const Native = EventSource;
+      window.EventSource = class extends Native { constructor(...args) { super(...args); window.__sse = this; } };
+    }` });
     await navigate(url);
     const { exceptionDetails: error } = await send('Runtime.evaluate', {
       expression: `(${inspectLanguage})('${acceptLanguage === 'zh-CN' ? 'zh-CN' : 'en'}')`,
@@ -4384,7 +4483,7 @@ async function main() {
 if (!process.env.TRIFOLD_RUN_ID || !process.argv.at(-1).includes('Approve')) process.exit(1);
 const step = (step_index, step_type, state, text_delta) =>
   console.log(JSON.stringify({ event: 'step_update', step_update: { step_index, step_type, state, text_delta } }));
-step(0, 'user_input', 'DONE', 'Approve');
+step(0, 'user_input', 'DONE', process.argv.at(-1).slice(3));
 step(1, 'agent_response', 'ACTIVE', 'Base case\\n\\n');
 setTimeout(() => step(1, 'agent_response', 'ACTIVE', 'Stress case\\n\\n'.repeat(60)), 200);
 setTimeout(() => step(1, 'agent_response', 'DONE', ''), 900);

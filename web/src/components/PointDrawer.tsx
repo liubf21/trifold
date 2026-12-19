@@ -4,7 +4,7 @@ import { decisionKey, DecisionForm, type AnswerPoint } from './DecisionForm.tsx'
 import { diagnostic, EVENT_KIND_LABEL, SOURCE_LABEL, terminalResumeCommand } from '../lib/diagnostics.ts';
 import { displayTasks, goalLabel } from '../lib/starter.ts';
 import { language, tr, type Message } from '../lib/i18n.ts';
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   AlertCircle,
   ArrowDown,
@@ -1417,7 +1417,8 @@ function SessionPanel({
   onScopeChange: (scope: TimelineScope) => void;
 }) {
   const [selectedRunId, setSelectedRunId] = useState('');
-  const runIndex = selectedRunId ? runs.findIndex(r => r.id === selectedRunId) : 0;
+  const replies = scope === 'replies';
+  const runIndex = !replies && selectedRunId ? runs.findIndex(r => r.id === selectedRunId) : 0;
   const run = runs[runIndex];
   const isSelfResume = run && (run.sessionStrategy === 'resume_self' ||
     (run.sessionStrategy == null && run.mode === 'resume'));
@@ -1434,7 +1435,8 @@ function SessionPanel({
   const [follow, setFollow] = useState(true);
   const viewport = useRef<HTMLDivElement>(null);
   const lastScrollTop = useRef(0);
-  const positionedRun = useRef(run?.id);
+  // Replies always open at the latest turn's start; other scopes keep their place.
+  const positionedRun = useRef(scope === 'replies' ? undefined : run?.id);
   const live = run?.id === runningId;
   const timeline = useSessionTimeline(
     point.id, run?.id, scope, query, refresh + (run?.id === runs[0]?.id ? liveEventTick : 0), deleting,
@@ -1469,8 +1471,8 @@ function SessionPanel({
     if (!panel) return;
     // SessionPanel remounts per Point. Align the next Run's first turn below the sticky tools once it loads.
     if (positionedRun.current !== run?.id) {
-      if (!count && !showLiveText) return;
-      const list = panel.querySelector('.tf-timeline');
+      if (!count && !showLiveText && !(replies && run?.compiledPrompt && !query)) return;
+      const list = panel.querySelector(replies ? '.tf-turn[data-latest]' : '.tf-timeline');
       const tools = panel.querySelector('.tf-timeline-tools');
       if (!list || !tools) return;
       const top = panel.scrollTop + list.getBoundingClientRect().top
@@ -1484,7 +1486,7 @@ function SessionPanel({
     } else if (live && follow && !query) {
       panel.scrollTop = panel.scrollHeight;
     }
-  }, [run?.id, count, live, follow, query, showLiveText, liveText]);
+  }, [run?.id, count, live, follow, query, showLiveText, liveText, replies]);
 
   // Separate outgoing reads (this point read another) and incoming reads (another read this point)
   const { outgoingCrossReads, incomingCrossReads } = useMemo(() => {
@@ -1510,6 +1512,7 @@ function SessionPanel({
     };
   }, [crossReads, point.id]);
 
+  const answered = useMemo(() => new Set(runs.map(r => r.answer?.runId)), [runs]);
   const resumeCliCmd = terminalResumeCommand(run);
 
   const handleCopyCmd = async () => {
@@ -1522,6 +1525,26 @@ function SessionPanel({
       // Clipboard API unavailable
     }
   };
+
+  const content = (
+    <>
+      <SessionTimeline
+        timeline={timeline}
+        pointId={point.id}
+        scope={scope}
+        query={query}
+        live={live}
+        streaming={showLiveText}
+        run={run}
+        pointsById={pointsById}
+        onSwitchToIndex={() => { selectRun(''); onScopeChange('index'); }}
+        onNavigatePoint={onNavigatePoint}
+      />
+      {showLiveText && (
+        <div className="tf-live-text" aria-label={tr('正在输出')}>{liveText}</div>
+      )}
+    </>
+  );
 
   return (
     <div
@@ -1557,7 +1580,7 @@ function SessionPanel({
       </details>
       <div className="tf-session-heading">
         {/* Run History Switcher */}
-        {runs.length > 0 && (
+        {!replies && runs.length > 0 && (
           <select
             className="tf-select tf-run-select"
             value={selectedRunId}
@@ -1576,7 +1599,7 @@ function SessionPanel({
             ))}
           </select>
         )}
-        {priorRun && (
+        {!replies && priorRun && (
           <div className="tf-resume-anchor">
             <span className="tf-clamp-1" title={resumeLabel}>{resumeLabel}</span>
             <button type="button" className="tf-btn tf-btn-sm tf-btn-ghost" onClick={() => selectRun(priorRun.id)}>
@@ -1686,7 +1709,14 @@ function SessionPanel({
               className="tf-segmented-item"
               aria-pressed={scope === item.id}
               data-active={scope === item.id}
-              onClick={() => onScopeChange(item.id)}
+              onClick={() => {
+                if (item.id !== scope && item.id === 'replies') {
+                  // Position at the latest turn instead of jumping to the top.
+                  positionedRun.current = undefined;
+                  setSelectedRunId('');
+                } else if (item.id !== scope && replies) selectRun('');
+                onScopeChange(item.id);
+              }}
             >
               {tr(item.label)}
             </button>
@@ -1697,10 +1727,10 @@ function SessionPanel({
           <input
             type="search"
             className="tf-input"
-            placeholder={tr('搜索文字、工具或路径')}
+            placeholder={replies ? tr('搜已展开轮次') : tr('搜索文字、工具或路径')}
             value={searchQuery}
             onChange={e => setSearchQuery(e.target.value)}
-            aria-label={tr('搜索 Session 事件')}
+            aria-label={replies ? tr('搜已展开轮次') : tr('搜索 Session 事件')}
           />
         </label>
         <button type="button" className="tf-btn" onClick={() => setRefresh(n => n + 1)} aria-label={tr('刷新轨迹')}>
@@ -1713,21 +1743,23 @@ function SessionPanel({
           </button>
         )}
       </div>
-      <SessionTimeline
-        timeline={timeline}
-        pointId={point.id}
-        scope={scope}
-        query={query}
-        live={live}
-        streaming={showLiveText}
-        runStatus={run?.status}
-        pointsById={pointsById}
-        onSwitchToIndex={() => onScopeChange('index')}
-        onNavigatePoint={onNavigatePoint}
-      />
-      {showLiveText && (
-        <div className="tf-live-text" aria-label={tr('正在输出')}>{liveText}</div>
-      )}
+      {replies && runs.slice(1).reverse().map((past, index) => (
+        <PastTurn
+          key={past.id} run={past} number={index + 1} answered={answered.has(past.id)}
+          query={query} refresh={refresh} deleting={deleting}
+          pointsById={pointsById} onNavigatePoint={onNavigatePoint}
+          onOpen={() => setFollow(false)}
+          onSwitchToIndex={() => { selectRun(past.id); onScopeChange('index'); }}
+        />
+      ))}
+      {replies && run ? (
+        <section key={run.id} className="tf-turn" data-latest="">
+          <div className="tf-turn-head">
+            <TurnHeading run={run} number={runs.length} waiting={point.pendingQuestion?.runId === run.id} />
+          </div>
+          {content}
+        </section>
+      ) : content}
     </div>
   );
 }
@@ -1741,7 +1773,7 @@ function eventHeading(event: SessionEvent) {
 }
 
 function useSessionTimeline(
-  pointId: string, runId: string | undefined, scope: TimelineScope, query: string, refresh: number, deleting = false,
+  pointId: string, runId: string | undefined, scope: TimelineScope, query: string, refresh: number, paused = false,
 ) {
   const key = JSON.stringify([pointId, runId, scope, query]);
   const [view, setView] = useState<SessionView | null>(null);
@@ -1757,7 +1789,7 @@ function useSessionTimeline(
   }
 
   useEffect(() => {
-    if (deleting) return;
+    if (paused) return;
     const controller = new AbortController();
     const { from } = pageStart;
     setLoading(true);
@@ -1780,7 +1812,7 @@ function useSessionTimeline(
       if (!controller.signal.aborted) setLoading(false);
     });
     return () => { controller.abort(); };
-  }, [pointId, runId, scope, query, pageStart, refresh, deleting]);
+  }, [pointId, runId, scope, query, pageStart, refresh, paused]);
 
   return { view, loading, error, loadMore: () => setPageStart({ key, from: view?.events.length ?? 0 }) };
 }
@@ -1799,16 +1831,106 @@ async function fetchFullSessionEvent(
   return full;
 }
 
+const TurnTime = memo(function TurnTime({ iso }: { iso: string }) {
+  const date = new Date(iso);
+  if (!Number.isFinite(date.getTime())) return null;
+  const today = date.toDateString() === new Date().toDateString();
+  return (
+    <time dateTime={iso} title={date.toLocaleString()}>
+      {!today && date.toLocaleDateString() + ' '}{date.toTimeString().slice(0, 5)}
+    </time>
+  );
+});
+
+const runLabels: Record<Run['status'], Message> = {
+  running: '运行中', done: '已完成', failed: '失败', stopped: '已停止', interrupted: '已中断',
+};
+
+function TurnHeading({ run, number, answered, waiting }: {
+  run: Run; number: number; answered?: boolean; waiting?: boolean;
+}) {
+  return (
+    <>
+      <strong>{tr('第 {0} 轮', number)}</strong>
+      <span>{getHarnessShortName(run.harness)}</span>
+      <span data-status={waiting ? 'waiting' : run.status}>
+        {tr(waiting ? '等你回答' : answered ? '已回答' : runLabels[run.status])}
+      </span>
+      {run.usage?.durationMs != null && <span>{formatDuration(run.usage.durationMs)}</span>}
+      <TurnTime iso={run.startedAt} />
+    </>
+  );
+}
+
+function PastTurn({ run, number, answered, query, refresh, deleting, onOpen, ...props }: {
+  run: Run; number: number; answered: boolean; refresh: number; deleting: boolean; onOpen: () => void;
+} & Pick<React.ComponentProps<typeof SessionTimeline>, 'query' | 'pointsById' | 'onNavigatePoint' | 'onSwitchToIndex'>) {
+  const [open, setOpen] = useState(false);
+  const timeline = useSessionTimeline(run.pointId, run.id, 'replies', query, refresh, deleting || !open);
+  return (
+    <section className="tf-turn">
+      <button type="button" className="tf-turn-head" aria-expanded={open} onClick={() => {
+        if (!open) onOpen();
+        setOpen(!open);
+      }}>
+        <ChevronRight size={14} aria-hidden="true" />
+        <TurnHeading run={run} number={number} answered={answered} />
+      </button>
+      {open && (
+        <SessionTimeline {...props} timeline={timeline} pointId={run.pointId} scope="replies"
+          run={run} live={false} query={query} />
+      )}
+    </section>
+  );
+}
+
+function TurnPrompt({ run }: { run: Run }) {
+  const [expanded, setExpanded] = useState(false);
+  const [overflows, setOverflows] = useState(false);
+  const preview = useRef<HTMLDivElement>(null);
+  const text = run.answer?.text ?? run.compiledPrompt;
+  useLayoutEffect(() => {
+    const el = preview.current;
+    if (!el || expanded) return;
+    const observer = new ResizeObserver(() => setOverflows(el.scrollHeight > el.clientHeight));
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [expanded, text]);
+  return (
+    <article className="tf-reply-card" data-role="user">
+      <header className="tf-reply-header">
+        <strong>{tr(run.answer ? '你' : '提示')}</strong>
+        <TurnTime iso={run.startedAt} />
+      </header>
+      <div className="tf-reply-body">
+        <div ref={preview} className="tf-reply-user-text" data-clamped={!expanded}>{text}</div>
+        {overflows && (
+          <button type="button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+            {tr(expanded ? '收起' : '展开全文')}
+          </button>
+        )}
+        {run.answer && (
+          <details>
+            <summary>{tr('查看发送的完整提示')}</summary>
+            <div className="tf-reply-user-text">{run.compiledPrompt}</div>
+          </details>
+        )}
+      </div>
+    </article>
+  );
+}
+
 function SessionTimeline({
-  timeline, pointId, scope, query, live, streaming, runStatus, pointsById, onSwitchToIndex, onNavigatePoint,
+  timeline, pointId, scope, query, live, streaming, run, pointsById, onSwitchToIndex, onNavigatePoint,
 }: {
   timeline: ReturnType<typeof useSessionTimeline>;
   pointId: string;
   scope: TimelineScope;
   query: string;
   live: boolean;
-  streaming: boolean;
-  runStatus?: Run['status'];
+  /** Live text is already showing below, so the timeline is not empty. */
+  streaming?: boolean;
+  run?: Run;
   pointsById: Map<string, Point>;
   onSwitchToIndex: () => void;
   onNavigatePoint: PointDrawerProps['onNavigatePoint'];
@@ -1817,13 +1939,19 @@ function SessionTimeline({
   const count = view?.events.length ?? 0;
   const remaining = (view?.totalEvents ?? 0) - count;
   const repliesMode = scope === 'replies';
-  const hasUser = repliesMode && (view?.events.some(e => e.kind === 'user') ?? false);
+  // Native imports already contain the original conversation, including its first user message.
+  const imported = run?.model === 'native' && run.sessionStrategy == null;
+  const showPrompt = repliesMode && run && !imported && run.compiledPrompt &&
+    (!query || [run.answer?.text, run.compiledPrompt].some(t => t?.toLowerCase().includes(query.toLowerCase())));
+  const events = view?.events ?? [];
+  const echo = showPrompt && events[0]?.promptEcho;
 
   return (
     <div className="tf-timeline" aria-busy={loading}>
+      {showPrompt && <TurnPrompt run={run} />}
       {error && <div role="alert">{tr('读取时间线失败：')}{error}</div>}
       {!view && loading && <span role="status">{tr('正在加载时间线…')}</span>}
-      {view && !count && !error && !streaming && (
+      {view && count === (echo ? 1 : 0) && !error && !streaming && !(showPrompt && query) && (
         repliesMode ? (
           <div className="tf-reply-empty">
             <span>
@@ -1831,7 +1959,7 @@ function SessionTimeline({
                 ? tr('未找到匹配「{0}」的回复。', query)
                 : live
                   ? tr('正在执行中，尚未输出文本回复…')
-                  : runStatus === 'failed'
+                  : run?.status === 'failed'
                     ? tr('本次运行失败，未产生文本回复。')
                     : tr('本次运行暂无文本回复。')}
             </span>
@@ -1849,12 +1977,11 @@ function SessionTimeline({
       )}
       {view && count > 0 && (
         <>
-          <div className="tf-tabular">
-            {tr('已展示')} {count} / {view.totalEvents} {repliesMode ? (hasUser ? tr('条对话') : tr('条回复')) : tr('条事件')}
-          </div>
-          {view.events.map(event => (
+          {!repliesMode && <div className="tf-tabular">{tr('已展示')} {count} / {view.totalEvents} {tr('条事件')}</div>}
+          {events.map((event, index) => echo && !index ? null : (
             repliesMode ? (
               <SessionReplyCard
+                agent={run && getHarnessShortName(run.harness)}
                 key={event.index}
                 event={event}
                 pointId={pointId}
@@ -1889,8 +2016,9 @@ function SessionTimeline({
 }
 
 function SessionReplyCard({
-  event, pointId, runId,
+  event, pointId, runId, agent,
 }: {
+  agent?: string;
   event: SessionEvent;
   pointId: string;
   runId: string | null;
@@ -1902,7 +2030,6 @@ function SessionReplyCard({
   const [error, setError] = useState<string | null>(null);
   const current = detail ?? event;
   const isUser = event.kind === 'user';
-  const { label, title } = eventHeading(event);
 
   const loadDetail = async (includeRaw: boolean) => {
     if (loading) return;
@@ -1922,11 +2049,9 @@ function SessionReplyCard({
   return (
     <article className="tf-reply-card" data-role={isUser ? 'user' : 'assistant'}>
       <header className="tf-reply-header">
-        <span className="tf-mono">#{event.index}</span>
-        <span className="tf-badge">{label}</span>
-        {title && <strong className="tf-clamp-1" title={title}>{title}</strong>}
+        <strong>{isUser ? tr('你') : agent ?? tr('回复')}</strong>
+        <TurnTime iso={event.timestamp} />
         <div className="tf-reply-meta">
-          <time dateTime={event.timestamp}>{formatRelativeTime(event.timestamp)}</time>
           <button
             type="button"
             className="tf-btn tf-btn-sm tf-btn-ghost"
