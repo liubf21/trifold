@@ -1,21 +1,6 @@
 import type { PointConclusion, Run, SessionEventKind } from '../../../shared/types.ts';
 import { language, tr, type Message } from './i18n.ts';
 
-/** The result to save after a person edits its text in the app. Highlights an agent wrote describe the text that was
- * replaced and are not shown, so they would reach later steps unseen: they are left out. The lines that answering a
- * decision recorded stay; see the server's answer route for their form. */
-export function editedConclusion(previous: PointConclusion | null | undefined, summary: string): PointConclusion | null {
-  if (!summary) return null;
-  const highlights = previous?.highlights ?? [];
-  return {
-    summary,
-    artifacts: previous?.artifacts ?? [],
-    highlights: summary === previous?.summary ? highlights : highlights.filter(line => /(^| → )拍板决定：/.test(line)),
-    updatedAt: new Date().toISOString(),
-    source: 'human_edit',
-  };
-}
-
 export const EVENT_KIND_LABEL: Record<SessionEventKind, Message> = {
   system: '系统',
   user: '指令',

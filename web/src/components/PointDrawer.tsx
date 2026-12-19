@@ -2,7 +2,7 @@ import type { Navigation } from '../lib/navigation.ts';
 import { HarnessIcon } from './HarnessIcon.tsx';
 import { PointEffort } from './PointEffort.tsx';
 import { decisionKey, DecisionForm, type AnswerPoint } from './DecisionForm.tsx';
-import { diagnostic, editedConclusion, EVENT_KIND_LABEL, SOURCE_LABEL, terminalResumeCommand } from '../lib/diagnostics.ts';
+import { diagnostic, EVENT_KIND_LABEL, SOURCE_LABEL, terminalResumeCommand } from '../lib/diagnostics.ts';
 import { displayTasks, goalLabel } from '../lib/starter.ts';
 import { language, tr, type Message } from '../lib/i18n.ts';
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
@@ -451,12 +451,19 @@ export function PointDrawer({
   const handleSaveConclusion = async (e: React.FormEvent) => {
     e.preventDefault();
     if (savingConclusion) return;
-    const summary = conclusionDraft.trim();
-    // Unchanged text is nothing to save.
-    if (summary === (original.conclusion?.summary ?? '').trim()) return setEditingConclusion(false);
     setSavingConclusion(true);
     try {
-      await onUpdatePoint(point.id, { conclusion: editedConclusion(original.conclusion, summary) });
+      const nextSummary = conclusionDraft.trim();
+      const nextConclusion: PointConclusion | null = nextSummary
+        ? {
+            summary: nextSummary,
+            artifacts: original.conclusion?.artifacts ?? [],
+            highlights: original.conclusion?.highlights ?? [],
+            updatedAt: new Date().toISOString(),
+            source: 'human_edit',
+          }
+        : null;
+      await onUpdatePoint(point.id, { conclusion: nextConclusion });
       setEditingConclusion(false);
     } finally {
       setSavingConclusion(false);
@@ -1851,7 +1858,11 @@ function SessionPanel({
         <section key={run.id} className="tf-turn" data-latest="">
           <button
             type="button" className="tf-turn-head" aria-expanded={openTurns.has(run.id)}
-            onClick={() => toggleTurn(run.id, !openTurns.has(run.id))}
+            onClick={() => {
+              // An opened turn is shown from its start, as a search places it.
+              if (!openTurns.has(run.id)) positionedRun.current = undefined;
+              toggleTurn(run.id, !openTurns.has(run.id));
+            }}
           >
             <ChevronRight size={14} aria-hidden="true" />
             <TurnHeading run={run} number={runs.length} waiting={point.pendingQuestion?.runId === run.id} />

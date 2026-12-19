@@ -28,7 +28,6 @@ import {
 import { compilePointPrompt, isTrifoldSkillInstalled, planPointContext } from '../server/src/core/context-compiler.ts';
 import { TrifoldEventBus } from '../server/src/core/events.ts';
 import { buildDeterministicOrganizePlan, validateOrganizePlan } from '../server/src/core/session-organizer.ts';
-import { editedConclusion } from '../web/src/lib/diagnostics.ts';
 import { computeGraphLayout, projectTasks } from '../web/src/lib/layout.ts';
 import { dropItem, keptOps, restoreItem, withTempIds } from '../web/src/lib/plan-preview.ts';
 import {
@@ -3981,19 +3980,4 @@ test('selectGlobalInboxPoints keeps recent unarchived completion frontiers and o
   assert.equal(isRecentDone(iso(60 - 1), now, RECENT_DONE_WINDOW_MS), true);
   assert.equal(isRecentDone(iso(60), now, RECENT_DONE_WINDOW_MS), true);
   assert.equal(isRecentDone(iso(60 + 1), now, RECENT_DONE_WINDOW_MS), false);
-});
-
-test('a result edited in the app drops agent highlights and keeps recorded decisions', () => {
-  const decisions = ['Publish? → 拍板决定：Publish today', '拍板决定：Ship'];
-  const previous = {
-    summary: 'Publish today', artifacts: ['notes.md'], highlights: ['Publish today', ...decisions, '提到「拍板决定：」的要点'],
-    updatedAt: '2026-01-01T00:00:00.000Z', source: 'agent_commit' as const,
-  };
-  const edited = editedConclusion(previous, 'Do not publish');
-  assert.deepEqual({ ...edited, updatedAt: '' },
-    { summary: 'Do not publish', artifacts: ['notes.md'], highlights: decisions, updatedAt: '', source: 'human_edit' });
-  // Saving the same text changes nothing a later step reads.
-  assert.deepEqual(editedConclusion(previous, 'Publish today')?.highlights, previous.highlights);
-  assert.equal(editedConclusion(previous, ''), null);
-  assert.deepEqual(editedConclusion(null, 'New')?.highlights, []);
 });
