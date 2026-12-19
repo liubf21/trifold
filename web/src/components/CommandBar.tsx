@@ -314,7 +314,7 @@ export function CommandBar({
                 ) : (
                   <Check size={13} />
                 )}
-                <span>{tr('应用改动')}</span>
+                <span>{previewPlan.problem ? tr('重新检查') : tr('应用改动')}</span>
               </button>
             </div>
           </div>
@@ -359,6 +359,12 @@ export function CommandBar({
             </ul>
           )}
 
+          {previewPlan.problem && (
+            <div role="alert" style={{ fontSize: 'var(--text-caption)', color: 'var(--color-stale)' }}>
+              {tr('这份计划不能应用：{0}', previewPlan.problem)}
+            </div>
+          )}
+
           {previewPlan.staledPointIds.length > 0 && (
             <div
               style={{
@@ -371,7 +377,7 @@ export function CommandBar({
             >
               <AlertTriangle size={14} style={{ flexShrink: 0 }} />
               <span>
-                {tr('应用后预计会将 {0} 个下游探索点标记为已过期 (stale)。', previewPlan.staledPointIds.length)}
+                {tr('应用后有 {0} 个已完成的步骤会过期或需要重新拍板。', previewPlan.staledPointIds.length)}
               </span>
             </div>
           )}

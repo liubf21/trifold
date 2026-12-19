@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { isActiveHumanGate } from '../../../shared/human-gate.ts';
 import type { StoreLike, UpdatePointRuntimeInput } from '../../../shared/interfaces.ts';
-import { archivedTaskIds, isArchivedConclusion, isHarness, isReasoningEffort } from '../../../shared/types.ts';
+import { archivedTaskIds, HARNESSES, isArchivedConclusion, isHarness, isReasoningEffort, REASONING_EFFORTS } from '../../../shared/types.ts';
 import type { Edge, Goal, GraphPatchOp, Point, PointConclusion, Run, StaleCode } from '../../../shared/types.ts';
 
 export { getReadyPoints } from '../../../shared/ready-points.ts';
@@ -299,28 +299,86 @@ export const graphPatchFields: Record<GraphPatchOp['op'], { required: string[]; 
   add_edge: { required: ['fromPointId', 'toPointId'], optional: [] },
 };
 
-export function isGraphPatchOp(value: unknown): value is GraphPatchOp {
+function opProblem(value: unknown): string | null {
   if (!value || typeof value !== 'object' || !('op' in value) || typeof value.op !== 'string' ||
-      !Object.hasOwn(graphPatchFields, value.op)) return false;
+      !Object.hasOwn(graphPatchFields, value.op)) return `op must be one of ${Object.keys(graphPatchFields).join(', ')}`;
   const { required, optional } = graphPatchFields[value.op as GraphPatchOp['op']];
-  if (!required.every(key => Object.hasOwn(value, key))) return false;
-  return Object.entries(value).every(([key, field]) => {
-    if (key === 'op') return true;
-    if (!required.includes(key) && !optional.includes(key)) return false;
+  const missing = required.filter(key => !Object.hasOwn(value, key));
+  if (missing.length) return `${value.op} needs ${missing.join(', ')}`;
+  for (const [key, field] of Object.entries(value)) {
+    if (key === 'op') continue;
+    if (!required.includes(key) && !optional.includes(key)) return `${value.op} has no field ${key}`;
     if (key === 'dependsOn') {
-      return Array.isArray(field) && field.every(v => typeof v === 'string' && v.trim());
-    }
-    if (key === 'effort') return field === null || isReasoningEffort(field);
-    if (typeof field !== 'string') return false;
-    if (key === 'harness') return isHarness(field);
-    return Boolean(field.trim()) || key === 'description';
-  });
+      if (!Array.isArray(field) || !field.every(v => typeof v === 'string' && v.trim())) return 'dependsOn must be an array of IDs';
+    } else if (key === 'effort') {
+      if (field !== null && !isReasoningEffort(field)) return `effort must be one of ${REASONING_EFFORTS.join(', ')}, or null`;
+    } else if (key === 'harness') {
+      if (!isHarness(field)) return `harness must be one of ${HARNESSES.join(', ')}`;
+    } else if (typeof field !== 'string' || (!field.trim() && key !== 'description')) return `${key} must be a non-empty string`;
+  }
+  return null;
 }
 
-export function applyGraphPatch(store: TransactionalStore, goalId: string, ops: GraphPatchOp[], reason = 'Graph updated'): {
-  createdTaskIds: string[]; createdPointIds: string[]; staledPointIds: string[];
+/** Names the first malformed operation, or returns null. */
+export function graphPatchProblem(ops: unknown): string | null {
+  if (!Array.isArray(ops)) return 'ops must be an array';
+  for (const [i, op] of ops.entries()) {
+    const problem = opProblem(op);
+    if (problem) return `operation ${i + 1}: ${problem}`;
+  }
+  return null;
+}
+
+export class PreviewChangedError extends Error {}
+/** The patch refers to something that is not in this Goal. */
+export class InvalidPatchError extends Error {}
+const PREVIEW_CHANGED = 'The graph changed after this preview. Preview the change again before applying it';
+class Rollback extends Error {}
+
+function previewId(ops: GraphPatchOp[], basis: unknown[], staledPointIds: string[]): string {
+  return 'v_' + createHash('sha256').update(JSON.stringify([ops, basis, [...staledPointIds].sort()])).digest('base64url');
+}
+
+/** What the effect of a patch depends on, besides the finished Points it would outdate. */
+function patchBasis(store: StoreLike, goalId: string, ops: GraphPatchOp[]): unknown[] {
+  const ids = new Set(ops.flatMap(op => op.op === 'create_point' ? [op.taskId, ...op.dependsOn ?? []]
+    : op.op === 'update_point' ? [op.pointId] : op.op === 'add_edge' ? [op.fromPointId, op.toPointId] : []));
+  // Changing a Point while it runs outdates that run, which is not finished and so not in the stale list.
+  const changed = new Set(ops.map(op => op.op === 'update_point' ? op.pointId : op.op === 'add_edge' ? op.toPointId : null));
+  const named = [...ids].sort().map(id => {
+    const point = store.getPoint(id);
+    if (point) return [id, point.taskId, point.title, point.prompt, point.harness, point.model, point.effort, point.lockedByHuman,
+      changed.has(id) && (point.activeRunId ?? point.status === 'running')];
+    const task = store.getTask(id);
+    return [id, task?.title, task?.archived];
+  });
+  const usesDefault = ops.some(op => op.op === 'create_point' && !op.harness);
+  return [goalId, named, usesDefault && store.getSettings().defaultHarness];
+}
+
+/** Applies the patch and rolls it back, so the preview follows exactly the rules of the real change. */
+export function previewGraphPatch(store: TransactionalStore, goalId: string, ops: GraphPatchOp[]): {
+  staledPointIds: string[]; previewId: string;
 } {
+  let preview: ReturnType<typeof previewGraphPatch> | undefined;
+  try {
+    store.transaction(() => {
+      const basis = patchBasis(store, goalId, ops);
+      const { staledPointIds } = applyGraphPatch(store, goalId, ops);
+      preview = { staledPointIds, previewId: previewId(ops, basis, staledPointIds) };
+      throw new Rollback();
+    });
+  } catch (error) {
+    if (!(error instanceof Rollback)) throw error;
+  }
+  return preview!;
+}
+
+export function applyGraphPatch(
+  store: TransactionalStore, goalId: string, ops: GraphPatchOp[], reason = 'Graph updated', expectedPreviewId?: string,
+): { createdTaskIds: string[]; createdPointIds: string[]; staledPointIds: string[] } {
   return store.transaction(() => {
+    const basis = expectedPreviewId === undefined ? [] : patchBasis(store, goalId, ops);
     if (!store.getGoal(goalId)) throw new Error(`Goal not found: ${goalId}`);
     const createdTaskIds: string[] = [];
     const createdPointIds: string[] = [];
@@ -329,11 +387,11 @@ export function applyGraphPatch(store: TransactionalStore, goalId: string, ops: 
     const resolve = (id: string) => tempIds.get(id) ?? id;
     function register(tempId: string | undefined, id: string) {
       if (!tempId) return;
-      if (tempIds.has(tempId)) throw new Error(`Duplicate tempId: ${tempId}`);
+      if (tempIds.has(tempId)) throw new InvalidPatchError(`Duplicate tempId: ${tempId}`);
       tempIds.set(tempId, id);
     }
 
-    for (const op of ops) {
+    const applyOp = (op: GraphPatchOp) => {
       switch (op.op) {
         case 'create_task': {
           const task = store.createTask({ goalId, title: op.title, description: op.description });
@@ -359,8 +417,8 @@ export function applyGraphPatch(store: TransactionalStore, goalId: string, ops: 
           break;
         }
         case 'update_point': {
-          const point = requirePoint(store, resolve(op.pointId));
-          if (point.goalId !== goalId) throw new Error('Point does not belong to this goal');
+          const point = store.getPoint(resolve(op.pointId));
+          if (point?.goalId !== goalId) throw new InvalidPatchError(`Point not found in this goal: ${op.pointId}`);
           const title = point.lockedByHuman ? undefined : op.title;
           const prompt = point.lockedByHuman ? undefined : op.prompt;
           const changed = (prompt !== undefined && prompt !== point.prompt) ||
@@ -382,7 +440,23 @@ export function applyGraphPatch(store: TransactionalStore, goalId: string, ops: 
         default:
           throw new Error('Unsupported graph operation');
       }
+    };
+    for (const [i, op] of ops.entries()) {
+      try {
+        applyOp(op);
+      } catch (error) {
+        if (!(error instanceof Error)) throw error;
+        // Change only the message: the router maps the class to a status.
+        error.message = `Operation ${i + 1} (${op.op}): ${error.message}`;
+        // The preview of these operations succeeded, so the graph is what changed.
+        if (expectedPreviewId !== undefined) throw new PreviewChangedError(`${PREVIEW_CHANGED}. ${error.message}`);
+        throw error;
+      }
     }
-    return { createdTaskIds, createdPointIds, staledPointIds: [...staled] };
+    const staledPointIds = [...staled];
+    if (expectedPreviewId !== undefined && expectedPreviewId !== previewId(ops, basis, staledPointIds)) {
+      throw new PreviewChangedError(PREVIEW_CHANGED);
+    }
+    return { createdTaskIds, createdPointIds, staledPointIds };
   });
 }

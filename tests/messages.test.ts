@@ -35,7 +35,7 @@ test('decision save-only label avoids promising no downstream auto-advance', () 
 test('decision waiting-for-exit labels exist in English dictionary', () => {
   assert.equal(dict['等待退出并继续…'], 'Waiting for exit…');
   assert.equal(
-    dict['当前运行正在收尾，提交后将在其退出后继续执行。'],
-    'Current run is finishing; submitting will continue once it exits.',
+    dict['提问的进程仍在运行，系统会自动停止它。若已提交「确认并继续执行」，可点击「停止」缩短等待。'],
+    'The worker that asked is still running. Trifold will stop it automatically. If you’ve submitted Save & run, click Stop to shorten the wait.',
   );
 });

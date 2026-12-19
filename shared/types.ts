@@ -33,13 +33,16 @@ export interface TrifoldSettings {
   maxAutoSpawns: number;
 }
 
-export type PointStatus =
-  | 'pending'
-  | 'running'
-  | 'needs_human'
-  | 'done'
-  | 'stale'
-  | 'failed';
+export const POINT_STATUSES = [
+  'pending',
+  'running',
+  'needs_human',
+  'done',
+  'stale',
+  'failed',
+] as const;
+
+export type PointStatus = (typeof POINT_STATUSES)[number];
 
 export const STALE_CODES = [
   'goal_description_changed',
@@ -457,9 +460,14 @@ export interface PlanResult {
   ops: GraphPatchOp[];
   plannerHarness: HarnessKind;
   applied: boolean;
+  /** Without `apply`, what applying the plan now would outdate. */
   staledPointIds: string[];
   createdPointIds: string[];
   snapshot?: GoalGraphSnapshot;
+  /** Send it when applying: the server refuses if the previewed change no longer has the same effect. */
+  previewId?: string;
+  /** Why the plan cannot be applied as it is. */
+  problem?: string;
 }
 
 export type ContextDelivery = 'inherited_prefix' | 'inline_text' | 'card_and_read';

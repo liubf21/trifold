@@ -9,13 +9,13 @@ import { isDeepStrictEqual } from 'node:util';
 import type { EventBusLike, HarnessRunnerLike, UpdatePointRuntimeInput } from '../../../shared/interfaces.ts';
 import { archivedTaskIds, HARNESSES, HARNESS_NAMES, isHarness } from '../../../shared/types.ts';
 import type {
-  CommitOrganizedGoalsResult, Goal, GoalRemoteConfig, HarnessKind, NativeSessionSummary, OrganizeSessionItem,
+  CommitOrganizedGoalsResult, Goal, GoalRemoteConfig, GraphPatchOp, HarnessKind, NativeSessionSummary, OrganizeSessionItem,
   Point, ReasoningEffort, Run, RunUsage, SessionEvent, TrifoldSettings,
 } from '../../../shared/types.ts';
 import { autoResumeCount, planPointContext } from '../core/context-compiler.ts';
 import { newEventsPath, removeRunEvents } from '../core/events.ts';
 import {
-  gateNotDueReason, getReadyPoints, graphPatchFields, isGraphPatchOp, mergeReason, mergeStaleCodes, propagateStale,
+  gateNotDueReason, getReadyPoints, graphPatchFields, graphPatchProblem, mergeReason, mergeStaleCodes, propagateStale,
   runConclusionPatch, type TransactionalStore,
 } from '../core/graph.ts';
 import { buildDeterministicOrganizePlan, buildOrganizePrompt, validateOrganizePlan } from '../core/session-organizer.ts';
@@ -1028,6 +1028,27 @@ export class HarnessRunner implements HarnessRunnerLike {
     } else await active.finished;
   }
 
+  scheduleAskHumanStop(pointId: string, runId: string, graceMs = 30_000) {
+    const active = this.activeProcesses.get(pointId);
+    if (!active || active.runId !== runId) return;
+    // Give the harness time to flush its native session. Only stop the worker that asked.
+    const timer = setTimeout(() => {
+      if (this.activeProcesses.get(pointId) !== active || active.stopping) return;
+      void this.stopActive(active).catch(error => console.error('Failed to stop asking worker', runId, error));
+      try {
+        const run = this.options.store.getRun(runId);
+        if (run) this.append(run, {
+          timestamp: now(), kind: 'system', title: 'Stopped after ask-human',
+          text: 'Trifold automatically stopped the worker because it did not exit after asking for a decision.',
+          status: 'ok',
+        });
+      } catch (error) {
+        console.warn('Failed to log automatic stop after ask-human', runId, error);
+      }
+    }, graceMs).unref();
+    void active.finished.then(() => clearTimeout(timer));
+  }
+
   async waitForRunExit(pointId: string, runId: string, timeoutMs = 45_000): Promise<void> {
     this.checkDispatch();
     const active = this.activeProcesses.get(pointId);
@@ -1241,10 +1262,12 @@ export class HarnessRunner implements HarnessRunnerLike {
     ].join('\n');
     const plan = await this.planJson(harness, prompt, goal.cwd, 180_000);
     if (!plan || typeof plan !== 'object' || !('summary' in plan) || typeof plan.summary !== 'string' ||
-        !('ops' in plan) || !Array.isArray(plan.ops) || !plan.ops.every(isGraphPatchOp)) {
-      throw new Error('Invalid graph patch from planner');
+        !('ops' in plan)) {
+      throw new Error('Invalid graph patch from planner: expected a summary and ops');
     }
-    return { summary: plan.summary, ops: plan.ops, plannerHarness: harness };
+    const problem = graphPatchProblem(plan.ops);
+    if (problem) throw new Error(`Invalid graph patch from planner: ${problem}`);
+    return { summary: plan.summary, ops: plan.ops as GraphPatchOp[], plannerHarness: harness };
   }
 
   private async planJson(harness: HarnessKind, prompt: string, cwd: string, timeoutMs: number, model?: string) {

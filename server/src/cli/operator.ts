@@ -4,7 +4,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 import { archivedTaskIds, AUTO_SPAWNS, HARNESSES, parseAutoSpawnLimit, REASONING_EFFORTS } from '../../../shared/types.ts';
 import type {
-  Edge, Goal, GoalGraphSnapshot, GoalUsageSummary, HarnessKind, Point, PointContextPlan, Run, Task, TrifoldSettings,
+  Edge, Goal, GoalGraphSnapshot, GraphPatchOp, GoalUsageSummary, HarnessKind, Point, PointContextPlan, Run, Task, TrifoldSettings,
 } from '../../../shared/types.ts';
 import { assessGoal, isCursor } from '../core/attention.ts';
 import type { GoalAttention } from '../core/attention.ts';
@@ -240,9 +240,9 @@ async function launchPlan({ remote }: Goal, points: Point[], override: { harness
 type Plan = Awaited<ReturnType<typeof launchPlan>>;
 
 /** Commands that spend quota or delete data only show what they would do until `--yes` is added. */
-function showPreview(json: boolean | undefined, data: object, lines: string[]) {
+function showPreview(json: boolean | undefined, data: object, lines: string[], next = 'Add --yes to go ahead.') {
   if (json) printJson({ preview: true, ...data });
-  else console.log([...lines, 'Nothing has changed yet. Add --yes to go ahead.'].join('\n'));
+  else console.log([...lines, `Nothing has changed yet. ${next}`].join('\n'));
   process.exitCode = EXIT.preview;
 }
 
@@ -410,10 +410,34 @@ async function createGoal(argv: string[]) {
   console.log(`Created ${goal.title} (${goal.id}) in ${goal.cwd}.`);
 }
 
+/** One line per operation, with the titles of existing Points and of those created earlier in the list. */
+function describeOps(ops: GraphPatchOp[], { tasks, points }: GoalGraphSnapshot): string[] {
+  const names = new Map([...tasks, ...points].map(item => [item.id, item.title]));
+  const name = (id: string) => names.get(id) ?? id;
+  return ops.map(op => {
+    if ('tempId' in op && op.tempId) names.set(op.tempId, op.title);
+    switch (op.op) {
+      case 'create_task': return `  + Task ${op.title}`;
+      case 'create_point': return `  + Point ${op.title} in ${name(op.taskId)}` +
+        (op.dependsOn?.length ? `, after ${op.dependsOn.map(name).join(', ')}` : '');
+      case 'update_point': {
+        const { op: _op, pointId, ...fields } = op;
+        const locked = points.find(p => p.id === pointId)?.lockedByHuman;
+        const keys = Object.keys(fields), ignored = locked ? keys.filter(key => ['title', 'prompt'].includes(key)) : [];
+        return `  ~ Point ${name(pointId)}: ${keys.filter(key => !ignored.includes(key)).join(', ') || 'no change'}` +
+          (ignored.length ? ` (locked: ${ignored.join(' and ')} stay as they are)` : '');
+      }
+      case 'add_edge': return `  ${name(op.fromPointId)} -> ${name(op.toPointId)}`;
+    }
+  });
+}
+
 async function apply(argv: string[]) {
-  const { values } = parseArgs({ args: argv, options: { goal: string, file: string, json: boolean } });
-  if (!values.goal || !values.file) {
-    throw new CliError('Usage: trifold apply --goal <id> --file <ops.json | ->', EXIT.usage);
+  const { values } = parseArgs({
+    args: argv, options: { goal: string, file: string, preview: boolean, 'preview-id': string, json: boolean },
+  });
+  if (!values.goal || !values.file || (values.preview && values['preview-id'] !== undefined)) {
+    throw new CliError('Usage: trifold apply --goal <id> --file <ops.json | -> [--preview | --preview-id <id>]', EXIT.usage);
   }
   let ops: unknown;
   try {
@@ -422,9 +446,20 @@ async function apply(argv: string[]) {
     throw new CliError(`Cannot read the operations: ${(error as Error).message}`, EXIT.usage);
   }
   if (!Array.isArray(ops)) throw new CliError('Expected a JSON array of operations.', EXIT.usage);
+  const path = `goals/${id(values.goal)}`;
+  if (values.preview) {
+    const { staledPointIds, previewId } = await request<{ staledPointIds: string[]; previewId: string }>(`${path}/preview-patch`, { ops });
+    const graph = await request<GoalGraphSnapshot>(`${path}/graph`);
+    const stale = graph.points.filter(p => staledPointIds.includes(p.id));
+    return showPreview(values.json, { previewId, operations: ops.length, stale: stale.map(summary) }, [
+      `Would apply ${ops.length} operations:`, ...describeOps(ops, graph),
+      ...(stale.length ? ['These finished Points would become stale or ask for a decision again:',
+        ...stale.map(p => `  ${p.id} ${p.title}`)] : []),
+    ], `To apply exactly this, use --preview-id ${previewId} instead of --preview.`);
+  }
   const { createdTaskIds, createdPointIds, staledPointIds, snapshot } = await request<{
     createdTaskIds: string[]; createdPointIds: string[]; staledPointIds: string[]; snapshot: GoalGraphSnapshot;
-  }>(`goals/${id(values.goal)}/apply-patch`, { ops });
+  }>(`${path}/apply-patch`, { ops, previewId: values['preview-id'] });
   const tasks = snapshot.tasks.filter(t => createdTaskIds.includes(t.id)).map(({ id, title }) => ({ id, title }));
   const points = snapshot.points.filter(p => createdPointIds.includes(p.id)).map(summary);
   if (values.json) return printJson({ tasks, points, staledPointIds });

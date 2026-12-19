@@ -441,7 +441,7 @@ export function fetchPointSession(
 
 export function applyGoalPatch(
   goalId: string,
-  body: { ops: GraphPatchOp[]; reason?: string },
+  body: { ops: GraphPatchOp[]; reason?: string; previewId?: string },
 ): Promise<{
   createdTaskIds: string[];
   createdPointIds: string[];
@@ -451,6 +451,15 @@ export function applyGoalPatch(
   return requestJson(`/api/goals/${encodeURIComponent(goalId)}/apply-patch`, {
     method: 'POST',
     body: JSON.stringify(body),
+  });
+}
+
+export function previewGoalPatch(
+  goalId: string, ops: GraphPatchOp[],
+): Promise<{ staledPointIds: string[]; previewId: string }> {
+  return requestJson(`/api/goals/${encodeURIComponent(goalId)}/preview-patch`, {
+    method: 'POST',
+    body: JSON.stringify({ ops }),
   });
 }
 
