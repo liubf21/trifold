@@ -458,7 +458,10 @@ export type GraphPatchOp =
   /** Removes the Point with its edges and Run history. Refused for a human-locked or running Point. */
   | { op: 'delete_point'; pointId: string }
   /** Moves the Point to another Task of the same Goal, keeping its edges. Refused for a running Point. */
-  | { op: 'move_point'; pointId: string; taskId: string };
+  | { op: 'move_point'; pointId: string; taskId: string }
+  /** A new description outdates the Task's finished Points, as a manual edit does. */
+  | { op: 'update_task'; taskId: string; title?: string; description?: string }
+  | { op: 'archive_task'; taskId: string };
 
 export interface PlanResult {
   summary: string;
