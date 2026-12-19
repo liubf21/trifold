@@ -2490,13 +2490,18 @@ if (args.includes('--tools')) {
 if (!prompt.includes('Point:') || args[args.indexOf('--permission-mode') + 1] !== 'bypassPermissions') process.exit(5);
 fs.writeFileSync(${JSON.stringify(projects)} + '/' + id + '.jsonl', '{}');
 send({type:'stream_event',event:{type:'content_block_delta',delta:{type:'text_delta',text:'Work'}}});
-setTimeout(() => {
+// The next stored event replaces the live text, so it waits until the test has seen the delta (10 s at most).
+const seen = ${JSON.stringify(join(projects, 'delta-seen'))}, began = Date.now();
+const wait = setInterval(() => {
+if (!fs.existsSync(seen) && Date.now() - began < 10000) return;
+clearInterval(wait);
+fs.rmSync(seen, { force: true });
 send({type:'assistant',message:{content:[{type:'text',text:'Working'}]}});
 const result = JSON.stringify(args);
 send({type:'assistant',message:{content:[{type:'text',text:result}]}});
 const spent = (n, cost) => ({m:{inputTokens:n,cacheReadInputTokens:0,cacheCreationInputTokens:0,outputTokens:1,costUSD:cost}});
 for (const since of [spent(100, 0.5), {}, spent(20, 0.25)]) send({type:'result',is_error:false,result,usage:{input_tokens:7},model_usage_since_last_result:since});
-}, 200);
+}, 20);
 `, { mode: 0o755 });
   const deltas: unknown[] = [];
   const create = (title: string, ...dependsOn: string[]) =>
@@ -2506,7 +2511,10 @@ for (const since of [spent(100, 0.5), {}, spent(20, 0.25)]) send({type:'result',
       const publish = bus.publish.bind(bus);
       bus.publish = event => {
         publish(event);
-        if (event.type === 'run.delta' && event.pointId === pointId) deltas.push(event.payload);
+        if (event.type === 'run.delta' && event.pointId === pointId) {
+          deltas.push(event.payload);
+          writeFileSync(join(projects, 'delta-seen'), '');
+        }
         if (event.type === 'run.completed' && event.pointId === pointId) resolve();
       };
     });
