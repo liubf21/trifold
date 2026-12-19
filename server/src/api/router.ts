@@ -10,8 +10,8 @@ import type {
   UpdateGoalInput, UpdatePointInput, UpdateTaskInput,
 } from '../../../shared/interfaces.ts';
 import {
-  AUTO_SPAWNS, isAutoSpawnLimit, isHarness, isReasoningEffort, isStaleCode, PERMISSION_MODES, REASONING_EFFORTS, SESSION_EVENT_KINDS,
-  type Edge, type Point, type GoalRemoteConfig, type HarnessKind, type OrganizedGoalDraft, type ReasoningEffort,
+  AUTO_SPAWNS, isAutoSpawnLimit, isHarness, isReasoningEffort, isStaleCode, PERMISSION_MODES, POINT_STATUSES, REASONING_EFFORTS, SESSION_EVENT_KINDS,
+  type Edge, type GraphPatchOp, type Point, type PointConclusion, type PreviousPlan, type PointQuestion, type GoalRemoteConfig, type HarnessKind, type OrganizedGoalDraft, type PointStatus, type ReasoningEffort,
   type Run, type SessionEvent, type SessionEventKind, type SshHostEntry, type SshTestResult, type StaleCode,
 } from '../../../shared/types.ts';
 import { isActiveHumanGate } from '../../../shared/human-gate.ts';
@@ -28,7 +28,7 @@ import {
   gateNotDueReason, questionId, runConclusionPatch, runDriftReason,
   TASK_DESCRIPTION_CHANGED,
   EdgeConflictError, outdatedPatch,
-  isGraphPatchOp,
+  graphPatchProblem, InvalidPatchError, PreviewChangedError, previewGraphPatch, REVIEWED_OPS,
   type TransactionalStore,
 } from '../core/graph.ts';
 import {
@@ -156,7 +156,7 @@ interface RouterDeps {
   };
   runner: Pick<
     HarnessRunner,
-    keyof HarnessRunnerLike | 'selectWave' | 'isLaunching' | 'getActivePlannerCount' | 'getLaunchingCount' | 'isReloading' | 'beginDrain' | 'waitForRunExit'
+    keyof HarnessRunnerLike | 'selectWave' | 'isLaunching' | 'getActivePlannerCount' | 'getLaunchingCount' | 'isReloading' | 'beginDrain' | 'waitForRunExit' | 'scheduleAskHumanStop'
   >;
   staticDir: string;
   apiUrl?: string;
@@ -178,6 +178,7 @@ const MIME_TYPES: Record<string, string> = {
   '.jpg': 'image/jpeg',
   '.woff2': 'font/woff2',
   '.woff': 'font/woff',
+  '.ttf': 'font/ttf',
   '.ico': 'image/x-icon',
 };
 
@@ -192,6 +193,94 @@ function sendJson(res: http.ServerResponse, status: number, data: unknown): void
 
 function sendError(res: http.ServerResponse, status: number, error: string): void {
   sendJson(res, status, { error });
+}
+
+const CONCLUSION_SOURCES = ['agent_commit', 'stream_extract', 'human_edit', 'native_import'] as const;
+
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every(item => typeof item === 'string');
+}
+
+function sameStringArray(a: unknown, b: unknown): boolean {
+  // Either side may come from a record saved before PATCH validated these arrays.
+  return Array.isArray(a) && Array.isArray(b) &&
+    a.length === b.length && a.every((item, i) => item === b[i]);
+}
+
+function samePointConclusion(a: PointConclusion | null, b: PointConclusion | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.summary === b.summary &&
+    a.source === b.source &&
+    a.updatedAt === b.updatedAt &&
+    sameStringArray(a.artifacts, b.artifacts) &&
+    sameStringArray(a.highlights, b.highlights);
+}
+
+interface ParsedPointConclusion {
+  summary: string;
+  artifacts: string[];
+  highlights: string[];
+  updatedAt?: string;
+  source: PointConclusion['source'];
+}
+
+interface ParsedPointQuestion {
+  question: string;
+  options: string[];
+  askedAt?: string;
+}
+
+function parsePointConclusion(value: unknown): ParsedPointConclusion | null {
+  if (value === null) return null;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new InvalidRequestError('conclusion must be an object or null');
+  }
+  const c = value as Record<string, unknown>;
+  if (typeof c.summary !== 'string') {
+    throw new InvalidRequestError('conclusion.summary must be a string');
+  }
+  if (!isStringArray(c.artifacts)) {
+    throw new InvalidRequestError('conclusion.artifacts must be a string array');
+  }
+  if (!isStringArray(c.highlights)) {
+    throw new InvalidRequestError('conclusion.highlights must be a string array');
+  }
+  if (c.updatedAt !== undefined && typeof c.updatedAt !== 'string') {
+    throw new InvalidRequestError('conclusion.updatedAt must be a string');
+  }
+  if (c.source !== undefined && (typeof c.source !== 'string' || !(CONCLUSION_SOURCES as readonly string[]).includes(c.source))) {
+    throw new InvalidRequestError(`conclusion.source must be one of: ${CONCLUSION_SOURCES.join(', ')}`);
+  }
+  return {
+    summary: c.summary,
+    artifacts: [...c.artifacts],
+    highlights: [...c.highlights],
+    ...(typeof c.updatedAt === 'string' && { updatedAt: c.updatedAt }),
+    source: (c.source as PointConclusion['source'] | undefined) ?? 'human_edit',
+  };
+}
+
+function parsePointQuestion(value: unknown): ParsedPointQuestion | null {
+  if (value === null) return null;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new InvalidRequestError('pendingQuestion must be an object or null');
+  }
+  const q = value as Record<string, unknown>;
+  if (typeof q.question !== 'string') {
+    throw new InvalidRequestError('pendingQuestion.question must be a string');
+  }
+  if (q.options !== undefined && !isStringArray(q.options)) {
+    throw new InvalidRequestError('pendingQuestion.options must be a string array');
+  }
+  if (q.askedAt !== undefined && typeof q.askedAt !== 'string') {
+    throw new InvalidRequestError('pendingQuestion.askedAt must be a string');
+  }
+  return {
+    question: q.question,
+    options: q.options ? [...q.options] : [],
+    ...(typeof q.askedAt === 'string' && { askedAt: q.askedAt }),
+  };
 }
 
 function validInheritStrategy(value: unknown): value is InheritStrategy | undefined {
@@ -263,6 +352,11 @@ async function readJsonBody<T = Record<string, unknown>>(req: http.IncomingMessa
   return JSON.parse(raw) as T;
 }
 
+function isWithinDir(root: string, target: string): boolean {
+  const rel = path.relative(root, target);
+  return rel !== '' && rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel);
+}
+
 function serveStatic(res: http.ServerResponse, staticDir: string, pathname: string): void {
   if (!fs.existsSync(staticDir)) {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -273,22 +367,80 @@ function serveStatic(res: http.ServerResponse, staticDir: string, pathname: stri
     return;
   }
 
-  const safePath = path.normalize(pathname).replace(/^(\.\.[/\\])+/, '');
-  let filePath = path.join(staticDir, safePath === '/' ? 'index.html' : safePath);
-  if (!filePath.startsWith(staticDir)) {
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(pathname);
+  } catch {
+    sendError(res, 400, 'Invalid path encoding');
+    return;
+  }
+  if (decoded.includes('\0')) {
+    sendError(res, 400, 'Invalid path');
+    return;
+  }
+
+  const root = path.resolve(staticDir);
+  const candidate = path.resolve(root, decoded.startsWith('/') ? '.' + decoded : decoded);
+  if (candidate !== root && !isWithinDir(root, candidate)) {
     sendError(res, 403, 'Forbidden');
     return;
   }
-  if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
-    filePath = path.join(staticDir, 'index.html');
+
+  let filePath = candidate;
+  try {
+    if (!fs.statSync(filePath, { throwIfNoEntry: false })?.isFile()) {
+      filePath = path.join(root, 'index.html');
+      if (!fs.statSync(filePath, { throwIfNoEntry: false })?.isFile()) {
+        sendError(res, 404, 'Not found');
+        return;
+      }
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENAMETOOLONG' || code === 'EINVAL') {
+      sendError(res, 400, 'Invalid path');
+    } else if (code === 'ENOENT' || code === 'ENOTDIR') {
+      sendError(res, 404, 'Not found');
+    } else {
+      sendError(res, 500, 'Failed to read static file');
+    }
+    return;
   }
-  if (!fs.existsSync(filePath)) {
+
+  let realRoot: string;
+  let realFile: string;
+  try {
+    realRoot = fs.realpathSync(root);
+    realFile = fs.realpathSync(filePath);
+  } catch {
     sendError(res, 404, 'Not found');
     return;
   }
-  const ext = path.extname(filePath).toLowerCase();
-  res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'application/octet-stream' });
-  fs.createReadStream(filePath).pipe(res);
+  if (!isWithinDir(realRoot, realFile)) {
+    sendError(res, 403, 'Forbidden');
+    return;
+  }
+
+  const ext = path.extname(realFile).toLowerCase();
+  const stream = fs.createReadStream(realFile);
+  stream.on('error', (error: NodeJS.ErrnoException) => {
+    if (!res.headersSent) {
+      sendError(res, error.code === 'ENOENT' ? 404 : 500, error.code === 'ENOENT' ? 'Not found' : 'Failed to read static file');
+    } else {
+      res.destroy();
+    }
+  });
+  res.on('close', () => {
+    if (!res.writableEnded) stream.destroy();
+  });
+  stream.once('open', () => {
+    if (res.writableEnded || res.destroyed) {
+      stream.destroy();
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'application/octet-stream' });
+    stream.pipe(res);
+  });
 }
 
 function parseUrl(value: string): URL | null {
@@ -838,13 +990,32 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           return;
         }
 
-        if (sub === 'apply-patch' && method === 'POST') {
+        // A path of its own, not a flag: a server without it answers 404 instead of writing.
+        if ((sub === 'apply-patch' || sub === 'preview-patch') && method === 'POST') {
           if (!store.getGoal(goalId)) return sendError(res, 404, 'Goal not found');
-          const body = await readJsonBody<{ ops?: unknown; reason?: string }>(req);
-          if (!Array.isArray(body.ops) || !body.ops.every(isGraphPatchOp)) {
-            return sendError(res, 400, 'Invalid graph patch');
+          const body = await readJsonBody<{ ops?: unknown; reason?: string; previewId?: unknown }>(req);
+          const problem = graphPatchProblem(body.ops);
+          if (problem) return sendError(res, 400, `Invalid graph patch: ${problem}`);
+          if (body.previewId !== undefined && typeof body.previewId !== 'string') {
+            return sendError(res, 400, 'previewId must be a string');
           }
-          const resPatch = applyGraphPatch(store, goalId, body.ops, body.reason || '应用图谱改动预览');
+          const ops = body.ops as GraphPatchOp[];
+          // A launch that has not reached the store yet also blocks a delete.
+          const doomed = () => {
+            const tasks = new Set(ops.flatMap(op => op.op === 'delete_task' ? [op.taskId] : []));
+            return [
+              ...ops.flatMap(op => op.op === 'delete_point' ? store.getPoint(op.pointId) ?? [] : []),
+              ...tasks.size ? store.listPoints(goalId).filter(p => tasks.has(p.taskId)) : [],
+              // A Point moved into a Task that the same patch deletes goes with it.
+              ...ops.flatMap(op => op.op === 'move_point' && tasks.has(op.taskId) ? store.getPoint(op.pointId) ?? [] : []),
+            ];
+          };
+          if (sub === 'preview-patch') {
+            // Checked on its own: inside another transaction the preview could not roll back.
+            deleteIdle(doomed, () => null);
+            return sendJson(res, 200, previewGraphPatch(store, goalId, ops));
+          }
+          const resPatch = deleteIdle(doomed, () => applyGraphPatch(store, goalId, ops, body.reason || '应用图谱改动预览', body.previewId as string | undefined));
           eventBus.publish({ type: 'graph.changed', goalId });
           const snapshot = store.getGoalGraphSnapshot(goalId, runner.getLiveRunIds()) || undefined;
           sendJson(res, 200, { ...resPatch, snapshot });
@@ -857,21 +1028,57 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             instruction?: string;
             harness?: HarnessKind;
             apply?: boolean;
+            previous?: unknown;
           }>(req);
           if (!body.instruction?.trim()) return sendError(res, 400, 'instruction is required');
-          const plan = await runner.planGraph({
-            goalId,
-            instruction: body.instruction.trim(),
-            harness: body.harness,
-          });
+          const { previous } = body;
+          if (previous !== undefined) {
+            const p = previous as Partial<Record<keyof PreviousPlan, unknown>> | null;
+            if (!p || typeof p !== 'object' || typeof p.summary !== 'string' || !Array.isArray(p.instructions) ||
+                !p.instructions.every(i => typeof i === 'string')) {
+              return sendError(res, 400, 'previous needs instructions (strings), summary and ops');
+            }
+            const problem = graphPatchProblem(p.ops);
+            if (problem) return sendError(res, 400, `Invalid previous plan: ${problem}`);
+          }
+          // The caller cancels by dropping the request: stop the planner and leave no preview.
+          const cancel = new AbortController();
+          res.once('close', () => { if (!res.writableEnded) cancel.abort(); });
+          let plan;
+          try {
+            plan = await runner.planGraph({
+              goalId,
+              instruction: body.instruction.trim(),
+              harness: body.harness,
+              previous: previous as PreviousPlan | undefined,
+              signal: cancel.signal,
+            });
+          } catch (error) {
+            if (cancel.signal.aborted) return;
+            throw error;
+          }
+          if (cancel.signal.aborted) return;
           let staledPointIds: string[] = [];
           let createdPointIds: string[] = [];
-          const applied = Boolean(body.apply);
+          // A plan that deletes is never applied unseen: the caller reviews it and sends it to apply-patch.
+          const applied = Boolean(body.apply) && !plan.ops.some(op => REVIEWED_OPS.includes(op.op));
           if (applied && plan.ops.length > 0) {
             const resPatch = applyGraphPatch(store, goalId, plan.ops, `自然语言改图: ${body.instruction.trim().slice(0, 60)}`);
             staledPointIds = resPatch.staledPointIds;
             createdPointIds = resPatch.createdPointIds;
             eventBus.publish({ type: 'graph.changed', goalId });
+          }
+          let previewId: string | undefined, problem: string | undefined;
+          let removal = {};
+          if (!applied) {
+            // The plan is paid for: return it with the reason instead of failing the request.
+            try {
+              let preview;
+              ({ staledPointIds, previewId, ...preview } = previewGraphPatch(store, goalId, plan.ops));
+              removal = preview;
+            } catch (error) {
+              problem = error instanceof Error ? error.message : String(error);
+            }
           }
           const snapshot = applied
             ? store.getGoalGraphSnapshot(goalId, runner.getLiveRunIds()) || undefined
@@ -882,6 +1089,9 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             staledPointIds,
             createdPointIds,
             snapshot,
+            previewId,
+            problem,
+            ...removal,
           });
           return;
         }
@@ -983,9 +1193,13 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
       const edgeMatch = pathname.match(/^\/api\/edges\/([^/]+)$/);
       if (edgeMatch && method === 'DELETE') {
         const edgeId = decodeURIComponent(edgeMatch[1]);
-        const ok = store.deleteEdge(edgeId);
-        if (!ok) return sendError(res, 404, 'Edge not found');
-        eventBus.publish({ type: 'graph.changed' });
+        const edge = store.transaction(() => {
+          const existing = store.getEdge(edgeId);
+          if (!existing || !store.deleteEdge(edgeId)) return null;
+          return existing;
+        });
+        if (!edge) return sendError(res, 404, 'Edge not found');
+        eventBus.publish({ type: 'graph.changed', goalId: edge.goalId });
         sendJson(res, 200, { ok: true });
         return;
       }
@@ -997,51 +1211,145 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
         const sub = pointMatch[2] || '';
 
         if (!sub && method === 'PATCH') {
-          const body = await readJsonBody<UpdatePointInput>(req);
-          const existing = store.getPoint(pointId);
-          if (!existing) return sendError(res, 404, 'Point not found');
-          if (body.lockedByHuman !== undefined && typeof body.lockedByHuman !== 'boolean') {
-            return sendError(res, 400, 'lockedByHuman must be a boolean');
+          const body = await readJsonBody<Record<string, unknown>>(req);
+          if (!body || typeof body !== 'object' || Array.isArray(body)) {
+            return sendError(res, 400, 'Expected a point patch object');
           }
-          if (body.staleCodes !== undefined && (!Array.isArray(body.staleCodes) || !body.staleCodes.every(isStaleCode))) {
-            return sendError(res, 400, 'staleCodes must be an array of valid stale codes');
+          const patch: UpdatePointInput = {};
+          if (body.title !== undefined) {
+            if (typeof body.title !== 'string' || !body.title.trim()) {
+              return sendError(res, 400, 'title must be a non-empty string');
+            }
+            patch.title = body.title.trim();
           }
-          if (body.taskId !== undefined && body.taskId !== existing.taskId) {
-            const conflict = activeMoveConflict(existing, runner);
-            if (conflict) return sendError(res, 409, conflict);
+          if (body.prompt !== undefined) {
+            if (typeof body.prompt !== 'string') return sendError(res, 400, 'prompt must be a string');
+            patch.prompt = body.prompt;
           }
-          const promptChanged = typeof body.prompt === 'string' && body.prompt !== existing.prompt;
-          const conclusionChanged =
-            body.conclusion !== undefined &&
-            JSON.stringify(body.conclusion) !== JSON.stringify(existing.conclusion);
-          const semanticChanged = promptChanged || conclusionChanged;
-          const invalidate = promptChanged && !conclusionChanged && !body.status && existing.status === 'done';
-          // Editing a question cannot manufacture a worker request or an answer.
-          const asked = existing.pendingQuestion;
-          if (body.pendingQuestion) {
-            const { question, options, askedAt } = body.pendingQuestion;
-            body.pendingQuestion = {
-              question, options, askedAt, runId: asked?.runId ?? null, answeredAt: asked?.answeredAt,
-              answer: question === asked?.question ? asked?.answer : undefined,
-            };
-          } else if (body.pendingQuestion === undefined && asked?.answeredAt && conclusionChanged) {
-            // The recorded answer no longer says what was decided.
-            body.pendingQuestion = { ...asked, answer: undefined };
+          if (body.lockedByHuman !== undefined) {
+            if (typeof body.lockedByHuman !== 'boolean') return sendError(res, 400, 'lockedByHuman must be a boolean');
+            patch.lockedByHuman = body.lockedByHuman;
           }
-          const updated = store.updatePoint(pointId, {
-            ...body,
-            lockedByHuman: body.lockedByHuman ?? (promptChanged ? true : undefined),
-            ...(invalidate && outdatedPatch(existing, '节点指令已更新')),
-            bumpVersion: semanticChanged,
-          })!;
+          if (body.harness !== undefined) {
+            if (!isHarness(body.harness)) return sendError(res, 400, 'Invalid harness');
+            patch.harness = body.harness;
+          }
+          if (body.model !== undefined) {
+            if (body.model !== null && typeof body.model !== 'string') {
+              return sendError(res, 400, 'model must be a string or null');
+            }
+            patch.model = body.model;
+          }
+          if (body.effort !== undefined) {
+            if (body.effort !== null && !isReasoningEffort(body.effort)) {
+              return sendError(res, 400, `effort must be one of: ${REASONING_EFFORTS.join(', ')} or null`);
+            }
+            patch.effort = body.effort;
+          }
+          if (body.status !== undefined) {
+            if (typeof body.status !== 'string' || !(POINT_STATUSES as readonly string[]).includes(body.status)) {
+              return sendError(res, 400, `status must be one of: ${POINT_STATUSES.join(', ')}`);
+            }
+            patch.status = body.status as PointStatus;
+          }
+          if (body.staleReason !== undefined) {
+            if (body.staleReason !== null && typeof body.staleReason !== 'string') {
+              return sendError(res, 400, 'staleReason must be a string or null');
+            }
+            patch.staleReason = body.staleReason;
+          }
+          if (body.staleCodes !== undefined) {
+            if (!Array.isArray(body.staleCodes) || !body.staleCodes.every(isStaleCode)) {
+              return sendError(res, 400, 'staleCodes must be an array of valid stale codes');
+            }
+            patch.staleCodes = [...body.staleCodes];
+          }
+          if (body.taskId !== undefined) {
+            if (typeof body.taskId !== 'string' || !body.taskId.trim()) {
+              return sendError(res, 400, 'taskId must be a non-empty string');
+            }
+            patch.taskId = body.taskId.trim();
+          }
+          const conclusionInput = body.conclusion !== undefined ? parsePointConclusion(body.conclusion) : undefined;
+          const questionInput = body.pendingQuestion !== undefined ? parsePointQuestion(body.pendingQuestion) : undefined;
 
-          const reason = conclusionChanged
-            ? `上游节点「${updated.title}」结论已手动修订 (v${updated.version})`
-            : `上游节点「${updated.title}」指令变更 (v${updated.version})`;
-          const staledPointIds = semanticChanged ? propagateStale(store, pointId, reason) : [];
+          const result = store.transaction(() => {
+            const existing = store.getPoint(pointId);
+            if (!existing) return null;
+            if (patch.taskId !== undefined && patch.taskId !== existing.taskId) {
+              const conflict = activeMoveConflict(existing, runner);
+              if (conflict) throw new PointRunConflictError(conflict);
+              if (store.getTask(patch.taskId)?.goalId !== existing.goalId) {
+                throw new InvalidTargetTaskError(`Task not found in target goal: ${patch.taskId}`);
+              }
+            }
+            let nextConclusion: PointConclusion | null | undefined;
+            if (conclusionInput === null) {
+              nextConclusion = null;
+            } else if (conclusionInput) {
+              const prev = existing.conclusion;
+              const sameContent = prev !== null &&
+                prev.summary === conclusionInput.summary &&
+                prev.source === conclusionInput.source &&
+                sameStringArray(prev.artifacts, conclusionInput.artifacts) &&
+                sameStringArray(prev.highlights, conclusionInput.highlights);
+              nextConclusion = {
+                summary: conclusionInput.summary,
+                artifacts: conclusionInput.artifacts,
+                highlights: conclusionInput.highlights,
+                updatedAt: conclusionInput.updatedAt ??
+                  (sameContent && typeof prev.updatedAt === 'string' ? prev.updatedAt : new Date().toISOString()),
+                source: conclusionInput.source,
+              };
+            }
+            const promptChanged = typeof patch.prompt === 'string' && patch.prompt !== existing.prompt;
+            const conclusionChanged =
+              nextConclusion !== undefined &&
+              !samePointConclusion(nextConclusion, existing.conclusion);
+            const semanticChanged = promptChanged || conclusionChanged;
+            const invalidate = promptChanged && !conclusionChanged && !patch.status && existing.status === 'done';
+            // Editing a question cannot manufacture a worker request or an answer.
+            const asked = existing.pendingQuestion;
+            let pendingQuestion: PointQuestion | null | undefined;
+            if (questionInput === null) {
+              pendingQuestion = null;
+            } else if (questionInput) {
+              const { question, options } = questionInput;
+              const sameQuestion = asked !== null &&
+                asked.question === question &&
+                sameStringArray(asked.options, options);
+              pendingQuestion = {
+                question, options,
+                askedAt: questionInput.askedAt ??
+                  (sameQuestion && typeof asked.askedAt === 'string' ? asked.askedAt : new Date().toISOString()),
+                runId: asked?.runId ?? null, answeredAt: asked?.answeredAt,
+                answer: question === asked?.question ? asked?.answer : undefined,
+              };
+            } else if (asked?.answeredAt && conclusionChanged) {
+              // The recorded answer no longer says what was decided.
+              pendingQuestion = { ...asked, answer: undefined };
+            }
+            // Self-invalidation replaces the display reason, but must honor explicit code edits.
+            const staleCodes = patch.staleCodes ?? (patch.staleReason === null ? [] : existing.staleCodes);
+            const updated = store.updatePoint(pointId, {
+              ...patch,
+              ...(nextConclusion !== undefined && { conclusion: nextConclusion }),
+              ...(pendingQuestion !== undefined && { pendingQuestion }),
+              lockedByHuman: patch.lockedByHuman ?? (promptChanged ? true : undefined),
+              ...(invalidate && outdatedPatch({ ...existing, staleCodes }, '节点指令已更新')),
+              bumpVersion: semanticChanged,
+            })!;
 
-          eventBus.publish({ type: 'graph.changed', goalId: existing.goalId, pointId });
-          sendJson(res, 200, { point: updated, staledPointIds });
+            const reason = conclusionChanged
+              ? `上游节点「${updated.title}」结论已手动修订 (v${updated.version})`
+              : `上游节点「${updated.title}」指令变更 (v${updated.version})`;
+            const staledPointIds = semanticChanged ? propagateStale(store, pointId, reason) : [];
+            return { goalId: existing.goalId, point: updated, staledPointIds };
+          });
+          if (!result) return sendError(res, 404, 'Point not found');
+
+          eventBus.publish({ type: 'graph.changed', goalId: result.goalId, pointId });
+          sendJson(res, 200, { point: result.point, staledPointIds: result.staledPointIds });
           return;
         }
 
@@ -1148,7 +1456,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
               bumpVersion: true,
             })!;
             staledPointIds = propagateStale(store, pointId, `上游节点「${updated.title}」已拍板 (v${updated.version})`);
-            return updated;
+            return { point: updated, answer: { text: answer, runId: askedBy } };
           });
 
           let run;
@@ -1420,6 +1728,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           });
           if (!asked) return sendError(res, 409, 'Active run no longer matches ask-human');
           const { point: updated, activeRun } = asked;
+          runner.scheduleAskHumanStop(pointId, activeRun.id);
           publishGraphOp(activeRun, { title: '发起人类拍板请求 (ask-human)', text: body.question.trim() }, now);
           eventBus.publish({ type: 'graph.changed', goalId: existing.goalId, pointId });
           sendJson(res, 200, { point: updated });
@@ -1431,14 +1740,14 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       if (err instanceof TargetGoalNotFoundError) return sendError(res, 404, message);
-      if (err instanceof InvalidRequestError || err instanceof InvalidPointEffortError || err instanceof InvalidEdgeEndpointError ||
+      if (err instanceof InvalidRequestError || err instanceof InvalidPatchError || err instanceof InvalidPointEffortError || err instanceof InvalidEdgeEndpointError ||
           err instanceof InvalidTargetTaskError || err instanceof InvalidNativeSessionError ||
           err instanceof InvalidRemoteConfigError) return sendError(res, 400, message);
       if (err instanceof RemoteSessionChangedError) return sendError(res, 409, message);
       if (err instanceof RemoteSessionTooLargeError) return sendError(res, 413, message);
       if (err instanceof SessionPlannerError || err instanceof SshPrecheckError ||
           err instanceof SshDirectoryError || err instanceof SshReadError) return sendError(res, 502, message);
-      const conflict = err instanceof EdgeConflictError || err instanceof WorkerConflictError || err instanceof PointRunConflictError;
+      const conflict = err instanceof EdgeConflictError || err instanceof PreviewChangedError || err instanceof WorkerConflictError || err instanceof PointRunConflictError;
       sendError(res, conflict ? 409 : 500, message);
     }
   };

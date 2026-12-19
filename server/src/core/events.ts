@@ -282,6 +282,8 @@ export class TrifoldEventBus implements EventBusLike {
         // Keep complete events for paging, but always make progress on an oversized first event.
         if (view.events.length) continue;
       }
+      // A truncated preview cannot distinguish prompts with identical prefixes.
+      if (previewChars && event.kind === 'user' && event.text === run.compiledPrompt) event.promptEcho = true;
       truncateText(event, Math.min(length, remaining));
       remaining -= event.text.length;
       view.events.push(event);

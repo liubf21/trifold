@@ -16,7 +16,7 @@ import { promisify } from 'node:util';
 import { zstdCompressSync } from 'node:zlib';
 import type {
   CommitOrganizedGoalsResult, HarnessKind, HarnessStatus, NativeSessionSummary, OrganizeSessionItem, OrganizeSessionsPlan,
-  RemoteSessionSummary, SessionEvent, SessionView, ReasoningEffort,
+  PlanResult, RemoteSessionSummary, SessionEvent, SessionView, ReasoningEffort,
 } from '../shared/types.ts';
 import { HARNESSES } from '../shared/types.ts';
 import { createRequestHandler } from '../server/src/api/router.ts';
@@ -1375,12 +1375,14 @@ test('answer-and-resume carries a revised Goal brief to the worker that asked', 
   await completed;
   const [resumed] = store.listRunsForPoint(pointId);
   assert.equal(resumed.sessionStrategy, 'resume_self');
+  assert.deepEqual(resumed.answer, { text: 'UTC', runId: run.id });
+  assert.equal(run.answer, null);
   assert.match(resumed.compiledPrompt, /Use the revised brief/);
   assert.match(resumed.compiledPrompt, /UTC/);
 });
 
 test('answer with rerunPoint waits for the exiting asking worker before resuming', { timeout: 10000 }, async t => {
-  const { goalId, store, runner, bin, create, apiUrl } = await httpFixture(t);
+  const { goalId, store, bus, runner, bin, create, apiUrl } = await httpFixture(t);
   const pointId = create('AskLive');
   const release = join(store.dataDir, 'release-worker');
   const log = join(store.dataDir, 'runs.log');
@@ -1433,9 +1435,66 @@ fs.appendFileSync(${JSON.stringify(log)}, (resume ? 'start:2\\n' : 'start:1\\n')
   assert.equal(res.status, 200);
   while (runner.getLiveRunIds().length) await new Promise(r => setTimeout(r, 15));
   assert.equal(readFileSync(log, 'utf8'), 'start:1\nexit:1\nstart:2\nexit:2\n');
-  const [resumed] = store.listRunsForPoint(pointId);
+  const [resumed, original] = store.listRunsForPoint(pointId);
+  assert.ok(!bus.readSessionEvents(original.eventsPath).some(e => e.title === 'Stopped after ask-human'));
   assert.equal(resumed.sessionStrategy, 'resume_self');
   assert.match(resumed.compiledPrompt, /Yes/);
+});
+
+test('ask-human stops workers that stay alive and resumes only the one answered with rerunPoint', { timeout: 20000 }, async t => {
+  const { goalId, store, bus, runner, bin, create, apiUrl } = await httpFixture(t);
+  const schedule = runner.scheduleAskHumanStop.bind(runner);
+  t.mock.method(runner, 'scheduleAskHumanStop', (id: string, runId: string) => schedule(id, runId, 1000));
+  const pointId = create('AskAndHang'), unanswered = create('StillWaiting');
+  writeFileSync(bin, `#!/usr/bin/env node
+const { TRIFOLD_API_URL, TRIFOLD_POINT_ID, TRIFOLD_RUN_ID } = process.env;
+if (process.argv.includes('resume')) {
+  console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'Continued' } }));
+} else {
+  console.log(JSON.stringify({ type: 'thread.started', thread_id: 'thread-' + TRIFOLD_POINT_ID }));
+  if (TRIFOLD_POINT_ID === ${JSON.stringify(pointId)}) process.on('SIGTERM', () => {});
+  fetch(TRIFOLD_API_URL + '/api/points/' + TRIFOLD_POINT_ID + '/agent/ask-human', {
+    method: 'POST', body: JSON.stringify({ question: 'Which zone?', runId: TRIFOLD_RUN_ID }),
+  }).then(res => {
+    if (!res.ok) process.exit(1);
+    setInterval(() => {}, 1000);
+  });
+}
+`, { mode: 0o755 });
+  try {
+    await runner.startPointRun({ pointId: unanswered });
+    const { run } = await runner.startPointRun({ pointId });
+    await t.waitFor(() => {
+      for (const id of [pointId, unanswered]) assert.equal(store.getPoint(id)?.status, 'needs_human');
+    }, { timeout: 5000 });
+    const gate = store.getGoalGraphSnapshot(goalId, [])!.points.find(p => p.id === pointId)!;
+    assert.equal(gate.activeRunId, run.id);
+    assert.ok(gate.questionId);
+
+    // Allow the 1s grace and real 3s escalation, but fail a missing automatic stop well before 45s.
+    const wait = runner.waitForRunExit.bind(runner);
+    const exit = t.mock.method(runner, 'waitForRunExit', (id: string, runId: string) => wait(id, runId, 10_000));
+    const res = await fetch(apiUrl + '/api/points/' + pointId + '/answer', {
+      method: 'POST', body: JSON.stringify({ questionId: gate.questionId, answer: 'Use UTC', rerunPoint: true }),
+    });
+    assert.equal(res.status, 200, await res.text());
+    assert.deepEqual(exit.mock.calls[0]?.arguments, [pointId, run.id]);
+    await t.waitFor(() => assert.deepEqual(runner.getLiveRunIds(), []), { timeout: 3000 });
+    const [resumed, original] = store.listRunsForPoint(pointId);
+    assert.equal(original.id, run.id);
+    assert.equal(original.status, 'stopped');
+    assert.ok(bus.readSessionEvents(original.eventsPath).some(e => e.kind === 'system' && e.title === 'Stopped after ask-human'));
+    assert.equal(resumed.sessionStrategy, 'resume_self');
+    assert.equal(resumed.status, 'done');
+    assert.match(resumed.compiledPrompt, /Use UTC/);
+    assert.match(store.getPoint(pointId)!.prompt, /Use UTC/);
+    assert.equal(store.getPoint(pointId)?.lockedByHuman, true);
+    assert.deepEqual(store.listRunsForPoint(unanswered).map(r => r.status), ['stopped']);
+    assert.equal(store.getPoint(unanswered)?.status, 'needs_human');
+    assert.equal(store.getPoint(unanswered)?.pendingQuestion?.question, 'Which zone?');
+  } finally {
+    await runner.shutdown();
+  }
 });
 
 test('answer with rerunPoint rejects if gate changes while waiting for exit', { timeout: 10000 }, async t => {
@@ -2042,9 +2101,11 @@ send({event:'step_update',step_update:{step_index:1,state:'DONE',step_type:'agen
 send({event:'step_update',step_update:{step_index:2,state:'DONE',step_type:'agent_response',text_delta:'"ops":[]}'}});
 send({event:'result',result:{status:'SUCCESS',response:'{"summary":"ok","ops":[]}'}});
 `);
-  assert.deepEqual(await runner.planGraph({ goalId, instruction: 'split json', harness: 'agy' }), {
+  const { usage: splitUsage, ...splitPlan } = await runner.planGraph({ goalId, instruction: 'split json', harness: 'agy' });
+  assert.deepEqual(splitPlan, {
     summary: 'ok', ops: [], plannerHarness: 'agy',
   });
+  assert.equal(typeof splitUsage?.durationMs, 'number');
 
   // Planner runs keep the full terminal response even when a read-only tool and trailing prose follow the JSON.
   writePortableNodeStub(bin, `
@@ -2055,9 +2116,11 @@ send({event:'step_update',step_update:{step_index:2,state:'DONE',step_type:'tool
 send({event:'step_update',step_update:{step_index:3,state:'DONE',step_type:'agent_response',text_delta:'The plan is ready.\\n'}});
 send({event:'result',result:{status:'SUCCESS',response:'{"summary":"ok","ops":[]}\\nThe plan is ready.\\n'}});
 `);
-  assert.deepEqual(await runner.planGraph({ goalId, instruction: 'json before tool', harness: 'agy' }), {
+  const { usage: toolUsage, ...toolPlan } = await runner.planGraph({ goalId, instruction: 'json before tool', harness: 'agy' });
+  assert.deepEqual(toolPlan, {
     summary: 'ok', ops: [], plannerHarness: 'agy',
   });
+  assert.equal(typeof toolUsage?.durationMs, 'number');
 
   // The full terminal response is also needed when the tool separates JSON fragments.
   writePortableNodeStub(bin, `
@@ -2069,9 +2132,11 @@ send({event:'step_update',step_update:{step_index:3,state:'DONE',step_type:'agen
 send({event:'step_update',step_update:{step_index:1,state:'DONE',step_type:'agent_response',text_delta:''}});
 send({event:'result',result:{status:'SUCCESS',response:'{"summary":"ok","ops":[]}'}});
 `);
-  assert.deepEqual(await runner.planGraph({ goalId, instruction: 'json across tool', harness: 'agy' }), {
+  const { usage: interleavedUsage, ...interleavedPlan } = await runner.planGraph({ goalId, instruction: 'json across tool', harness: 'agy' });
+  assert.deepEqual(interleavedPlan, {
     summary: 'ok', ops: [], plannerHarness: 'agy',
   });
+  assert.equal(typeof interleavedUsage?.durationMs, 'number');
 
   // Distinct unstreamed text or extra trailing content in result.response is never dropped.
   const unstreamed = await runCase(`
@@ -2656,6 +2721,28 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
   await assert.rejects(runner.planGraph({ goalId, instruction: 'legacy edge' }), /Invalid graph patch/);
   await assert.rejects(runner.planGraph({ goalId, instruction: 'legacy edit' }), /Invalid graph patch/);
   await assert.rejects(runner.planGraph({ goalId, instruction: 'invalid patch' }), /Invalid graph patch/);
+});
+
+test('a follow-up sends the previous plan and earlier instructions to the same read-only planner', async t => {
+  const { goalId, bin, runner } = fixture(t);
+  // Exits unless sandboxed like any planner. Keeps the previous ops, minus the one the follow-up rejects.
+  writeFileSync(bin, `#!/usr/bin/env node
+if (!process.argv.includes('read-only') || !process.argv.includes('--ephemeral') || process.env.TRIFOLD_POINT_ID) process.exit(1);
+const input = require('node:fs').readFileSync(0, 'utf8');
+const line = name => input.split('\\n').find(l => l.startsWith(name + ': '))?.slice(name.length + 2);
+const previous = line('Previous plan');
+const ops = previous ? JSON.parse(previous).ops.filter(op => !line('Follow-up instruction').includes(op.title)) : [{op:'create_task',title:'First'}];
+const text = JSON.stringify({summary: JSON.stringify({ earlier: line('Earlier instructions'), first: line('Instruction') ?? null }), ops});
+console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text}}));
+`, { mode: 0o755 });
+  const first = await runner.planGraph({ goalId, instruction: 'Split it' });
+  assert.deepEqual(JSON.parse(first.summary), { first: 'Split it' });
+  const ops = [{ op: 'create_task' as const, title: 'Keep' }, { op: 'create_task' as const, title: 'Drop' }];
+  const next = await runner.planGraph({
+    goalId, instruction: 'No Drop please', previous: { instructions: ['Split it', 'Add two'], summary: 'Two tasks', ops },
+  });
+  assert.deepEqual(next.ops, [ops[0]]);
+  assert.deepEqual(JSON.parse(next.summary), { earlier: '["Split it","Add two"]', first: null });
 });
 
 test('trimmed CODEX_HOME controls model discovery, native lookup, listing and SQLite metadata', async t => {
@@ -4875,6 +4962,44 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
     await cli('auto', goalId, 'off');
     await cli('stop', next);
     assert.equal(store.getPoint(next)?.status, 'pending');
+  } finally {
+    await runner.shutdown();
+  }
+});
+
+test('dropping a plan request stops the planner; a finished plan reports only the usage it has', { timeout: 15000 }, async t => {
+  const { runner, apiUrl, goalId, bin } = await httpFixture(t);
+  const gateDir = mkdtempSync(join(tmpdir(), 'trifold-plan-cancel-'));
+  t.after(() => rmSync(gateDir, { recursive: true, force: true }));
+  const ready = join(gateDir, 'ready');
+  writeFileSync(bin, `#!/usr/bin/env node
+const fs = require('node:fs');
+if (fs.readFileSync(0, 'utf8').includes('Instruction: Hold')) { fs.writeFileSync(${JSON.stringify(ready)}, '1'); setInterval(() => {}, 1000); }
+else console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify({ summary: 'ok', ops: [] }) } }));
+`, { mode: 0o755 });
+  const waitFor = async (check: () => boolean | Promise<boolean>, label: string) => {
+    const deadline = Date.now() + 8000;
+    while (!await check()) {
+      assert.ok(Date.now() < deadline, `timed out waiting for ${label}`);
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+  };
+  const planners = async () => ((await (await fetch(apiUrl + '/api/health')).json()) as { activePlannerCount: number }).activePlannerCount;
+  const plan = (instruction: string, signal?: AbortSignal) => fetch(`${apiUrl}/api/goals/${goalId}/plan`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ instruction, harness: 'codex' }), signal,
+  });
+  try {
+    const abort = new AbortController();
+    const pending = plan('Hold', abort.signal);
+    await waitFor(() => existsSync(ready), 'planner started');
+    assert.equal(await planners(), 1);
+    abort.abort();
+    await assert.rejects(pending, /abort/i);
+    await waitFor(async () => await planners() === 0, 'planner stopped');
+
+    const done = await (await plan('Go')).json() as PlanResult;
+    assert.equal(typeof done.usage?.durationMs, 'number');
+    assert.equal(done.usage?.inputTokens, undefined, 'a count the harness did not report stays absent');
   } finally {
     await runner.shutdown();
   }

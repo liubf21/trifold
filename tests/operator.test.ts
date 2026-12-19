@@ -446,7 +446,17 @@ test('graph commands build and change a Goal without starting anything', async t
     { op: 'create_point', tempId: 'gate', taskId: 't', title: 'Gate', prompt: 'Choose', dependsOn: ['plan'] },
     { op: 'create_point', taskId: 't', title: 'Build', prompt: 'Build it', dependsOn: ['plan', 'gate'] },
   ];
-  const applied = await json(['apply', '--goal', goal.id, '--file', '-'], JSON.stringify(ops));
+  const input = JSON.stringify(ops), file = ['apply', '--goal', goal.id, '--file', '-'];
+  const shown = await cli([...file, '--preview'], {}, input);
+  assert.equal(shown.code, 3);
+  assert.match(shown.stdout, /\+ Point Build in \S+, after Plan, Gate/);
+  assert.equal(store.listPoints(goal.id).length, 0);
+  const preview = JSON.parse((await cli([...file, '--preview', '--json'], {}, input)).stdout);
+  assert.deepEqual([preview.preview, preview.operations, preview.stale], [true, ops.length, []]);
+  assert.equal((await cli([...file, '--preview', '--preview-id', 'x'], {}, input)).code, 2);
+  assert.equal((await cli([...file, '--preview-id', 'v_other'], {}, input)).code, 4);
+  assert.equal(store.listPoints(goal.id).length, 0);
+  const applied = await json([...file, '--preview-id', preview.previewId], input);
   const [plan, gate, build] = applied.points.map((p: { id: string }) => p.id);
 
   await json(['edit', gate, '--gate', '--question', 'Which one?', '--options', 'A| B']);

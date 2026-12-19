@@ -7,6 +7,7 @@ import type {
   GoalGraphSnapshot,
   GoalRemoteConfig,
   GraphPatchOp,
+  PreviousPlan,
   HarnessKind,
   HarnessStatus,
   NativeSessionSummary,
@@ -113,6 +114,7 @@ export interface CreateRunInput {
   sessionStrategy?: Run['sessionStrategy'];
   eventsPath: string;
   compiledPrompt: string;
+  answer?: Run['answer'];
   nativeSessionId?: string | null;
   nativeSessionPath?: string | null;
 }
@@ -184,6 +186,7 @@ export interface StoreLike {
   deletePoint(id: string): boolean;
 
   listEdges(goalId: string): Edge[];
+  getEdge(id: string): Edge | null;
   createEdge(input: {
     goalId: string;
     fromPointId: string;
@@ -239,7 +242,10 @@ export interface HarnessRunnerLike {
     goalId: string;
     instruction: string;
     harness?: HarnessKind;
-  }): Promise<{ summary: string; ops: GraphPatchOp[]; plannerHarness: HarnessKind }>;
+    previous?: PreviousPlan;
+    /** Aborting it kills the planner process. */
+    signal?: AbortSignal;
+  }): Promise<{ summary: string; ops: GraphPatchOp[]; plannerHarness: HarnessKind; usage?: RunUsage }>;
   listNativeSessions(args?: {
     harness?: 'all' | HarnessKind;
     limit?: number;

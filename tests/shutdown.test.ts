@@ -91,7 +91,8 @@ async function realServer(t: TestContext, mode: string, entry: string[], points 
   const server = first.child, exited = first.done, log = first.text;
   const pidFile = (pointId: string, name: string) => join(dir, `${pointId}.${name}.pid`);
   const pids = (pointId: string) => ['leader', 'child'].map(name => Number(readFileSync(pidFile(pointId, name), 'utf8')));
-  const started = (pointId: string) => existsSync(pidFile(pointId, 'leader')) && existsSync(pidFile(pointId, 'child'));
+  // Not just that the files exist: one read between its creation and its write is empty, and PID 0 never exits.
+  const started = (pointId: string) => ['leader', 'child'].every(name => existsSync(pidFile(pointId, name)) && readFileSync(pidFile(pointId, name), 'utf8'));
   const spare: ChildProcess[] = [];
   t.after(() => {
     server.kill('SIGKILL');

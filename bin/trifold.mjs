@@ -47,7 +47,8 @@ const usage = `Usage: trifold [--host <host>] [--port <port>] [--data-dir <dir>]
   stop <pointId>  Stop a live run
        run, run-ready and auto on use quota. Without --yes they only show what would start.
   create-goal --title '...' --cwd <dir> [--ssh <target> --remote-cwd <dir>] [--description '...'] [--max-auto-spawns N]
-  apply --goal <id> --file <ops.json | ->  Create Tasks, Points and links in one step
+  apply --goal <id> --file <ops.json | -> [--preview | --preview-id <id>]  Change the graph in one step
+       --preview only shows the effect. --preview-id applies it, unless the graph has changed since.
   edit <goalId> [--title] [--description] [--max-auto-spawns N] [--archive | --no-archive] [--pin | --no-pin] [--cwd <dir>]
   archive-task <taskId> | restore-task <taskId>
   edit <taskId> [--title] [--description]

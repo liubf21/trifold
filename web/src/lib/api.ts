@@ -17,6 +17,7 @@ import type {
   OrganizeSessionsPlan,
   PermissionMode,
   PlanResult,
+  PreviousPlan,
   Point,
   PointConclusion,
   PointContextPlan,
@@ -441,7 +442,7 @@ export function fetchPointSession(
 
 export function applyGoalPatch(
   goalId: string,
-  body: { ops: GraphPatchOp[]; reason?: string },
+  body: { ops: GraphPatchOp[]; reason?: string; previewId?: string },
 ): Promise<{
   createdTaskIds: string[];
   createdPointIds: string[];
@@ -454,15 +455,27 @@ export function applyGoalPatch(
   });
 }
 
+export function previewGoalPatch(
+  goalId: string, ops: GraphPatchOp[],
+): Promise<Pick<PlanResult, 'staledPointIds' | 'previewId' | 'deletedPointIds' | 'inputLostPointIds' | 'deletedRunCount'>> {
+  return requestJson(`/api/goals/${encodeURIComponent(goalId)}/preview-patch`, {
+    method: 'POST',
+    body: JSON.stringify({ ops }),
+  });
+}
+
 export function planGoal(
   goalId: string,
-  body: { instruction: string; harness?: HarnessKind; apply?: boolean },
+  body: { instruction: string; harness?: HarnessKind; apply?: boolean; previous?: PreviousPlan },
+  /** Aborting it also stops the planner on the server. */
+  signal?: AbortSignal,
 ): Promise<PlanResult> {
   return requestJson<PlanResult>(
     `/api/goals/${encodeURIComponent(goalId)}/plan`,
     {
       method: 'POST',
       body: JSON.stringify(body),
+      signal,
     },
   );
 }
