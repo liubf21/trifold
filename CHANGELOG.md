@@ -9,6 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 - Preview a graph change without writing it: `trifold apply --preview` or `POST /api/goals/:goalId/preview-patch`. It lists the finished Points that would become stale or ask for a decision again. Pass the returned ID when applying and Trifold refuses if the change would no longer have the same effect.
 - A graph patch can remove things: `remove_edge` and `delete_point` join the four existing operations, for `trifold apply`, `apply-patch` and AI plans. A plan never deletes a human-locked, running or launching Point, and a plan that removes anything is never applied without review. The preview lists the Points that would lose an input, which are not marked stale, and how many run records would be deleted with their Points.
+- A graph patch can also edit a Task's title or description (`update_task`) and archive a Task (`archive_task`), with the rules of the manual edit. A new description outdates the Task's finished Points, and the preview lists them. A plan that archives a Task is never applied without review.
 
 ### Changed
 - Errors in a graph patch name the operation and the field, instead of only `Invalid graph patch`.

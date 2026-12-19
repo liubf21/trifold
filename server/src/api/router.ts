@@ -28,7 +28,7 @@ import {
   gateNotDueReason, questionId, runConclusionPatch, runDriftReason,
   TASK_DESCRIPTION_CHANGED,
   EdgeConflictError, outdatedPatch,
-  graphPatchProblem, InvalidPatchError, PreviewChangedError, previewGraphPatch,
+  graphPatchProblem, InvalidPatchError, PreviewChangedError, previewGraphPatch, REVIEWED_OPS,
   type TransactionalStore,
 } from '../core/graph.ts';
 import {
@@ -1030,7 +1030,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           let staledPointIds: string[] = [];
           let createdPointIds: string[] = [];
           // A plan that deletes is never applied unseen: the caller reviews it and sends it to apply-patch.
-          const applied = Boolean(body.apply) && !plan.ops.some(op => op.op === 'delete_point' || op.op === 'remove_edge');
+          const applied = Boolean(body.apply) && !plan.ops.some(op => REVIEWED_OPS.includes(op.op));
           if (applied && plan.ops.length > 0) {
             const resPatch = applyGraphPatch(store, goalId, plan.ops, `自然语言改图: ${body.instruction.trim().slice(0, 60)}`);
             staledPointIds = resPatch.staledPointIds;

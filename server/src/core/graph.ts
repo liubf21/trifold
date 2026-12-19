@@ -299,7 +299,12 @@ export const graphPatchFields: Record<GraphPatchOp['op'], { required: string[]; 
   add_edge: { required: ['fromPointId', 'toPointId'], optional: [] },
   remove_edge: { required: ['fromPointId', 'toPointId'], optional: [] },
   delete_point: { required: ['pointId'], optional: [] },
+  update_task: { required: ['taskId'], optional: ['title', 'description'] },
+  archive_task: { required: ['taskId'], optional: [] },
 };
+
+/** Operations a plan never applies without review. */
+export const REVIEWED_OPS: readonly GraphPatchOp['op'][] = ['remove_edge', 'delete_point', 'archive_task'];
 
 function opProblem(value: unknown): string | null {
   if (!value || typeof value !== 'object' || !('op' in value) || typeof value.op !== 'string' ||
@@ -347,16 +352,20 @@ function previewId(ops: GraphPatchOp[], basis: unknown[], e: PatchEffect): strin
 /** What the effect of a patch depends on, besides the finished Points it would outdate. */
 function patchBasis(store: StoreLike, goalId: string, ops: GraphPatchOp[]): unknown[] {
   const ids = new Set(ops.flatMap(op => op.op === 'create_point' ? [op.taskId, ...op.dependsOn ?? []]
+    : op.op === 'update_task' || op.op === 'archive_task' ? [op.taskId]
     : op.op === 'update_point' || op.op === 'delete_point' ? [op.pointId]
     : op.op === 'add_edge' || op.op === 'remove_edge' ? [op.fromPointId, op.toPointId] : []));
   // Changing a Point while it runs outdates that run, which is not finished and so not in the stale list. A running Point cannot be deleted.
-  const changed = new Set(ops.map(op => op.op === 'update_point' || op.op === 'delete_point' ? op.pointId : op.op === 'add_edge' ? op.toPointId : null));
+  const changed = new Set(ops.map(op => op.op === 'update_point' || op.op === 'delete_point' ? op.pointId : op.op === 'add_edge' ? op.toPointId
+    : op.op === 'update_task' && op.description !== undefined ? op.taskId : null));
   const named = [...ids].sort().map(id => {
     const point = store.getPoint(id);
     if (point) return [id, point.taskId, point.title, point.prompt, point.harness, point.model, point.effort, point.lockedByHuman,
       changed.has(id) && (point.activeRunId ?? point.status === 'running')];
     const task = store.getTask(id);
-    return [id, task?.title, task?.archived];
+    // A new description also outdates runs still going in the Task, which are not in the stale list.
+    return [id, task?.title, task?.description, task?.archived,
+      changed.has(id) && store.listPoints(goalId).some(p => p.taskId === id && (p.activeRunId || p.status === 'running'))];
   });
   const usesDefault = ops.some(op => op.op === 'create_point' && !op.harness);
   return [goalId, named, usesDefault && store.getSettings().defaultHarness];
@@ -469,6 +478,23 @@ export function applyGraphPatch(
           store.deletePoint(point.id);
           deletedPointIds.push(point.id);
           staled.delete(point.id);
+          break;
+        }
+        // Both follow PATCH /api/tasks/:taskId.
+        case 'update_task': {
+          const task = store.getTask(resolve(op.taskId));
+          if (task?.goalId !== goalId) throw new InvalidPatchError(`Task not found in this goal: ${op.taskId}`);
+          const description = op.description?.trim();
+          store.updateTask(task.id, { title: op.title?.trim(), description });
+          if (description !== undefined && description !== task.description) {
+            for (const id of propagateTaskStale(store, goalId, task.id)) staled.add(id);
+          }
+          break;
+        }
+        case 'archive_task': {
+          const task = store.getTask(resolve(op.taskId));
+          if (task?.goalId !== goalId) throw new InvalidPatchError(`Task not found in this goal: ${op.taskId}`);
+          store.updateTask(task.id, { archived: true });
           break;
         }
         default:

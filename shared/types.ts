@@ -456,7 +456,10 @@ export type GraphPatchOp =
     }
   | { op: 'remove_edge'; fromPointId: string; toPointId: string }
   /** Removes the Point with its edges and Run history. Refused for a human-locked or running Point. */
-  | { op: 'delete_point'; pointId: string };
+  | { op: 'delete_point'; pointId: string }
+  /** A new description outdates the Task's finished Points, as a manual edit does. */
+  | { op: 'update_task'; taskId: string; title?: string; description?: string }
+  | { op: 'archive_task'; taskId: string };
 
 export interface PlanResult {
   summary: string;

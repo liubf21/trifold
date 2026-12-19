@@ -430,6 +430,9 @@ function describeOps(ops: GraphPatchOp[], { tasks, points }: GoalGraphSnapshot):
       case 'add_edge': return `  ${name(op.fromPointId)} -> ${name(op.toPointId)}`;
       case 'remove_edge': return `  - ${name(op.fromPointId)} -> ${name(op.toPointId)}`;
       case 'delete_point': return `  - Point ${name(op.pointId)}, with its edges and run history`;
+      case 'update_task': return `  ~ Task ${name(op.taskId)}: ${[op.title !== undefined && 'title', op.description !== undefined && 'description']
+        .filter(Boolean).join(', ') || 'no change'}`;
+      case 'archive_task': return `  - Task ${name(op.taskId)} (archived)`;
     }
   });
 }

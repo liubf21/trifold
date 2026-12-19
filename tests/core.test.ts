@@ -1982,6 +1982,48 @@ test('a removal preview writes nothing, names lost inputs and run records, and i
   assert.deepEqual(store.listEdges(goalId), []);
 });
 
+test('a plan edits and archives Tasks with the rules of a manual edit', async t => {
+  const { store, goalId, task, point, request, runner } = apiFixture(t);
+  const a = point('A'), b = point('B', a), idle = point('Idle');
+  const other = store.createTask({ goalId, title: 'Report' });
+  const c = store.createPoint({ goalId, taskId: other.id, title: 'C', prompt: 'C', dependsOn: [b.id] }).point;
+  for (const p of [a, b, c]) store.updatePoint(p.id, { status: 'done', conclusion });
+  const path = `goals/${goalId}/`, graph = () => store.getGoalGraphSnapshot(goalId, []);
+
+  // A title alone outdates nothing; a description outdates the Task's finished Points and what builds on them.
+  const rename = [{ op: 'update_task', taskId: task.id, title: ' Renamed ' }];
+  assert.deepEqual((await request('POST', path + 'preview-patch', { ops: rename })).staledPointIds, []);
+  const describe = [{ op: 'update_task', taskId: task.id, description: 'Only public data' }];
+  const before = graph(), preview = await request('POST', path + 'preview-patch', { ops: describe });
+  assert.deepEqual(preview.staledPointIds.toSorted(), [a.id, b.id, c.id].toSorted());
+  assert.deepEqual(graph(), before);
+  // A run that starts in the Task after the preview would be outdated unseen.
+  store.updatePointRuntime(idle.id, { activeRunId: 'r_1' });
+  await request('POST', path + 'apply-patch', { ops: describe, previewId: preview.previewId }, 409);
+  store.updatePointRuntime(idle.id, { activeRunId: null });
+  const applied = await request('POST', path + 'apply-patch', { ops: [...rename, ...describe] });
+  assert.deepEqual(applied.staledPointIds.toSorted(), preview.staledPointIds.toSorted());
+  assert.deepEqual([store.getTask(task.id)?.title, store.getTask(task.id)?.description], ['Renamed', 'Only public data']);
+  assert.equal(store.getPoint(a.id)?.status, 'stale');
+
+  // Archiving is never applied unseen, and keeps the Task's Points.
+  const archive = [{ op: 'archive_task', taskId: other.id }];
+  t.mock.method(runner, 'planGraph', async () => ({ summary: 'Plan', ops: archive, plannerHarness: 'codex' as const }));
+  const planned = await request('POST', path + 'plan', { instruction: 'x', apply: true });
+  assert.deepEqual([planned.applied, planned.problem, store.getTask(other.id)?.archived], [false, undefined, false]);
+  await request('POST', path + 'apply-patch', { ops: archive, previewId: planned.previewId });
+  assert.equal(store.getTask(other.id)?.archived, true);
+  assert.ok(store.getPoint(c.id));
+
+  const elsewhere = store.createTask({ goalId: store.createGoal({ title: 'Other', cwd: store.dataDir }).id, title: 'X' });
+  assert.match((await request('POST', path + 'preview-patch', { ops: [{ op: 'archive_task', taskId: elsewhere.id }] }, 400)).error,
+    /Task not found in this goal/);
+  for (const [bad, message] of [[{ op: 'update_task', taskId: task.id, title: ' ' }, /title must be a non-empty string/],
+    [{ op: 'archive_task', taskId: task.id, archived: false }, /archive_task has no field archived/]] as const) {
+    assert.match((await request('POST', path + 'apply-patch', { ops: [bad] }, 400)).error, message);
+  }
+});
+
 test('session kinds filter composes with pagination, search, and rejects invalid values', async t => {
   const { point, run, eventBus, request } = apiFixture(t);
   const p = point('Dialogue'), r = run(p);
