@@ -454,6 +454,7 @@ export const english = {
   '压缩': 'Compaction',
   '（共 {0} 字）': ' ({0} characters)',
   '展开全文': 'Show full text',
+  '收起全文': 'Show less',
   '正在读取完整内容…': 'Loading full text…',
   '（剩余 {0} 条）': ' ({0} left)',
   '加载更多': 'Load more',

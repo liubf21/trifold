@@ -1,5 +1,5 @@
-import { ChevronDown, ChevronRight } from 'lucide-react';
-import { useState } from 'react';
+import { ChevronDown, ChevronRight, ChevronUp } from 'lucide-react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import type { Point, PointConclusion } from '../../../shared/types.ts';
 import { tr } from '../lib/i18n.ts';
 import { MarkdownView } from './MarkdownView.tsx';
@@ -29,7 +29,7 @@ export function ReviewInputs({ inputs, onOpen, collapsible = false }: {
             <span className="tf-clamp-1">{input.title}</span>
           </button>
           {input.conclusion
-            ? <ConclusionContent conclusion={input.conclusion} />
+            ? <ConclusionContent conclusion={input.conclusion} preview />
             : <span style={{ color: 'var(--color-muted)' }}>{tr('暂无已提交的结论')}</span>}
         </div>
       ))}
@@ -37,10 +37,23 @@ export function ReviewInputs({ inputs, onOpen, collapsible = false }: {
   );
 }
 
-/** What a Point concluded: the text, its highlights and the files it names. */
-export function ConclusionContent({ conclusion }: { conclusion: PointConclusion }) {
+/** What a Point concluded: the text, its highlights and the files it names.
+ * `preview` caps the text at a few lines so a long upstream does not push the question away; the files stay visible. */
+export function ConclusionContent({ conclusion, preview = false }: { conclusion: PointConclusion; preview?: boolean }) {
+  const text = useRef<HTMLDivElement>(null);
+  const [full, setFull] = useState(false);
+  const [overflows, setOverflows] = useState(false);
+  useLayoutEffect(() => {
+    const el = text.current;
+    if (!preview || full || !el) return;
+    const measure = () => setOverflows(el.scrollHeight > el.clientHeight + 1);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [preview, full, conclusion]);
   const highlights = newHighlights(conclusion);
-  return (
+  const body = (
     <>
       <MarkdownView text={conclusion.summary} />
 
@@ -60,6 +73,24 @@ export function ConclusionContent({ conclusion }: { conclusion: PointConclusion 
             <li key={i}>{h}</li>
           ))}
         </ul>
+      )}
+    </>
+  );
+  return (
+    <>
+      {preview ? (
+        <div ref={text} className="tf-conclusion-preview" data-full={full || undefined}
+          data-clipped={!full && overflows || undefined}>{body}</div>
+      ) : body}
+      {preview && (full || overflows) && (
+        <button type="button" className="tf-btn tf-btn-sm tf-btn-ghost tf-conclusion-toggle" aria-expanded={full}
+          onClick={() => {
+            setFull(!full);
+            // Collapsing from the end of a long text would leave the reader far below; bring the preview back into view.
+            if (full) requestAnimationFrame(() => text.current?.scrollIntoView({ block: 'nearest' }));
+          }}>
+          {full ? <><ChevronUp size={14} />{tr('收起全文')}</> : <><ChevronDown size={14} />{tr('展开全文')}</>}
+        </button>
       )}
 
       {conclusion.artifacts.length > 0 && (

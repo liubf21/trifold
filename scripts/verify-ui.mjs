@@ -118,7 +118,7 @@ function seed({ store, eventBus }) {
   const gate = point('Approve risk budget', delivery);
   const session = point('Inspect simulation log', delivery);
   const now = new Date().toISOString();
-  const conclusion = summary => ({ summary, highlights: [], artifacts: [], source: 'agent_commit', updatedAt: now });
+  const conclusion = (summary, artifacts = []) => ({ summary, highlights: [], artifacts, source: 'agent_commit', updatedAt: now });
   store.updatePoint(rich.id, {
     status: 'done',
     conclusion: { ...conclusion([
@@ -126,7 +126,7 @@ function seed({ store, eventBus }) {
       '| Metric | Value |', '|---|---:|', '| Exposure | 42 |', '',
       'Size \\(q\\) and $x^2$. Replace ~~old~~ rules in [risk.rs](./src/risk.rs).', '',
       '\\[q+B\\le Q\\]', '', '$$a+b=c$$', '', '```text', '\\(not_math\\)', '```',
-    ].join('\n')), highlights: ['exposure'] },
+    ].join('\n'), ['exposure.csv']), highlights: ['exposure'] },
   });
   store.updatePoint(stale.id, {
     harness: 'cursor', status: 'stale', staleReason: 'Exposure limits changed', conclusion: conclusion('Previous hedge ratio: 0.8'),
@@ -253,7 +253,7 @@ function seed({ store, eventBus }) {
     usage: { inputTokens: 1234567, outputTokens: 9821, cachedInputTokens: 555555, costUsd: 1.23 } });
   store.updatePointRuntime(session.id, {
     status: 'done', lastRunId: trace.id, nativeSessionId: trace.nativeSessionId,
-    conclusion: { ...conclusion('Trials complete'), highlights: ['No limit breaches'], artifacts: ['trials.csv'] },
+    conclusion: { ...conclusion('Trials complete', ['trials.csv']), highlights: ['No limit breaches'] },
   });
   return {
     target, destination, rich, spawned, interrupted, failed, stale, blocked, gate, session, research, delivery,
@@ -1597,6 +1597,24 @@ function createPageChecks(fixture, width, height) {
         !!find('.tf-drawer-body > .tf-section:first-child .tf-md', 'Position limits') && !!$(decision));
       check(all('.tf-drawer-body li').some(li => li.textContent === 'exposure'),
         'keep an agent highlight even when it also occurs in a sentence');
+      // A long upstream opens as a few lines, so the question stays near; a short one needs no toggle.
+      const inputs = '.tf-drawer-body > .tf-section:first-child';
+      const [long, short] = all(inputs + ' .tf-conclusion-preview');
+      const more = $(inputs + ' .tf-conclusion-toggle');
+      const height = () => long.getBoundingClientRect().height;
+      const collapsed = height();
+      check(short && all(inputs + ' .tf-conclusion-toggle').length === 1 && long.nextElementSibling === more &&
+        collapsed <= 160 && long.scrollHeight > long.clientHeight + 1 &&
+        more.ariaExpanded === 'false' && more.textContent === '展开全文', 'a long input should open as a short preview');
+      const file = find(inputs + ' .tf-badge', 'exposure.csv');
+      check(visible(file) && !long.contains(file), 'the long input’s file should stay visible outside the clipped preview');
+      const answer = () => $(decision + ' textarea').getBoundingClientRect().top - details.getBoundingClientRect().top + details.scrollTop;
+      check(answer() <= 700, `the answer box sits ${Math.round(answer())}px down the details`);
+      more.click();
+      await audit('long input expanded', () => more.ariaExpanded === 'true' && more.textContent === '收起全文' &&
+        height() > collapsed + 80 && long.scrollHeight <= long.clientHeight + 1);
+      more.click();
+      await audit('long input collapsed', () => more.ariaExpanded === 'false' && Math.abs(height() - collapsed) < 1);
       await closeDrawer();
       async function review(name) {
         const selector = name === 'inbox' ? '.tf-inbox-view form' : '.tf-global-inbox form';
@@ -1611,6 +1629,12 @@ function createPageChecks(fixture, width, height) {
         check([fixture.rich.title, 'Position limits', fixture.session.title, 'Trials complete', 'No limit breaches']
           .every(text => form.innerText.includes(text)), name + ' missing input details');
         check(form.scrollWidth <= form.clientWidth + 1, name + ' inputs overflow the card');
+        const expand = form.querySelector('.tf-conclusion-preview[data-clipped] + .tf-conclusion-toggle');
+        check(expand?.ariaExpanded === 'false', name + ' long input should open as a short preview');
+        expand.click();
+        await wait(() => expand.ariaExpanded === 'true' && form.querySelector('.tf-conclusion-preview[data-full]'), name + ' input expanded');
+        expand.click();
+        await wait(() => expand.ariaExpanded === 'false' && form.querySelector('.tf-conclusion-preview[data-clipped]'), name + ' input collapsed');
         toggle.click();
         await wait(() => !form.querySelector('.tf-md'), name + ' review collapsed');
         return form;
@@ -1762,6 +1786,9 @@ function createPageChecks(fixture, width, height) {
       check(!!find(decision, '拍板依据已变化') && $(decision + ' button[type="submit"]').disabled,
         'draft must be reviewed against the changed context');
       await click(decision + ' button', '已重新核对');
+      // Open the long upstream in full, so saving has to scroll back to the decision.
+      $('.tf-drawer-body .tf-conclusion-toggle[aria-expanded="false"]').click();
+      await frame();
       $(decision).scrollIntoView({ block: 'end' });
       await frame();
       check($('.tf-drawer-body').scrollTop > 0, 'scroll past the upstream input before answering');
