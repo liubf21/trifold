@@ -199,7 +199,6 @@ function CrossTaskReturnBadge({
 function edgeHighlightStyle(
   edge: Edge,
   focusLineage: FocusLineage | null,
-  isHoverFocus: boolean,
 ): { stroke: string; marker: string; opacity: number } | null {
   if (!focusLineage || !focusLineage.highlightedEdgeIds.has(edge.id)) return null;
   if (focusLineage.readEdgeIds.has(edge.id)) {
@@ -209,7 +208,8 @@ function edgeHighlightStyle(
     (edge.fromPointId === focusLineage.activeId ||
       focusLineage.downstreamBlastIds.has(edge.fromPointId)) &&
     focusLineage.downstreamBlastIds.has(edge.toPointId);
-  if (isHoverFocus && isBlastEdge) {
+  // Downstream keeps its own colour when the Point is selected too, so the two directions read apart.
+  if (isBlastEdge) {
     return { stroke: 'var(--color-stale)', marker: 'url(#tf-arrow-blast)', opacity: 0.95 };
   }
   return { stroke: 'var(--color-accent)', marker: 'url(#tf-arrow-ink)', opacity: 1 };
@@ -933,7 +933,7 @@ export function GraphCanvas({
               if (crossTaskReturn) return null;
               // A dependency the plan removes keeps that look, even on the focused card's lineage.
               const removed = preview?.removed.has(edge.id) ?? false;
-              const highlight = removed ? null : edgeHighlightStyle(edge, focusLineage, isHoverFocus);
+              const highlight = removed ? null : edgeHighlightStyle(edge, focusLineage);
               const dimmed = !removed && focusLineage !== null && highlight === null;
               // The steps of one Task are the main line. What a Task takes from another stays quieter until asked for.
               const crossTask = layout.nodesById.get(edge.fromPointId)?.taskId !== layout.nodesById.get(edge.toPointId)?.taskId;
@@ -1217,7 +1217,7 @@ export function GraphCanvas({
               }}
             >
               {arcs.map(({ edge, path }) => {
-                const highlight = !preview?.removed.has(edge.id) && edgeHighlightStyle(edge, focusLineage, isHoverFocus);
+                const highlight = !preview?.removed.has(edge.id) && edgeHighlightStyle(edge, focusLineage);
                 if (!highlight) return null;
                 return (
                   <Fragment key={edge.id}>
