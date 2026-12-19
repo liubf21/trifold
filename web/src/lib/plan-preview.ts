@@ -4,7 +4,7 @@ export interface PlanPreviewGraph {
   tasks: Task[];
   points: Point[];
   edges: Edge[];
-  /** IDs of Points and edges that exist only in the plan. */
+  /** IDs of Tasks, Points and edges that exist only in the plan. */
   added: Set<string>;
   /** IDs of existing Points the plan edits. */
   changed: Set<string>;
@@ -14,6 +14,11 @@ export interface PlanPreviewGraph {
   stale: Set<string>;
   /** IDs of Points left with one input fewer. They are not marked stale. */
   inputLost: Set<string>;
+  /** Moved Points, with the title of the Task they leave. */
+  movedFrom: Map<string, string>;
+  /** IDs of existing Tasks the plan renames or describes anew, and of those it archives. */
+  changedTasks: Set<string>;
+  archivedTasks: Set<string>;
 }
 
 /** The graph as it would look after the plan, for drawing only. The server stays the judge of what applies. */
@@ -24,7 +29,9 @@ export function previewGraph(
   const next = {
     tasks: [...tasks], points: [...points], edges: [...edges], added: new Set<string>(), changed: new Set<string>(), removed: new Set<string>(),
     stale: new Set(plan.staledPointIds), inputLost: new Set(plan.inputLostPointIds),
+    movedFrom: new Map<string, string>(), changedTasks: new Set<string>(), archivedTasks: new Set<string>(),
   };
+  const taskTitle = (id: string) => next.tasks.find(t => t.id === id)?.title;
   const at = '';
   const link = (fromPointId: string, toPointId: string) => {
     const known = (id: string) => next.points.some(p => p.id === id);
@@ -35,10 +42,12 @@ export function previewGraph(
   };
   ops.forEach((op, index) => {
     if (op.op === 'create_task') {
+      const id = op.tempId ?? `preview task ${index}`;
       next.tasks.push({
-        id: op.tempId ?? `preview task ${index}`, goalId, title: op.title, description: op.description ?? '',
+        id, goalId, title: op.title, description: op.description ?? '',
         archived: false, position: next.tasks.length, createdAt: at, updatedAt: at,
       });
+      next.added.add(id);
     } else if (op.op === 'create_point') {
       if (!next.tasks.some(t => t.id === op.taskId)) return;
       const id = op.tempId ?? `preview point ${index}`;
@@ -58,6 +67,20 @@ export function previewGraph(
       next.changed.add(pointId);
     } else if (op.op === 'add_edge') {
       link(op.fromPointId, op.toPointId);
+    } else if (op.op === 'move_point') {
+      const point = next.points.find(p => p.id === op.pointId);
+      if (!point || !taskTitle(op.taskId) || point.taskId === op.taskId) return;
+      // Moved twice, it still came from the first Task.
+      if (!next.movedFrom.has(point.id)) next.movedFrom.set(point.id, taskTitle(point.taskId) ?? point.taskId);
+      next.points = next.points.map(p => p === point ? { ...p, taskId: op.taskId } : p);
+      next.changed.add(point.id);
+    } else if (op.op === 'update_task') {
+      next.tasks = next.tasks.map(t => t.id === op.taskId
+        ? { ...t, title: op.title?.trim() ?? t.title, description: op.description?.trim() ?? t.description } : t);
+      if (!next.added.has(op.taskId)) next.changedTasks.add(op.taskId);
+    } else if (op.op === 'archive_task') {
+      // Drawn until applied, so the reader sees what goes away with it.
+      next.archivedTasks.add(op.taskId);
     } else {
       const gone = (e: Edge) => op.op === 'delete_point'
         ? e.fromPointId === op.pointId || e.toPointId === op.pointId

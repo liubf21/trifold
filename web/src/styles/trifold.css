@@ -1891,6 +1891,69 @@ pre {
   color: var(--color-body);
 }
 
+/* Above a card with badges, the label sits at the end of their row instead. */
+.tf-node-card[data-badges="true"][data-preview-effect]::before {
+  display: none;
+}
+
+.tf-preview-label {
+  flex-shrink: 0;
+  margin-left: auto;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--color-stale-soft);
+  color: var(--color-stale);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.tf-preview-label:not([data-kind="stale"]) {
+  background: var(--color-surface-soft);
+  color: var(--color-body);
+}
+
+/* A card that only moves, or goes away with its Task, keeps its border: the label says what happens. */
+.tf-node-card[data-preview-effect="note"] {
+  outline: none;
+}
+
+.tf-node-card[data-preview-effect="note"]::before {
+  background: var(--color-surface-soft);
+  color: var(--color-body);
+}
+
+/* Lanes follow the cards: a dashed border for a new Task, solid for an edited one, faded for one being archived. */
+.tf-lane[data-preview="new"] {
+  border: 1.5px dashed var(--color-ink);
+}
+
+.tf-lane[data-preview="changed"] {
+  border: 1.5px solid var(--color-ink);
+}
+
+.tf-lane[data-preview="archived"] {
+  border: 1.5px dashed var(--color-muted);
+}
+
+.tf-lane[data-preview="archived"] > :not(.tf-lane-header),
+.tf-lane[data-preview="archived"] .tf-lane-title {
+  opacity: 0.55;
+}
+
+.tf-lane-preview {
+  flex-shrink: 0;
+  padding: 0 7px;
+  border-radius: 999px;
+  background: var(--color-surface-soft);
+  color: var(--color-body);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
 /* The bar under the graph while a plan waits. */
 .tf-plan-bar {
   display: flex;

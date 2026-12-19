@@ -42,6 +42,14 @@ if (prompt.includes('Propose a minimal graph patch only.')) {
       // "[删除]" in the instruction also removes the last unlocked Point that is not running.
       ...(instruction.includes('[删除]') ? points.filter(p => !p.lockedByHuman && p.status !== 'running' && p !== draft).slice(-1)
         .map(p => ({ op: 'delete_point', pointId: p.id })) : []),
+      // "[拆分]" moves the last three idle Points of the first Task into a new one, renames the first Task and archives the last.
+      ...(instruction.includes('[拆分]') ? [
+        { op: 'create_task', tempId: 'split', title: '拆出的任务' },
+        ...points.filter(p => p.taskId === tasks[0].id && p.status !== 'running').slice(-3)
+          .map(p => ({ op: 'move_point', pointId: p.id, taskId: 'split' })),
+        { op: 'update_task', taskId: tasks[0].id, title: tasks[0].title + '（主线）', description: '只保留主线步骤。' },
+        ...(tasks.length > 1 ? [{ op: 'archive_task', taskId: tasks.at(-1).id }] : []),
+      ] : []),
     ],
   }));
   finish();

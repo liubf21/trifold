@@ -1545,7 +1545,7 @@ export function App() {
 
               {/* Right Point Microscope Drawer — Opens cleanly on selection */}
               {planGraph && planPoints && previewPlan && planOpen && previewPlan.ops.length > 0 && (
-                <PlanReview plan={previewPlan} before={pointsById} after={planPoints} tasks={planGraph.tasks} edges={edges} runsByPoint={runsByPoint}
+                <PlanReview plan={previewPlan} before={pointsById} after={planPoints} tasksBefore={activeTasks} tasks={planGraph.tasks} edges={edges} runsByPoint={runsByPoint}
                   defaultHarness={health?.settings?.defaultHarness ?? 'codex'}
                   focus={planFocus} onFocus={setPlanFocus} onClose={() => togglePlan(false)} />
               )}

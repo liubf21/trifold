@@ -7,14 +7,17 @@ import { HarnessIcon } from './HarnessIcon.tsx';
 /** The card a change is about, so the graph can bring it into view. */
 export function planTarget(op: GraphPatchOp, index: number): string | null {
   switch (op.op) {
-    case 'create_task': return null;
+    case 'create_task': case 'update_task': case 'archive_task': return null;
     case 'create_point': return op.tempId ?? `preview point ${index}`;
-    case 'update_point': case 'delete_point': return op.pointId;
+    case 'update_point': case 'delete_point': case 'move_point': return op.pointId;
     default: return op.toPointId;
   }
 }
 
-const SIGN = { create_task: '+', create_point: '+', add_edge: '+', update_point: '~', remove_edge: '−', delete_point: '−' } as const;
+const SIGN = {
+  create_task: '+', create_point: '+', add_edge: '+', update_point: '~', move_point: '~', update_task: '~',
+  remove_edge: '−', delete_point: '−', archive_task: '−',
+} as const;
 
 export function planCounts(ops: GraphPatchOp[]) {
   const count = (sign: string) => ops.filter(op => SIGN[op.op] === sign).length;
@@ -35,12 +38,14 @@ function Change({ label, before, after }: { label: string; before: string; after
 }
 
 export function PlanReview({
-  plan, before, after, tasks, edges, runsByPoint, defaultHarness, focus, onFocus, onClose,
+  plan, before, after, tasksBefore, tasks, edges, runsByPoint, defaultHarness, focus, onFocus, onClose,
 }: {
   plan: PlanResult;
   /** Points as they are now, and as the plan would leave them (planned ones included). */
   before: Map<string, Point>;
   after: Map<string, Point>;
+  /** Tasks as they are now, and as the plan would leave them. */
+  tasksBefore: Task[];
   tasks: Task[];
   /** Edges and Runs as they are now, to say what a deletion takes with it. */
   edges: Edge[];
@@ -51,6 +56,9 @@ export function PlanReview({
   onClose: () => void;
 }) {
   const title = (id: string) => after.get(id)?.title ?? id;
+  const taskWas = (id: string) => tasksBefore.find(t => t.id === id);
+  const taskTitle = (id: string) => tasks.find(t => t.id === id)?.title ?? id;
+  const running = (p?: Point) => !!p && (!!p.activeRunId || p.status === 'running');
   // Points the plan leaves alone but still affects. The server works these out; the graph marks them too.
   const effects = [
     ...plan.staledPointIds.map(id => ({ id, kind: 'stale', label: before.get(id)?.pendingQuestion ? tr('要重新拍板') : tr('将过期') })),
@@ -97,7 +105,39 @@ export function PlanReview({
             edges.filter(e => e.fromPointId === op.pointId || e.toPointId === op.pointId).length,
             runsByPoint[op.pointId]?.length ?? 0)}</p>,
           refused: was?.lockedByHuman ? tr('这个点已锁定，计划不能删它。应用会被拒绝。')
-            : was && (was.activeRunId || was.status === 'running') ? tr('这个点正在运行，应用会被拒绝。先停止它。') : undefined,
+            : running(was) ? tr('这个点正在运行，应用会被拒绝。先停止它。') : undefined,
+        };
+      }
+      case 'move_point': {
+        const was = before.get(op.pointId);
+        return {
+          name: was?.title ?? op.pointId,
+          detail: <Change label={tr('任务')} before={was ? taskWas(was.taskId)?.title ?? was.taskId : ''} after={taskTitle(op.taskId)} />,
+          refused: running(was) ? tr('这个点正在运行，应用会被拒绝。先停止它。') : undefined,
+        };
+      }
+      case 'update_task': {
+        const was = taskWas(op.taskId);
+        const description = op.description?.trim();
+        return {
+          name: was?.title ?? taskTitle(op.taskId),
+          detail: <>
+            {op.title?.trim() && op.title.trim() !== was?.title && <Change label={tr('标题')} before={was?.title ?? ''} after={op.title.trim()} />}
+            {description !== undefined && description !== was?.description && <>
+              <Change label={tr('说明')} before={was?.description ?? ''} after={description || tr('（空）')} />
+              {was && <p className="tf-plan-note">{tr('改说明会让这个任务里已完成的点过期。')}</p>}
+            </>}
+          </>,
+        };
+      }
+      case 'archive_task': {
+        const inside = [...after.values()].filter(p => p.taskId === op.taskId);
+        return {
+          name: taskTitle(op.taskId),
+          detail: <p className="tf-plan-note">
+            {inside.length ? tr('这 {0} 个点会随任务一起收起，之后可以恢复：{1}', inside.length, inside.map(p => p.title).join(tr('、')))
+              : tr('任务会被收起，之后可以恢复。')}
+          </p>,
         };
       }
       default:
@@ -124,7 +164,8 @@ export function PlanReview({
               <button type="button" aria-expanded={open} onClick={() => onFocus(open ? null : target)}>
                 <span className="tf-plan-sign" aria-hidden="true">{SIGN[op.op]}</span>
                 <span className="tf-plan-kind">
-                  {op.op === 'add_edge' || op.op === 'remove_edge' ? tr('连线') : op.op === 'create_task' ? tr('任务') : tr('点')}
+                  {op.op === 'add_edge' || op.op === 'remove_edge' ? tr('连线')
+                    : op.op === 'create_task' || op.op === 'update_task' || op.op === 'archive_task' ? tr('任务') : tr('点')}
                 </span>
                 <span className="tf-plan-name">{name}</span>
               </button>

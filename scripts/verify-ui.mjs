@@ -239,7 +239,9 @@ function seed({ store, eventBus }) {
     status: 'done', lastRunId: trace.id, nativeSessionId: trace.nativeSessionId, conclusion: conclusion('Trials complete'),
   });
   return {
-    target, destination, rich, spawned, interrupted, failed, stale, blocked, gate, session,
+    target, destination, rich, spawned, interrupted, failed, stale, blocked, gate, session, research, delivery,
+    // The last three Points of the first Task, for splitting it.
+    tail: store.listPoints(main.id).filter(p => p.taskId === research.id).slice(-3),
     questionId: store.getGoalGraphSnapshot(main.id, []).points.find(p => p.id === gate.id).questionId,
     priorRunId: prior.id,
     history, size, count: store.listPoints(main.id).length,
@@ -2695,6 +2697,60 @@ function createPageChecks(fixture, width, height) {
       await click('.tf-plan-bar button', '应用改动');
       await wait(() => !$('.tf-plan-bar'), 'removal applied');
       check(JSON.stringify(applied) === '["v_rm"]', 'applied with the wrong preview: ' + applied);
+      setVal($('.tf-command-form textarea'), '');
+    } finally { window.fetch = fetch; }
+  });
+
+  scenarios.set('plan splits a task', async () => {
+    const { fetch } = window;
+    const { research, delivery, tail, gate } = fixture;
+    const applied = [];
+    const ops = [
+      { op: 'create_task', tempId: 'split', title: 'Hedge follow-up' },
+      ...tail.map(p => ({ op: 'move_point', pointId: p.id, taskId: 'split' })),
+      { op: 'update_task', taskId: research.id, title: 'Exposure review', description: 'Limits only' },
+      { op: 'archive_task', taskId: delivery.id },
+    ];
+    window.fetch = (url, init) => {
+      if (url.endsWith('/plan')) return Promise.resolve(planned({ ops, previewId: 'v_split' }));
+      if (url.endsWith('/apply-patch')) {
+        applied.push(JSON.parse(init.body).previewId);
+        return Promise.resolve(Response.json({ staledPointIds: [], deletedPointIds: [] }));
+      }
+      return fetch(url, init);
+    };
+    const card = id => $(`.tf-node-card[data-point-id="${id}"]`);
+    const lane = title => all('.tf-lane').find(el => el.querySelector('.tf-lane-title')?.textContent === title);
+    const inside = (el, box) => {
+      const a = el.getBoundingClientRect(), b = box.getBoundingClientRect();
+      return a.left >= b.left && a.right <= b.right && a.top >= b.top && a.bottom <= b.bottom;
+    };
+    try {
+      setVal($('.tf-command-form textarea'), 'Move the last three points into their own task');
+      await click('.tf-command-form button', '生成改动预览');
+      await audit('split on the graph', () => lane('Hedge follow-up')?.dataset.preview === 'new');
+      check(cards() === fixture.count, 'moving changed the number of cards');
+      for (const p of tail) {
+        check(card(p.id).dataset.preview === 'changed' && card(p.id).dataset.effectLabel?.includes('原在「Risk analysis」'),
+          `"${p.title}" does not say where it came from`);
+        check(inside(card(p.id), lane('Hedge follow-up')), `"${p.title}" is not drawn in the new task`);
+      }
+      check(lane('Exposure review')?.dataset.preview === 'changed' && find('.tf-lane-preview', '有改动'), 'the renamed task is not marked');
+      check(lane('Release checks')?.dataset.preview === 'archived' && card(gate.id).dataset.effectLabel === '随任务归档',
+        'the archived task or its points are not marked');
+      check(find('.tf-plan-bar', '+1') && find('.tf-plan-bar', '~4') && find('.tf-plan-bar', '−1'), 'bar counts are wrong');
+      await openReview();
+      await click('.tf-plan-rows button', tail[0].title);
+      await wait(() => find('.tf-plan-detail del', 'Risk analysis') && find('.tf-plan-detail ins', 'Hedge follow-up'),
+        'the move shows the task before and after');
+      check(find('.tf-plan-detail del', 'Risk analysis') && find('.tf-plan-detail ins', 'Exposure review')
+        && find('.tf-plan-detail ins', 'Limits only'), 'the task edit does not show before and after');
+      await audit('split details', () => !!find('.tf-plan-detail', `${gate.title}`) && !!find('.tf-plan-detail', '随任务一起收起'));
+      await closeReview();
+      await reachable(find('.tf-plan-bar button', '应用改动'));
+      await click('.tf-plan-bar button', '应用改动');
+      await wait(() => !$('.tf-plan-bar'), 'split applied');
+      check(JSON.stringify(applied) === '["v_split"]', 'applied with the wrong preview: ' + applied);
       setVal($('.tf-command-form textarea'), '');
     } finally { window.fetch = fetch; }
   });
