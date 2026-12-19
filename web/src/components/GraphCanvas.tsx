@@ -75,6 +75,8 @@ interface GraphCanvasProps {
   onContinuePoint: (point: Point) => void;
   /** A plan drawn on the graph before it is applied. */
   preview?: Pick<PlanPreviewGraph, 'added' | 'changed' | 'removed' | 'stale' | 'inputLost' | 'movedFrom' | 'changedTasks' | 'archivedTasks'> | null;
+  /** Changes with each new plan preview; the view then moves to what the plan changes. */
+  previewKey?: number;
 }
 
 /** Dots at fixed places on the canvas. Zooming out drops every other one, so they never crowd together. */
@@ -230,6 +232,7 @@ export function GraphCanvas({
   onOpenCreatePoint,
   onContinuePoint,
   preview,
+  previewKey,
 }: GraphCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const worldRef = useRef<HTMLDivElement | null>(null);
@@ -553,6 +556,31 @@ export function GraphCanvas({
       if (dotsAnim) animsRef.current.push(dotsAnim);
     }
   }, [goalId, viewports, layout, selectedPointId, fitFor, cancelAnimations, applyTransform, absorbScroll]);
+
+  // A new plan preview: show the whole graph when that is readable, otherwise the cards the plan touches.
+  useEffect(() => {
+    const rect = containerRef.current?.getBoundingClientRect();
+    if (previewKey === undefined || !preview || !rect?.width) return;
+    const whole = fitFor('overview', rect);
+    const hit = layout.nodes.filter(({ point: p }) => preview.added.has(p.id) || preview.changed.has(p.id) || preview.removed.has(p.id)
+      || preview.movedFrom.has(p.id) || preview.stale.has(p.id) || preview.inputLost.has(p.id));
+    let next = whole;
+    if (whole.scale < OPEN_WHOLE_SCALE && hit.length) {
+      const pad = 48;
+      const left = Math.min(...hit.map(n => n.x)), top = Math.min(...hit.map(n => n.y));
+      const w = Math.max(...hit.map(n => n.x + n.width)) - left, h = Math.max(...hit.map(n => n.y + n.height)) - top;
+      const availW = Math.max(1, rect.width - 2 * pad), availH = Math.max(1, rect.height - pad - 60);
+      // No closer than the readable size, so the cards around the changes stay in the picture.
+      const fit = Math.min(READABLE_MIN_SCALE, availW / w, availH / h);
+      // Changes too far apart to read together: start at the first one, at the smallest size that still reads.
+      const scale = Math.max(OPEN_WHOLE_SCALE, fit);
+      const [bx, by, bw, bh] = fit < scale ? [hit[0].x, hit[0].y, hit[0].width, hit[0].height] : [left, top, w, h];
+      next = inReach({ x: pad + (availW - bw * scale) / 2 - bx * scale, y: pad + (availH - bh * scale) / 2 - by * scale, scale }, layout, rect);
+    }
+    cancelAnimations();
+    updateTransform(next);
+    // Only a new plan moves the view; adjusting one leaves it where the reader put it.
+  }, [previewKey]);
 
   // The browser cannot scroll back past zero, so a card left of or above the pane needs a pan of its own.
   const revealFocused = (e: React.KeyboardEvent<HTMLDivElement>) => {

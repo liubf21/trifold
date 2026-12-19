@@ -4,6 +4,7 @@ import type { Edge, GraphPatchOp, HarnessKind, PlanResult, Point, Run, Task } fr
 import { tr } from '../lib/i18n.ts';
 import { getHarnessShortName } from '../lib/layout.ts';
 import { HarnessIcon } from './HarnessIcon.tsx';
+import { ResizeHandle } from './ResizeHandle.tsx';
 
 /** The card a change is about, so the graph can bring it into view. */
 export function planTarget(op: GraphPatchOp, index: number): string | null {
@@ -244,6 +245,7 @@ export function PlanReview({
           </ul>
         </section>
       )}
+      <ResizeHandle name="plan" edge="left" min={320} max={900} label={tr('调整改动明细宽度')} />
     </aside>
   );
 }

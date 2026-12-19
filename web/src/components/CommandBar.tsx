@@ -306,6 +306,19 @@ export function CommandBar({
               {tr('应用后有 {0} 个已完成的步骤会过期或需要重新拍板。', previewPlan.staledPointIds.length)}
             </span>
           )}
+          {!!previewPlan.deletedPointIds?.length && (
+            <span className="tf-plan-bar-note" style={{ color: 'var(--color-danger)' }}>
+              <AlertTriangle size={14} />
+              {previewPlan.deletedRunCount
+                ? tr('会删除 {0} 个点和 {1} 条运行记录，不能恢复。', previewPlan.deletedPointIds.length, previewPlan.deletedRunCount)
+                : tr('会删除 {0} 个点，不能恢复。', previewPlan.deletedPointIds.length)}
+            </span>
+          )}
+          {previewPlan.ops.some(op => op.op === 'archive_task') && (
+            <span className="tf-plan-bar-note">
+              {tr('会归档 {0} 个任务，之后可以恢复。', previewPlan.ops.filter(op => op.op === 'archive_task').length)}
+            </span>
+          )}
           {goal.autoAdvance && previewPlan.ops.some(op => op.op === 'create_point') && (
             <span className="tf-plan-bar-note" style={{ color: 'var(--color-stale)' }}>
               <AlertTriangle size={14} />

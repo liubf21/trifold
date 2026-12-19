@@ -525,12 +525,12 @@ export function App() {
     [previewPlan, snapshot, selectedGoalId, activeTasks, activePoints, health?.settings?.defaultHarness],
   );
   const planPoints = useMemo(() => planGraph && new Map(planGraph.points.map(p => [p.id, p])), [planGraph]);
-  // Which change the panel has open and the graph keeps in view. A new plan starts with its panel open.
+  // Which change the panel has open and the graph keeps in view. A new plan starts with its panel closed, so the
+  // graph has the whole width; the bar or a click on a card opens it.
   const [planFocus, setPlanFocus] = useState<string | null>(null);
-  const [planOpen, setPlanOpen] = useState(true);
-  // Below 780px the panel covers the whole workspace, the bar with Apply included, so it starts closed there.
+  const [planOpen, setPlanOpen] = useState(false);
   // Only a new plan resets the panel. Adjusting one keeps it as it is.
-  useEffect(() => { setPlanFocus(null); setPlanOpen(!matchMedia('(width < 780px)').matches); }, [planPreview?.createdAt, selectedGoalId]);
+  useEffect(() => { setPlanFocus(null); setPlanOpen(false); }, [planPreview?.createdAt, selectedGoalId]);
   // Opened or closed with a button, the panel takes or returns the keyboard focus. On a narrow screen it covers the bar.
   const movePlanFocus = useRef(false);
   const togglePlan = (open: boolean) => { movePlanFocus.current = true; setPlanOpen(open); };
@@ -1509,6 +1509,7 @@ export function App() {
                   points={planGraph?.points ?? activePoints}
                   edges={planGraph?.edges ?? edges}
                   preview={planGraph}
+                  previewKey={planGraph ? planPreview?.createdAt : undefined}
                   crossReads={crossReads}
                   liveRunIds={liveRunIds}
                   selectedPointId={planGraph ? planFocus : selectedPointId}

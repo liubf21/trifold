@@ -1015,6 +1015,11 @@ pre {
     width: min(var(--drawer-width, clamp(456px, 34vw, 528px)), 100% - var(--view-min));
     box-shadow: none;
   }
+
+  /* A list of short rows: narrower than the Point panel to begin with, and its width is its own. */
+  .tf-workspace-body .tf-plan-review {
+    width: min(var(--plan-width, 380px), 100% - var(--view-min));
+  }
 }
 
 .tf-inbox-view,
