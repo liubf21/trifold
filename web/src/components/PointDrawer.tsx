@@ -290,10 +290,9 @@ export function PointDrawer({
   const brief = useMemo(() => {
     const asked = point.pendingQuestion;
     return splitBrief(point.prompt, {
-      answers: [...runs.flatMap(r => r.answer?.text ?? []), ...(asked?.answer ? [asked.answer] : [])],
-      questions: asked ? [asked.question] : [],
+      runs: runs.map(r => ({ prompt: r.compiledPrompt, answer: r.answer?.text })),
+      kept: asked ?? undefined,
       lines: point.conclusion?.highlights,
-      firstPrompt: runs.at(-1)?.compiledPrompt,
     });
   }, [point.prompt, point.pendingQuestion, point.conclusion, runs]);
   const runLabel = latestRun ? tr('重跑') : tr('运行');
@@ -1549,8 +1548,10 @@ function SessionPanel({
     setAutoOpened(runningId);
     toggleTurn(runningId, true);
   }
+  // A folded turn reads nothing until it is opened, as earlier turns do.
   const timeline = useSessionTimeline(
-    point.id, run?.id, scope, query, refresh + (run?.id === runs[0]?.id ? liveEventTick : 0), deleting,
+    point.id, run?.id, scope, query, refresh + (run?.id === runs[0]?.id ? liveEventTick : 0),
+    deleting || (replies && !!run && !openTurns.has(run.id)),
   );
 
   function selectRun(id: string) {

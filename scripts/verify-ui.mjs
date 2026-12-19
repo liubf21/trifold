@@ -1907,7 +1907,7 @@ function createPageChecks(fixture, width, height) {
     let answer;
     const prompt = ['Continue the risk review.', 'Decision: Approve', 'Check all limits.', 'Report any exceptions.'].join('\n');
     const state = {
-      replying: false, pastReads: 0, prompt, answer: undefined,
+      replying: false, reads: 0, pastReads: 0, prompt, answer: undefined,
       // Set to add one more run after the answer, as a later Run would.
       rerun: false,
       // The page reloads the real graph, so the gate asks again.
@@ -1936,6 +1936,7 @@ function createPageChecks(fixture, width, height) {
       }
       if (path.startsWith(url + '/session?')) {
         const runId = new URL(path, location.href).searchParams.get('runId');
+        state.reads++;
         if (answer && runId !== 'continued') state.pastReads++;
         if (state.replying) await frame(); // Let the scroll event during loading fire before the replies arrive.
         const length = runId === 'continued' && !state.replying ? 1 : 12;
@@ -1974,10 +1975,13 @@ function createPageChecks(fixture, width, height) {
     try {
       await drawer(fixture.gate);
       await click('.tf-drawer [role="tab"]', '轨迹');
+      session.reads = 0;
       await click('.tf-timeline-tools button', '只看回复');
-      // Every turn starts folded, the one waiting for an answer included.
+      // Every turn starts folded, the one waiting for an answer included, and a folded turn reads nothing.
       await wait(() => $('[data-latest] > button.tf-turn-head')?.ariaExpanded === 'false', 'folded turns');
+      await new Promise(resolve => setTimeout(resolve, 100));
       check(!$('.tf-reply-card') && $('.tf-turn-head').textContent.startsWith('第 1 轮等你回答'), 'a waiting turn should be folded and say so');
+      check(session.reads === 0, 'folded turns must not read their replies, reads=' + session.reads);
       await click('button.tf-turn-head', '第 1 轮');
       await wait(() => !!find('.tf-reply-card', 'Check the budget'), 'initial conversation');
       const first = find('.tf-reply-card', 'Reviewing risk limit 1');
