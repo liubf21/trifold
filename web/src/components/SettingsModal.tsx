@@ -16,7 +16,7 @@ import {
 } from '../../../shared/types.ts';
 import type { HealthResponse, SettingsPatch } from '../lib/api.ts';
 import { getHarnessShortName, harnessStatusLabel } from '../lib/layout.ts';
-import { shortPath } from '../lib/path.ts';
+import { tildePath } from '../lib/path.ts';
 
 const PERMISSION_MODE_META: Record<PermissionMode, { label: Message; hint: Message; title: Message }> = {
   'workspace-write': {
@@ -311,7 +311,7 @@ export function SettingsModal({
                           </strong>
                           {info?.available ? (
                             <small className="tf-mono tf-clamp-1" title={info.binaryPath ?? undefined}>
-                              {info.binaryPath && shortPath(info.binaryPath)}
+                              {info.binaryPath && tildePath(info.binaryPath)}
                             </small>
                           ) : info?.detail && info.binaryPath ? (
                             <small style={{ overflowWrap: 'anywhere' }}>{info.detail}</small>

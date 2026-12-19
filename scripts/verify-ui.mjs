@@ -1209,8 +1209,10 @@ function createPageChecks(fixture, width, height) {
     check(!!find(section, 'Codex') && !!find(section, '1.0') && !!find(section, '就绪') &&
       !!find(section, '离线') && !!find(section, 'TRIFOLD_AGY_BIN') && !!find(section, 'TRIFOLD_CURSOR_BIN'), 'missing ready version or offline install hint');
     const path = $(section + ' [title$="/codex"]');
-    check(visible(path) && path.innerText.startsWith('…/') && path.innerText.endsWith('/codex') && path.scrollWidth <= path.clientWidth,
-      'a long Codex binary path should show its end, with the full path on hover');
+    const pathBox = path.getBoundingClientRect();
+    check(visible(path) && !path.innerText.includes('…') && path.innerText.endsWith('/codex') &&
+      path.scrollWidth > path.clientWidth && pathBox.right <= $(dialog).getBoundingClientRect().right && pathBox.height < 24,
+      'a long Codex binary path should be written out in full and cut at the end of one line, with the full path on hover');
     await click(refresh);
     await audit('harnesses refreshed', () => !!$(refresh + ':enabled') && !!find(section, '2.0') &&
       !find(section, '离线') && !!find('.tf-toast', 'AGY 就绪'));
