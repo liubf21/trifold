@@ -17,6 +17,7 @@ import type {
   OrganizeSessionsPlan,
   PermissionMode,
   PlanResult,
+  PreviousPlan,
   Point,
   PointConclusion,
   PointContextPlan,
@@ -465,7 +466,7 @@ export function previewGoalPatch(
 
 export function planGoal(
   goalId: string,
-  body: { instruction: string; harness?: HarnessKind; apply?: boolean },
+  body: { instruction: string; harness?: HarnessKind; apply?: boolean; previous?: PreviousPlan },
 ): Promise<PlanResult> {
   return requestJson<PlanResult>(
     `/api/goals/${encodeURIComponent(goalId)}/plan`,

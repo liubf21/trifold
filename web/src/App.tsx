@@ -481,7 +481,7 @@ export function App() {
       }
       if (selectedGoalId) {
         const draft = planDrafts.get(selectedGoalId);
-        if (draft.preview && draft.busy !== 'applying') planDrafts.update(selectedGoalId, { preview: undefined });
+        if (draft.preview && draft.busy !== 'applying') planDrafts.dismiss(selectedGoalId);
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -1009,17 +1009,28 @@ export function App() {
     if (!selectedGoalId || planDrafts.get(selectedGoalId).busy) return;
     const goalId = selectedGoalId;
     const goalTitle = goals.find((g) => g.id === goalId)?.title;
+    // With a preview on screen, the words revise that plan instead of starting a new one.
+    const { preview } = planDrafts.get(goalId);
+    const previous = preview && {
+      instructions: [...preview.earlier ?? [], preview.instruction.trim()], summary: preview.plan.summary, ops: preview.plan.ops,
+    };
     planDrafts.update(goalId, { busy: 'planning' });
     try {
       const result = await planGoal(goalId, {
         instruction: instruction.trim(),
         harness,
         apply: false,
+        previous,
       });
-      if (planDrafts.get(goalId).busy !== 'planning') return;
+      const current = planDrafts.get(goalId);
+      if (current.busy !== 'planning') return;
+      // A revision of a preview that was dismissed meanwhile is not wanted.
+      if (preview && current.preview !== preview) return planDrafts.update(goalId, { busy: undefined });
+      // The words are now in the plan. The box is free for the next sentence, unless something else was typed.
       const items = withTempIds(result.ops);
       planDrafts.update(goalId, {
-        preview: { plan: { ...result, ops: items }, instruction, items, removed: {}, createdAt: Date.now() }, busy: undefined,
+        preview: { plan: { ...result, ops: items }, instruction, earlier: previous?.instructions, items, removed: {}, createdAt: Date.now() }, busy: undefined,
+        instruction: current.instruction === instruction ? '' : current.instruction,
       });
       if (goalId !== currentGoalId.current) {
         pushToast(tr('「{0}」的改动预览已生成，切回该目标查看', goalTitle ?? goalId));

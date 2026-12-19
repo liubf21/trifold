@@ -11,7 +11,7 @@ import type {
 } from '../../../shared/interfaces.ts';
 import {
   AUTO_SPAWNS, isAutoSpawnLimit, isHarness, isReasoningEffort, isStaleCode, PERMISSION_MODES, POINT_STATUSES, REASONING_EFFORTS, SESSION_EVENT_KINDS,
-  type Edge, type GraphPatchOp, type Point, type PointConclusion, type PointQuestion, type GoalRemoteConfig, type HarnessKind, type OrganizedGoalDraft, type PointStatus, type ReasoningEffort,
+  type Edge, type GraphPatchOp, type Point, type PointConclusion, type PreviousPlan, type PointQuestion, type GoalRemoteConfig, type HarnessKind, type OrganizedGoalDraft, type PointStatus, type ReasoningEffort,
   type Run, type SessionEvent, type SessionEventKind, type SshHostEntry, type SshTestResult, type StaleCode,
 } from '../../../shared/types.ts';
 import { isActiveHumanGate } from '../../../shared/human-gate.ts';
@@ -1020,12 +1020,24 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             instruction?: string;
             harness?: HarnessKind;
             apply?: boolean;
+            previous?: unknown;
           }>(req);
           if (!body.instruction?.trim()) return sendError(res, 400, 'instruction is required');
+          const { previous } = body;
+          if (previous !== undefined) {
+            const p = previous as Partial<Record<keyof PreviousPlan, unknown>> | null;
+            if (!p || typeof p !== 'object' || typeof p.summary !== 'string' || !Array.isArray(p.instructions) ||
+                !p.instructions.every(i => typeof i === 'string')) {
+              return sendError(res, 400, 'previous needs instructions (strings), summary and ops');
+            }
+            const problem = graphPatchProblem(p.ops);
+            if (problem) return sendError(res, 400, `Invalid previous plan: ${problem}`);
+          }
           const plan = await runner.planGraph({
             goalId,
             instruction: body.instruction.trim(),
             harness: body.harness,
+            previous: previous as PreviousPlan | undefined,
           });
           let staledPointIds: string[] = [];
           let createdPointIds: string[] = [];

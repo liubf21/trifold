@@ -2337,6 +2337,28 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
   await assert.rejects(runner.planGraph({ goalId, instruction: 'invalid patch' }), /Invalid graph patch/);
 });
 
+test('a follow-up sends the previous plan and earlier instructions to the same read-only planner', async t => {
+  const { goalId, bin, runner } = fixture(t);
+  // Exits unless sandboxed like any planner. Keeps the previous ops, minus the one the follow-up rejects.
+  writeFileSync(bin, `#!/usr/bin/env node
+if (!process.argv.includes('read-only') || !process.argv.includes('--ephemeral') || process.env.TRIFOLD_POINT_ID) process.exit(1);
+const input = require('node:fs').readFileSync(0, 'utf8');
+const line = name => input.split('\\n').find(l => l.startsWith(name + ': '))?.slice(name.length + 2);
+const previous = line('Previous plan');
+const ops = previous ? JSON.parse(previous).ops.filter(op => !line('Follow-up instruction').includes(op.title)) : [{op:'create_task',title:'First'}];
+const text = JSON.stringify({summary: JSON.stringify({ earlier: line('Earlier instructions'), first: line('Instruction') ?? null }), ops});
+console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text}}));
+`, { mode: 0o755 });
+  const first = await runner.planGraph({ goalId, instruction: 'Split it' });
+  assert.deepEqual(JSON.parse(first.summary), { first: 'Split it' });
+  const ops = [{ op: 'create_task' as const, title: 'Keep' }, { op: 'create_task' as const, title: 'Drop' }];
+  const next = await runner.planGraph({
+    goalId, instruction: 'No Drop please', previous: { instructions: ['Split it', 'Add two'], summary: 'Two tasks', ops },
+  });
+  assert.deepEqual(next.ops, [ops[0]]);
+  assert.deepEqual(JSON.parse(next.summary), { earlier: '["Split it","Add two"]', first: null });
+});
+
 test('trimmed CODEX_HOME controls model discovery, native lookup, listing and SQLite metadata', async t => {
   const { store, runner } = fixture(t);
   isolateHome(t, store.dataDir);

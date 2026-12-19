@@ -28,11 +28,24 @@ if (codex) send({ type: 'thread.started', thread_id: session });
 else send({ event: 'init', conversation_id: session, init: { model: 'sample-agy' } });
 
 if (prompt.includes('Propose a minimal graph patch only.')) {
-  const { tasks, points } = JSON.parse(prompt.split('\nGraph: ')[1].split('\nInstruction: ')[0]);
-  const instruction = prompt.split('\nInstruction: ')[1].trim();
+  const line = name => prompt.split('\n').find(l => l.startsWith(name + ': '))?.slice(name.length + 2);
+  const { tasks, points } = JSON.parse(line('Graph'));
+  const previous = line('Previous plan') && JSON.parse(line('Previous plan'));
+  const instruction = (line('Instruction') ?? line('Follow-up instruction')).trim();
   await wait(1200);
   const draft = points.find(p => !p.lockedByHuman && p.status === 'pending');
-  say(instruction.includes('[失败]') ? 'This is not a plan.' : JSON.stringify({
+  // A follow-up keeps the previous plan. "不要「X」" drops the changes whose title contains X; anything else adds a step.
+  const unwanted = instruction.match(/不要「(.+?)」/)?.[1];
+  const dropped = new Set(previous?.ops.filter(op => unwanted && op.title?.includes(unwanted)).map(op => op.tempId ?? op));
+  if (previous) say(JSON.stringify({
+    summary: `${previous.summary}；${instruction}`,
+    ops: [
+      ...previous.ops.filter(op => !dropped.has(op.tempId ?? op))
+        .map(op => op.dependsOn ? { ...op, dependsOn: op.dependsOn.filter(id => !dropped.has(id)) } : op),
+      ...(unwanted || !tasks.length ? [] : [{ op: 'create_point', taskId: tasks[0].id, title: '补充：' + instruction, prompt: instruction }]),
+    ],
+  }));
+  else say(instruction.includes('[失败]') ? 'This is not a plan.' : JSON.stringify({
     summary: `[合成规划] ${instruction}`,
     ops: tasks.length === 0 ? [] : [
       { op: 'create_point', tempId: 'n1', taskId: tasks[0].id, title: '核查：' + instruction, prompt: instruction,

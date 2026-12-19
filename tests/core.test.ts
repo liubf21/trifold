@@ -1978,6 +1978,22 @@ test('a plan with one item taken out still applies, and taking out a new item ta
   assert.equal(applied.createdPointIds.length, 2);
 });
 
+test('a follow-up plan passes a valid previous plan to the planner and refuses a broken one', async t => {
+  const { goalId, request, runner } = apiFixture(t);
+  const planner = t.mock.method(runner, 'planGraph', async () => ({ summary: 'Plan', ops: [], plannerHarness: 'codex' as const }));
+  const path = `goals/${goalId}/plan`;
+  const previous = { instructions: ['Split it'], summary: 'One task', ops: [{ op: 'create_task', title: 'T' }] };
+  await request('POST', path, { instruction: ' Rename it ', previous });
+  assert.deepEqual(planner.mock.calls[0].arguments[0], { goalId, instruction: 'Rename it', harness: undefined, previous });
+  for (const [bad, message] of [
+    [null, /previous needs/], [{ ...previous, instructions: 'Split it' }, /previous needs/], [{ ...previous, summary: 1 }, /previous needs/],
+    [{ ...previous, ops: [{ op: 'create_task' }] }, /Invalid previous plan: operation 1: create_task needs title/],
+  ] as [unknown, RegExp][]) {
+    assert.match((await request('POST', path, { instruction: 'x', previous: bad }, 400)).error, message);
+  }
+  assert.equal(planner.mock.callCount(), 1);
+});
+
 test('a removal preview writes nothing, names lost inputs and run records, and is never applied unseen', async t => {
   const { store, goalId, point, run, request, runner, eventBus } = apiFixture(t);
   const a = point('A'), b = point('B', a), c = point('C', b), idle = point('Idle');

@@ -13,6 +13,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - A graph patch can move a Point to another Task of the same Goal with `move_point`, including a Task created earlier in the same patch, so a plan can split a Task. Edges stay, nothing becomes stale, and a running Point is not moved.
 - A graph patch can also edit a Task's title or description (`update_task`) and archive a Task (`archive_task`), with the rules of the manual edit. A new description outdates the Task's finished Points, and the preview lists them. A plan that archives a Task is never applied without review.
 - Adjust a plan preview without asking the model again: take out or restore any change, and rewrite the title and brief of a new or changed Point. Taking out a new Point or Task also takes out the changes that use it, and the panel says why. Each adjustment is checked again at no model cost and gets a new preview ID. A Point whose brief you rewrote is not locked when applied.
+- Say more to a plan preview: with a preview on screen, a new sentence revises that plan instead of starting over, keeping what it does not reject (`previous` on `POST /api/goals/:goalId/plan`). Each follow-up is one more planner call. Cancel gives back the words the plan started from.
 
 ### Changed
 - Errors in a graph patch name the operation and the field, instead of only `Invalid graph patch`.

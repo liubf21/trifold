@@ -463,6 +463,14 @@ export type GraphPatchOp =
   | { op: 'update_task'; taskId: string; title?: string; description?: string }
   | { op: 'archive_task'; taskId: string };
 
+/** A plan not yet applied, sent back with a follow-up instruction so the planner revises it instead of starting over. */
+export interface PreviousPlan {
+  /** Every instruction behind the plan, oldest first. */
+  instructions: string[];
+  summary: string;
+  ops: GraphPatchOp[];
+}
+
 export interface PlanResult {
   summary: string;
   ops: GraphPatchOp[];

@@ -2541,8 +2541,8 @@ function createPageChecks(fixture, width, height) {
       if ($(preview)) await click(preview + ' button', '取消');
       setVal(input(), '');
       await goal(fixture.target.title);
-      await wait(() => input()?.value === 'Second task', 'second goal restored');
-      check(find(preview, 'Second task'), 'dismissing the first preview removed the second');
+      // The words moved into the plan, so the box is empty until the plan is dismissed.
+      await wait(() => input()?.value === '' && find(preview, 'Second task'), 'second goal restored');
       if ($(preview)) await click(preview + ' button', '取消');
       setVal(input(), '');
       await goal(main);
@@ -2612,7 +2612,7 @@ function createPageChecks(fixture, width, height) {
       await click('.tf-command-form button', '生成改动预览');
       await click('.tf-plan-bar button', '应用改动');
       await wait(() => find('.tf-toast', 'Test apply failure'), 'failed apply notification');
-      check(input().value === ' Apply me ' && find('.tf-plan-bar', 'Apply me'), 'failed apply lost the draft or preview');
+      check(input().value === '' && find('.tf-plan-bar', 'Apply me'), 'failed apply lost the preview or refilled the box');
       find('.tf-toast', 'Test apply failure').querySelector('button').click();
       await click('.tf-plan-bar button', '应用改动');
       await goal(fixture.target.title);
@@ -2867,6 +2867,46 @@ function createPageChecks(fixture, width, height) {
       await wait(() => !$('.tf-plan-bar'), 'refused plan dismissed');
       check(applies === 0, 'a refused plan was sent to apply');
       setVal($('.tf-command-form textarea'), '');
+    } finally { window.fetch = fetch; }
+  });
+
+  scenarios.set('plan follow-up', async () => {
+    const { fetch } = window;
+    const input = () => $('.tf-command-form textarea');
+    const first = [{ op: 'create_task', title: 'Keep me' }, { op: 'create_task', title: 'Drop me' }];
+    const sent = [];
+    window.fetch = (url, init) => {
+      if (!url.endsWith('/plan')) return fetch(url, init);
+      const body = JSON.parse(init.body);
+      sent.push(body);
+      if (body.instruction === 'Fail now') return Promise.resolve(Response.json({ error: 'Planner timed out' }, { status: 500 }));
+      return Promise.resolve(Response.json(body.previous
+        ? { summary: 'Only one', plannerHarness: 'codex', applied: false, staledPointIds: [], createdPointIds: [], ops: [first[0]], previewId: 'v_b' }
+        : { summary: 'Two tasks', plannerHarness: 'codex', applied: false, staledPointIds: [], createdPointIds: [], ops: first, previewId: 'v_a' }));
+    };
+    try {
+      setVal(input(), 'Make two');
+      await click('.tf-command-form button', '生成改动预览');
+      await wait(() => find('.tf-plan-bar', 'Two tasks'), 'first plan');
+      await audit('ready to say more', () => input().value === '' && !!find('.tf-command-form button', '修改计划'));
+      check(input().placeholder.startsWith('接着说'), 'the box does not invite a follow-up');
+      setVal(input(), 'Drop the second');
+      await click('.tf-command-form button', '修改计划');
+      await wait(() => find('.tf-plan-bar', 'Only one'), 'revised plan');
+      check(JSON.stringify(sent[1].previous) === JSON.stringify({ instructions: ['Make two'], summary: 'Two tasks', ops: first }),
+        'the follow-up did not carry the previous plan: ' + JSON.stringify(sent[1]));
+      setVal(input(), 'Fail now');
+      await click('.tf-command-form button', '修改计划');
+      await wait(() => find('.tf-toast', 'Planner timed out'), 'failed follow-up');
+      find('.tf-toast', 'Planner timed out').querySelector('button')?.click();
+      check(find('.tf-plan-bar', 'Only one') && input().value === 'Fail now', 'a failed follow-up changed the preview or lost the words');
+      check(JSON.stringify(sent[2].previous.instructions) === '["Make two","Drop the second"]', 'earlier instructions were not kept in order');
+      setVal(input(), '');
+      // Cancelling goes back to the words the plan started from.
+      await click('.tf-plan-bar button', '取消');
+      await wait(() => !$('.tf-plan-bar') && input().value === 'Make two', 'dismissed follow-up');
+      check(find('.tf-command-form button', '生成改动预览'), 'the composer still offers to revise a dismissed plan');
+      setVal(input(), '');
     } finally { window.fetch = fetch; }
   });
 
