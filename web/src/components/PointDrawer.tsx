@@ -59,7 +59,7 @@ import {
 } from '../lib/api.ts';
 import { COST_NOTE, formatCost, SESSION_STRATEGY_LABEL, UsagePanel, zeroOutput } from './UsagePanel.tsx';
 import { markdownPreview, MarkdownView, MessagePreview } from './MarkdownView.tsx';
-import { ConclusionContent, ReviewInputs } from './ReviewInputs.tsx';
+import { ConclusionContent, newHighlights, ReviewInputs } from './ReviewInputs.tsx';
 import { RunProgress } from './RunProgress.tsx';
 import { ResizeHandle } from './ResizeHandle.tsx';
 import { StatusLabel } from './StatusIcon.tsx';
@@ -471,8 +471,22 @@ export function PointDrawer({
     }
   };
 
-  // On the details tab the question scrolls with what it asks about; over a session log it stays put.
-  const decision = needsDecision && (
+  const [selectedRunId, setSelectedRunId] = useState('');
+  useEffect(() => {
+    if (tab === 'overview') setSelectedRunId('');
+  }, [tab]);
+  const [savedDecision, setSavedDecision] = useState<{
+    runId: string | null; prompt: string; updatedAt?: string; question?: string; answer: string;
+  } | null>(null);
+  const runId = point.activeRunId ?? point.lastRunId;
+  const currentDecision = savedDecision && !gated && savedDecision.runId === runId &&
+    savedDecision.prompt === original.prompt && (savedDecision.updatedAt === point.conclusion?.updatedAt ||
+      (point.conclusion && point.conclusion.source !== 'human_edit'));
+  useEffect(() => {
+    if (!currentDecision) setSavedDecision(null);
+  }, [currentDecision]);
+  // Keep the submitted pair in the form's place even after the worker replaces the conclusion.
+  const decision = needsDecision ? (
     <DecisionForm
       key={decisionKey(point)}
       point={point}
@@ -483,7 +497,15 @@ export function PointDrawer({
         answeringRef.current = true;
         setActionBusy('answer');
         try {
-          return await onAnswerPoint(id, body);
+          const saved = await onAnswerPoint(id, body);
+          if (saved) setSavedDecision({
+            runId: saved.activeRunId ?? saved.lastRunId,
+            prompt: saved.prompt,
+            updatedAt: saved.conclusion?.updatedAt,
+            question: point.pendingQuestion?.question,
+            answer: body.answer,
+          });
+          return saved;
         } finally {
           answeringRef.current = false;
           setActionBusy(cur => (cur === 'answer' ? null : cur));
@@ -495,6 +517,21 @@ export function PointDrawer({
         {promptDirty && <div>{tr('请先撤销或保存意图与要求修改再拍板。保存修改后请重新核对问题。')}</div>}
       </div>
     </DecisionForm>
+  ) : currentDecision && (!selectedRunId || selectedRunId === runId) && (
+    <div
+      className="tf-point-decision tf-saved-decision"
+      role="status"
+      ref={tab === 'overview' ? revealSavedDecision : undefined}
+    >
+      {/* A record of what was just saved, so it reads apart from the current result and run. */}
+      <div style={{ fontWeight: 600, fontSize: 'var(--text-caption)', color: 'var(--color-muted)' }}>
+        {tr('你刚保存的决定，已写入「意图与要求」')}
+      </div>
+      {savedDecision.question && (
+        <div style={{ color: 'var(--color-muted)' }}>{tr('原问题：{0}', savedDecision.question)}</div>
+      )}
+      <div>{savedDecision.answer}</div>
+    </div>
   );
 
   return (
@@ -1158,6 +1195,8 @@ export function PointDrawer({
           point={point}
           deleting={deleting}
           runs={runs}
+          selectedRunId={selectedRunId}
+          setSelectedRunId={setSelectedRunId}
           runningId={runningId}
           liveEventTick={liveEventTick}
           liveStream={liveStream}
@@ -1341,6 +1380,11 @@ function MovePointBar({
   );
 }
 
+// Replacing a long form can leave the details pane scrolled past the confirmation.
+function revealSavedDecision(element: HTMLDivElement | null) {
+  element?.parentElement?.scrollTo(0, 0);
+}
+
 /** The title, notices and buttons stay put, but a wheel over them still means "scroll this panel". */
 function scrollPanel(e: React.WheelEvent<HTMLElement>) {
   const target = e.target as HTMLElement;
@@ -1407,16 +1451,18 @@ function RunTelemetry({ run, sessionEvents }: {
 }
 
 function SessionPanel({
-  point, deleting, runs, runningId, liveEventTick, liveStream, crossReads, pointsById, scope, onScopeChange, onNavigatePoint,
+  point, deleting, runs, selectedRunId, setSelectedRunId, runningId, liveEventTick, liveStream,
+  crossReads, pointsById, scope, onScopeChange, onNavigatePoint,
 }: Pick<PointDrawerProps, 'point' | 'liveEventTick' | 'liveStream' | 'crossReads' | 'onNavigatePoint'> & {
   deleting: boolean;
   runs: Run[];
+  selectedRunId: string;
+  setSelectedRunId: (id: string) => void;
   runningId: string | null;
   pointsById: Map<string, Point>;
   scope: TimelineScope;
   onScopeChange: (scope: TimelineScope) => void;
 }) {
-  const [selectedRunId, setSelectedRunId] = useState('');
   const replies = scope === 'replies';
   const runIndex = !replies && selectedRunId ? runs.findIndex(r => r.id === selectedRunId) : 0;
   const run = runs[runIndex];
@@ -1513,6 +1559,7 @@ function SessionPanel({
   }, [crossReads, point.id]);
 
   const answered = useMemo(() => new Set(runs.map(r => r.answer?.runId)), [runs]);
+  const highlights = point.conclusion ? newHighlights(point.conclusion) : [];
   const resumeCliCmd = terminalResumeCommand(run);
 
   const handleCopyCmd = async () => {
@@ -1569,8 +1616,8 @@ function SessionPanel({
         {point.conclusion && (
           <div className="tf-session-conclusion">
             <MarkdownView text={point.conclusion.summary} />
-            {point.conclusion.highlights.length > 0 && (
-              <ul>{point.conclusion.highlights.map((h, i) => <li key={i}>{h}</li>)}</ul>
+            {highlights.length > 0 && (
+              <ul>{highlights.map((h, i) => <li key={i}>{h}</li>)}</ul>
             )}
             {point.conclusion.artifacts.map((a, i) => (
               <span key={i} className="tf-badge tf-mono">{a}</span>

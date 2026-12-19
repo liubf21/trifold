@@ -908,7 +908,7 @@ export function App() {
     pointId: string,
     body: Parameters<AnswerPoint>[1],
     scope?: DecisionScope,
-  ) => {
+  ): ReturnType<AnswerPoint> => {
     const goal = scope?.goal ?? snapshot?.goal;
     if (!goal || (body.rerunPoint && !await confirmRun(unfinishedInputTitles(pointId, scope?.inputs)))) return false;
     try {
@@ -931,7 +931,7 @@ export function App() {
           ? tr('探索点已完成。自动推进已开启，将检查就绪的探索点。')
           : tr('探索点已完成。自动推进已关闭，请手动运行就绪点。'));
       }
-      return true;
+      return res.point;
     } catch (err) {
       pushToast(tr('提交决定失败：{0}', getErrorMessage(err)), 'error');
       return false;
@@ -1620,6 +1620,7 @@ export function App() {
               )}
               {!planGraph && selectedPoint && (
                 <PointDrawer
+                  key={selectedPoint.id}
                   usage={ledger && ledger.byPoint[selectedPoint.id]}
                   point={selectedPoint}
                   deleting={Boolean(

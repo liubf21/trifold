@@ -7,7 +7,7 @@ import { tr } from '../lib/i18n.ts';
 export type AnswerPoint = (
   pointId: string,
   body: { answer: string; rerunPoint: boolean; questionId: string },
-) => Promise<boolean>;
+) => Promise<Point | false>;
 
 // Context edits require a fresh confirmation, not a new draft. Replacing the question resets both.
 export function decisionKey(point: Point) {
