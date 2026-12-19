@@ -2829,31 +2829,12 @@ function createPageChecks(fixture, width, height) {
     check(find('.tf-drawer-body .tf-md', 'Wait until Monday') && !find('.tf-drawer-body', 'Publish today') &&
       !all('.tf-drawer-body li').some(li => li.textContent === 'Notes'),
       'show only the new decision in the current result, without the highlights');
-    const [row, ...others] = all('.tf-brief-decisions li');
-    check(!others.length && row.textContent === '1Publish the notes?Wait until Monday' && !$('#drawer-prompt') &&
-      !$('.tf-brief-text').textContent.includes('Wait until Monday'),
-      'the brief shows what was asked for and lists the decision apart from it');
-    // A long answer shows three lines until its row is opened, by pointer or by its button.
-    const answer = row.querySelector('.tf-brief-answer');
-    check(!row.hasAttribute('data-foldable') && !row.querySelector('button'), 'a short decision needs no toggle');
-    answer.textContent = 'A long answer line.\n'.repeat(12);
-    await wait(() => row.hasAttribute('data-foldable'), 'long decision folds');
-    const folded = row.getBoundingClientRect().height;
-    check(folded < 120 && row.querySelector('button').ariaExpanded === 'false', 'a long decision should open as three lines: ' + folded);
-    row.click();
-    await audit('long decision opened', () => row.querySelector('button')?.ariaExpanded === 'true' && row.getBoundingClientRect().height > folded + 80);
-    row.querySelector('button').click();
-    await wait(() => row.querySelector('button')?.ariaExpanded === 'false' && Math.abs(row.getBoundingClientRect().height - folded) < 1, 'long decision folded again');
-    answer.textContent = 'Wait until Monday';
-    await wait(() => !row.hasAttribute('data-foldable'), 'short decision again');
+    check($('#drawer-prompt').value.endsWith('拍板决定：Wait until Monday'), 'the brief is shown whole, as it is stored');
     await drawer(fixture.session);
     check(!$('.tf-saved-decision'), 'do not carry a decision to another Point');
     await drawer(notes);
     check(!$('.tf-saved-decision'), 'returning to the Point must not restore the confirmation');
     // Restore the brief so this human gate is open again for subsequent scenarios.
-    await click('.tf-brief-label button', '编辑');
-    await wait(() => document.activeElement === $('#drawer-prompt') && $('#drawer-prompt').value.endsWith('拍板决定：Wait until Monday'),
-      'edit the whole brief');
     setVal($('#drawer-prompt'), prompt);
     await click('.tf-drawer section button', '保存');
     await wait(() => !!find('.tf-drawer form', 'Publish the notes?'), 'reopen gate after brief edit');

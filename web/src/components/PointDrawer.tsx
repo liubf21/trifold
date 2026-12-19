@@ -3,7 +3,6 @@ import { HarnessIcon } from './HarnessIcon.tsx';
 import { PointEffort } from './PointEffort.tsx';
 import { decisionKey, DecisionForm, type AnswerPoint } from './DecisionForm.tsx';
 import { diagnostic, EVENT_KIND_LABEL, SOURCE_LABEL, terminalResumeCommand } from '../lib/diagnostics.ts';
-import { splitBrief } from '../lib/decisions.ts';
 import { displayTasks, goalLabel } from '../lib/starter.ts';
 import { language, tr, type Message } from '../lib/i18n.ts';
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
@@ -62,7 +61,6 @@ import {
 } from '../lib/api.ts';
 import { COST_NOTE, formatCost, SESSION_STRATEGY_LABEL, UsagePanel, zeroOutput } from './UsagePanel.tsx';
 import { markdownPreview, MarkdownView, MessagePreview } from './MarkdownView.tsx';
-import { BriefDecisions } from './BriefDecisions.tsx';
 import { ConclusionContent, ReviewInputs } from './ReviewInputs.tsx';
 import { RunProgress } from './RunProgress.tsx';
 import { ResizeHandle } from './ResizeHandle.tsx';
@@ -280,18 +278,10 @@ export function PointDrawer({
   const [promptDraft, setPromptDraft] = useState(original.prompt);
   const [savingPrompt, setSavingPrompt] = useState(false);
   const [togglingLock, setTogglingLock] = useState(false);
-  // Decisions that answering appended to the brief are listed apart from it. What is stored and sent stays as it is.
-  const [editingBrief, setEditingBrief] = useState(false);
   useEffect(() => {
     setPromptDraft(original.prompt);
-    setEditingBrief(false);
   }, [point.id, original.prompt]);
   const promptDirty = promptDraft !== original.prompt;
-  const brief = useMemo(() => splitBrief(point.prompt, {
-    kept: point.pendingQuestion,
-    lines: point.conclusion?.highlights,
-    answers: runs.flatMap(r => r.answer?.text ?? []),
-  }), [point.prompt, point.pendingQuestion, point.conclusion, runs]);
   const runLabel = latestRun ? tr('重跑') : tr('运行');
   const savingLabel = language() === 'en' ? tr('保存…') : '保存中…';
   const actionLabel = savingPrompt ? savingLabel : !promptDirty ? runLabel
@@ -304,9 +294,7 @@ export function PointDrawer({
       placeholder={tr('描述这个探索点的目标、边界要求与期望产出…')}
       value={promptDraft}
       disabled={savingPrompt}
-      autoFocus={editingBrief}
       onChange={(e) => setPromptDraft(e.target.value)}
-      onBlur={() => { if (!promptDirty) setEditingBrief(false); }}
     />
   );
 
@@ -890,7 +878,7 @@ export function PointDrawer({
                     type="button"
                     className="tf-btn tf-btn-sm tf-btn-ghost"
                     disabled={savingPrompt}
-                    onClick={() => { setPromptDraft(original.prompt); setEditingBrief(false); }}
+                    onClick={() => setPromptDraft(original.prompt)}
                   >
                     {tr('撤销')}
                   </button>
@@ -905,20 +893,7 @@ export function PointDrawer({
                 </div>
               )}
             </div>
-            {brief.decisions.length > 0 && !editingBrief && !promptDirty ? (
-              <>
-                {brief.brief && <div className="tf-brief-text">{brief.brief}</div>}
-                <div className="tf-brief-label">
-                  <span>{tr('你的决定')}</span>
-                  <span className="tf-meta">{brief.decisions.length}</span>
-                  <button type="button" className="tf-btn tf-btn-sm tf-btn-ghost" onClick={() => setEditingBrief(true)}>
-                    <Pencil size={12} />
-                    <span>{tr('编辑')}</span>
-                  </button>
-                </div>
-                <BriefDecisions decisions={brief.decisions} />
-              </>
-            ) : original.prompt === point.prompt ? promptEditor : (
+            {original.prompt === point.prompt ? promptEditor : (
               <>
                 <div>{point.prompt}</div>
                 <details>
@@ -945,8 +920,8 @@ export function PointDrawer({
             >
               <span className="tf-section-title">
                 {tr('当前结论')}
-                {/* A stale result was written for an earlier version. */}
-                {point.conclusion && point.status !== 'stale' && <span className="tf-meta tf-version">v{point.version}</span>}
+                {/* Only a done Point's result is known to be for its current version. */}
+                {point.conclusion && point.status === 'done' && <span className="tf-meta tf-version">v{point.version}</span>}
               </span>
               {point.conclusion && !editingConclusion && (
                 <span className="tf-mono tf-result-meta">
@@ -1676,7 +1651,7 @@ function SessionPanel({
     >
       <details className="tf-session-card">
         <summary>
-          {tr('L0 · 当前结论')} <span className="tf-mono">v{point.version}</span>
+          {tr('L0 · 当前结论')} {point.status === 'done' && <span className="tf-mono">v{point.version}</span>}
           <span className="tf-clamp-1">
             {point.conclusion ? markdownPreview(point.conclusion.summary) : tr('暂无已提交的结论')}
           </span>
@@ -1849,7 +1824,11 @@ function SessionPanel({
           <span>{tr('刷新')}</span>
         </button>
         {live && !query && !follow && (
-          <button type="button" className="tf-btn tf-btn-sm" onClick={() => setFollow(true)}>
+          <button
+            type="button" className="tf-btn tf-btn-sm"
+            // A turn folded by hand has to open again to be followed.
+            onClick={() => { if (run) toggleTurn(run.id, true); setFollow(true); }}
+          >
             <ArrowDown size={11} />{tr('跟随最新')}
           </button>
         )}
