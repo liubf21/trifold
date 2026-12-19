@@ -71,6 +71,8 @@ interface GraphCanvasProps {
   selectedPointId: string | null;
   focusedTaskId: string | null;
   onSelectPoint: (pointId: string, tab?: 'overview' | 'session') => void;
+  /** A click on the empty canvas, as opposed to a drag that pans it. */
+  onClearSelection?: () => void;
   onOpenCreatePoint: (taskId?: string) => void;
   onContinuePoint: (point: Point) => void;
   /** A plan drawn on the graph before it is applied. */
@@ -229,6 +231,7 @@ export function GraphCanvas({
   selectedPointId,
   focusedTaskId,
   onSelectPoint,
+  onClearSelection,
   onOpenCreatePoint,
   onContinuePoint,
   preview,
@@ -712,6 +715,7 @@ export function GraphCanvas({
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
+    if (e.button === 0 && Math.hypot(e.clientX - start.clientX, e.clientY - start.clientY) < 4) onClearSelection?.();
   };
 
   if (empty) {

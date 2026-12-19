@@ -1515,6 +1515,7 @@ export function App() {
                   selectedPointId={planGraph ? planFocus : selectedPointId}
                   focusedTaskId={focusedTaskId}
                   onSelectPoint={(id, tab) => planGraph ? (setPlanFocus(id), setPlanOpen(true)) : handleSelectPoint(id, tab)}
+                  onClearSelection={() => planGraph ? setPlanFocus(null) : (setSelectedPointId(null), setJumpBackStack([]))}
                   onOpenCreatePoint={(taskId) =>
                     setCreatePointModal({ open: true, taskId })
                   }
