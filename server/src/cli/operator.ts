@@ -430,6 +430,7 @@ function describeOps(ops: GraphPatchOp[], { tasks, points }: GoalGraphSnapshot):
       case 'add_edge': return `  ${name(op.fromPointId)} -> ${name(op.toPointId)}`;
       case 'remove_edge': return `  - ${name(op.fromPointId)} -> ${name(op.toPointId)}`;
       case 'delete_point': return `  - Point ${name(op.pointId)}, with its edges and run history`;
+      case 'move_point': return `  Point ${name(op.pointId)} -> Task ${name(op.taskId)}`;
     }
   });
 }
