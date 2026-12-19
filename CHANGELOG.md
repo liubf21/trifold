@@ -19,6 +19,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - A graph patch can delete a Task with `delete_task`: the Task goes with every Point in it, their edges and Run history, under the rules of `delete_point`. One human-locked, running or launching Point refuses the patch, a plan that deletes a Task is never applied without a preview, and a preview is refused once the Task's Points change. The planner deletes when asked to delete and archives when asked to archive. The graph, the bar and the list of changes name what is deleted and say it cannot be restored.
 
 ### Changed
+- The session view separates turns: each instruction or answer is followed by the replies it led to.
 - Errors in a graph patch name the operation and the field, instead of only `Invalid graph patch`.
 
 ### Fixed
