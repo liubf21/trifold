@@ -128,6 +128,7 @@ export const english = {
   '任务已保存，{0} 个探索点需要重跑': 'Task saved · Points to rerun: {0}',
   '创建任务失败：{0}': 'Could not create task: {0}',
   '删除目标失败：{0}': 'Could not delete goal: {0}',
+  '链接指向的目标或点已不存在': 'The linked goal or point no longer exists.',
   '目标已删除': 'Goal deleted',
   '更新目标失败：{0}': 'Could not update goal: {0}',
   '目标设置已保存': 'Goal settings saved',
