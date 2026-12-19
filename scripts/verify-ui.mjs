@@ -24,6 +24,8 @@ const { values } = parseArgs({ options: {
 const desktop = [1440, 900];
 const viewports = values['desktop-only'] ? [desktop] : [desktop, [1080, 760], [390, 844]];
 const { names } = createPageChecks();
+const navigation = 'URL navigation';
+names.unshift(navigation);
 if (values['list-scenarios']) {
   console.log(names.join('\n'));
   process.exit(0);
@@ -256,7 +258,7 @@ function seed({ store, eventBus }) {
     conclusion: { ...conclusion('Trials complete', ['trials.csv']), highlights: ['No limit breaches'] },
   });
   return {
-    target, destination, rich, spawned, interrupted, failed, stale, blocked, gate, session, research, delivery,
+    target, archive, destination, rich, spawned, interrupted, failed, stale, blocked, gate, session, research, delivery,
     // The last three Points of the first Task, for splitting it.
     tail: store.listPoints(main.id).filter(p => p.taskId === research.id).slice(-3),
     questionId: store.getGoalGraphSnapshot(main.id, []).points.find(p => p.id === gate.id).questionId,
@@ -335,7 +337,7 @@ async function connect(browser, profile, report) {
     load = Promise.withResolvers();
     const timer = setTimeout(() => load.reject(new Error('Page load timed out')), 15_000);
     try {
-      const [navigation] = await Promise.all([send('Page.navigate', { url }), load.promise]);
+      const [navigation] = await Promise.all([url ? send('Page.navigate', { url }) : send('Page.reload'), load.promise]);
       if (navigation.errorText) throw new Error(navigation.errorText);
     } finally {
       clearTimeout(timer);
@@ -517,6 +519,7 @@ function createPageChecks(fixture, width, height) {
     }
   }
 
+  const linkWarning = () => find('.tf-toast', '链接指向的目标或点已不存在');
   const nav = '.tf-sidebar';
   const action = label => `${nav} button[aria-label="${label}"]`;
   const modal = '.tf-modal-backdrop';
@@ -997,6 +1000,7 @@ function createPageChecks(fixture, width, height) {
       await click(action('删除目标'));
       await click('.tf-sidebar section[aria-label="目标列表"] button.tf-btn-danger', '删除');
       await audit('remote ssh goal deleted', () => !$(nav + ' [aria-label="远端 SSH 目标"]') && cards() === fixture.count);
+      check(!linkWarning(), 'deleting the current goal reported a broken link');
     } finally { window.fetch = fetch; }
     await click('.tf-sidebar button', '导入原生 Session');
     await closeSidebar();
@@ -3537,6 +3541,7 @@ function createPageChecks(fixture, width, height) {
       checkToolbar();
       await click('.tf-point-panel button', '确认移动');
       await audit('moved', () => !$('.tf-drawer') && cards() === fixture.count - 1);
+      check(!linkWarning(), 'moving the current point reported a broken link');
     } finally {
       await fetch('/api/tasks/' + backlog.id, {
         method: 'PATCH', headers: { 'Content-Type': 'application/json' },
@@ -3866,7 +3871,111 @@ function createPageChecks(fixture, width, height) {
     for (const name of names) await scenario(name, scenarios.get(name));
     return { problems, states, layout };
   }
-  return { names: [...scenarios.keys()], run };
+  // The driver reloads the document between steps, destroying this execution context.
+  async function checkNavigation(step) {
+    const { rich, session, target, spawned, archive } = fixture;
+    const row = point => 'tr[data-point-id="' + point.id + '"]';
+    const scope = label => find('.tf-scope [aria-pressed="true"]', label);
+    const main = '#g=' + rich.goalId;
+    const list = main + '&v=list';
+    const trace = list + '&p=' + session.id + '&t=session';
+    const inbox = () => find('.tf-goal-title', target.title) && find('.tf-view', '暂无待人工处理项');
+    const globalRow = () => find('.tf-global-row', session.title);
+    const expectLength = expected => {
+      if (history.length !== expected) throw new Error(step + ': expected history length ' + expected + ', got ' + history.length);
+    };
+    if (step === 'select') {
+      await wait(() => cards() === fixture.count, 'initial graph');
+      await goal(target.title);
+      await wait(() => find('.tf-workspace-body', 'Backlog'), 'second goal');
+      history.back();
+      await wait(() => cards() === fixture.count, 'back to first goal');
+      history.forward();
+      await wait(() => find('.tf-workspace-body', 'Backlog'), 'forward to second goal');
+      await view('待处理');
+      await wait(inbox, 'second goal inbox');
+      history.back();
+      await wait(() => find('.tf-workspace-body', 'Backlog'), 'back to graph');
+      history.forward();
+      await wait(inbox, 'forward to inbox');
+    } else if (step === 'inbox') {
+      await wait(inbox, 'restored goal and inbox');
+      await openSidebar();
+      await click(nav + ' button', '总览');
+      await wait(globalRow, 'global inbox');
+    } else if (step === 'global') {
+      await wait(() => globalRow() && location.hash === '#g=' + target.id + '&v=global', 'restored global inbox');
+      await click('.tf-global-row', session.title);
+      await wait(() => drawerShows(session) && location.hash === main + '&p=' + session.id, 'cross-goal jump');
+      history.back();
+      await wait(() => globalRow() && !$('.tf-drawer'), 'back to global inbox');
+      await goal('Portfolio risk review');
+      await wait(() => cards() === fixture.count, 'first goal graph');
+      await view('列表');
+      const before = history.length;
+      await click(row(spawned));
+      await wait(() => drawerShows(spawned), 'first point');
+      expectLength(before + 1);
+      await click('.tf-spawn-lineage button', rich.title);
+      await wait(() => drawerShows(rich), 'linked point');
+      await click('.tf-drawer button', '返回 ' + spawned.title);
+      await wait(() => drawerShows(spawned), 'jump back inside drawer');
+      await click(row(session));
+      await wait(() => drawerShows(session), 'switch point');
+      await click('.tf-drawer-tabs button', '轨迹');
+      await click('.tf-scope button', '只看回复');
+      await click(row(session));
+      await wait(() => scope('只看回复') && location.hash === trace + '&s=replies', 'reselect keeps session tab');
+      expectLength(before + 1);
+    } else if (step === 'replies') {
+      await wait(() => $(row(session)) && drawerShows(session) && scope('只看回复'), 'restored list, point and replies');
+      const before = history.length;
+      await click('.tf-scope button', '全部轨迹');
+      await wait(() => scope('全部轨迹') && location.hash === trace + '&s=slice', 'full trace');
+      expectLength(before);
+    } else if (step === 'trace') {
+      await wait(() => drawerShows(session) && scope('全部轨迹') && $('.tf-event-row'), 'restored full trace');
+      history.back();
+      await wait(() => $(row(session)) && !$('.tf-drawer') && location.hash === list, 'back closes drawer');
+      history.forward();
+      await wait(() => drawerShows(session) && scope('全部轨迹'), 'forward restores drawer');
+      const before = history.length;
+      await click('.tf-drawer-tabs button', '详情');
+      await wait(() => location.hash === list + '&p=' + session.id + '&s=slice', 'omit the tab on overview but keep the timeline filter');
+      await closeDrawer();
+      await wait(() => location.hash === list, 'close drawer');
+      expectLength(before + 1);
+      location.hash = 'g=g_missing';
+      await wait(() => cards() === fixture.count && location.hash === main && linkWarning(), 'missing goal fallback');
+      expectLength(before + 2); // Only the explicit hash change adds an entry.
+    } else if (step === 'overview') {
+      await wait(() => globalRow() && !linkWarning(), 'direct global link without a goal');
+    } else if (step === 'missing') {
+      await wait(() => $(row(rich)) && !$('.tf-drawer') && location.hash === list && linkWarning(), 'missing point fallback');
+    } else if (step === 'archive') {
+      await wait(() => find('.tf-goal-title', archive.title) && find('.tf-workspace-body', 'Results'), 'archived goal link');
+      if (linkWarning() || location.hash !== '#g=' + archive.id) throw new Error('Archived link was rejected');
+    } else if (step === 'invalid') {
+      await wait(() => cards() === fixture.count && drawerShows(session) && location.hash === main + '&p=' + session.id,
+        'invalid view and tab defaults');
+    } else if (step === 'scope') {
+      await wait(() => scope('关键步骤') && location.hash === main + '&p=' + session.id + '&t=session', 'invalid scope default');
+      const before = history.length;
+      let writes = 0;
+      history.pushState = history.replaceState = () => {
+        writes++;
+        throw new DOMException('History unavailable', 'SecurityError');
+      };
+      await click('.tf-scope button', '只看回复');
+      await wait(() => scope('只看回复'), 'scope after blocked replace');
+      await closeDrawer();
+      await view('列表');
+      await wait(() => $(row(session)) && !$('.tf-drawer'), 'navigation after blocked push');
+      expectLength(before);
+      if (writes !== 3) throw new Error('Unexpected history retries: ' + writes);
+    }
+  }
+  return { names: [...scenarios.keys()], run, checkNavigation };
 }
 
 /** Drive one page across the layout breakpoints: what a fixed-size audit cannot see. Expects the fixture goal at 1440x900. */
@@ -4533,6 +4642,30 @@ fi
     // The remaining scenarios require the Chinese override to survive reload.
     await send('Emulation.setUserAgentOverride', { userAgent, acceptLanguage: 'en-US' });
     await navigate(url);
+    if (requested.has(navigation)) {
+      await send('Page.resetNavigationHistory');
+      const links = {
+        overview: '#v=global',
+        missing: '#g=' + fixture.rich.goalId + '&v=list&p=p_missing&t=session&s=slice',
+        archive: '#g=' + fixture.archive.id,
+        invalid: '#g=' + fixture.session.goalId + '&v=bad&p=' + fixture.session.id + '&t=bad&s=bad',
+        scope: '#g=' + fixture.session.goalId + '&p=' + fixture.session.id + '&t=session&s=bad',
+      };
+      for (const step of ['select', 'inbox', 'global', 'replies', 'trace', ...Object.keys(links)]) {
+        if (links[step]) {
+          // Reload in place so cached documents don't hold open SSE connections.
+          await send('Runtime.evaluate', { expression: `history.replaceState(null, '', ${JSON.stringify(links[step])})` });
+        }
+        if (step !== 'select') await navigate();
+        const { exceptionDetails } = await send('Runtime.evaluate', {
+          expression: `(${createPageChecks})(${JSON.stringify(fixture)}, ${width}, ${height}).checkNavigation('${step}')`,
+          awaitPromise: true,
+        });
+        if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
+      }
+      await navigate('about:blank');
+      await navigate(url);
+    }
     if (width === 1440) {
       await verifyResize(send, message => report('resize: ' + message), fixture);
       await send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
@@ -4540,7 +4673,7 @@ fi
       await navigate(url);
     }
     const { result, exceptionDetails } = await send('Runtime.evaluate', {
-      expression: `(${createPageChecks})(${JSON.stringify(fixture)}, ${width}, ${height}).run(${JSON.stringify(selected)})`,
+      expression: `(${createPageChecks})(${JSON.stringify(fixture)}, ${width}, ${height}).run(${JSON.stringify(selected.filter(name => name !== navigation))})`,
       awaitPromise: true, returnByValue: true,
     });
     if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);

@@ -1,3 +1,4 @@
+import type { Navigation } from '../lib/navigation.ts';
 import { HarnessIcon } from './HarnessIcon.tsx';
 import { PointEffort } from './PointEffort.tsx';
 import { decisionKey, DecisionForm, type AnswerPoint } from './DecisionForm.tsx';
@@ -97,7 +98,10 @@ interface PointDrawerProps {
   deleting?: boolean;
   harnesses: HarnessStatus[];
   defaultEffort?: ReasoningEffort;
-  initialTab: 'overview' | 'session';
+  tab: Navigation['tab'];
+  setTab: (tab: Navigation['tab']) => void;
+  timelineScope: TimelineScope;
+  setTimelineScope: (scope: TimelineScope) => void;
   liveEventTick: number;
   liveStream: LiveStream;
   jumpBackPoint: { id: string; title: string } | null;
@@ -147,7 +151,7 @@ const SESSION_PAGE_LIMIT = 200;
 const FOLLOW_DISTANCE = 48;
 const REPLY_PREVIEW_CHARS = 4000;
 const REPLY_KINDS: SessionEventKind[] = ['user', 'message'];
-type TimelineScope = 'replies' | 'index' | 'slice';
+type TimelineScope = Navigation['scope'];
 const TIMELINE_SCOPES: ReadonlyArray<{ id: TimelineScope; label: Message }> = [
   { id: 'replies', label: '只看回复' },
   { id: 'index', label: '关键步骤' },
@@ -169,7 +173,7 @@ export function PointDrawer({
   deleting = false,
   harnesses,
   defaultEffort = 'high',
-  initialTab,
+  tab, setTab, timelineScope, setTimelineScope,
   liveEventTick,
   liveStream,
   jumpBackPoint,
@@ -187,7 +191,6 @@ export function PointDrawer({
   onCreateEdge,
   onDeleteEdge,
 }: PointDrawerProps) {
-  const [tab, setTab] = useState<'overview' | 'session'>(initialTab);
   const panel = useRef<HTMLElement>(null);
   // Opening a card from the graph or sidebar hands the keyboard to its panel. App gives it back on close.
   useLayoutEffect(() => {
@@ -196,13 +199,6 @@ export function PointDrawer({
       panel.current?.focus({ preventScroll: true });
     }
   }, [point.id]);
-  const [timelineScope, setTimelineScope] = useState<TimelineScope>('index');
-
-  // Sync tab when caller explicitly switches point with a target tab
-  useEffect(() => {
-    setTab(initialTab);
-  }, [point.id, initialTab]);
-
   const live = isPointLive(point, liveRunIds);
   const runningId = runningRunId(point, liveRunIds);
   const gated = point.status === 'needs_human';
