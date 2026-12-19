@@ -386,6 +386,31 @@ test('planner skips locked title and prompt without invalidating work or blockin
   assert.equal(store.getPoint(a.id)?.title, a.title);
 });
 
+test('a plan removes edges and Points, but never a locked or running Point', t => {
+  const { store, goalId, point } = fixture(t);
+  const a = point('A'), b = point('B', a), c = point('C', b);
+  const patch = applyGraphPatch(store, goalId, [
+    { op: 'remove_edge', fromPointId: a.id, toPointId: b.id },
+    { op: 'delete_point', pointId: c.id },
+  ]);
+  assert.deepEqual(patch.deletedPointIds, [c.id]);
+  assert.equal(store.getPoint(c.id), null);
+  assert.deepEqual(store.listEdges(goalId), []);
+
+  assert.throws(() => applyGraphPatch(store, goalId, [{ op: 'remove_edge', fromPointId: a.id, toPointId: b.id }]), /Edge not found/);
+  store.updatePoint(a.id, { lockedByHuman: true });
+  store.updatePoint(b.id, { status: 'running' });
+  // The edit before the refused delete is rolled back with it.
+  for (const [target, reason] of [[a, /locked by a person/], [b, /is running/]] as const) {
+    assert.throws(() => applyGraphPatch(store, goalId, [
+      { op: 'update_point', pointId: b.id, title: 'Lost' }, { op: 'delete_point', pointId: target.id },
+    ]), reason);
+  }
+  assert.equal(store.getPoint(b.id)?.title, 'B');
+  assert.ok(store.getPoint(a.id));
+  assert.match(graphPatchProblem([{ op: 'delete_point', pointId: a.id, force: 'yes' }]) ?? '', /no field force/);
+});
+
 test('startup recovery persists interruptions, preserves finished runs and is idempotent', t => {
   const { store, point, run } = fixture(t);
   const a = point('A'), b = point('B');
@@ -1895,7 +1920,7 @@ test('a patch preview changes nothing, predicts the result and binds the apply t
     [[ops[0], { op: 'add_edge', fromPointId: a.id, toPointId: b.id }], 409, /^Operation 2 \(add_edge\): Duplicate/],
     [[ops[0], { op: 'create_point', taskId: task.id, title: 'N' }], 400, /operation 2: create_point needs prompt/],
     [[{ op: 'update_point', pointId: a.id, why: 'x' }], 400, /operation 1: update_point has no field why/],
-    [[{ op: 'delete_point' }], 400, /operation 1: op must be one of/], ['x', 400, /ops must be an array/],
+    [[{ op: 'move_point' }], 400, /operation 1: op must be one of/], ['x', 400, /ops must be an array/],
   ] as [unknown, number, RegExp][]) {
     for (const route of ['preview-patch', 'apply-patch']) assert.match((await request('POST', path + route, { ops: bad }, status)).error, message);
   }
@@ -1916,6 +1941,45 @@ test('a plan comes back with its effect, or with the reason it cannot be applied
   const bad = await plan();
   assert.deepEqual([bad.ops, bad.staledPointIds, bad.previewId], [ops, [], undefined]);
   assert.match(bad.problem, /^Operation 1 \(add_edge\): .*cycle/);
+});
+
+test('a removal preview writes nothing, names lost inputs and run records, and is never applied unseen', async t => {
+  const { store, goalId, point, run, request, runner, eventBus } = apiFixture(t);
+  const a = point('A'), b = point('B', a), c = point('C', b), idle = point('Idle');
+  for (const p of [a, b, c]) store.updatePoint(p.id, { status: 'done', conclusion });
+  run(a); run(a);
+  const ops: Parameters<typeof applyGraphPatch>[2] = [
+    { op: 'delete_point', pointId: a.id }, { op: 'remove_edge', fromPointId: b.id, toPointId: c.id },
+  ];
+  const path = `goals/${goalId}/`, graph = () => store.getGoalGraphSnapshot(goalId, []);
+  const before = graph(), publish = t.mock.method(eventBus, 'publish');
+  const preview = await request('POST', path + 'preview-patch', { ops });
+  assert.deepEqual([preview.deletedPointIds, preview.inputLostPointIds.toSorted(), preview.deletedRunCount, preview.staledPointIds],
+    [[a.id], [b.id, c.id].toSorted(), 2, []]);
+  assert.deepEqual(graph(), before);
+  assert.equal(store.listRunsForPoint(a.id).length, 2);
+  assert.equal(publish.mock.callCount(), 0);
+
+  // Asked to apply, a plan that removes anything only comes back as a preview.
+  t.mock.method(runner, 'planGraph', async () => ({ summary: 'Plan', ops, plannerHarness: 'codex' as const }));
+  const planned = await request('POST', path + 'plan', { instruction: 'x', apply: true });
+  assert.deepEqual([planned.applied, planned.deletedRunCount, planned.inputLostPointIds.length, planned.previewId],
+    [false, 2, 2, preview.previewId]);
+  assert.deepEqual(graph(), before);
+
+  // A run recorded after the preview would be deleted unseen.
+  run(a);
+  await request('POST', path + 'apply-patch', { ops, previewId: preview.previewId }, 409);
+  const launching = t.mock.method(runner, 'isLaunching', (id: string) => id === idle.id);
+  await request('POST', path + 'preview-patch', { ops: [{ op: 'delete_point', pointId: idle.id }] }, 409);
+  launching.mock.restore();
+
+  const fresh = await request('POST', path + 'preview-patch', { ops });
+  const applied = await request('POST', path + 'apply-patch', { ops, previewId: fresh.previewId });
+  assert.deepEqual([applied.deletedPointIds, applied.deletedRunCount, fresh.deletedRunCount], [[a.id], 3, 3]);
+  assert.equal(store.getPoint(a.id), null);
+  assert.deepEqual([b, c].map(p => store.getPoint(p.id)?.status), ['done', 'done']);
+  assert.deepEqual(store.listEdges(goalId), []);
 });
 
 test('session kinds filter composes with pagination, search, and rejects invalid values', async t => {
