@@ -1456,7 +1456,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
               bumpVersion: true,
             })!;
             staledPointIds = propagateStale(store, pointId, `上游节点「${updated.title}」已拍板 (v${updated.version})`);
-            return updated;
+            return { point: updated, answer: { text: answer, runId: askedBy } };
           });
 
           let run;

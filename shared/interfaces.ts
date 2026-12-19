@@ -114,6 +114,7 @@ export interface CreateRunInput {
   sessionStrategy?: Run['sessionStrategy'];
   eventsPath: string;
   compiledPrompt: string;
+  answer?: Run['answer'];
   nativeSessionId?: string | null;
   nativeSessionPath?: string | null;
 }

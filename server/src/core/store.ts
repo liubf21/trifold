@@ -36,7 +36,7 @@ export class PointRunConflictError extends Error {}
 
 const id = (prefix: string) => prefix + '_' + randomBytes(4).toString('hex');
 const now = () => new Date().toISOString();
-const jsonColumns = new Set(['conclusion', 'pendingQuestion', 'usage', 'upstreamVersions', 'remote', 'staleCodes']);
+const jsonColumns = new Set(['conclusion', 'pendingQuestion', 'answer', 'usage', 'upstreamVersions', 'remote', 'staleCodes']);
 
 function normalizeStalePatch<T extends { staleReason?: string | null; staleCodes?: StaleCode[] }>(input: T): T {
   if (input.staleCodes !== undefined) {
@@ -214,7 +214,7 @@ export class TrifoldStore implements StoreLike {
         mode TEXT NOT NULL CHECK(mode IN ('fresh','resume')),
         status TEXT NOT NULL DEFAULT 'running' CHECK(status IN ('running','done','failed','stopped','interrupted')),
         pid INTEGER, nativeSessionId TEXT, nativeSessionPath TEXT, eventsPath TEXT NOT NULL,
-        compiledPrompt TEXT NOT NULL, error TEXT, usage TEXT, startedAt TEXT NOT NULL, endedAt TEXT,
+        compiledPrompt TEXT NOT NULL, answer TEXT, error TEXT, usage TEXT, startedAt TEXT NOT NULL, endedAt TEXT,
         FOREIGN KEY(goalId, pointId) REFERENCES points(goalId, id) ON DELETE CASCADE
       ) STRICT;
       CREATE INDEX IF NOT EXISTS runs_by_point ON runs(pointId, startedAt);
@@ -283,6 +283,7 @@ export class TrifoldStore implements StoreLike {
       this.db.exec('ALTER TABLE runs ADD COLUMN pointVersion INTEGER NOT NULL DEFAULT 0');
     }
     if (runColumns.has('goalVersion')) this.db.exec('ALTER TABLE runs DROP COLUMN goalVersion');
+    if (!runColumns.has('answer')) this.db.exec('ALTER TABLE runs ADD COLUMN answer TEXT');
     if (!runColumns.has('sessionStrategy')) {
       this.db.exec('ALTER TABLE runs ADD COLUMN sessionStrategy TEXT');
     }
@@ -832,15 +833,16 @@ export class TrifoldStore implements StoreLike {
   createRun(input: CreateRunInput): Run {
     // Prefer versions used to compile the prompt; otherwise snapshot atomically with the insert.
     return this.one<Run>(`
-      INSERT INTO runs (id, pointId, goalId, harness, model, mode, sessionStrategy, eventsPath, compiledPrompt,
+      INSERT INTO runs (id, pointId, goalId, harness, model, mode, sessionStrategy, eventsPath, compiledPrompt, answer,
                         nativeSessionId, nativeSessionPath, startedAt, pointVersion, upstreamVersions)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
         coalesce(?, (SELECT version FROM points WHERE id = ?)),
         coalesce(?, (SELECT json_group_object(p.id, p.version)
           FROM edges e JOIN points p ON p.id = e.from_point_id
           WHERE e.goal_id = ? AND e.to_point_id = ?))
       ) RETURNING *`, id('r'), input.pointId, input.goalId,
       input.harness, input.model, input.mode, input.sessionStrategy ?? null, input.eventsPath, input.compiledPrompt,
+      JSON.stringify(input.answer) ?? null,
       input.nativeSessionId ?? null, input.nativeSessionPath ?? null, now(),
       input.pointVersion ?? null, input.pointId,
       JSON.stringify(input.upstreamVersions) ?? null, input.goalId, input.pointId)!;

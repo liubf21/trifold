@@ -3369,50 +3369,107 @@ pre.tf-raw {
   background: var(--color-canvas);
 }
 
+.tf-turn + .tf-turn {
+  border-top: 1px solid var(--color-border);
+  padding-top: 10px;
+}
+
+.tf-turn-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 9px;
+  width: 100%;
+  min-height: 34px;
+  font-size: var(--text-caption);
+  font-variant-numeric: tabular-nums;
+  color: var(--color-muted);
+}
+
+.tf-turn-head strong {
+  margin-right: auto;
+  font-size: var(--text-body);
+  color: var(--color-ink);
+}
+
+.tf-turn-head[aria-expanded="true"] svg { transform: rotate(90deg); }
+button.tf-turn-head { cursor: pointer; }
+button.tf-turn-head:hover strong { color: var(--color-link); }
+.tf-turn-head [data-status]::before {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-right: 5px;
+  vertical-align: 2px;
+  border-radius: 50%;
+  background: var(--color-faint);
+}
+
+.tf-turn-head [data-status="done"]::before { background: var(--color-done); }
+.tf-turn-head [data-status="failed"]::before { background: var(--color-danger); }
+.tf-turn-head [data-status="waiting"]::before { background: var(--color-warning); }
+.tf-turn-head [data-status="running"]::before { background: var(--color-running); }
+
+.tf-turn .tf-timeline > :not(.tf-reply-card) {
+  margin-inline: 0;
+}
+
 .tf-reply-card {
-  margin: 0 16px 10px;
-  border: 1px solid var(--color-lane-border);
-  border-radius: 12px;
-  background: var(--color-surface);
-  overflow: hidden;
+  margin: 8px 0 16px;
 }
 
 .tf-reply-card[data-role="user"] {
-  background: var(--color-panel);
+  border-left: 3px solid var(--color-accent);
+  border-radius: 0 var(--radius-tight) var(--radius-tight) 0;
+  background: var(--color-accent-soft);
+  padding: 8px 12px 10px;
 }
 
 .tf-reply-header {
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 6px 10px;
-  border-bottom: 1px solid var(--color-border);
+  gap: 8px;
   font-size: var(--text-caption);
   color: var(--color-muted);
-  white-space: nowrap;
 }
 
 .tf-reply-header strong {
   color: var(--color-ink);
-  font-weight: 500;
-  min-width: 0;
+  font-weight: 600;
+}
+
+.tf-reply-card[data-role="user"] :is(strong, summary, .tf-reply-body > button) {
+  color: var(--color-link);
+}
+
+.tf-reply-body :is(summary, button:not(.tf-btn)) {
+  cursor: pointer;
+  font-size: var(--text-caption);
+  margin-top: 4px;
+}
+
+.tf-reply-card[data-role="assistant"] + [data-role="assistant"] .tf-reply-header strong {
+  display: none;
 }
 
 .tf-reply-meta {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
   margin-left: auto;
-  flex-shrink: 0;
 }
 
 .tf-reply-meta .tf-btn {
-  height: 22px;
+  height: 26px;
   padding: 0 6px;
 }
 
+@media (hover: hover) and (pointer: fine) {
+  .tf-reply-card:not(:hover, :focus-within) .tf-reply-meta button[aria-pressed="false"] {
+    opacity: 0;
+  }
+}
+
 .tf-reply-body {
-  padding: 10px 12px;
+  padding-top: 4px;
   color: var(--color-body);
   overflow-wrap: anywhere;
 }
@@ -3423,6 +3480,49 @@ pre.tf-raw {
   font-size: var(--text-body);
   color: var(--color-ink);
 }
+
+.tf-reply-user-text[data-clamped="true"] {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+}
+
+.tf-turn .tf-md,
+.tf-turn .tf-live-text {
+  max-inline-size: 38em;
+  font-size: var(--text-body);
+  line-height: var(--leading-prose);
+  color: var(--color-ink);
+}
+
+.tf-turn .tf-live-text::after {
+  content: "";
+  display: inline-block;
+  width: 2px;
+  height: 1em;
+  margin-left: 3px;
+  vertical-align: text-bottom;
+  background: var(--color-accent);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .tf-turn .tf-live-text::after { animation: tf-caret 1s steps(2, jump-none) infinite; }
+}
+
+@keyframes tf-caret { 50% { opacity: 0; } }
+
+.tf-turn .tf-md { gap: 0; }
+.tf-turn .tf-md > * + * { margin-top: 0.75em; }
+.tf-turn .tf-md > .tf-md-h { margin-top: 0; }
+.tf-turn .tf-md > * + .tf-md-h { margin-top: 1.35em; }
+.tf-turn .tf-md > .tf-md-h + * { margin-top: 0.4em; }
+.tf-turn .tf-md-h1 { font-size: var(--text-lead); line-height: var(--leading-lead); }
+.tf-turn .tf-md-h2 { font-size: 0.9375rem; }
+.tf-turn .tf-md-list { gap: 0.3em; padding-left: 1.3em; }
+.tf-turn .tf-md-list li::marker { color: var(--color-faint); }
+.tf-turn .tf-md-list li > .tf-md-list { margin-top: 0.3em; }
+.tf-turn .tf-md pre { white-space: pre; }
 
 .tf-reply-more {
   margin-top: 8px;

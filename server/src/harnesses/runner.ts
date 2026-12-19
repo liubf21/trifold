@@ -48,6 +48,7 @@ type RunnerOptions = {
   /** Wait before each automatic resume of one Point. Its length is the number of resumes allowed. */
   autoResumeDelaysMs?: number[];
 };
+type ApplyAnswer = () => { point: Point; answer: NonNullable<Run['answer']> };
 type Args<K extends keyof HarnessRunnerLike> = Parameters<NonNullable<HarnessRunnerLike[K]>>[0];
 type Snapshot = Pick<OrganizeSessionItem, 'sessionId' | 'harness' | 'title'> & { path: null; events: SessionEvent[] };
 type PreparedSession = Pick<OrganizeSessionItem, 'sessionId' | 'harness' | 'title'> & {
@@ -694,7 +695,7 @@ export class HarnessRunner implements HarnessRunnerLike {
     }
   }
 
-  async startPointRun(args: Args<'startPointRun'>, applyAnswer?: () => Point, autoResumeOf?: Run) {
+  async startPointRun(args: Args<'startPointRun'>, applyAnswer?: ApplyAnswer, autoResumeOf?: Run) {
     const { store } = this.options;
     this.checkDispatch();
     const point = store.getPoint(args.pointId);
@@ -715,7 +716,7 @@ export class HarnessRunner implements HarnessRunnerLike {
 
   // No await between validating the checked workspace and claiming the Point.
   private launchPointRun(
-    args: Args<'startPointRun'>, selected: Point, checked: Goal, applyAnswer?: () => Point, autoResumeOf?: Run,
+    args: Args<'startPointRun'>, selected: Point, checked: Goal, applyAnswer?: ApplyAnswer, autoResumeOf?: Run,
   ) {
     const { store, eventBus, apiUrl, cliPath } = this.options;
     const { pointId, mode = 'auto', inheritFromPointId, inheritStrategy, extraInstruction } = args;
@@ -762,7 +763,8 @@ export class HarnessRunner implements HarnessRunnerLike {
     )) {
       throw new WorkerConflictError('Native session is still active in another running Point; wait for it to exit or run in fresh mode');
     }
-    const point = applyAnswer ? applyAnswer() : current;
+    const decision = applyAnswer?.();
+    const point = decision?.point ?? current;
     const settings = store.getSettings();
     const explicitEffort = Boolean(args.effort);
     const model = args.model || (point.harness === harness && point.model) || settings.defaultModels[harness] || 'default';
@@ -781,6 +783,7 @@ export class HarnessRunner implements HarnessRunnerLike {
     this.resumeTimers.delete(pointId);
     let run = store.createRun({
       goalId, pointId, mode: persistedMode, sessionStrategy, harness, model, compiledPrompt, eventsPath: newEventsPath(store.runsDir),
+      answer: decision?.answer,
       pointVersion: point.version,
       upstreamVersions: Object.fromEntries(plan.upstreams.map(u => [u.pointId, u.version])),
       nativeSessionId: initialNativeId, nativeSessionPath: initialNativeId ? point.nativeSessionPath : null,

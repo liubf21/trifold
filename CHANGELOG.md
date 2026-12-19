@@ -19,9 +19,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - A graph patch can delete a Task with `delete_task`: the Task goes with every Point in it, their edges and Run history, under the rules of `delete_point`. One human-locked, running or launching Point refuses the patch, a plan that deletes a Task is never applied without a preview, and a preview is refused once the Task's Points change. The planner deletes when asked to delete and archives when asked to archive. The graph, the bar and the list of changes name what is deleted and say it cannot be restored.
 
 ### Changed
+- The session view separates turns: each instruction or answer is followed by the replies it led to.
 - Errors in a graph patch name the operation and the field, instead of only `Invalid graph patch`.
 
 ### Fixed
+- Answering a decision keeps your answer in view while the run resumes, including the moment its first reply is saved. Before, the session jumped to the end and showed the waiting hint again. After a reconnect the session also reloads replies it missed.
 - Stopping a plan while it is generated no longer starts it again. The Stop button became the submit button under the same click, so the form was sent a second time and a preview still arrived.
 - A plan that archives a Task and deletes Points of it no longer says those Points can be restored. The graph and the list say which go with the Task and which are deleted.
 - With every change of a plan taken out, the list of changes stays open so one can be restored. Before, it closed and the plan could only be cancelled.
