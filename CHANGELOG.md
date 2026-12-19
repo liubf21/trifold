@@ -22,6 +22,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Errors in a graph patch name the operation and the field, instead of only `Invalid graph patch`.
 
 ### Fixed
+- Answering a decision keeps your answer in view while the run resumes, including the moment its first reply is saved. Before, the session jumped to the end and showed the waiting hint again. After a reconnect the session also reloads replies it missed.
 - Stopping a plan while it is generated no longer starts it again. The Stop button became the submit button under the same click, so the form was sent a second time and a preview still arrived.
 - A plan that archives a Task and deletes Points of it no longer says those Points can be restored. The graph and the list say which go with the Task and which are deleted.
 - With every change of a plan taken out, the list of changes stays open so one can be restored. Before, it closed and the plan could only be cancelled.
