@@ -7,7 +7,7 @@ import {
   isRecentDone, RECENT_DONE_PREVIEW_LIMIT, selectGlobalInboxPoints, sortGlobalInboxSections,
 } from '../lib/global-inbox.ts';
 import { language, tr } from '../lib/i18n.ts';
-import { computeStaleBlastRadius, getStatusPresentation, isPointLive, unfinishedInputs } from '../lib/layout.ts';
+import { computeStaleBlastRadius, directInputs, getStatusPresentation, isPointLive } from '../lib/layout.ts';
 import { displayTasks, goalLabel, showEnglishStarter, starterPoint } from '../lib/starter.ts';
 import type { AnswerPoint } from './DecisionForm.tsx';
 import { NeedsHumanCard } from './InboxView.tsx';
@@ -15,7 +15,7 @@ import { markdownPreview } from './MarkdownView.tsx';
 
 export interface DecisionScope {
   goal: Goal;
-  unfinished: string[];
+  inputs: Point[];
   downstreamCount: number;
 }
 
@@ -35,7 +35,7 @@ function projectInbox({ goal, points, tasks, edges, runsByPoint, liveRunIds }: G
           ? markdownPreview(point.conclusion?.summary || point.conclusion?.highlights.at(-1) || '') || null
           : null,
       decision: point.status === 'needs_human' ? {
-        goal, unfinished: unfinishedInputs(point.id, edges, byId),
+        goal, inputs: directInputs(point.id, edges, byId),
         downstreamCount: computeStaleBlastRadius(point.id, edges).size,
       } : null,
     }));
@@ -159,7 +159,8 @@ export function GlobalInbox({ goals, current, refreshRef, onOpen, onAnswer }: {
                 {visible.map(({ point, task, live, doneAt, detail, decision }) => {
                   const status = getStatusPresentation(point.status, live);
                   if (decision) return <NeedsHumanCard key={point.id} point={point} taskTitle={task}
-                    downstreamCount={decision.downstreamCount} autoAdvance={goal.autoAdvance} onOpenDetail={() => onOpen(point)}
+                    downstreamCount={decision.downstreamCount} autoAdvance={goal.autoAdvance}
+                    inputs={decision.inputs} onOpenDetail={onOpen}
                     onAnswer={(id, body) => onAnswer(decision, id, body)} />;
                   return (
                     <button className="tf-global-row" data-status={point.status} key={point.id} onClick={() => onOpen(point)}>

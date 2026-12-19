@@ -59,11 +59,13 @@ import {
 } from '../lib/api.ts';
 import { COST_NOTE, formatCost, SESSION_STRATEGY_LABEL, UsagePanel, zeroOutput } from './UsagePanel.tsx';
 import { markdownPreview, MarkdownView } from './MarkdownView.tsx';
+import { ConclusionContent, ReviewInputs } from './ReviewInputs.tsx';
 import { RunProgress } from './RunProgress.tsx';
 import { ResizeHandle } from './ResizeHandle.tsx';
 import { StatusLabel } from './StatusIcon.tsx';
 import {
   computeStaleBlastRadius,
+  directInputs,
   defaultModelLabel, getHarnessDisplayName,
   getHarnessShortName,
   getStatusPresentation,
@@ -752,26 +754,9 @@ export function PointDrawer({
       {/* Tab 1: Details */}
       {tab === 'overview' && (
         <div className="tf-drawer-body" key={point.id}>
-          {/* A person deciding needs what an agent downstream would be given. */}
-          {needsDecision && upstreamEdges.length > 0 && (
-            <section className="tf-section">
-              <span className="tf-section-title">{tr('待审阅')}</span>
-              {upstreamEdges.map(({ fromPointId }) => {
-                const input = pointsById.get(fromPointId);
-                return input && (
-                  <div key={input.id} style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: 10 }}>
-                    <button type="button" className="tf-btn tf-btn-sm tf-btn-ghost" title={tr('跳转到 {0}', input.title)}
-                      style={{ padding: 0, fontWeight: 600, color: 'var(--color-link)' }}
-                      onClick={() => onNavigatePoint(input.id, 'overview', true)}>
-                      <span className="tf-clamp-1">{input.title}</span>
-                    </button>
-                    {input.conclusion
-                      ? <ConclusionContent conclusion={input.conclusion} />
-                      : <span style={{ color: 'var(--color-muted)' }}>{tr('暂无已提交的结论')}</span>}
-                  </div>
-                );
-              })}
-            </section>
+          {needsDecision && (
+            <ReviewInputs inputs={directInputs(point.id, upstreamEdges, pointsById)}
+              onOpen={input => onNavigatePoint(input.id, 'overview', true)} />
           )}
           {decision}
           <div className="tf-point-status">
@@ -1352,48 +1337,6 @@ function MovePointBar({
       )}
       {error && <div role="alert" style={{ marginTop: 6, color: 'var(--color-danger)' }}>{error}</div>}
     </div>
-  );
-}
-
-/** What a Point concluded: the text, its highlights and the files it names. */
-function ConclusionContent({ conclusion }: { conclusion: PointConclusion }) {
-  return (
-    <>
-      <MarkdownView text={conclusion.summary} />
-
-      {conclusion.highlights.length > 0 && (
-        <ul
-          style={{
-            margin: 0,
-            paddingLeft: 18,
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 4,
-            color: 'var(--color-body)',
-            lineHeight: 1.55,
-          }}
-        >
-          {conclusion.highlights.map((h, i) => (
-            <li key={i}>{h}</li>
-          ))}
-        </ul>
-      )}
-
-      {conclusion.artifacts.length > 0 && (
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-          {conclusion.artifacts.map((art, i) => (
-            <span
-              key={i}
-              className="tf-badge tf-mono"
-              style={{ maxWidth: '100%' }}
-              title={art}
-            >
-              <span className="tf-clamp-1">{art}</span>
-            </span>
-          ))}
-        </div>
-      )}
-    </>
   );
 }
 

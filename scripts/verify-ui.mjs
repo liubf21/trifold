@@ -236,7 +236,8 @@ function seed({ store, eventBus }) {
   store.updateRun(trace.id, { status: 'done', endedAt: now,
     usage: { inputTokens: 1234567, outputTokens: 9821, cachedInputTokens: 555555, costUsd: 1.23 } });
   store.updatePointRuntime(session.id, {
-    status: 'done', lastRunId: trace.id, nativeSessionId: trace.nativeSessionId, conclusion: conclusion('Trials complete'),
+    status: 'done', lastRunId: trace.id, nativeSessionId: trace.nativeSessionId,
+    conclusion: { ...conclusion('Trials complete'), highlights: ['No limit breaches'], artifacts: ['trials.csv'] },
   });
   return {
     target, destination, rich, spawned, interrupted, failed, stale, blocked, gate, session,
@@ -1559,12 +1560,45 @@ function createPageChecks(fixture, width, height) {
     check($(decision).parentElement === details, 'the question should scroll away with the details');
     // A person at a gate reads what a downstream agent would be given.
     const post = { method: 'POST', headers: { 'content-type': 'application/json' } };
-    const { edge } = await (await window.fetch('/api/goals/' + fixture.session.goalId + '/edges', {
-      ...post, body: JSON.stringify({ fromPointId: fixture.rich.id, toPointId: fixture.gate.id }),
-    })).json();
-    await audit('inputs to review', () => !!find('.tf-drawer-body > .tf-section:first-child button', fixture.rich.title) &&
-      !!find('.tf-drawer-body > .tf-section:first-child .tf-md', 'Position limits') && !!$(decision));
-    await window.fetch('/api/edges/' + edge.id, { method: 'DELETE' });
+    const edges = [];
+    try {
+      for (const input of [fixture.rich, fixture.session]) {
+        const { edge } = await (await window.fetch('/api/goals/' + fixture.session.goalId + '/edges', {
+          ...post, body: JSON.stringify({ fromPointId: input.id, toPointId: fixture.gate.id }),
+        })).json();
+        edges.push(edge.id);
+      }
+      await audit('inputs to review', () => !!find('.tf-drawer-body > .tf-section:first-child button', fixture.rich.title) &&
+        !!find('.tf-drawer-body > .tf-section:first-child .tf-md', 'Position limits') && !!$(decision));
+      await closeDrawer();
+      async function review(name) {
+        const selector = name === 'inbox' ? '.tf-inbox-view form' : '.tf-global-inbox form';
+        await wait(() => !!find(selector, fixture.gate.title), name + ' decision');
+        const form = find(selector, fixture.gate.title);
+        const toggle = form.querySelector('button[aria-expanded]');
+        check(toggle?.textContent.includes('待审阅') && toggle.ariaExpanded === 'false' && !form.querySelector('.tf-md'),
+          name + ' should defer rendering review inputs');
+        check(!find('form', 'Publish the notes?').querySelector('button[aria-expanded]'), 'no inputs to review');
+        toggle.click();
+        await audit(name + ' inputs to review', () => toggle.ariaExpanded === 'true' && form.textContent.includes('trials.csv'));
+        check([fixture.rich.title, 'Position limits', fixture.session.title, 'Trials complete', 'No limit breaches']
+          .every(text => form.innerText.includes(text)), name + ' missing input details');
+        check(form.scrollWidth <= form.clientWidth + 1, name + ' inputs overflow the card');
+        toggle.click();
+        await wait(() => !form.querySelector('.tf-md'), name + ' review collapsed');
+        return form;
+      }
+      await view('待处理');
+      await review('inbox');
+      await openSidebar();
+      await click(nav + ' button', '总览');
+      await closeSidebar();
+      const gate = await review('global inbox');
+      [...gate.querySelectorAll('button')].find(b => b.textContent === '查看详情').click();
+      await wait(() => drawerShows(fixture.gate), 'return to gate');
+    } finally {
+      for (const id of edges) await window.fetch('/api/edges/' + id, { method: 'DELETE' });
+    }
     await wait(() => $(decision)?.parentElement.firstElementChild === $(decision), 'gate without inputs');
     // Long replies expand the box without narrowing it, and a long question above the session tab cannot crush it.
     const box = $(decision + ' textarea');

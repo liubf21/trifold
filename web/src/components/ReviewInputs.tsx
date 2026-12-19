@@ -1,0 +1,80 @@
+import { ChevronDown, ChevronRight } from 'lucide-react';
+import { useState } from 'react';
+import type { Point, PointConclusion } from '../../../shared/types.ts';
+import { tr } from '../lib/i18n.ts';
+import { MarkdownView } from './MarkdownView.tsx';
+
+export function ReviewInputs({ inputs, onOpen, collapsible = false }: {
+  inputs: Point[];
+  onOpen: (input: Point) => void;
+  collapsible?: boolean;
+}) {
+  const [expanded, setExpanded] = useState(!collapsible);
+  if (!inputs.length) return null;
+  const Container = collapsible ? 'div' : 'section';
+  return (
+    <Container className="tf-section">
+      {collapsible ? (
+        <button type="button" className="tf-btn tf-btn-sm tf-btn-ghost" style={{ alignSelf: 'flex-start' }}
+          aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+          {expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+          {tr('待审阅')} ({inputs.length})
+        </button>
+      ) : <span className="tf-section-title">{tr('待审阅')}</span>}
+      {expanded && inputs.map(input => (
+        <div key={input.id} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <button type="button" className="tf-btn tf-btn-sm tf-btn-ghost" title={tr('跳转到 {0}', input.title)}
+            style={{ alignSelf: 'flex-start', maxWidth: '100%', padding: 0, fontWeight: 600, color: 'var(--color-link)' }}
+            onClick={() => onOpen(input)}>
+            <span className="tf-clamp-1">{input.title}</span>
+          </button>
+          {input.conclusion
+            ? <ConclusionContent conclusion={input.conclusion} />
+            : <span style={{ color: 'var(--color-muted)' }}>{tr('暂无已提交的结论')}</span>}
+        </div>
+      ))}
+    </Container>
+  );
+}
+
+/** What a Point concluded: the text, its highlights and the files it names. */
+export function ConclusionContent({ conclusion }: { conclusion: PointConclusion }) {
+  return (
+    <>
+      <MarkdownView text={conclusion.summary} />
+
+      {conclusion.highlights.length > 0 && (
+        <ul
+          style={{
+            margin: 0,
+            paddingLeft: 18,
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 4,
+            color: 'var(--color-body)',
+            lineHeight: 1.55,
+          }}
+        >
+          {conclusion.highlights.map((h, i) => (
+            <li key={i}>{h}</li>
+          ))}
+        </ul>
+      )}
+
+      {conclusion.artifacts.length > 0 && (
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+          {conclusion.artifacts.map((art, i) => (
+            <span
+              key={i}
+              className="tf-badge tf-mono"
+              style={{ maxWidth: '100%' }}
+              title={art}
+            >
+              <span className="tf-clamp-1">{art}</span>
+            </span>
+          ))}
+        </div>
+      )}
+    </>
+  );
+}

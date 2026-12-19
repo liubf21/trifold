@@ -1,3 +1,4 @@
+import { ReviewInputs } from './ReviewInputs.tsx';
 import { HarnessIcon } from './HarnessIcon.tsx';
 import { isActiveHumanGate } from '../../../shared/human-gate.ts';
 import { decisionKey, DecisionForm, type AnswerPoint } from './DecisionForm.tsx';
@@ -18,6 +19,7 @@ import type { Edge, Point, Run, Task } from '../../../shared/types.ts';
 import { formatRelativeTime } from '../lib/api.ts';
 import {
   computeStaleBlastRadius,
+  directInputs,
   getHarnessShortName,
 } from '../lib/layout.ts';
 
@@ -151,12 +153,13 @@ export function InboxView({
                 <NeedsHumanCard
                   key={point.id}
                   point={point}
+                  inputs={directInputs(point.id, edges, pointsById)}
                   taskTitle={taskMap.get(point.taskId)?.title}
                   downstreamCount={computeStaleBlastRadius(point.id, edges).size}
                   autoAdvance={autoAdvance}
                   open={point.id === selectedPointId}
                   onAnswer={onAnswerPoint}
-                  onOpenDetail={() => onSelectPoint(point.id, 'overview')}
+                  onOpenDetail={target => onSelectPoint(target.id, 'overview')}
                 />
               ))}
             </div>
@@ -453,6 +456,7 @@ export function InboxView({
 
 export function NeedsHumanCard({
   point,
+  inputs,
   taskTitle,
   downstreamCount,
   autoAdvance,
@@ -461,13 +465,14 @@ export function NeedsHumanCard({
   onOpenDetail,
 }: {
   point: Point;
+  inputs: Point[];
   taskTitle?: string;
   downstreamCount: number;
   autoAdvance?: boolean;
   /** Its panel is open, and that is where the question is answered. */
   open?: boolean;
   onAnswer: AnswerPoint;
-  onOpenDetail: () => void;
+  onOpenDetail: (target: Point) => void;
 }) {
   const heading = (
       <div
@@ -500,7 +505,7 @@ export function NeedsHumanCard({
         <button
           type="button"
           className="tf-btn tf-btn-sm"
-          onClick={onOpenDetail}
+          onClick={() => onOpenDetail(point)}
         >
           {tr('查看详情')}
         </button>
@@ -525,6 +530,7 @@ export function NeedsHumanCard({
       onAnswer={onAnswer}
     >
       {heading}
+      <ReviewInputs inputs={inputs} onOpen={onOpenDetail} collapsible />
     </DecisionForm>
   );
 }
