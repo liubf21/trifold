@@ -1114,11 +1114,8 @@ export function GraphCanvas({
               {hasBadges && (() => {
                 const inItems = crossTaskReturns.inputs.get(point.id);
                 const outItems = crossTaskReturns.outputs.get(point.id);
-                // A badge lights up with its own card or with the card at the other end, as the arcs do.
-                const lit = (items?: CrossTaskReturnItem[]) => !!focusLineage && !!items?.some((item) =>
-                  focusLineage.highlightedEdgeIds.has(item.edgeId) && (isActive || item.point.id === focusLineage.activeId));
-                const inActive = lit(inItems);
-                const outActive = lit(outItems);
+                const inActive = inItems?.some((item) => focusLineage?.highlightedEdgeIds.has(item.edgeId)) ?? false;
+                const outActive = outItems?.some((item) => focusLineage?.highlightedEdgeIds.has(item.edgeId)) ?? false;
                 const inDimmed = isHoverFocus && focusLineage !== null && !inActive && !isActive;
                 const outDimmed = isHoverFocus && focusLineage !== null && !outActive && !isActive;
                 const onHoverCard = (hovering: boolean) =>
@@ -1197,11 +1194,8 @@ export function GraphCanvas({
         })}
         {/* 4. Highlighted cross-Task return arcs, drawn above cards/headers on hover or selection */}
         {focusLineage && (() => {
-          // Only the arcs that touch the card in focus. The rest of its lineage would repeat from one card to the
-          // next, and lines that stay put read as a focus that did not move.
           const arcs = layout.edges.filter(
-            (le) => le.crossTaskReturn && focusLineage.highlightedEdgeIds.has(le.edge.id)
-              && (le.edge.fromPointId === focusLineage.activeId || le.edge.toPointId === focusLineage.activeId),
+            (le) => le.crossTaskReturn && focusLineage.highlightedEdgeIds.has(le.edge.id),
           );
           if (!arcs.length) return null;
           return (
