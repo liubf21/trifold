@@ -666,6 +666,7 @@ export const english = {
   '点击编辑标题': 'Click to edit title',
   '编辑探索点标题': 'Edit point title',
   '返回': 'Back',
+  '回到问题': 'Back to question',
   '探索点详情：{0}': 'Point details: {0}',
   '同线程续接': 'Append',
   '分叉继承': 'Fork',
