@@ -184,6 +184,8 @@ export function App() {
   const [importMode, setImportMode] = useState<ImportMode | null>(null);
   const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(null);
 
+  // One planner call per goal can be stopped.
+  const planAborts = useRef(new Map<string, AbortController>());
   const [runningReady, setRunningReady] = useState(false);
 
   const [liveEventTick, setLiveEventTick] = useState(0);
@@ -1015,13 +1017,15 @@ export function App() {
       instructions: [...preview.earlier ?? [], preview.instruction.trim()], summary: preview.plan.summary, ops: preview.plan.ops,
     };
     planDrafts.update(goalId, { busy: 'planning' });
+    const abort = new AbortController();
+    planAborts.current.set(goalId, abort);
     try {
       const result = await planGoal(goalId, {
         instruction: instruction.trim(),
         harness,
         apply: false,
         previous,
-      });
+      }, abort.signal);
       const current = planDrafts.get(goalId);
       if (current.busy !== 'planning') return;
       // A revision of a preview that was dismissed meanwhile is not wanted.
@@ -1038,7 +1042,7 @@ export function App() {
     } catch (err) {
       if (planDrafts.get(goalId).busy !== 'planning') return;
       planDrafts.update(goalId, { busy: undefined });
-      pushToast(tr('规划失败：{0}', getErrorMessage(err)), 'error');
+      if (!abort.signal.aborted) pushToast(tr('规划失败：{0}', getErrorMessage(err)), 'error');
     }
   };
 
@@ -1575,6 +1579,7 @@ export function App() {
                 reviewOpen={planOpen}
                 onToggleReview={() => togglePlan(!planOpen)}
                 onPlan={handlePlan}
+                onCancelPlan={() => selectedGoalId && planAborts.current.get(selectedGoalId)?.abort()}
                 onApplyPreview={handleApplyPreview}
                 defaultHarness={health?.settings?.defaultHarness}
                 activePoints={activePoints}

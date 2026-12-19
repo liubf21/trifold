@@ -22,11 +22,14 @@ import {
   type HarnessStatus,
   type PlanResult,
   type Point,
+  type RunUsage,
 } from '../../../shared/types.ts';
 import { isActiveHumanGate } from '../../../shared/human-gate.ts';
 import { getHarnessShortName } from '../lib/layout.ts';
 import { planCounts } from './PlanReview.tsx';
 import type { RemovedItems } from '../lib/plan-preview.ts';
+import { COST_NOTE, formatCost } from './UsagePanel.tsx';
+import { formatDuration } from '../lib/api.ts';
 
 interface RunActionsProps {
   disabled: boolean;
@@ -104,6 +107,8 @@ interface CommandBarProps extends Pick<RunActionsProps, 'disabled' | 'goal' | 'h
   reviewOpen: boolean;
   onToggleReview: () => void;
   onPlan: (instruction: string, harness: HarnessKind) => Promise<void>;
+  /** Stops the planner; no new preview is left. */
+  onCancelPlan: () => void;
   onApplyPreview: (plan: PlanResult) => Promise<void>;
   onOpenInbox?: () => void;
 }
@@ -189,6 +194,7 @@ export function CommandBar({
   reviewOpen,
   onToggleReview,
   onPlan,
+  onCancelPlan,
   onApplyPreview,
   onOpenInbox,
   drafts,
@@ -306,6 +312,7 @@ export function CommandBar({
               {tr('自动推进已开启：新点就绪后可能自动启动，可能消耗额度。')}
             </span>
           )}
+          {previewPlan.usage && <PlanUsage usage={previewPlan.usage} />}
           <span className="tf-plan-bar-actions">
             {previewPlan.ops.length > 0 && (
               <button type="button" className="tf-btn" aria-pressed={reviewOpen} onClick={onToggleReview}>
@@ -370,18 +377,42 @@ export function CommandBar({
           </select>
           <ChevronDown size={14} aria-hidden="true" />
         </label>
-        <button
-          type="submit"
-          className="tf-btn tf-btn-primary"
-          disabled={!canSubmit}
-          title={previewPlan
-            ? tr('让 AI 按这句话修改当前计划，没被否定的部分保留。会再消耗一次额度，确认前不会改动图。')
-            : tr('让 AI 拆成探索点或调整计划。预览会消耗额度，确认前不会改动计划。')}
-        >
-          {planning ? <Loader2 size={16} className="animate-spin" /> : <ArrowUp size={16} />}
-          <span>{previewPlan ? tr('修改计划') : tr('生成改动预览')}</span>
-        </button>
+        {planning ? (
+          <button type="button" className="tf-btn" onClick={onCancelPlan} title={tr('停止规划，不留预览，不再消耗额度。')}>
+            <Loader2 size={16} className="animate-spin" />
+            <span>{tr('取消生成')}</span>
+          </button>
+        ) : (
+          <button
+            type="submit"
+            className="tf-btn tf-btn-primary"
+            disabled={!canSubmit}
+            title={previewPlan
+              ? tr('让 AI 按这句话修改当前计划，没被否定的部分保留。会再消耗一次额度，确认前不会改动图。')
+              : tr('让 AI 拆成探索点或调整计划。预览会消耗额度，确认前不会改动计划。')}
+          >
+            <ArrowUp size={16} />
+            <span>{previewPlan ? tr('修改计划') : tr('生成改动预览')}</span>
+          </button>
+        )}
       </form>
     </div>
+  );
+}
+
+/** Only what the planner reported: a missing count is left out, never shown as 0. */
+function PlanUsage({ usage }: { usage: RunUsage }) {
+  const { durationMs, inputTokens, outputTokens, costUsd } = usage;
+  const parts = [
+    durationMs !== undefined && tr('用时 {0}', formatDuration(durationMs)),
+    inputTokens !== undefined && tr('输入 {0}', inputTokens.toLocaleString()),
+    outputTokens !== undefined && tr('输出 {0}', outputTokens.toLocaleString()),
+  ].filter(Boolean);
+  if (!parts.length && costUsd === undefined) return null;
+  return (
+    <span className="tf-plan-bar-note tf-tabular" aria-label={tr('这次规划的耗时和用量')}>
+      {parts.map(part => <span key={part as string}>{part}</span>)}
+      {costUsd !== undefined && <span title={tr(COST_NOTE)}>{formatCost(costUsd)}</span>}
+    </span>
   );
 }

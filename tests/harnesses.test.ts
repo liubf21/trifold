@@ -16,7 +16,7 @@ import { promisify } from 'node:util';
 import { zstdCompressSync } from 'node:zlib';
 import type {
   CommitOrganizedGoalsResult, HarnessKind, HarnessStatus, NativeSessionSummary, OrganizeSessionItem, OrganizeSessionsPlan,
-  RemoteSessionSummary, SessionEvent, SessionView, ReasoningEffort,
+  PlanResult, RemoteSessionSummary, SessionEvent, SessionView, ReasoningEffort,
 } from '../shared/types.ts';
 import { HARNESSES } from '../shared/types.ts';
 import { createRequestHandler } from '../server/src/api/router.ts';
@@ -4576,6 +4576,44 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
     await cli('auto', goalId, 'off');
     await cli('stop', next);
     assert.equal(store.getPoint(next)?.status, 'pending');
+  } finally {
+    await runner.shutdown();
+  }
+});
+
+test('dropping a plan request stops the planner; a finished plan reports only the usage it has', { timeout: 15000 }, async t => {
+  const { runner, apiUrl, goalId, bin } = await httpFixture(t);
+  const gateDir = mkdtempSync(join(tmpdir(), 'trifold-plan-cancel-'));
+  t.after(() => rmSync(gateDir, { recursive: true, force: true }));
+  const ready = join(gateDir, 'ready');
+  writeFileSync(bin, `#!/usr/bin/env node
+const fs = require('node:fs');
+if (fs.readFileSync(0, 'utf8').includes('Instruction: Hold')) { fs.writeFileSync(${JSON.stringify(ready)}, '1'); setInterval(() => {}, 1000); }
+else console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify({ summary: 'ok', ops: [] }) } }));
+`, { mode: 0o755 });
+  const waitFor = async (check: () => boolean | Promise<boolean>, label: string) => {
+    const deadline = Date.now() + 8000;
+    while (!await check()) {
+      assert.ok(Date.now() < deadline, `timed out waiting for ${label}`);
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+  };
+  const planners = async () => ((await (await fetch(apiUrl + '/api/health')).json()) as { activePlannerCount: number }).activePlannerCount;
+  const plan = (instruction: string, signal?: AbortSignal) => fetch(`${apiUrl}/api/goals/${goalId}/plan`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ instruction, harness: 'codex' }), signal,
+  });
+  try {
+    const abort = new AbortController();
+    const pending = plan('Hold', abort.signal);
+    await waitFor(() => existsSync(ready), 'planner started');
+    assert.equal(await planners(), 1);
+    abort.abort();
+    await assert.rejects(pending, /abort/i);
+    await waitFor(async () => await planners() === 0, 'planner stopped');
+
+    const done = await (await plan('Go')).json() as PlanResult;
+    assert.equal(typeof done.usage?.durationMs, 'number');
+    assert.equal(done.usage?.inputTokens, undefined, 'a count the harness did not report stays absent');
   } finally {
     await runner.shutdown();
   }

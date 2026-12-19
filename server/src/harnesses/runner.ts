@@ -1237,7 +1237,7 @@ export class HarnessRunner implements HarnessRunnerLike {
     return { startedRuns, skippedPointIds, ...(pausedReason && { pausedReason }) };
   }
 
-  async planGraph({ goalId, instruction, harness = this.options.store.getSettings().defaultHarness, previous }: Args<'planGraph'>) {
+  async planGraph({ goalId, instruction, harness = this.options.store.getSettings().defaultHarness, previous, signal }: Args<'planGraph'>) {
     const snapshot = this.options.store.getGoalGraphSnapshot(goalId, this.getLiveRunIds());
     if (!snapshot) throw new Error('Goal not found');
     if (!isHarness(harness)) throw new Error('Invalid planner harness');
@@ -1268,34 +1268,37 @@ export class HarnessRunner implements HarnessRunnerLike {
         'Follow-up instruction: ' + instruction,
       ] : ['Instruction: ' + instruction],
     ].join('\n');
-    const plan = await this.planJson(harness, prompt, goal.cwd, 180_000);
+    const { json: plan, usage } = await this.planJson(harness, prompt, goal.cwd, 180_000, undefined, signal);
     if (!plan || typeof plan !== 'object' || !('summary' in plan) || typeof plan.summary !== 'string' ||
         !('ops' in plan)) {
       throw new Error('Invalid graph patch from planner: expected a summary and ops');
     }
     const problem = graphPatchProblem(plan.ops);
     if (problem) throw new Error(`Invalid graph patch from planner: ${problem}`);
-    return { summary: plan.summary, ops: plan.ops as GraphPatchOp[], plannerHarness: harness };
+    return { summary: plan.summary, ops: plan.ops as GraphPatchOp[], plannerHarness: harness, usage };
   }
 
-  private async planJson(harness: HarnessKind, prompt: string, cwd: string, timeoutMs: number, model?: string) {
+  private async planJson(harness: HarnessKind, prompt: string, cwd: string, timeoutMs: number, model?: string, signal?: AbortSignal) {
     const settings = this.options.store.getSettings();
     this.checkDispatch();
     const plannerModel = model || settings.defaultModels[harness] || 'default';
     this.activePlanners++;
     try {
       const result = await execute({
-        harness, prompt, cwd, planning: { timeoutMs }, stopped: () => !!this.shutdownPromise,
+        harness, prompt, cwd, planning: { timeoutMs }, stopped: () => !!this.shutdownPromise || !!signal?.aborted,
         onSpawn: child => {
           this.plannerProcesses.add(child);
-          child.once('close', () => this.plannerProcesses.delete(child));
-          if (this.shutdownPromise) terminate(child, 'SIGKILL');
+          const cancel = () => terminate(child, 'SIGKILL');
+          signal?.addEventListener('abort', cancel, { once: true });
+          child.once('close', () => { this.plannerProcesses.delete(child); signal?.removeEventListener('abort', cancel); });
+          if (this.shutdownPromise || signal?.aborted) terminate(child, 'SIGKILL');
         },
         model: plannerModel,
         effort: resolveEffort(harness, plannerModel, settings.defaultEffort), settings,
       });
+      if (signal?.aborted) throw new Error('Planner cancelled');
       if (result.error) throw new Error(result.error);
-      return extractJsonFromText(result.message);
+      return { json: extractJsonFromText(result.message), usage: result.usage };
     } finally {
       this.activePlanners--;
     }
@@ -1315,7 +1318,7 @@ export class HarnessRunner implements HarnessRunnerLike {
 
     let raw;
     try {
-      raw = await this.planJson(harness, buildOrganizePrompt(digests), cwd, 90_000, model?.trim());
+      raw = (await this.planJson(harness, buildOrganizePrompt(digests), cwd, 90_000, model?.trim())).json;
       if (!raw || typeof raw !== 'object' || !('goals' in raw) || !Array.isArray(raw.goals)) {
         throw new Error('Invalid planner response');
       }

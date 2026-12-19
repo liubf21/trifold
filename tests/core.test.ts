@@ -1984,7 +1984,9 @@ test('a follow-up plan passes a valid previous plan to the planner and refuses a
   const path = `goals/${goalId}/plan`;
   const previous = { instructions: ['Split it'], summary: 'One task', ops: [{ op: 'create_task', title: 'T' }] };
   await request('POST', path, { instruction: ' Rename it ', previous });
-  assert.deepEqual(planner.mock.calls[0].arguments[0], { goalId, instruction: 'Rename it', harness: undefined, previous });
+  const { signal, ...sent } = planner.mock.calls[0].arguments[0]!;
+  assert.ok(signal instanceof AbortSignal);
+  assert.deepEqual(sent, { goalId, instruction: 'Rename it', harness: undefined, previous });
   for (const [bad, message] of [
     [null, /previous needs/], [{ ...previous, instructions: 'Split it' }, /previous needs/], [{ ...previous, summary: 1 }, /previous needs/],
     [{ ...previous, ops: [{ op: 'create_task' }] }, /Invalid previous plan: operation 1: create_task needs title/],

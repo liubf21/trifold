@@ -2468,6 +2468,26 @@ function createPageChecks(fixture, width, height) {
     });
   }
 
+  scenarios.set('stop a plan being generated', async () => {
+    const { fetch } = window;
+    let signal;
+    window.fetch = (url, init) => url.endsWith('/plan')
+      ? (signal = init.signal, new Promise((_, reject) => signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')))))
+      : fetch(url, init);
+    try {
+      setVal($('.tf-command-form textarea'), 'Stop me');
+      await click('.tf-command-form button', '生成改动预览');
+      await wait(() => find('.tf-command-form button', '取消生成'), 'stop button while planning');
+      await reachable(find('.tf-command-form button', '取消生成'));
+      await click('.tf-command-form button', '取消生成');
+      await wait(() => find('.tf-command-form button', '生成改动预览'), 'planning stopped');
+      check(signal?.aborted, 'stopping must abort the plan request');
+      check(!$('.tf-plan-bar') && !find('.tf-toast', '规划失败'), 'a stopped plan must leave no preview and no error');
+      check($('.tf-command-form textarea').value === 'Stop me', 'stopping a plan lost the words');
+      setVal($('.tf-command-form textarea'), '');
+    } finally { window.fetch = fetch; }
+  });
+
   scenarios.set('plan preview after goal switch', async () => {
     const { fetch } = window;
     const reply = Promise.withResolvers();
@@ -2491,13 +2511,18 @@ function createPageChecks(fixture, width, height) {
       setVal(input, 'Split');
       await click('.tf-command-form button', '生成改动预览');
       await goal(fixture.target.title);
-      reply.resolve(planResponse('Planned task', 'v_1'));
+      reply.resolve(Response.json({
+        summary: 'Planned task', plannerHarness: 'codex', applied: false, staledPointIds: [], createdPointIds: [],
+        ops: [{ op: 'create_task', title: 'Planned task' }], previewId: 'v_1', usage: { durationMs: 12300, outputTokens: 240 },
+      }));
       await audit('preview ready elsewhere', () => !!find('.tf-toast', '切回该目标查看'));
       check(!$(preview), 'preview leaked into another goal');
       await goal(main);
       await audit('preview restored', () => !!find(preview, 'Planned task') && cards() === fixture.count);
       await reachable($(preview + ' .tf-btn-primary'));
       await reachable(find(preview + ' button', '取消'));
+      check(!!find(preview, '用时 12.3s') && !!find(preview, '输出 240') && !find(preview, '输入 '),
+        'plan usage must show what was reported and leave out what was not');
       setVal($('.tf-command-form textarea'), 'Newer words');
       await click(preview + ' button', '应用改动');
       await audit('preview checked again', () => !!find(preview, '应用后有 1 个已完成的步骤') && !!find('.tf-toast', '图已变化'));
@@ -2893,7 +2918,7 @@ function createPageChecks(fixture, width, height) {
       setVal(input(), 'Drop the second');
       await click('.tf-command-form button', '修改计划');
       await wait(() => find('.tf-plan-bar', 'Only one'), 'revised plan');
-      check(JSON.stringify(sent[1].previous) === JSON.stringify({ instructions: ['Make two'], summary: 'Two tasks', ops: first }),
+      check(JSON.stringify(sent[1].previous) === JSON.stringify({ instructions: ['Make two'], summary: 'Two tasks', ops: first.map((op, i) => ({ ...op, tempId: `~${i + 1}` })) }),
         'the follow-up did not carry the previous plan: ' + JSON.stringify(sent[1]));
       setVal(input(), 'Fail now');
       await click('.tf-command-form button', '修改计划');

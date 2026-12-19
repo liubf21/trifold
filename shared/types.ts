@@ -475,6 +475,8 @@ export interface PlanResult {
   summary: string;
   ops: GraphPatchOp[];
   plannerHarness: HarnessKind;
+  /** This planning call only; fields the harness did not report are absent. Not stored. */
+  usage?: RunUsage;
   applied: boolean;
   /** Without `apply`, what applying the plan now would outdate. */
   staledPointIds: string[];

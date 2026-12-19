@@ -1033,12 +1033,23 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             const problem = graphPatchProblem(p.ops);
             if (problem) return sendError(res, 400, `Invalid previous plan: ${problem}`);
           }
-          const plan = await runner.planGraph({
-            goalId,
-            instruction: body.instruction.trim(),
-            harness: body.harness,
-            previous: previous as PreviousPlan | undefined,
-          });
+          // The caller cancels by dropping the request: stop the planner and leave no preview.
+          const cancel = new AbortController();
+          res.once('close', () => { if (!res.writableEnded) cancel.abort(); });
+          let plan;
+          try {
+            plan = await runner.planGraph({
+              goalId,
+              instruction: body.instruction.trim(),
+              harness: body.harness,
+              previous: previous as PreviousPlan | undefined,
+              signal: cancel.signal,
+            });
+          } catch (error) {
+            if (cancel.signal.aborted) return;
+            throw error;
+          }
+          if (cancel.signal.aborted) return;
           let staledPointIds: string[] = [];
           let createdPointIds: string[] = [];
           // A plan that deletes is never applied unseen: the caller reviews it and sends it to apply-patch.

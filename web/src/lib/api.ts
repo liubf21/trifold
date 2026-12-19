@@ -467,12 +467,15 @@ export function previewGoalPatch(
 export function planGoal(
   goalId: string,
   body: { instruction: string; harness?: HarnessKind; apply?: boolean; previous?: PreviousPlan },
+  /** Aborting it also stops the planner on the server. */
+  signal?: AbortSignal,
 ): Promise<PlanResult> {
   return requestJson<PlanResult>(
     `/api/goals/${encodeURIComponent(goalId)}/plan`,
     {
       method: 'POST',
       body: JSON.stringify(body),
+      signal,
     },
   );
 }

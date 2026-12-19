@@ -242,7 +242,9 @@ export interface HarnessRunnerLike {
     instruction: string;
     harness?: HarnessKind;
     previous?: PreviousPlan;
-  }): Promise<{ summary: string; ops: GraphPatchOp[]; plannerHarness: HarnessKind }>;
+    /** Aborting it kills the planner process. */
+    signal?: AbortSignal;
+  }): Promise<{ summary: string; ops: GraphPatchOp[]; plannerHarness: HarnessKind; usage?: RunUsage }>;
   listNativeSessions(args?: {
     harness?: 'all' | HarnessKind;
     limit?: number;
