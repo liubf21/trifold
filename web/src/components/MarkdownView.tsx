@@ -69,7 +69,7 @@ export function normalizeMathDelimiters(text: string, displayBlocks = false): st
   return result + normalizeProse(text.slice(offset), displayBlocks, sliceStartsLine(offset), true);
 }
 
-export function markdownPreview(text: string): string {
+export function markdownPreview(text: string, preserveLinks = false): string {
   let heading = '';
   for (const [line] of text.matchAll(/[^\r\n]+/g)) {
     const content = line.trim();
@@ -87,11 +87,12 @@ export function markdownPreview(text: string): string {
       .replace(/\s+/g, ' ')
       .trim();
     if (!plain) continue;
+    const preview = preserveLinks && /https?:\/\//i.test(content) ? content : plain;
     if (/^#{1,6}\s/.test(content) && (heading || plain.length <= 16)) {
-      heading ||= plain;
+      heading ||= preview;
       continue;
     }
-    return heading ? `${heading} · ${plain}` : plain;
+    return heading ? `${heading} · ${preview}` : preview;
   }
   return heading;
 }
@@ -132,6 +133,28 @@ const components: Components = {
   h5: ({ children }) => <h5 className="tf-md-h">{children}</h5>,
   h6: ({ children }) => <h6 className="tf-md-h">{children}</h6>,
 };
+
+export const MessagePreview = memo(function MessagePreview({ text, truncated }: { text: string; truncated?: boolean }) {
+  const preview = markdownPreview(text, true);
+  if (!/https?:\/\//i.test(preview)) return preview;
+
+  // A bare URL cut off by the event preview limit is not a valid destination.
+  return (
+    <ReactMarkdown
+      components={components}
+      remarkPlugins={[remarkGfm]}
+      allowedElements={['a', 'img']}
+      allowElement={node => {
+        if (!truncated || node.tagName !== 'a' || node.position?.end.offset !== preview.length) return true;
+        const source = preview.slice(node.position.start.offset);
+        return !/^https?:\/\//i.test(source) || !text.endsWith(source);
+      }}
+      unwrapDisallowed
+    >
+      {preview}
+    </ReactMarkdown>
+  );
+});
 
 export const MarkdownView = memo(function MarkdownView({ text, className }: { text: string; className?: string }) {
   return (

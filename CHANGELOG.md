@@ -29,6 +29,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - The browser asks before a reload drops a plan that is being generated or is not applied yet.
 - A selected Point draws the dependencies that lead away from it in the downstream colour, as hovering does. Before, both directions had one colour, so two Points on one chain highlighted the same lines the same way.
 - A click on the empty canvas clears the selection and closes the Point's panel. Before, it did nothing while the panel was open, so the highlighted lineage could only be cleared with the panel's Close button or Esc.
+- Links in a collapsed reply preview open in a new tab without expanding the row. Before, the preview showed them as plain text.
+- A human decision shows the Points it reviews, with their result, files and links, in the goal Inbox and the global inbox as well as in its details. Before, the inbox showed only the question.
 - A plan preview in the web UI now says how many finished Points it would outdate, and why a plan cannot be applied. Before, the first was always empty and the second only appeared after clicking Apply.
 - Applying a plan no longer overwrites a title, harness or model that changed after the preview. The preview is checked again at no model cost. A refused plan keeps your instruction.
 

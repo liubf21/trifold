@@ -212,7 +212,8 @@ function seed({ store, eventBus }) {
     return [record.id, expected];
   });
   const prior = run(session, 'fixture-simulation');
-  const longReply = '**Checkpoint** ' + 'a'.repeat(4200);
+  const longReply = '[Docs](https://example.org/guide) http://a.test **Checkpoint** `https://code.test` ' +
+    'https://example.org/' + 'b'.repeat(200) + ' ' + 'a'.repeat(4200);
   eventBus.appendSessionEvent(prior.eventsPath, {
     timestamp: now, kind: 'user', title: '指令', text: 'Run simulation and summarize progress',
   });
@@ -236,7 +237,8 @@ function seed({ store, eventBus }) {
   store.updateRun(trace.id, { status: 'done', endedAt: now,
     usage: { inputTokens: 1234567, outputTokens: 9821, cachedInputTokens: 555555, costUsd: 1.23 } });
   store.updatePointRuntime(session.id, {
-    status: 'done', lastRunId: trace.id, nativeSessionId: trace.nativeSessionId, conclusion: conclusion('Trials complete'),
+    status: 'done', lastRunId: trace.id, nativeSessionId: trace.nativeSessionId,
+    conclusion: { ...conclusion('Trials complete'), highlights: ['No limit breaches'], artifacts: ['trials.csv'] },
   });
   return {
     target, destination, rich, spawned, interrupted, failed, stale, blocked, gate, session, research, delivery,
@@ -1561,12 +1563,45 @@ function createPageChecks(fixture, width, height) {
     check($(decision).parentElement === details, 'the question should scroll away with the details');
     // A person at a gate reads what a downstream agent would be given.
     const post = { method: 'POST', headers: { 'content-type': 'application/json' } };
-    const { edge } = await (await window.fetch('/api/goals/' + fixture.session.goalId + '/edges', {
-      ...post, body: JSON.stringify({ fromPointId: fixture.rich.id, toPointId: fixture.gate.id }),
-    })).json();
-    await audit('inputs to review', () => !!find('.tf-drawer-body > .tf-section:first-child button', fixture.rich.title) &&
-      !!find('.tf-drawer-body > .tf-section:first-child .tf-md', 'Position limits') && !!$(decision));
-    await window.fetch('/api/edges/' + edge.id, { method: 'DELETE' });
+    const edges = [];
+    try {
+      for (const input of [fixture.rich, fixture.session]) {
+        const { edge } = await (await window.fetch('/api/goals/' + fixture.session.goalId + '/edges', {
+          ...post, body: JSON.stringify({ fromPointId: input.id, toPointId: fixture.gate.id }),
+        })).json();
+        edges.push(edge.id);
+      }
+      await audit('inputs to review', () => !!find('.tf-drawer-body > .tf-section:first-child button', fixture.rich.title) &&
+        !!find('.tf-drawer-body > .tf-section:first-child .tf-md', 'Position limits') && !!$(decision));
+      await closeDrawer();
+      async function review(name) {
+        const selector = name === 'inbox' ? '.tf-inbox-view form' : '.tf-global-inbox form';
+        await wait(() => !!find(selector, fixture.gate.title), name + ' decision');
+        const form = find(selector, fixture.gate.title);
+        const toggle = form.querySelector('button[aria-expanded]');
+        check(toggle?.textContent.includes('待审阅') && toggle.ariaExpanded === 'false' && !form.querySelector('.tf-md'),
+          name + ' should defer rendering review inputs');
+        check(!find('form', 'Publish the notes?').querySelector('button[aria-expanded]'), 'no inputs to review');
+        toggle.click();
+        await audit(name + ' inputs to review', () => toggle.ariaExpanded === 'true' && form.textContent.includes('trials.csv'));
+        check([fixture.rich.title, 'Position limits', fixture.session.title, 'Trials complete', 'No limit breaches']
+          .every(text => form.innerText.includes(text)), name + ' missing input details');
+        check(form.scrollWidth <= form.clientWidth + 1, name + ' inputs overflow the card');
+        toggle.click();
+        await wait(() => !form.querySelector('.tf-md'), name + ' review collapsed');
+        return form;
+      }
+      await view('待处理');
+      await review('inbox');
+      await openSidebar();
+      await click(nav + ' button', '总览');
+      await closeSidebar();
+      const gate = await review('global inbox');
+      [...gate.querySelectorAll('button')].find(b => b.textContent === '查看详情').click();
+      await wait(() => drawerShows(fixture.gate), 'return to gate');
+    } finally {
+      for (const id of edges) await window.fetch('/api/edges/' + id, { method: 'DELETE' });
+    }
     await wait(() => $(decision)?.parentElement.firstElementChild === $(decision), 'gate without inputs');
     // Long replies expand the box without narrowing it, and a long question above the session tab cannot crush it.
     const box = $(decision + ' textarea');
@@ -1742,7 +1777,7 @@ function createPageChecks(fixture, width, height) {
     await click('.tf-event-row', 'Simulation output');
     const body = '.tf-event-body';
     await audit('full tool result', () => $(body + ' pre')?.textContent.length === fixture.size);
-    check(all('.tf-event-row[aria-expanded="true"]').length === 1, 'Expected one expanded .tf-event-row');
+    check(all('.tf-event[open]').length === 1, 'Expected one expanded .tf-event-row');
     await click(body + ' button', '原始 JSON');
     await audit('raw JSON', () => !!$(body + ' button[aria-pressed="true"]') && !!$(body + ' pre'));
     const event = JSON.parse($(body + ' pre').textContent);
@@ -1783,10 +1818,31 @@ function createPageChecks(fixture, width, height) {
       !!find('.tf-event-row', 'run_sim') && !!find('.tf-event-row', '--trials 200'),
       'duplicate label or missing title/preview: ' + prompt);
 
+    const row = find('.tf-event-row', 'Simulation checkpoint');
+    const links = [...row.querySelectorAll('a')];
+    check(links.length === 2 && links[0].href === 'https://example.org/guide' && links[1].href === 'http://a.test/' &&
+      links.every(a => a.target === '_blank' && a.relList.contains('noopener') && a.relList.contains('noreferrer')),
+      'Expected only complete external links in the collapsed reply');
+    const docs = links[0];
+    docs.scrollIntoView({ block: 'center' });
+    const { left, top } = docs.getBoundingClientRect();
+    check(document.elementFromPoint(left + 2, top + 2) === docs, 'Collapsed link is covered');
+    // Observe the click after app handlers, then keep verification offline.
+    let navigable = false;
+    window.addEventListener('click', e => {
+      navigable = !e.defaultPrevented;
+      e.preventDefault();
+    }, { once: true });
+    docs.click();
+    check(navigable && !row.closest('details').open, 'Link click swallowed or toggled the event');
+    await click('.tf-event-row', 'Simulation checkpoint');
+    await audit('expanded reply link', () => $('.tf-event-body a')?.href === docs.href);
+
     // Replies-only mode ("只看回复") shows user + message dialogue as readable Markdown cards.
     await click('.tf-timeline-tools button', '只看回复');
     await audit('replies view', () => all('.tf-reply-card').length === 2 &&
       !!$('.tf-reply-card[data-role="user"]') &&
+      $('.tf-reply-card[data-role="assistant"] a')?.href === docs.href &&
       !!$('.tf-reply-card[data-role="assistant"] .tf-md strong') &&
       !!find('.tf-timeline', '已展示 2 / 2 条对话'));
     const expandBtn = find('.tf-reply-card[data-role="assistant"] button', '展开全文');

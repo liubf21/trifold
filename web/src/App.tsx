@@ -68,7 +68,7 @@ import {
 import { TaskArchive } from './components/TaskArchive.tsx';
 import { getReadyPoints } from '../../shared/ready-points.ts';
 import { confirmAction } from './lib/confirm.ts';
-import { projectTasks, getHarnessShortName, harnessStatusLabel, isPointLive, unfinishedInputs } from './lib/layout.ts';
+import { directInputs, projectTasks, getHarnessShortName, harnessStatusLabel, isPointLive } from './lib/layout.ts';
 import { GoalModal } from './components/GoalModal.tsx';
 import { PathField } from './components/PathField.tsx';
 import { Sidebar, TrifoldLogo } from './components/Sidebar.tsx';
@@ -886,7 +886,8 @@ export function App() {
     }
   };
 
-  const unfinishedInputTitles = (pointId: string) => unfinishedInputs(pointId, edges, pointsById);
+  const unfinishedInputTitles = (pointId: string, inputs = directInputs(pointId, edges, pointsById)) =>
+    inputs.filter(p => p.status !== 'done').map(p => p.title);
 
   const confirmRun = async (unfinished: string[]) => unfinished.length === 0 ||
     confirmAction(tr('上游尚未完成'), tr('仍要运行'),
@@ -898,7 +899,7 @@ export function App() {
     scope?: DecisionScope,
   ) => {
     const goal = scope?.goal ?? snapshot?.goal;
-    if (!goal || (body.rerunPoint && !await confirmRun(scope?.unfinished ?? unfinishedInputTitles(pointId)))) return false;
+    if (!goal || (body.rerunPoint && !await confirmRun(unfinishedInputTitles(pointId, scope?.inputs)))) return false;
     try {
       const res = await answerPoint(pointId, body);
       refreshInbox.current?.(goal.id);
