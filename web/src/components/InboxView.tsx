@@ -30,6 +30,7 @@ interface InboxViewProps {
   /** Null while the Goal has no limit, as `runLimit` gives it. */
   runLimit: number | null;
   runningCount: number;
+  readyWithStaleCount: number;
   tasks: Task[];
   points: Point[];
   edges: Edge[];
@@ -48,6 +49,7 @@ export function InboxView({
   autoAdvance,
   runLimit,
   runningCount,
+  readyWithStaleCount,
   tasks,
   points,
   edges,
@@ -201,7 +203,7 @@ export function InboxView({
                   type="button"
                   className="tf-btn tf-btn-sm"
                   disabled={rerunningAllStale || runFull}
-                  title={runWithStaleTitle(runLimit, runningCount)}
+                  title={runWithStaleTitle(runLimit, runningCount, readyWithStaleCount)}
                   onClick={async () => {
                     setRerunningAllStale(true);
                     try {

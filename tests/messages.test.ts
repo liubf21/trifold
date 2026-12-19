@@ -9,7 +9,7 @@ test('run-ready-with-stale labels and tooltip describe full dispatch scope', () 
   assert.equal(dict['运行就绪点（含过期点）'], 'Run ready (incl. stale)');
 
   // The limit is the Goal's, so no tooltip names a fixed number.
-  for (const key of ['运行所有就绪的待执行点和就绪的过期点，可能消耗额度', '运行所有就绪的待执行点和就绪的过期点，最多同时运行 {0} 个，可能消耗额度']) {
+  for (const key of ['运行全部 {0} 个就绪的待执行点和过期点，可能消耗额度', '运行所有就绪的待执行点和就绪的过期点，最多同时运行 {0} 个，可能消耗额度']) {
     const tooltipEn = dict[key];
     assert.ok(tooltipEn, 'missing English translation for run-ready-with-stale tooltip');
     assert.match(tooltipEn, /pending/i);

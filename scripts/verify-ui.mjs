@@ -2422,8 +2422,8 @@ function createPageChecks(fixture, width, height) {
       resume(failed);
       const staleBulk = find(stale + ' button', '运行就绪点（含过期点）');
       check(!!staleBulk && !find(stale + ' button', '重跑所有就绪的过期点') &&
-        ['待执行点', '过期点'].every(term => staleBulk.title.includes(term)) && !/[（(]|\d/.test(staleBulk.title),
-        'inbox stale bulk action should describe running ready pending and stale points, with no aside and no limit while auto-advance is off');
+        /^运行全部 \d+ 个就绪的待执行点和过期点，可能消耗额度$/.test(staleBulk.title),
+        'inbox stale bulk action should count the ready pending and stale points, with no aside and no limit while auto-advance is off');
       const blockedCard = stale + ` article[aria-label="${fixture.blocked.title}"]`;
       const blocked = find(blockedCard + ' button', '仍要重跑');
       const reason = $(blockedCard).innerText;
@@ -2526,7 +2526,7 @@ function createPageChecks(fixture, width, height) {
     const toast = text => all('.tf-toast').some(el => el.innerText.trim().startsWith(text));
     const faint = getComputedStyle(Object.assign(document.body.appendChild(document.createElement('i')), { style: 'color: var(--color-faint)' })).color;
     const sent = [];
-    let auto = false, live = 0, reply;
+    let auto = false, live = 0, paused = false, reply;
     const patch = goal => Object.assign(goal, { autoAdvance: auto, maxConcurrency: 2 });
     window.fetch = async (url, init) => {
       if (url === path + '/run-ready') {
@@ -2543,6 +2543,8 @@ function createPageChecks(fixture, width, height) {
       if (url !== path + '/graph') return response;
       const graph = await response.json();
       patch(graph.goal);
+      // The fixture has a failed Point, which pauses auto-advance. Outside the paused states it reads as finished.
+      if (!paused) for (const p of graph.points) if (p.status === 'failed') p.status = 'done';
       // A worker that committed early still holds a slot, so finished Points can stand in for live ones.
       for (const p of graph.points.filter(p => p.status === 'done').slice(0, live)) {
         p.activeRunId = 'r_live_' + p.id;
@@ -2551,7 +2553,7 @@ function createPageChecks(fixture, width, height) {
       return Response.json(graph);
     };
     const show = async (next, shown) => {
-      ({ auto, live } = next);
+      ({ auto, live, paused = false } = next);
       await fetch(path, { method: 'PATCH', body: JSON.stringify({ title }) });
       await wait(shown, 'run limit state ' + JSON.stringify(next));
     };
@@ -2567,8 +2569,9 @@ function createPageChecks(fixture, width, height) {
     try {
       await show({ auto: false, live: 0 }, () => ready()?.title.startsWith('启动全部'));
       const n = count();
+      const everything = /^运行全部 (\d+) 个就绪的待执行点和过期点，可能消耗额度$/;
       check(n > 0 && ready().title === `启动全部 ${n} 个就绪点，可能消耗额度` && !ready().disabled &&
-        withStale().title === '运行所有就绪的待执行点和就绪的过期点，可能消耗额度' && !withStale().disabled,
+        everything.exec(withStale().title)?.[1] >= n && !withStale().disabled,
         'with auto-advance off both buttons should offer every ready point: ' + ready().title + ' / ' + withStale().title);
       await run(ready(), { started: n, maxConcurrency: null, runningCount: 0, queuedCount: 0 }, `已启动 ${n} 个就绪点`);
       check(sent.length === 1 && !('maxConcurrency' in sent[0]), 'the page must leave the limit to the server: ' + JSON.stringify(sent));
@@ -2587,7 +2590,15 @@ function createPageChecks(fixture, width, height) {
       check(!toast('当前没有可立即启动的就绪探索点'), 'a full goal must not be reported as having nothing ready');
       await audit('run ready with a free slot');
 
-      await show({ auto: true, live: 2 }, () => ready()?.disabled && ready().textContent.includes('已满'));
+      // A failed Point pauses auto-advance, so nothing left over starts by itself until it is handled.
+      await show({ auto: true, live: 1, paused: true }, () => ready()?.title.includes('已暂停'));
+      check(ready().title === '最多同时运行 2 个。自动推进已暂停，处理完失败点才会继续补上。可能消耗额度' && !ready().disabled,
+        'a paused goal must not promise that the rest start by themselves: ' + ready().title);
+      await show({ auto: true, live: 2, paused: true }, () => ready()?.disabled && ready().textContent.includes('已满'));
+      check(ready().title === '已有 2 个在运行，达到上限 2，可在目标设置中调整上限',
+        'a full and paused goal must not promise the next start: ' + ready().title);
+
+      await show({ auto: true, live: 2 }, () => ready()?.disabled && ready().title.includes('跑完一个'));
       const mark = button => [...button.querySelectorAll('span')].find(el => el.textContent === '· 已满 2/2');
       check(ready().textContent.replace(/\s+/g, '') === `运行就绪点(${count()})·已满2/2` && getComputedStyle(mark(ready())).color === faint &&
         ready().title === '已有 2 个在运行，达到上限 2。跑完一个会自动补上，可在目标设置中调整上限',
@@ -2599,7 +2610,7 @@ function createPageChecks(fixture, width, height) {
       await audit('run ready when full in the inbox', () => inboxStale()?.disabled && !!mark(inboxStale()));
       check(inboxStale().title === withStale().title, 'the inbox button should explain the limit like the command bar: ' + inboxStale().title);
       await show({ auto: false, live: 0 }, () => inboxStale() && !inboxStale().disabled);
-      check(inboxStale().title === '运行所有就绪的待执行点和就绪的过期点，可能消耗额度', 'inbox button with auto-advance off: ' + inboxStale().title);
+      check(everything.test(inboxStale().title), 'inbox button with auto-advance off: ' + inboxStale().title);
       await view('图谱');
     } finally {
       window.fetch = fetch;
@@ -2616,8 +2627,8 @@ function createPageChecks(fixture, width, height) {
       const ready = find('.tf-graph-actions button', '运行就绪点');
       const staleAction = find('.tf-graph-actions button', '运行就绪点（含过期点');
       check(!!staleAction && !find('.tf-graph-actions button', '重跑过期点') &&
-        ['待执行点', '过期点'].every(term => staleAction.title.includes(term)) && !/[（(]|\d/.test(staleAction.title),
-        'command bar stale action should describe running ready pending and stale points, with no aside and no limit while auto-advance is off');
+        /^运行全部 \d+ 个就绪的待执行点和过期点，可能消耗额度$/.test(staleAction.title),
+        'command bar stale action should count the ready pending and stale points, with no aside and no limit while auto-advance is off');
       const { left, top, width, height } = ready.getBoundingClientRect();
       ready.click();
       await wait(() => ready.disabled, 'run request in flight');

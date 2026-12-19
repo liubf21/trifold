@@ -603,10 +603,11 @@ export function App() {
     (p.status === 'running' || p.status === 'needs_human') && p.activeRunId && liveRunIds.includes(p.activeRunId)
       ? [p.activeRunId] : []);
 
-  const readyPointIds = useMemo(
+  const [readyPointIds, readyWithStaleCount] = useMemo(
     () => {
       const active = new Set(activePoints);
-      return getReadyPoints(points, edges).filter(p => active.has(p)).map(p => p.id);
+      const ready = (includeStale: boolean) => getReadyPoints(points, edges, includeStale).filter(p => active.has(p));
+      return [ready(false).map(p => p.id), ready(true).length] as const;
     },
     [points, edges, activePoints],
   );
@@ -1490,7 +1491,9 @@ export function App() {
                   harnesses={healthError ? [] : health?.harnesses}
                   readyPointIds={readyPointIds}
                   staleCount={staleCount}
+                  readyWithStaleCount={readyWithStaleCount}
                   runningCount={livePointCount}
+                  paused={selectedGoal.autoAdvance && activePoints.some(p => p.status === 'failed')}
                   runningReady={runningReady}
                   onRunReady={handleRunReady}
                 >
@@ -1544,6 +1547,7 @@ export function App() {
                   autoAdvance={selectedGoal.autoAdvance}
                   runLimit={runLimit(selectedGoal)}
                   runningCount={livePointCount}
+                  readyWithStaleCount={readyWithStaleCount}
                   tasks={activeTasks}
                   points={activePoints}
                   edges={edges}

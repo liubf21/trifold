@@ -47,7 +47,7 @@ trifold run-ready --goal "$goal"
 trifold wait --goal "$goal" --timeout 300
 ```
 
-`status` shows live work, questions, failures and reported token, cache and cost totals. `run-ready` **only previews** the next wave (exit code 3). To launch it, review the workspace and Points, then run `trifold run-ready --goal "$goal" --yes`. `wait` watches existing work; `idle` does not mean finished, and a timeout exits 124.
+`status` shows live work, questions, failures and reported token, cache and cost totals. `run-ready` **only previews** the next wave (exit code 3). To launch it, review the workspace and Points, then run `trifold run-ready --goal "$goal" --yes`. With auto-advance off, `run-ready` (**Run ready** in the web UI) starts every ready Point at once; with it on, it follows the Goal's run limit. `wait` watches existing work; `idle` does not mean finished, and a timeout exits 124.
 
 [Build a graph without spending credits](./docs/agent-playbook.md#11-build-and-preview-a-graph) · [Answer a gate or resume a worker](./docs/agent-playbook.md#answer-a-human-gate) · [Read the usage ledger](./docs/agent-playbook.md#read-the-ledger)
 

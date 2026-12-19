@@ -2773,7 +2773,10 @@ test('run-ready and auto-advance fill the Goal run limit while auto-advance is o
     assert.deepEqual(brief(await runner.runReadyPoints({ goalId, includeStale: true })), [[a, b], [c, d, stale], 2, 0, 2]);
     // Full: nothing starts, and the reply says why.
     assert.deepEqual(brief(await runner.runReadyPoints({ goalId })), [[], [c, d], 2, 2, 2]);
+    const selections = t.mock.method(runner, 'selectWave');
     assert.deepEqual((await runner.maybeAutoAdvance(goalId)).startedRuns, []);
+    assert.equal(selections.mock.callCount(), 1, 'an automatic wave must not count the queue');
+    selections.mock.restore();
     // A higher limit frees a slot for the next automatic wave; an explicit one overrides the Goal's for one request.
     store.updateGoal(goalId, { maxConcurrency: 3 });
     assert.deepEqual((await runner.maybeAutoAdvance(goalId)).startedRuns.map(r => r.pointId), [c]);

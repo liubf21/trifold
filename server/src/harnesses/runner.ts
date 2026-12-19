@@ -1299,7 +1299,8 @@ export class HarnessRunner implements HarnessRunnerLike {
         ...(wave.pausedReason && { pausedReason: wave.pausedReason }),
         maxConcurrency: Number.isFinite(wave.limit) ? wave.limit : null, runningCount: wave.running,
         // Not every skipped Point is queued: auto-advance leaves out stale and manually stopped ones, and waits on a failure.
-        queuedCount: this.selectWave({ goalId }, true).eligible.length,
+        // Only a person's request reads this, so an automatic wave does not pay for a second pass.
+        queuedCount: automatic ? 0 : this.selectWave({ goalId }, true).eligible.length,
       };
     };
     let eligible = wave.candidates;
