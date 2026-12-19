@@ -1824,6 +1824,12 @@ function createPageChecks(fixture, width, height) {
         'keep the saved decision in view when the upstream input disappears');
       check(find('.tf-drawer-body .tf-md', '拍板决定') && !find('.tf-drawer-body li', '拍板决定'),
         'show the saved decision once in the current result, not again as a highlight');
+      // Saving a result as it is leaves editing without sending an update.
+      await click('.tf-drawer button', '编辑结论');
+      const unchanged = JSON.stringify(reviewed);
+      await click('.tf-drawer form button', '保存结论');
+      await wait(() => !$('.tf-drawer form'), 'leave editing an unchanged result');
+      check(JSON.stringify(reviewed) === unchanged, 'saving an unchanged result must not send an update');
       await click('.tf-drawer button', '编辑结论');
       setVal($('.tf-drawer form textarea'), '');
       await click('.tf-drawer form button', '保存结论');
@@ -2202,6 +2208,9 @@ function createPageChecks(fixture, width, height) {
     setVal(search, 'trial 1');
     await wait(() => !!find('[data-latest] .tf-reply-card', 'Checked trial 1') &&
       all('button.tf-turn-head[aria-expanded="true"]').length === 1, 'search opens the latest turn');
+    check($('[data-latest] > button').getBoundingClientRect().top >= $('.tf-timeline-tools').getBoundingClientRect().bottom - 1 &&
+      find('[data-latest] .tf-reply-card', 'Checked trial 1').getBoundingClientRect().bottom <= $('.tf-session').getBoundingClientRect().bottom,
+      'a search must show the turn it opened from its start, with the first match in view');
     setVal(search, '');
     await audit('latest replies', () => !!find('[data-latest] .tf-reply-user-text', fixture.session.prompt));
     check(!!find('[data-latest] .tf-reply-user-text', fixture.session.prompt), 'missing prompt without user event');

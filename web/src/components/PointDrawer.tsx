@@ -451,9 +451,12 @@ export function PointDrawer({
   const handleSaveConclusion = async (e: React.FormEvent) => {
     e.preventDefault();
     if (savingConclusion) return;
+    const summary = conclusionDraft.trim();
+    // Unchanged text is nothing to save.
+    if (summary === (original.conclusion?.summary ?? '').trim()) return setEditingConclusion(false);
     setSavingConclusion(true);
     try {
-      await onUpdatePoint(point.id, { conclusion: editedConclusion(original.conclusion, conclusionDraft.trim()) });
+      await onUpdatePoint(point.id, { conclusion: editedConclusion(original.conclusion, summary) });
       setEditingConclusion(false);
     } finally {
       setSavingConclusion(false);
@@ -1558,7 +1561,8 @@ function SessionPanel({
     if (!panel) return;
     // SessionPanel remounts per Point. Align the next Run's first turn below the sticky tools once it loads.
     if (positionedRun.current !== run?.id) {
-      if (!count && !showLiveText && !(replies && run?.compiledPrompt && !query)) return;
+      // A finished search is placed whatever it found: replies, only the prompt, or nothing.
+      if (!count && !showLiveText && !(replies && run?.compiledPrompt && !query) && !(query && !timeline.loading)) return;
       const list = panel.querySelector(replies ? '.tf-turn[data-latest]' : '.tf-timeline');
       const tools = panel.querySelector('.tf-timeline-tools');
       if (!list || !tools) return;
@@ -1573,7 +1577,7 @@ function SessionPanel({
     } else if (live && follow && !query) {
       panel.scrollTop = panel.scrollHeight;
     }
-  }, [run?.id, count, live, follow, query, showLiveText, liveText, replies]);
+  }, [run?.id, count, live, follow, query, showLiveText, liveText, replies, timeline.loading]);
 
   // Separate outgoing reads (this point read another) and incoming reads (another read this point)
   const { outgoingCrossReads, incomingCrossReads } = useMemo(() => {
