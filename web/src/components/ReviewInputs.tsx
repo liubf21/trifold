@@ -39,11 +39,12 @@ export function ReviewInputs({ inputs, onOpen, collapsible = false }: {
 
 /** What a Point concluded: the text, its highlights and the files it names. */
 export function ConclusionContent({ conclusion }: { conclusion: PointConclusion }) {
+  const highlights = newHighlights(conclusion);
   return (
     <>
       <MarkdownView text={conclusion.summary} />
 
-      {conclusion.highlights.length > 0 && (
+      {highlights.length > 0 && (
         <ul
           style={{
             margin: 0,
@@ -55,7 +56,7 @@ export function ConclusionContent({ conclusion }: { conclusion: PointConclusion 
             lineHeight: 1.55,
           }}
         >
-          {conclusion.highlights.map((h, i) => (
+          {highlights.map((h, i) => (
             <li key={i}>{h}</li>
           ))}
         </ul>
@@ -77,4 +78,12 @@ export function ConclusionContent({ conclusion }: { conclusion: PointConclusion 
       )}
     </>
   );
+}
+
+// The server appends the latest decision as a whole paragraph and keeps earlier answers in highlights.
+export function newHighlights({ source, summary, highlights }: PointConclusion) {
+  const latest = highlights.at(-1);
+  if (source !== 'human_edit' || !latest || (summary !== latest && !summary.endsWith('\n\n' + latest))) return highlights;
+  const prefix = latest.match(/^(?:.*? → )?拍板决定：/s)?.[0];
+  return prefix ? highlights.filter(h => !h.startsWith(prefix)) : highlights;
 }

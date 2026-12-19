@@ -386,6 +386,8 @@ export const english = {
   '已重新核对': 'Reviewed changes',
   '请先撤销或保存意图与要求修改再拍板。保存修改后请重新核对问题。': 'Discard or save brief changes before deciding. Review the question again after saving.',
   '确认决定': 'Save decision',
+  '你刚保存的决定，已写入「意图与要求」': 'Decision you just saved, added to the brief',
+  '原问题：{0}': 'Original question: {0}',
   '只保存并结束本步': 'Save & finish step',
   '自动推进已开启，保存后就绪的下游仍可能自动继续运行。': 'Auto-advance is on. Ready downstream steps may still run automatically.',
   '决定将锁定，AI 规划不会静默改写。影响 {0} 个下游探索点。': 'Saving locks this decision from planner edits. Downstream points affected: {0}.',

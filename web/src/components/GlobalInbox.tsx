@@ -49,7 +49,7 @@ export function GlobalInbox({ goals, current, refreshRef, onOpen, onAnswer }: {
   current: GoalGraphSnapshot | null;
   refreshRef: RefObject<Refresh | null>;
   onOpen: (point: Point) => void;
-  onAnswer: (scope: DecisionScope, ...args: Parameters<AnswerPoint>) => Promise<boolean>;
+  onAnswer: (scope: DecisionScope, ...args: Parameters<AnswerPoint>) => ReturnType<AnswerPoint>;
 }) {
   const active = goals.filter(g => !g.archived);
   const ids = active.map(g => g.id).filter(id => id !== current?.goal.id).sort().join(',');

@@ -121,12 +121,12 @@ function seed({ store, eventBus }) {
   const conclusion = summary => ({ summary, highlights: [], artifacts: [], source: 'agent_commit', updatedAt: now });
   store.updatePoint(rich.id, {
     status: 'done',
-    conclusion: conclusion([
+    conclusion: { ...conclusion([
       '## Position limits', '', '- **Review** `exposure` before [release](./release).', '',
       '| Metric | Value |', '|---|---:|', '| Exposure | 42 |', '',
       'Size \\(q\\) and $x^2$. Replace ~~old~~ rules in [risk.rs](./src/risk.rs).', '',
       '\\[q+B\\le Q\\]', '', '$$a+b=c$$', '', '```text', '\\(not_math\\)', '```',
-    ].join('\n')),
+    ].join('\n')), highlights: ['exposure'] },
   });
   store.updatePoint(stale.id, {
     harness: 'cursor', status: 'stale', staleReason: 'Exposure limits changed', conclusion: conclusion('Previous hedge ratio: 0.8'),
@@ -137,8 +137,10 @@ function seed({ store, eventBus }) {
     parent = point(title, delivery, parent);
     if (title === 'Validate') asking = parent;
   }
+  const previousDecision = 'Publish the notes? → 拍板决定：Publish today';
   store.updatePoint(point('Sign off notes', delivery).id, {
     status: 'needs_human', staleReason: '上游节点「Draft」提交了新结论 (v3)',
+    conclusion: { ...conclusion('Notes drafted.\n\n' + previousDecision), source: 'human_edit', highlights: ['Notes', previousDecision] },
     pendingQuestion: { question: 'Publish the notes?', options: [], askedAt: now, answeredAt: now, answer: 'Publish today' },
   });
   // An edited future gate with unfinished inputs must not count as pausing auto-advance.
@@ -401,9 +403,14 @@ async function inspectLanguage(browserDefault) {
   if (!save.matches('[type="submit"].tf-btn-primary') || $('.tf-point-actions .tf-btn-primary')) {
     throw new Error('The starter must prioritize saving the decision, not running AI');
   }
+  const question = $('.tf-decision-question').textContent;
   save.click();
   await wait(() => $('.tf-graph-actions').textContent.includes('Run ready (2)'));
   await wait(() => [...document.querySelectorAll('.tf-toast')].some(el => el.innerText.includes('Auto-advance is off')));
+  const saved = $('.tf-drawer-body > .tf-saved-decision')?.innerText;
+  if (!saved?.includes(question) || !saved.includes('Complete multiple tasks')) {
+    throw new Error('Saving a decision should show the question and answer in place of the form');
+  }
   if (/\p{Script=Han}/u.test($('.tf-main').innerText)) throw new Error('Untranslated starter decision');
   await choose('zh-CN', 'zh-CN');
 }
@@ -1577,15 +1584,19 @@ function createPageChecks(fixture, width, height) {
     // A person at a gate reads what a downstream agent would be given.
     const post = { method: 'POST', headers: { 'content-type': 'application/json' } };
     const edges = [];
+    let edge;
     try {
       for (const input of [fixture.rich, fixture.session]) {
-        const { edge } = await (await window.fetch('/api/goals/' + fixture.session.goalId + '/edges', {
+        const { edge: created } = await (await window.fetch('/api/goals/' + fixture.session.goalId + '/edges', {
           ...post, body: JSON.stringify({ fromPointId: input.id, toPointId: fixture.gate.id }),
         })).json();
-        edges.push(edge.id);
+        edges.push(created.id);
+        if (input === fixture.rich) edge = created;
       }
       await audit('inputs to review', () => !!find('.tf-drawer-body > .tf-section:first-child button', fixture.rich.title) &&
         !!find('.tf-drawer-body > .tf-section:first-child .tf-md', 'Position limits') && !!$(decision));
+      check(all('.tf-drawer-body li').some(li => li.textContent === 'exposure'),
+        'keep an agent highlight even when it also occurs in a sentence');
       await closeDrawer();
       async function review(name) {
         const selector = name === 'inbox' ? '.tf-inbox-view form' : '.tf-global-inbox form';
@@ -1658,6 +1669,7 @@ function createPageChecks(fixture, width, height) {
     let warning = '';
     let live = false;
     let releaseAnswer = null;
+    let reviewed;
     let savedPrompt;
     let mockAutoAdvance;
     const goalUrl = '/api/goals/' + fixture.session.goalId;
@@ -1669,13 +1681,19 @@ function createPageChecks(fixture, width, height) {
         return Response.json({ goal: { ...graph.goal, autoAdvance: mockAutoAdvance }, staledPointIds: [] });
       }
       if (init?.method === 'PATCH' && url.endsWith('/points/' + fixture.gate.id)) {
-        savedPrompt = JSON.parse(init.body).prompt;
+        if (reviewed) Object.assign(reviewed, JSON.parse(init.body));
+        else savedPrompt = JSON.parse(init.body).prompt;
         return Response.json({ staledPointIds: [] });
       }
       if ((savedPrompt || live || mockAutoAdvance !== undefined) && url.endsWith('/graph')) {
         const graph = await (await fetch(url, init)).json();
         const p = graph.points.find(p => p.id === fixture.gate.id);
-        if (savedPrompt) Object.assign(p, { prompt: savedPrompt, version: p.version + 1, questionId: 'q_edited' });
+        if (savedPrompt) {
+          Object.assign(p, { prompt: savedPrompt, version: p.version + 1, questionId: 'q_edited' });
+          graph.edges.push(edge);
+          graph.points.find(p => p.id === fixture.rich.id).conclusion.summary = '- Review this input.\n'.repeat(60);
+        }
+        if (reviewed) Object.assign(p, reviewed);
         if (live) {
           p.activeRunId = p.lastRunId;
           graph.liveRunIds.push(p.activeRunId);
@@ -1691,7 +1709,7 @@ function createPageChecks(fixture, width, height) {
         await new Promise(resolve => { releaseAnswer = resolve; });
         live = false;
       }
-      return Response.json({ point: { status: 'done' }, staledPointIds: [] });
+      return Response.json({ point: reviewed ?? { status: 'done' }, staledPointIds: [] });
     };
     try {
       setVal($('#drawer-prompt'), 'Unsaved changes');
@@ -1744,11 +1762,35 @@ function createPageChecks(fixture, width, height) {
       check(!!find(decision, '拍板依据已变化') && $(decision + ' button[type="submit"]').disabled,
         'draft must be reviewed against the changed context');
       await click(decision + ' button', '已重新核对');
+      $(decision).scrollIntoView({ block: 'end' });
+      await frame();
+      check($('.tf-drawer-body').scrollTop > 0, 'scroll past the upstream input before answering');
+      const line = 'Approve the revised risk budget? → 拍板决定：Deploy after checking';
+      const graph = await (await fetch(goalUrl + '/graph')).json();
+      reviewed = {
+        ...graph.points.find(p => p.id === fixture.gate.id), status: 'done', pendingQuestion: null,
+        prompt: savedPrompt + '\n\n' + line,
+        conclusion: { summary: line, highlights: [line], artifacts: [], source: 'human_edit', updatedAt: new Date().toISOString() },
+      };
       $(decision).requestSubmit();
       await wait(() => requests.length === 6, 'reviewed submission');
       check(requests[5].questionId === 'q_edited' && requests[5].answer === 'Deploy after checking',
         'wrong question after reviewing a draft');
+      await audit('saved after reviewing inputs', () => !!$('.tf-drawer-body > .tf-saved-decision'));
+      const saved = $('.tf-saved-decision').getBoundingClientRect();
+      const viewport = $('.tf-drawer-body').getBoundingClientRect();
+      check(saved.top >= viewport.top && saved.bottom <= viewport.bottom,
+        'keep the saved decision in view when the upstream input disappears');
+      check(find('.tf-drawer-body .tf-md', '拍板决定') && !find('.tf-drawer-body li', '拍板决定'),
+        'show the saved decision once in the current result, not again as a highlight');
+      await click('.tf-drawer button', '编辑结论');
+      setVal($('.tf-drawer form textarea'), '');
+      await click('.tf-drawer form button', '保存结论');
+      await wait(() => !$('.tf-drawer form') && !$('.tf-saved-decision'), 'clear confirmation after removing conclusion');
     } finally { Object.assign(window, { fetch, confirm }); }
+    // Refresh the real gate after showing the mocked answer.
+    await fetch('/api/points/' + fixture.gate.id, { method: 'PATCH', body: JSON.stringify({ title: fixture.gate.title }) });
+    await wait(() => !!$(decision), 'restore unanswered gate');
     await closeDrawer();
   });
 
@@ -1799,6 +1841,23 @@ function createPageChecks(fixture, width, height) {
     await closeDrawer();
   });
 
+  scenarios.set('failed decision', async () => {
+    const { fetch } = window;
+    window.fetch = (path, init) => path === '/api/points/' + fixture.gate.id + '/answer'
+      ? Promise.resolve(Response.json({ error: 'Decision rejected' }, { status: 409 }))
+      : fetch(path, init);
+    try {
+      await drawer(fixture.gate);
+      await click('.tf-drawer form button', 'Revise');
+      await click('.tf-drawer form button', '只保存并结束本步');
+      await wait(() => !!find('.tf-toast', 'Decision rejected'), 'decision failure');
+      check(!$('.tf-saved-decision') && $('.tf-drawer form textarea')?.value === 'Revise',
+        'a failed answer must keep the draft without a confirmation');
+      find('.tf-toast', 'Decision rejected').querySelector('button').click();
+      await closeDrawer();
+    } finally { window.fetch = fetch; }
+  });
+
   // Answering the gate starts the live run "continued". Its replies arrive once `replying` is set.
   function continueAfterAnswer() {
     const { fetch } = window;
@@ -1807,7 +1866,9 @@ function createPageChecks(fixture, width, height) {
     let answer;
     const prompt = ['Continue the risk review.', 'Decision: Approve', 'Check all limits.', 'Report any exceptions.'].join('\n');
     const state = {
-      replying: false, pastReads: 0, prompt,
+      replying: false, pastReads: 0, prompt, answer: undefined,
+      // Set to add one more run after the answer, as a later Run would.
+      rerun: false,
       // The page reloads the real graph, so the gate asks again.
       restore: () => { window.fetch = fetch; state.emit('graph.changed'); },
       // Replays a server event through the page's live connection.
@@ -1817,17 +1878,18 @@ function createPageChecks(fixture, width, height) {
     };
     window.fetch = async (path, init) => {
       if (path === url + '/answer') {
-        answer = JSON.parse(init.body).answer;
-        return Response.json({ point: { status: 'running' }, staledPointIds: [] });
+        answer = state.answer = JSON.parse(init.body).answer;
+        return Response.json({ point: { status: 'running', activeRunId: 'continued', prompt: fixture.gate.prompt }, staledPointIds: [] });
       }
       if (answer && path.endsWith('/graph')) {
         const graph = await (await fetch(path, init)).json();
         const runs = graph.runsByPoint[id];
         runs.unshift({ ...runs[0], id: 'continued', status: 'running', mode: 'resume',
           sessionStrategy: 'resume_self', answer: { text: answer, runId: runs[0].id }, compiledPrompt: prompt });
-        graph.liveRunIds.push('continued');
+        if (state.rerun) runs.unshift({ ...runs[0], id: 'rerun', answer: undefined });
+        graph.liveRunIds.push(runs[0].id);
         Object.assign(graph.points.find(p => p.id === id), {
-          status: 'running', activeRunId: 'continued', pendingQuestion: null,
+          status: 'running', activeRunId: runs[0].id, pendingQuestion: null,
         });
         return Response.json(graph);
       }
@@ -1871,6 +1933,10 @@ function createPageChecks(fixture, width, height) {
       await click('.tf-drawer form button[type="submit"]');
       await audit('answer received', () => !!find('[data-latest] .tf-reply-user-text', 'Approve') &&
         !!find('.tf-reply-empty', '正在执行中'));
+      const { answer } = session;
+      const saved = $('.tf-drawer > .tf-saved-decision');
+      check(saved?.innerText.includes('Approve the revised risk budget?') && saved.innerText.split('\n').includes(answer),
+        'show the submitted question and answer above the resumed session without relying on the brief or highlights');
       session.replying = true;
       await click('.tf-timeline-tools button[aria-label="刷新轨迹"]');
       await audit('continued conversation', () => !!find('.tf-reply-card', 'Reviewing risk limit 1'));
@@ -1888,6 +1954,11 @@ function createPageChecks(fixture, width, height) {
       check(panel.scrollTop > 0 && latest.getBoundingClientRect().top >= $('.tf-timeline-tools').getBoundingClientRect().bottom &&
         reply.getBoundingClientRect().bottom <= panel.getBoundingClientRect().bottom,
         'keep the answer and start of the reply in view, scrollTop=' + panel.scrollTop);
+      const extra = document.createTextNode('Long question paragraph\n'.repeat(40));
+      saved.append(extra);
+      check(saved.scrollHeight > saved.clientHeight && reply.getBoundingClientRect().bottom <= panel.getBoundingClientRect().bottom,
+        'a long decision should scroll within its own area and leave the first reply visible');
+      extra.remove();
       await click('.tf-timeline-tools button', '跟随最新');
       await wait(() => panel.scrollTop + panel.clientHeight >= panel.scrollHeight - 1, 'follow latest after answer');
 
@@ -1903,6 +1974,7 @@ function createPageChecks(fixture, width, height) {
       panel.scrollTop = 32;
       await click('.tf-resume-anchor button', '查看前序轨迹');
       await audit('previous run via history', () => !!find('.tf-event-row', 'Check the budget'));
+      check(!$('.tf-saved-decision'), 'do not show a later decision above a previous run');
       check(panel.scrollTop === 0, 'previous run should open at the top, scrollTop=' + panel.scrollTop);
       checkTarget($('.tf-run-select'));
       panel.scrollTop = 32;
@@ -1911,6 +1983,13 @@ function createPageChecks(fixture, width, height) {
       await audit('latest run via selector', () => !!find('.tf-event-row', 'Approve'));
       check(panel.scrollTop === 0, 'selected run should open at the top, scrollTop=' + panel.scrollTop);
       checkTarget($('.tf-run-select'));
+      await click('.tf-drawer [role="tab"]', '详情');
+      await audit('saved decision in details', () => !!find('.tf-drawer-body > .tf-saved-decision', answer));
+      session.rerun = true;
+      await fetch('/api/points/' + fixture.gate.id, { method: 'PATCH', body: JSON.stringify({ title: fixture.gate.title }) });
+      await click('.tf-drawer [role="tab"]', '轨迹');
+      await audit('next run', () => $('.tf-run-select')?.options.length === 4);
+      check(!$('.tf-saved-decision'), 'a new run must clear the saved decision');
       await closeDrawer();
     } finally { session.restore(); }
   });
@@ -2658,6 +2737,27 @@ function createPageChecks(fixture, width, height) {
       await view('图谱');
       await wait(() => cards() === fixture.count, 'graph');
     } finally { Object.assign(window, { confirm, fetch }); }
+  });
+
+  scenarios.set('replace a saved decision', async () => {
+    const notes = { title: 'Sign off notes' };
+    await drawer(notes);
+    const prompt = $('#drawer-prompt').value;
+    setVal($('.tf-drawer form textarea'), 'Wait until Monday');
+    await click('.tf-drawer form button[type="submit"]');
+    await audit('revised decision', () => !!find('.tf-saved-decision', 'Wait until Monday'));
+    check(find('.tf-drawer-body .tf-md', 'Wait until Monday') && !find('.tf-drawer-body', 'Publish today') &&
+      find('.tf-drawer-body li', 'Notes') && !find('.tf-drawer-body li', '拍板决定'),
+      'show only the new decision in the current result and preserve unrelated highlights');
+    await drawer(fixture.session);
+    check(!$('.tf-saved-decision'), 'do not carry a decision to another Point');
+    await drawer(notes);
+    check(!$('.tf-saved-decision'), 'returning to the Point must not restore the confirmation');
+    // Restore the brief so this human gate is open again for subsequent scenarios.
+    setVal($('#drawer-prompt'), prompt);
+    await click('.tf-drawer section button', '保存');
+    await wait(() => !!find('.tf-drawer form', 'Publish the notes?'), 'reopen gate after brief edit');
+    await closeDrawer();
   });
 
   scenarios.set('planner draft and keys', async () => {

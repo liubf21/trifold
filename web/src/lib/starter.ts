@@ -67,7 +67,7 @@ export function starterPoint(point: Point): Point {
     const summary = 'Decision: ' + result.summary.slice(decision.length);
     return {
       ...point, title, prompt: summary, pendingQuestion: question,
-      conclusion: { ...result, summary, highlights: result.highlights.filter(h => h !== result.summary) },
+      conclusion: { ...result, summary, highlights: result.highlights.filter(h => !h.startsWith(decision)) },
     };
   }
 

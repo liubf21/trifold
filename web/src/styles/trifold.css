@@ -2774,6 +2774,15 @@ pre {
   overflow-y: auto;
 }
 
+.tf-drawer .tf-saved-decision {
+  gap: 4px;
+  padding: 10px 14px;
+  border: 1px dashed var(--color-border-strong);
+  background: transparent;
+  white-space: pre-wrap;
+  max-height: min(25%, 8rem);
+}
+
 .tf-drawer-body > .tf-point-decision {
   margin: 0;
   max-height: none;
