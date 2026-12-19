@@ -1786,11 +1786,82 @@ function createPageChecks(fixture, width, height) {
     await closeDrawer();
   });
 
+  scenarios.set('session after answer', async () => {
+    const { fetch } = window;
+    const { id } = fixture.gate;
+    const url = '/api/points/' + id;
+    let answer;
+    let replying = false;
+    window.fetch = async (path, init) => {
+      if (path === url + '/answer') {
+        answer = JSON.parse(init.body).answer;
+        return Response.json({ point: { status: 'running' }, staledPointIds: [] });
+      }
+      if (answer && path.endsWith('/graph')) {
+        const graph = await (await fetch(path, init)).json();
+        const runs = graph.runsByPoint[id];
+        runs.unshift({ ...runs[0], id: 'continued', status: 'running', mode: 'resume', sessionStrategy: 'resume_self' });
+        graph.liveRunIds.push('continued');
+        Object.assign(graph.points.find(p => p.id === id), {
+          status: 'running', activeRunId: 'continued', pendingQuestion: null,
+        });
+        return Response.json(graph);
+      }
+      if (path.startsWith(url + '/session?')) {
+        const runId = new URL(path, location.href).searchParams.get('runId');
+        if (replying) await frame(); // Let the scroll event during loading fire before the replies arrive.
+        const length = runId === 'continued' && !replying ? 1 : 12;
+        const events = Array.from({ length }, (_, index) => ({
+          index, timestamp: new Date().toISOString(), title: '', kind: index ? 'message' : 'user',
+          text: index ? 'Reviewing risk limit ' + index : runId === 'continued' ? answer : 'Check the budget',
+        }));
+        return Response.json({ runId, events, totalEvents: events.length });
+      }
+      return fetch(path, init);
+    };
+    try {
+      await drawer(fixture.gate);
+      await click('.tf-drawer [role="tab"]', '轨迹');
+      await click('.tf-timeline-tools button', '只看回复');
+      await wait(() => !!find('.tf-reply-card', 'Check the budget'), 'initial conversation');
+      const panel = $('.tf-session');
+      panel.scrollTop = panel.scrollHeight;
+      await click('.tf-drawer form button', 'Approve');
+      check(panel.scrollTop > 0, 'expected a scrolled conversation before answering');
+      await click('.tf-drawer form button[type="submit"]');
+      await audit('answer received', () => !!find('.tf-reply-card', 'Approve'));
+      replying = true;
+      await click('.tf-timeline-tools button[aria-label="刷新轨迹"]');
+      await audit('continued conversation', () => !!find('.tf-reply-card', 'Reviewing risk limit 1'));
+      const [user, reply] = all('.tf-reply-card .tf-reply-body');
+      check(panel.scrollTop > 0 && user.getBoundingClientRect().top >= $('.tf-timeline-tools').getBoundingClientRect().bottom &&
+        reply.getBoundingClientRect().bottom <= panel.getBoundingClientRect().bottom,
+        'keep the answer and start of the reply in view, scrollTop=' + panel.scrollTop);
+      await click('.tf-timeline-tools button', '跟随最新');
+      await wait(() => panel.scrollTop + panel.clientHeight >= panel.scrollHeight - 1, 'follow latest after answer');
+
+      // Manual navigation keeps the run selector visible, even when returning to a live run.
+      panel.scrollTop = 32;
+      await click('.tf-resume-anchor button', '查看前序轨迹');
+      await audit('previous run via history', () => !!find('.tf-reply-card', 'Check the budget'));
+      check(panel.scrollTop === 0, 'previous run should open at the top, scrollTop=' + panel.scrollTop);
+      checkTarget($('.tf-run-select'));
+      panel.scrollTop = 32;
+      await frame();
+      choose('.tf-run-select', '');
+      await audit('latest run via selector', () => !!find('.tf-reply-card', 'Approve'));
+      check(panel.scrollTop === 0, 'selected run should open at the top, scrollTop=' + panel.scrollTop);
+      checkTarget($('.tf-run-select'));
+      await closeDrawer();
+    } finally { window.fetch = fetch; }
+  });
+
   scenarios.set('session continuation', async () => {
     await drawer(fixture.session);
     await click('.tf-drawer [role="tab"]', '轨迹');
     const anchor = '.tf-resume-anchor';
     await audit('resume anchor', () => visible($(anchor)) && !!find('.tf-timeline', '200 / 204'));
+    check($('.tf-session').scrollTop === 0, 'a different Point should open at the top');
     const bar = $(anchor);
     const rect = bar.getBoundingClientRect();
     const panel = $('.tf-session').getBoundingClientRect();
