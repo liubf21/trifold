@@ -2801,6 +2801,42 @@ pre {
   max-height: min(240px, 30dvh);
 }
 
+/* Inputs to review: a few lines each so the question stays near; the rest is one click away. */
+.tf-conclusion-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 9.5rem;
+  overflow: hidden;
+}
+
+.tf-conclusion-preview[data-full] {
+  max-height: none;
+}
+
+.tf-conclusion-preview[data-clipped] {
+  mask-image: linear-gradient(to bottom, #000 60%, transparent);
+}
+
+/* While the full text is open, keep "Show less" in reach at the bottom of the scroll area. */
+.tf-conclusion-toggle {
+  align-self: flex-start;
+  margin-top: -6px;
+}
+
+.tf-conclusion-toggle[aria-expanded="true"] {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  border-color: var(--color-border);
+  background: var(--color-surface);
+  box-shadow: var(--shadow-card);
+}
+
+.tf-conclusion-toggle[aria-expanded="true"]:hover {
+  border-color: var(--color-border);
+}
+
 .tf-decision-question {
   white-space: pre-wrap;
   line-height: var(--leading-prose);
