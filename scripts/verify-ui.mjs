@@ -1747,7 +1747,9 @@ function createPageChecks(fixture, width, height) {
       setVal(prompt, 'Compare [图片 2](before) with（[图片 1]）');
       paste(prompt, 1);
       await click('.tf-drawer .tf-btn-sm.tf-btn-primary', 'Save');
-      await audit('pasted image labels en', () => $('#drawer-prompt').value === 'Compare [图片 2](before) with（[图片 1]）\n\n[Image 3]');
+      // Saving text with a new image leaves nothing to save: a second save would send the text without the new image.
+      await audit('pasted image labels en', () => $('#drawer-prompt').value === 'Compare [图片 2](before) with（[图片 1]）\n\n[Image 3]' &&
+        !find('.tf-drawer .tf-btn-sm.tf-btn-primary', 'Save') && !find('.tf-drawer button', 'Undo'));
       const link = sent[0].answer.slice('![图片 1]'.length);
       check(patched.at(-1) === 'Compare ![图片 2]' + link + '(before) with（![图片 1]' + link + '）\n\n![Image 3]' + link,
         'saved text lost an image link: ' + patched.at(-1));
@@ -3307,15 +3309,23 @@ function createPageChecks(fixture, width, height) {
     await drawer(notes);
     check(!$('.tf-saved-decision'), 'returning to the Point must not restore the confirmation');
     // Edit the brief and restore it, so this human gate is open again for subsequent scenarios.
-    for (const brief of [prompt + ' Check the dates.', prompt]) {
-      // The drawer takes up a saved brief a moment after showing it, which would drop an edit made in between.
-      await wait(() => {
-        if ($('#drawer-prompt').value !== brief) setVal($('#drawer-prompt'), brief);
-        return !!find('.tf-drawer section button', '保存');
-      }, 'brief edited');
-      await click('.tf-drawer section button', '保存');
-      await wait(() => !find('.tf-drawer button', '撤销'), 'brief saved');
-    }
+    // The restoring edit is typed the moment the first save shows, and must not be dropped.
+    setVal($('#drawer-prompt'), prompt + ' Check the dates.');
+    const typed = new Promise(resolve => {
+      const shown = new MutationObserver(() => {
+        if (find('.tf-drawer button', '撤销')) return;
+        shown.disconnect();
+        setVal($('#drawer-prompt'), prompt);
+        resolve();
+      });
+      shown.observe($('.tf-drawer'), { childList: true, subtree: true });
+    });
+    await click('.tf-drawer section button', '保存');
+    await typed;
+    await wait(() => !!find('.tf-drawer section button', '保存'), 'an edit typed as a save shows to be kept');
+    check($('#drawer-prompt').value === prompt, 'keep what is typed the moment a save shows');
+    await click('.tf-drawer section button', '保存');
+    await wait(() => !find('.tf-drawer button', '撤销'), 'brief saved');
     await wait(() => !!find('.tf-drawer form', 'Publish the notes?'), 'reopen gate after brief edit');
     await closeDrawer();
   });

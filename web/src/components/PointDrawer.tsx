@@ -264,11 +264,7 @@ export function PointDrawer({
 
   // Inline title editing
   const [editingTitle, setEditingTitle] = useState(false);
-  const [titleDraft, setTitleDraft] = useState(original.title);
-  useEffect(() => {
-    setTitleDraft(original.title);
-    setEditingTitle(false);
-  }, [point.id, original.title]);
+  const [titleDraft, setTitleDraft] = useSavedDraft(original.title, editingTitle);
 
   const commitTitle = async () => {
     const trimmed = titleDraft.trim();
@@ -284,12 +280,9 @@ export function PointDrawer({
   const [actionBusy, setActionBusy] = useState<string | null>(null);
   // The box shows `[图片 1]` where the saved text holds an image link.
   const savedPrompt = useMemo(() => hideImageLinks(original.prompt), [original.prompt]);
-  const [promptDraft, setPromptDraft] = useState(savedPrompt.shown);
+  const [promptDraft, setPromptDraft, setSentPrompt] = useSavedDraft(savedPrompt.shown);
   const [savingPrompt, setSavingPrompt] = useState(false);
   const [togglingLock, setTogglingLock] = useState(false);
-  useEffect(() => {
-    setPromptDraft(savedPrompt.shown);
-  }, [point.id, savedPrompt]);
   const savedImages = point.prompt.match(ATTACHMENT_URL);
   const images = usePastedImages([], gated ? tr('请在拍板答复框中粘贴图片。') : '');
   const promptDirty = promptDraft !== savedPrompt.shown || images.files.length > 0;
@@ -342,14 +335,8 @@ export function PointDrawer({
 
   // Conclusion editing
   const [editingConclusion, setEditingConclusion] = useState(false);
-  const [conclusionDraft, setConclusionDraft] = useState(
-    original.conclusion?.summary ?? '',
-  );
+  const [conclusionDraft, setConclusionDraft] = useSavedDraft(original.conclusion?.summary ?? '', editingConclusion);
   const [savingConclusion, setSavingConclusion] = useState(false);
-  useEffect(() => {
-    setConclusionDraft(original.conclusion?.summary ?? '');
-    setEditingConclusion(false);
-  }, [point.id, original.conclusion?.summary]);
 
   // Upstream / downstream link picker
   const [linkDirection, setLinkDirection] = useState<'upstream' | 'downstream' | null>(null);
@@ -435,6 +422,7 @@ export function PointDrawer({
     if (savingPrompt) return false;
     if (!promptDirty) return true;
     setSavingPrompt(true);
+    setSentPrompt(promptDraft);
     try {
       await onUpdatePoint(point.id, {
         prompt: showImageLinks(promptDraft, savedPrompt.images),
@@ -445,6 +433,7 @@ export function PointDrawer({
       return true;
     } catch {
       // App reports the save error. Keep the draft and cancel any dependent run.
+      setSentPrompt(undefined);
       return false;
     } finally {
       setSavingPrompt(false);
@@ -1428,6 +1417,22 @@ function MovePointBar({
 }
 
 // Replacing a long form can leave the details pane scrolled past the confirmation.
+/** A draft of a saved text. It follows the saved text while it holds no edit of its own or its editor is closed, in the
+ * render that shows the new text: taking it up in an effect, a moment later, dropped what a person typed in between. */
+function useSavedDraft(saved: string, editing = true) {
+  const [draft, setDraft] = useState(saved);
+  const [seen, setSeen] = useState(saved);
+  // The draft as it was sent to be saved. The save may add to it (a pasted image becomes a label in the text),
+  // so the saved text can differ from a draft that still holds nothing but what was sent.
+  const [sent, setSent] = useState<string>();
+  if (seen !== saved) {
+    setSeen(saved);
+    // Saving may trim, so a draft that differs only by that is the saved text, not an edit.
+    if (!editing || draft === seen || draft === sent || draft.trim() === saved.trim()) setDraft(saved);
+  }
+  return [draft, setDraft, setSent] as const;
+}
+
 function revealSavedDecision(element: HTMLDivElement | null) {
   element?.parentElement?.scrollTo(0, 0);
 }

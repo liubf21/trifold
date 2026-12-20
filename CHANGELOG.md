@@ -32,6 +32,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Run ready follows auto-advance. With auto-advance off it starts every ready Point, like running them one by one; before, it stopped at three. With auto-advance on it fills the Goal's run limit and the rest start as runs finish. `run-ready` without `--max`, and `POST /api/goals/:goalId/run-ready` without `maxConcurrency`, follow the same rule; an explicit value must be 1 to 16. The response adds `maxConcurrency`, `runningCount` and `queuedCount`.
 
 ### Fixed
+- Text typed into a Point's brief, result or title the moment a save or an update from elsewhere shows is kept. The details took up the saved text a moment after showing it and dropped an edit made in between; an open editor is also no longer closed, with its text lost, when the saved text changes.
 - Run ready no longer says no Point is ready when every slot is taken. The button is disabled and shows how many are running against the limit, and after a click the notice says how many started and how many are queued.
 - Suppress duplicate terminal assistant messages in streaming sessions while retaining the final answer across trailing tools and interleaved steps, and preserve complete planner responses.
 - After you answer a decision, its details show the saved decision once, noting that it was added to the brief. Before, it appeared in both the result and its highlights.
