@@ -37,6 +37,9 @@ export function showImageLinks(shown: string, images: Map<string, string>) {
   return shown.replace(new RegExp(labels.join('|'), 'g'), label => images.get(label)!);
 }
 
+/** Every image link in the text, in order. */
+export const imageLinks = (text: string) => text.match(IMAGE) ?? [];
+
 /**
  * New images continue after the highest number the text already uses.
  * Numbers from 1e15 up are ignored: counting on from them would leave the range where `+ 1` still changes a number.

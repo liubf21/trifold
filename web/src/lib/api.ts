@@ -257,6 +257,8 @@ export function updatePoint(
     status?: PointStatus;
     conclusion?: PointConclusion | null;
     taskId?: string;
+    /** The `updatedAt` of the Point the edit was made on. The server refuses the save if the Point changed since. */
+    baseUpdatedAt?: string;
   },
 ): Promise<{ point: Point; staledPointIds: string[] }> {
   return submitWithImages<{ point: Point; staledPointIds: string[] }>(

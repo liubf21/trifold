@@ -853,6 +853,7 @@ export function App() {
       model?: string | null;
       effort?: ReasoningEffort | null;
       conclusion?: PointConclusion | null;
+      baseUpdatedAt?: string;
     },
   ) => {
     if (!selectedGoalId) return;
@@ -865,8 +866,14 @@ export function App() {
           'warning',
         );
       }
+      // The saved Point itself: an overlapping refresh can leave the graph showing an older one.
+      return res.point;
     } catch (err) {
-      pushToast(tr('保存失败：{0}', getErrorMessage(err)), 'error');
+      // The Point changed after this edit began, in another tab, by a worker or by an older save: nothing was
+      // written. The page reads the newer Point, and the draft stays to be checked against it and saved again.
+      const changed = err instanceof ApiError && err.status === 409 && !!(err.detail as { point?: Point } | null)?.point;
+      if (changed) void refreshGraph(selectedGoalId, { silent: true });
+      pushToast(changed ? tr('保存失败：内容已在别处更新，核对后再保存一次') : tr('保存失败：{0}', getErrorMessage(err)), 'error');
       throw err;
     }
   };
