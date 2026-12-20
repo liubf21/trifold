@@ -183,7 +183,11 @@ test('serve --watch handles missing import.meta.main and recovers when a replace
     const indexFile = join(cwd, 'server/src/index.ts');
     // Simulate Node 24.0 / 24.1 where import.meta.main is undefined.
     writeFileSync(watchFile, readFileSync(watchFile, 'utf8').replace('import.meta.main', 'undefined'));
+    // A server announces its URL a little before the supervisor hears that it is up, as under load.
+    const announced = "console.log(`[trifold] data directory: ${app.store.dataDir}`);";
+    writeFileSync(indexFile, readFileSync(indexFile, 'utf8').replace(announced, announced + '\n  await new Promise(resolve => setTimeout(resolve, 500));'));
     const originalIndex = readFileSync(indexFile, 'utf8');
+    assert.match(originalIndex, /setTimeout\(resolve, 500\)/);
     const stub = join(cwd, 'agent.cjs');
     writeFileSync(stub, '#!/usr/bin/env node\nprocess.exit(0);\n', { mode: 0o755 });
     // The same deadline also covers cold fork and module loading under parallel CI load.
@@ -212,6 +216,9 @@ test('serve --watch handles missing import.meta.main and recovers when a replace
     try {
       await until(() => /listening on http:.*\n/.test(log));
       const url = log.match(/listening on (http:\/\/\S+)/)![1];
+      // A change made once the URL is out reloads, even before the supervisor has heard that the server is up.
+      writeFileSync(indexFile, originalIndex + '\n');
+      await until(() => log.split('listening on ' + url).length === 3);
       assert.equal((await fetch(url + '/api/health')).status, 200);
 
       // Make bind() hang forever in the candidate; the supervisor must time out, kill it, and rebind the previous server.
@@ -219,13 +226,13 @@ test('serve --watch handles missing import.meta.main and recovers when a replace
         'export async function bind(app: ReturnType<typeof startServer>, port = app.port) {',
         'export async function bind(app: ReturnType<typeof startServer>, port = app.port) {\n  await new Promise(() => {});',
       ));
-      await until(() => log.includes('reload failed; retaining previous server') && log.split('listening on ' + url).length === 3);
+      await until(() => log.includes('reload failed; retaining previous server') && log.split('listening on ' + url).length === 4);
       assert.match(log, /bind timed out/);
       assert.equal((await fetch(url + '/api/health')).status, 200);
 
       // Reverting the hang must trigger a fresh reload (proving busy was cleared).
       writeFileSync(indexFile, originalIndex);
-      await until(() => log.split('listening on ' + url).length === 4);
+      await until(() => log.split('listening on ' + url).length === 5);
       assert.equal((await fetch(url + '/api/health')).status, 200);
 
       child.kill();
