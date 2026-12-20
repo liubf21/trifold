@@ -1757,6 +1757,7 @@ function createPageChecks(fixture, width, height) {
     const post = { method: 'POST', headers: { 'content-type': 'application/json' } };
     const edges = [];
     let edge;
+    let reopen;
     try {
       for (const input of [fixture.rich, fixture.session]) {
         const { edge: created } = await (await window.fetch('/api/goals/' + fixture.session.goalId + '/edges', {
@@ -1827,10 +1828,28 @@ function createPageChecks(fixture, width, height) {
       await click(nav + ' button', '总览');
       await closeSidebar();
       const gate = await review('global inbox');
+      // Going back to the Goal reopens the event stream, and nothing replays what changed meanwhile.
+      // Hold the stream shut until the edges are gone: the page has to catch up once it opens.
+      const { EventSource } = window;
+      const held = [];
+      window.EventSource = class {
+        listeners = [];
+        constructor(url) {
+          held.push(() => {
+            if (this.closed) return;
+            this.source = Object.assign(new EventSource(url), { onopen: this.onopen, onmessage: this.onmessage, onerror: this.onerror });
+            for (const args of this.listeners) this.source.addEventListener(...args);
+          });
+        }
+        addEventListener(...args) { this.listeners.push(args); }
+        close() { this.closed = true; this.source?.close(); }
+      };
+      reopen = () => { window.EventSource = EventSource; for (const open of held) open(); };
       [...gate.querySelectorAll('button')].find(b => b.textContent === '查看详情').click();
-      await wait(() => drawerShows(fixture.gate), 'return to gate');
+      await wait(() => drawerShows(fixture.gate) && held.length, 'return to gate');
     } finally {
       for (const id of edges) await window.fetch('/api/edges/' + id, { method: 'DELETE' });
+      reopen?.();
     }
     await wait(() => $(decision)?.parentElement.firstElementChild === $(decision), 'gate without inputs');
     // Long replies expand the box without narrowing it, and a long question above the session tab cannot crush it.
