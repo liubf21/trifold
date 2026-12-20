@@ -1,4 +1,3 @@
-import { ATTACHMENT_URL } from '../../../shared/types.ts';
 import { usePastedImages } from './PastedImages.tsx';
 import { useEffect, useState, type ReactNode } from 'react';
 import { Loader2 } from 'lucide-react';
@@ -34,7 +33,7 @@ export function DecisionForm({
   const saved = drafts.get(draftKey);
   const [draft, updateDraft] = useState(saved?.text ?? '');
   const [reviewedId, setReviewedId] = useState(saved?.reviewedId ?? point.questionId);
-  const images = usePastedImages(point.harness, saved?.images, '', !!point.prompt.match(ATTACHMENT_URL));
+  const images = usePastedImages(saved?.images);
   const hasImages = images.files.length > 0;
   const changed = (Boolean(draft) || hasImages) && reviewedId !== point.questionId;
   useEffect(() => {
@@ -53,7 +52,7 @@ export function DecisionForm({
   const busy = changed || !point.questionId || disabled || submitting !== null;
 
   async function submit(run: boolean, answer = draft.trim()) {
-    if (!point.questionId || (!answer && !hasImages) || busy || (run && images.blocked)) return;
+    if (!point.questionId || (!answer && !hasImages) || busy) return;
     setSubmitting(run ? 'run' : 'save');
     try {
       if (await onAnswer(point.id, { answer, rerunPoint: run, images: images.files, questionId: point.questionId })) {
@@ -74,7 +73,7 @@ export function DecisionForm({
       <button
         type={primary ? 'submit' : 'button'}
         className={primary ? 'tf-btn tf-btn-primary' : 'tf-btn'}
-        disabled={(!answer && !hasImages) || busy || (run && images.blocked)}
+        disabled={(!answer && !hasImages) || busy}
         onClick={primary ? undefined : () => void submit(run)}
       >
         {submitting === (run ? 'run' : 'save') && <Loader2 size={14} className="animate-spin" />}

@@ -287,7 +287,7 @@ export function PointDrawer({
     setPromptDraft(original.prompt);
   }, [point.id, original.prompt]);
   const savedImages = point.prompt.match(ATTACHMENT_URL);
-  const images = usePastedImages(point.harness, [], gated ? tr('请在拍板答复框中粘贴图片。') : '', !!savedImages);
+  const images = usePastedImages([], gated ? tr('请在拍板答复框中粘贴图片。') : '');
   const promptDirty = promptDraft !== original.prompt || images.files.length > 0;
   const runLabel = latestRun ? tr('重跑') : tr('运行');
   const savingLabel = language() === 'en' ? tr('保存…') : '保存中…';
@@ -448,7 +448,7 @@ export function PointDrawer({
   };
 
   const handleRun = async (mode: PointContextPlan['requestedMode']) => {
-    if (gated || actionBusy || savingPrompt || live || images.blocked) return;
+    if (gated || actionBusy || savingPrompt || live) return;
     setActionBusy('run');
     try {
       await onRunPoint(point.id, { mode }, promptDirty ? handleSavePrompt : undefined);
@@ -804,7 +804,7 @@ export function PointDrawer({
                 type="button"
                 className="tf-btn tf-btn-sm tf-btn-primary"
                 style={{ flexShrink: 0 }}
-                disabled={actionBusy !== null || savingPrompt || images.blocked}
+                disabled={actionBusy !== null || savingPrompt}
                 onClick={() => void handleRun('resume')}
               >
                 {actionBusy === 'run' ? (
@@ -1273,7 +1273,7 @@ export function PointDrawer({
             <button
               type="button"
               className={point.status === 'done' && !promptDirty ? 'tf-btn' : 'tf-btn tf-btn-primary'}
-              disabled={live || actionBusy !== null || savingPrompt || images.blocked}
+              disabled={live || actionBusy !== null || savingPrompt}
               onClick={() => void handleRun(runContextMode)}
               aria-label={actionLabel}
               title={live ? tr('请等当前运行结束后再继续执行。') : contextPlan ? diagnostic(contextPlan.strategySummary) : undefined}

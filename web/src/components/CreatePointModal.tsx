@@ -100,9 +100,9 @@ export function CreatePointModal({
   const validSelection = Boolean(harnessInfo) && validModel;
   const pointsById = new Map(orderedPoints.map((p) => [p.id, p]));
   const canRunNow = validSelection && dependsOn.every((id) => pointsById.get(id)?.status === 'done');
-  const images = usePastedImages(harnessInfo?.kind);
+  const images = usePastedImages();
   const hasImages = images.files.length > 0;
-  const primaryAutoRun = Boolean(continueFromPoint) && canRunNow && !images.blocked;
+  const primaryAutoRun = Boolean(continueFromPoint) && canRunNow;
 
   const toggleLink = (id: string) => {
     if (linkTab === 'dependsOn') {
@@ -125,7 +125,7 @@ export function CreatePointModal({
   const canSubmit = (manualOnly || validSelection) && hasBrief && validTask && !submitting;
 
   const submitWith = async (autoRun: boolean) => {
-    if (!canSubmit || (autoRun && (!canRunNow || images.blocked))) return;
+    if (!canSubmit || (autoRun && !canRunNow)) return;
     const finalTitle = trimmedTitle || (trimmedPrompt ? deriveTitleFromPrompt(trimmedPrompt) : tr('图片'));
     const finalPrompt = trimmedPrompt || (hasImages ? '' : finalTitle);
     setSubmittingMode(autoRun ? 'run' : 'create');
@@ -480,7 +480,7 @@ export function CreatePointModal({
             <button
               type={primaryAutoRun ? 'submit' : 'button'}
               className={primaryAutoRun ? 'tf-btn tf-btn-primary' : 'tf-btn'}
-              disabled={!canSubmit || images.blocked}
+              disabled={!canSubmit}
               title={primaryAutoRun ? (continueFromPoint ? tr('创建并立即续跑（⌘/Ctrl+Enter）') : tr('创建并立即运行（⌘/Ctrl+Enter）')) : undefined}
               onClick={primaryAutoRun ? undefined : () => void submitWith(true)}
             >

@@ -1678,10 +1678,7 @@ function createPageChecks(fixture, width, height) {
       await click('.tf-point-actions button', '续接');
       paste($('#cp-prompt'), 1);
       choose('#cp-harness', 'cursor');
-      await audit('cursor images', () => !!find('.tf-modal [role="status"]', 'Cursor'));
-      check(!find('.tf-modal button:enabled', '创建并运行') && !!find('.tf-modal button:enabled', '仅创建'), 'Cursor action availability');
-      choose('#cp-harness', 'dsh');
-      await wait(() => !!find('.tf-modal button:enabled', '创建并运行'), 'DSH image support');
+      await audit('cursor images', () => !!find('.tf-modal button:enabled', '创建并运行') && !!find('.tf-modal button:enabled', '仅创建'));
       await click('.tf-modal button', '取消');
       await closeDrawer();
       await drawer(fixture.stale);
@@ -1693,13 +1690,13 @@ function createPageChecks(fixture, width, height) {
       const saved = '.tf-drawer .tf-thumbnail img[src^="/api/attachments/"]';
       await audit('saved image', () => !$('#cp-prompt') && $(saved)?.naturalWidth === 160);
       check($('#drawer-prompt').value === sent[0].answer && sent.length === 1, 'image-only create started a run or lost image');
-      check(!!find('.tf-drawer [role="status"]', 'Cursor') && !!find('.tf-point-actions button:disabled', '运行'), 'saved Cursor image can run');
+      check(!!find('.tf-point-actions button:enabled', '运行'), 'saved image cannot run');
       await click('.tf-drawer .tf-thumbnail');
       await audit('saved preview', () => $('.tf-image-preview[open] img')?.naturalWidth === 160);
       await click('.tf-image-preview button');
       paste($('#drawer-prompt'), 1);
       await wait(() => !!$('.tf-pasted-images .tf-icon-btn'), 'paste into existing Cursor point');
-      check(!!find('.tf-point-actions button:disabled', '保存并运行'), 'Cursor run with draft image');
+      check(!!find('.tf-point-actions button:enabled', '保存并运行'), 'draft image cannot run');
       await click('.tf-drawer .tf-btn-sm.tf-btn-primary', '保存');
       await audit('cursor save only', () => $('#drawer-prompt').value === sent[0].answer + '\n\n' + sent[0].answer &&
         !$('.tf-pasted-images .tf-icon-btn') && sent.length === 1);

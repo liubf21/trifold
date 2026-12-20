@@ -5285,7 +5285,7 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
   assert.ok(run.compiledPrompt.includes(text) && !run.compiledPrompt.includes(dir));
 });
 
-test('a rejected Cursor answer discards staged images, save-only publishes them without a run', async t => {
+test('a rejected answer discards staged images, save-only publishes them without a run', async t => {
   const { apiUrl, store, create } = await httpFixture(t);
   const id = create('Review');
   const gate = store.updatePoint(id, {
@@ -5301,14 +5301,14 @@ test('a rejected Cursor answer discards staged images, save-only publishes them 
   };
   const url = await upload();
   const answer = '![图片 1](' + url + ')';
-  const submit = (rerunPoint: boolean) => fetch(apiUrl + '/api/points/' + id + '/answer', {
-    method: 'POST', headers, body: JSON.stringify({ questionId: gate.questionId, answer, rerunPoint }),
+  const submit = (questionId = gate.questionId) => fetch(apiUrl + '/api/points/' + id + '/answer', {
+    method: 'POST', headers, body: JSON.stringify({ questionId, answer, rerunPoint: false }),
   });
-  assert.equal((await submit(true)).status, 409);
+  assert.equal((await submit('stale')).status, 409);
   assert.equal((await fetch(apiUrl + url)).status, 404);
   assert.deepEqual(readdirSync(join(store.dataDir, 'attachments')), []);
   assert.equal(await upload(), url);
-  assert.equal((await submit(false)).status, 200);
+  assert.equal((await submit()).status, 200);
   assert.equal(await (await fetch(apiUrl + url)).text(), 'GIF89a');
   assert.equal(store.getPoint(id)?.pendingQuestion?.answer, answer);
   assert.deepEqual(store.listRunsForPoint(id), []);

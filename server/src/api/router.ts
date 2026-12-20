@@ -12,7 +12,7 @@ import type {
   UpdateGoalInput, UpdatePointInput, UpdateTaskInput,
 } from '../../../shared/interfaces.ts';
 import {
-  ATTACHMENT_NAME, ATTACHMENT_URL, IMAGE_FORMATS, MAX_IMAGE_BYTES, AUTO_SPAWNS, CONCURRENCY, isAutoSpawnLimit, isConcurrencyLimit, isHarness, isReasoningEffort, isStaleCode, PERMISSION_MODES, POINT_STATUSES, REASONING_EFFORTS, SESSION_EVENT_KINDS,
+  ATTACHMENT_NAME, IMAGE_FORMATS, MAX_IMAGE_BYTES, AUTO_SPAWNS, CONCURRENCY, isAutoSpawnLimit, isConcurrencyLimit, isHarness, isReasoningEffort, isStaleCode, PERMISSION_MODES, POINT_STATUSES, REASONING_EFFORTS, SESSION_EVENT_KINDS,
   type Edge, type GraphPatchOp, type Point, type PointConclusion, type PreviousPlan, type PointQuestion, type GoalRemoteConfig, type HarnessKind, type OrganizedGoalDraft, type PointStatus, type ReasoningEffort,
   type Run, type SessionEvent, type SessionEventKind, type SshHostEntry, type SshTestResult, type StaleCode,
 } from '../../../shared/types.ts';
@@ -1622,9 +1622,6 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           };
           const selected = openGate();
           const answer = body.answer.trim();
-          if (body.rerunPoint && selected.harness === 'cursor' && answer.match(ATTACHMENT_URL)) {
-            return sendError(res, 409, 'Cursor cannot read images. Save or switch harnesses to run.');
-          }
           let staledPointIds: string[] = [];
           const applyAnswer = () => store.transaction(() => {
             // A decision can change during SSH preflight.

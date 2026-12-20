@@ -1,7 +1,7 @@
 import { X } from 'lucide-react';
 import { useEffect, useRef, useState, type ClipboardEvent } from 'react';
 import { tr } from '../lib/i18n.ts';
-import { IMAGE_FORMATS, MAX_IMAGE_BYTES, type HarnessKind } from '../../../shared/types.ts';
+import { IMAGE_FORMATS, MAX_IMAGE_BYTES } from '../../../shared/types.ts';
 import { Thumbnail } from './PointFile.tsx';
 
 const keys = new WeakMap<File, number>();
@@ -20,7 +20,7 @@ function LocalImage({ file, index }: { file: File; index: number }) {
   return url && <Thumbnail src={url} small alt={tr('粘贴的图片 {0}', index + 1)} onError={() => setFailed(true)} />;
 }
 
-export function usePastedImages(harness?: HarnessKind, initial: File[] = [], reason = '', saved = false) {
+export function usePastedImages(initial: File[] = [], reason = '') {
   const [files, setFiles] = useState(initial);
   const [error, setError] = useState('');
   function onPaste(event: ClipboardEvent<HTMLTextAreaElement>) {
@@ -40,14 +40,12 @@ export function usePastedImages(harness?: HarnessKind, initial: File[] = [], rea
     setFiles(next);
     return true;
   }
-  const blocked = (files.length > 0 || saved) && harness === 'cursor';
-  const warning = error || (blocked && tr('Cursor 无法读取图片。可保存，或切换执行器后运行。'));
   const notice = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!notice.current) return;
     const frame = requestAnimationFrame(() => notice.current?.scrollIntoView({ block: 'nearest' }));
     return () => cancelAnimationFrame(frame);
-  }, [files.length, warning]);
+  }, [files.length, error]);
   function preview(disabled: boolean) {
     return <>
       {files.length > 0 && <div className="tf-pasted-images">
@@ -62,12 +60,12 @@ export function usePastedImages(harness?: HarnessKind, initial: File[] = [], rea
           </div>
         ))}
       </div>}
-      {(warning || files.length > 0) && (
-        <div ref={notice} className={warning ? 'tf-decision-note' : 'tf-meta'} role={error ? 'alert' : 'status'}>
-          {warning || tr('图片随文字保存。')}
+      {(error || files.length > 0) && (
+        <div ref={notice} className={error ? 'tf-decision-note' : 'tf-meta'} role={error ? 'alert' : 'status'}>
+          {error || tr('图片随文字保存。')}
         </div>
       )}
     </>;
   }
-  return { files, setFiles, onPaste, preview, blocked };
+  return { files, setFiles, onPaste, preview };
 }
