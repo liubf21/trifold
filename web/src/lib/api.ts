@@ -567,10 +567,9 @@ const NAMED_SSE_EVENTS: TrifoldSseEvent['type'][] = [
   'heartbeat',
 ];
 
-export function useTrifoldEvents(
-  goalId: string | null,
-  onEvent: (event: TrifoldSseEvent) => void,
-): SseConnectionState {
+// One unfiltered stream for the whole page. A stream only delivers what happens after it is registered, so reopening
+// it for each Goal would lose whatever changed in between.
+export function useTrifoldEvents(onEvent: (event: TrifoldSseEvent) => void): SseConnectionState {
   const [state, setState] = useState<SseConnectionState>({
     connected: false,
     reconnecting: false,
@@ -583,10 +582,6 @@ export function useTrifoldEvents(
     let source: EventSource | null = null;
     let retryTimer: number | null = null;
     let backoffMs = 1000;
-
-    const url = goalId
-      ? `/api/events?goalId=${encodeURIComponent(goalId)}`
-      : '/api/events';
 
     const dispatchRaw = (rawData: string, fallbackType?: TrifoldSseEvent['type']) => {
       if (!rawData) return;
@@ -614,7 +609,7 @@ export function useTrifoldEvents(
         source = null;
       }
 
-      const es = new EventSource(url);
+      const es = new EventSource('/api/events');
       source = es;
 
       es.onopen = () => {
@@ -656,7 +651,7 @@ export function useTrifoldEvents(
         source.close();
       }
     };
-  }, [goalId]);
+  }, []);
 
   return state;
 }

@@ -451,23 +451,18 @@ export function App() {
     [selectedGoalId, selectedPointId, scheduleGoalsRefresh, scheduleSilentRefresh, setStream],
   );
 
-  const sseState = useTrifoldEvents(activeView === 'global' ? null : selectedGoalId, handleSseEvent);
-  const wasReconnecting = useRef(false);
-  const lastOpen = useRef<{ state: typeof sseState; goalId: string | null }>(null);
+  const sseState = useTrifoldEvents(handleSseEvent);
+  const caughtUp = useRef(sseState);
   useEffect(() => {
-    // SSE has no replay, and every open is a new state object. A stream that opens after a backend reload, or for the
-    // Goal already on screen (to and from the overview), reads once what it missed: a whole auto-advance wave can hide
-    // in a reload. A Goal that was only just selected is being loaded anyway.
-    if (sseState.connected && lastOpen.current?.state !== sseState) {
-      if (wasReconnecting.current || lastOpen.current?.goalId === selectedGoalId) {
-        scheduleGoalsRefresh();
-        refreshInbox.current?.();
-        setLiveEventTick(n => n + 1);
-        if (selectedGoalId) scheduleSilentRefresh(selectedGoalId);
-      }
-      lastOpen.current = { state: sseState, goalId: selectedGoalId };
+    // SSE has no replay, and every open is a new state object. What was read before the stream opened may have changed
+    // since: on page load, and after a backend reload, which can hide a whole auto-advance wave. Read it once more.
+    if (sseState.connected && caughtUp.current !== sseState) {
+      scheduleGoalsRefresh();
+      refreshInbox.current?.();
+      setLiveEventTick(n => n + 1);
+      if (selectedGoalId) scheduleSilentRefresh(selectedGoalId);
     }
-    wasReconnecting.current = sseState.reconnecting;
+    caughtUp.current = sseState;
   }, [sseState, selectedGoalId, scheduleGoalsRefresh, scheduleSilentRefresh]);
 
 
