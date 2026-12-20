@@ -36,7 +36,7 @@ Check **Harness** at the bottom of the sidebar (open the top-left menu on mobile
 
 1. Choose **New goal** in the sidebar. Enter “Write a weekly update” and pick a trusted folder. An empty folder is fine. Put this week's actual work in **Goal background**, then click **Create**.
 2. In the planning bar at the bottom, try: **Group the notes in the goal background into progress and risks, then use both to write a 100-word weekly update. Don't invent numbers.**
-3. Click **Preview changes**. This calls AI and may use credits, but doesn't run the proposed steps. Check the order and tools, then choose **Apply changes** or **Cancel**. To plan by hand, use **New point**, enter the instructions and select **Create without running**.
+3. Click **Preview changes**. This calls AI and may use credits, but doesn't run the proposed steps. Review the proposed graph. Use **Show changes** to inspect or remove individual changes before choosing **Apply changes** or **Cancel**. To plan by hand, use **New point**, enter the instructions and select **Create without running**.
 4. Open the first card, check its instructions and tool, then click **Run**. Steps that need its output wait for it to finish. If you later edit a completed step's instructions, affected results show **Stale**. Unrelated work can stand.
 
 Use **Goal settings** at the top right to review or edit the instructions shared across steps. Before saving a change, check how many completed steps will become **Stale** and need to run again.
@@ -45,7 +45,7 @@ Use **Goal settings** at the top right to review or edit the instructions shared
 
 - **New point** and **Add next point** list only tools ready under the current permissions. If your tool or model disappears, choose again. With no ready tools you can still save a step. It defaults to Codex and won't run immediately.
 - **Check the primary button before pressing ⌘/Ctrl+Enter.** When adding a next point with a valid tool and finished inputs, the shortcut selects **Create & run**. Choose **Create without running** to save it instead.
-- **Run** in List and **Rerun** on a stale card in **Inbox** use automatic session selection. If **Inbox** lists unfinished inputs, finish them first. Running anyway can spend credits on another stale result.
+- **Run** in List and **Rerun** on a stale card in **Inbox** use automatic session selection. If the button says **Rerun anyway**, finish the listed inputs first. Running anyway can spend credits on another stale result.
 - The inbox and step details highlight the same action. For a planned approval, **Save decision** completes the step without running AI on it. When an agent asks a question mid-run, **Save & run** is primary. It continues the step with your answer and may use credits. Choose **Save & finish step** to record the answer without continuing.
 - **Auto-advance** starts existing ready steps, never creates new ones. Saving without running ends a branch that has no downstream steps. Other branches may still start.
 

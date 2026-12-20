@@ -9,7 +9,12 @@
 [![MIT License](https://img.shields.io/badge/license-MIT-171717.svg)](./LICENSE)
 [![CI](https://github.com/liubf21/trifold/actions/workflows/ci.yml/badge.svg)](https://github.com/liubf21/trifold/actions/workflows/ci.yml)
 
-Trifold connects local sessions from Claude Code, Codex and other coding agents in one task graph. Each agent can check the original tool output behind an upstream result. Change a decision and Trifold flags the work that depends on it. [Watch the demo](#demo).
+Trifold connects local sessions from Claude Code, Codex and other coding agents in one task graph. Each agent can check the original tool output behind an upstream result. Change a decision and Trifold flags the work that depends on it. [Watch the demo](https://www.youtube.com/watch?v=VIDEO_ID).
+
+
+![Trifold connects Claude Code, Codex and Antigravity in one dependency graph: parallel runs, card trajectories with upstream raw output, human decisions, selective reruns and automatic follow-up tasks](https://raw.githubusercontent.com/liubf21/trifold/main/docs/assets/trifold-demo-en.gif)
+
+[![Watch full demo on YouTube](https://raw.githubusercontent.com/liubf21/trifold/main/docs/assets/trifold-watch-en.svg)](https://www.youtube.com/watch?v=VIDEO_ID)
 
 ## How we used Trifold to fix Trifold
 
@@ -76,14 +81,6 @@ trifold wait --goal "$goal" --timeout 300
 - Developing Trifold? Start with `trifold serve --supervised` for explicit graceful reloads (`trifold reload --yes`, no file watching), or `npm start -- --watch` (`trifold serve --watch`) to [reload the backend](docs/agent-playbook.md#33-safe-rebuild--restart-after-code-edits) after workers and planners finish. Use only with trusted code. Deferred auto-advance can start paid work.
 
 For regular use, `npm install -g trifold` gives you `trifold`, `trifold doctor` and `trifold install-skill`. The explicit `trifold serve` command stays headless.
-
-## Demo
-
-**Billing v2 · Sample data.** Codex writes a migration runbook using an Antigravity load test. Follow `p99 = 318 ms` back to the test output, then change the webhook audit.
-
-![Billing v2 demo: inspect a migration runbook, follow a cross-session read to the checkout benchmark, then revise the webhook audit](https://raw.githubusercontent.com/liubf21/trifold/main/docs/assets/trifold-demo-en.gif)
-
-Add one question to the webhook audit: “Could a retry 24 hours later charge the customer twice?” Trifold marks the audit and runbook as stale. **No need to rerun the checkout benchmark.**
 
 ## What we're betting on
 

@@ -9,7 +9,12 @@
 [![MIT 许可证](https://img.shields.io/badge/license-MIT-171717.svg)](./LICENSE)
 [![CI](https://github.com/liubf21/trifold/actions/workflows/ci.yml/badge.svg)](https://github.com/liubf21/trifold/actions/workflows/ci.yml)
 
-Trifold 把 Claude Code、Codex 等编程工具的本地会话连成一张任务图。Agent 拿到上游结论后，可以直接查阅另一款工具的原始输出。你改了一个决定，Trifold 会标出哪些工作需要重新检查。[观看演示](#操作演示)
+Trifold 把 Claude Code、Codex 等编程工具的本地会话连成一张任务图。Agent 拿到上游结论后，可以直接查阅另一款工具的原始输出。你改了一个决定，Trifold 会标出哪些工作需要重新检查。[观看演示](https://www.youtube.com/watch?v=VIDEO_ID)
+
+
+![Trifold 用一张依赖图连接 Claude Code、Codex 和 Antigravity：并行运行、点开卡片看轨迹和上游原始输出、人工拍板、局部重跑、自动推进](https://raw.githubusercontent.com/liubf21/trifold/main/docs/assets/trifold-demo.gif)
+
+[![在 YouTube 看完整演示](https://raw.githubusercontent.com/liubf21/trifold/main/docs/assets/trifold-watch.svg)](https://www.youtube.com/watch?v=VIDEO_ID)
 
 ## 用 Trifold 排查 Trifold 的画布卡顿
 
@@ -76,14 +81,6 @@ trifold wait --goal "$goal" --timeout 300
 - 开发 Trifold 时，可用 `trifold serve --supervised` 启用显式平滑重载（通过 `trifold reload --yes` 触发，不监听文件变化），或用 `npm start -- --watch`（`trifold serve --watch`）等待执行器和规划器结束后再[更新后端](docs/agent-playbook.md#33-safe-rebuild--restart-after-code-edits)。仅用于可信代码；恢复自动推进可能产生费用。
 
 常用时可执行 `npm install -g trifold`，之后直接用 `trifold`、`trifold doctor` 和 `trifold install-skill`。`trifold serve` 仍只启动服务，不打开浏览器。
-
-## 操作演示
-
-**Billing v2 · 模拟数据。** Codex 根据 Antigravity 的压测结果编写迁移手册。从手册里的 `p99 = 318 ms` 追到压测原始输出，再修改 Webhook 审查要求。
-
-![Billing v2 演示：查看迁移手册，跳转到压测会话，再修改 Webhook 审查要求](https://raw.githubusercontent.com/liubf21/trifold/main/docs/assets/trifold-demo.gif)
-
-给 Webhook 审查加一句「24 小时后重试，会不会重复扣款？」Trifold 自动把审查和迁移手册标为「已过期」，**结账压测不用重跑。**
 
 ## 我们在押注什么
 
