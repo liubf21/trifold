@@ -457,6 +457,25 @@ function createPageChecks(fixture, width, height) {
       await frame();
     }
   }
+  // Nothing replays what happens while an event stream is closed. Every stream the page opens from here on stays shut
+  // until the returned function is called, so a page that reopens its stream at this point loses those events.
+  function holdStreams() {
+    const { EventSource } = window;
+    const held = [];
+    window.EventSource = class {
+      listeners = [];
+      constructor(url) {
+        held.push(() => {
+          if (this.closed) return;
+          this.source = Object.assign(new EventSource(url), { onopen: this.onopen, onmessage: this.onmessage, onerror: this.onerror });
+          for (const args of this.listeners) this.source.addEventListener(...args);
+        });
+      }
+      addEventListener(...args) { this.listeners.push(args); }
+      close() { this.closed = true; this.source?.close(); }
+    };
+    return () => { window.EventSource = EventSource; for (const open of held) open(); };
+  }
   async function click(selector, text) {
     const element = () => find(selector, text);
     await wait(() => element() && !element().disabled, `${selector} ${text ?? ''}`);
@@ -672,11 +691,16 @@ function createPageChecks(fixture, width, height) {
       'external goal appears in sidebar via SSE without switching selection',
     );
 
+    // The connection drops and the rename lands before the page listens again, as a change can while the page loads
+    // or the server restarts. Once the stream is open the page reads what it missed.
+    const resume = holdStreams();
+    window.__sse.onerror();
     const updatedRes = await fetch(`/api/goals/${encodeURIComponent(external.id)}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ title: 'Live renamed goal', pinned: true }),
     });
+    resume();
     check(updatedRes.status === 200, `external update goal returned ${updatedRes.status}`);
     await wait(
       () => !$(`.tf-sidebar button[title="Live external goal"]`) &&
@@ -699,10 +723,22 @@ function createPageChecks(fixture, width, height) {
     check(tempRes.status === 201, `second external create goal returned ${tempRes.status}`);
     const { goal: tempGoal } = await tempRes.json();
     await wait(() => !!$(`.tf-sidebar button[title="Live selected goal"]`), 'second external goal appears');
-    await click('.tf-sidebar button[title="Live selected goal"]');
-    await wait(() => selectedGoal() === 'Live selected goal', 'selected external goal');
+    // A change right after the switch must show, even if a stream opened for the new Goal would not be listening yet.
+    const reopen = holdStreams();
+    try {
+      await click('.tf-sidebar button[title="Live selected goal"]');
+      await wait(() => selectedGoal() === 'Live selected goal' && cards() === 0, 'selected external goal');
+      const pointRes = await fetch('/api/goals/' + tempGoal.id + '/points', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: 'Added right after the switch' }),
+      });
+      check(pointRes.status === 201, `external create point returned ${pointRes.status}`);
+      await wait(() => cards() === 1, 'a Point added right after switching Goals');
+    } finally { reopen(); }
+    // The new Point made the page read usage a second time. Wait, so the deletion does not race that request.
     const usage = new URL('/api/goals/' + tempGoal.id + '/usage', location.href);
-    await wait(() => performance.getEntriesByName(usage.href).length > 0, 'selected goal usage loaded');
+    await wait(() => performance.getEntriesByName(usage.href).length > 1, 'selected goal usage loaded');
     const delSelectedRes = await fetch(`/api/goals/${encodeURIComponent(tempGoal.id)}`, { method: 'DELETE' });
     check(delSelectedRes.status === 200, `external delete selected goal returned ${delSelectedRes.status}`);
     await wait(
@@ -1828,25 +1864,10 @@ function createPageChecks(fixture, width, height) {
       await click(nav + ' button', '总览');
       await closeSidebar();
       const gate = await review('global inbox');
-      // Going back to the Goal reopens the event stream, and nothing replays what changed meanwhile.
-      // Hold the stream shut until the edges are gone: the page has to catch up once it opens.
-      const { EventSource } = window;
-      const held = [];
-      window.EventSource = class {
-        listeners = [];
-        constructor(url) {
-          held.push(() => {
-            if (this.closed) return;
-            this.source = Object.assign(new EventSource(url), { onopen: this.onopen, onmessage: this.onmessage, onerror: this.onerror });
-            for (const args of this.listeners) this.source.addEventListener(...args);
-          });
-        }
-        addEventListener(...args) { this.listeners.push(args); }
-        close() { this.closed = true; this.source?.close(); }
-      };
-      reopen = () => { window.EventSource = EventSource; for (const open of held) open(); };
+      // The edges go right after the way back to the Goal, when a page that reopened its stream would not hear of it.
+      reopen = holdStreams();
       [...gate.querySelectorAll('button')].find(b => b.textContent === '查看详情').click();
-      await wait(() => drawerShows(fixture.gate) && held.length, 'return to gate');
+      await wait(() => drawerShows(fixture.gate), 'return to gate');
     } finally {
       for (const id of edges) await window.fetch('/api/edges/' + id, { method: 'DELETE' });
       reopen?.();

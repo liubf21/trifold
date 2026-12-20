@@ -37,7 +37,7 @@ Include the returned URL in Markdown in the prompt or answer. Workers receive lo
 
 **Readiness and drain.** Use `harnesses[].available` and `detail`, not a binary path or model count. Health uses persisted permissions; doctor checks local sandbox prerequisites. Neither verifies credentials. Before a live swap require `ok: true`, `activeRunCount: 0`, `activePlannerCount: 0` and `launchingCount: 0`. An empty Goal ID list alone is insufficient. On older servers without these counts, check `liveRunIds` in every graph including archived Goals and confirm with a human that no planning, session organizing or SSH launch is in progress.
 
-Treat SSE as a notification, not a durable log. Frames are `data:` lines containing [TrifoldSseEvent](../shared/types.ts) JSON. After reconnecting refresh the Goal list, graph and selected session. Use `liveRunIds` for live processes, not persisted Run status or time since the last event.
+Treat SSE as a notification, not a durable log. Frames are `data:` lines containing [TrifoldSseEvent](../shared/types.ts) JSON. A stream delivers only what happens after its first `heartbeat` frame, so whenever a stream opens, including the first time, refresh the Goal list, graph and selected session that were read before it. Closing a stream to open one with another `goalId` leaves the same gap; the web UI keeps one unfiltered stream and filters by Goal itself. Use `liveRunIds` for live processes, not persisted Run status or time since the last event.
 
 ## Goal status and accounting
 
