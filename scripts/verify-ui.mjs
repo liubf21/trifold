@@ -1631,10 +1631,10 @@ function createPageChecks(fixture, width, height) {
     ctx.fillStyle = '#5157d7';
     [30, 54, 42, 72].forEach((h, i) => ctx.fillRect(16 + i * 36, 84 - h, 20, h));
     const png = await new Promise(resolve => canvas.toBlob(resolve));
-    function paste(input, count) {
+    function paste(input, count, image = png) {
       const clipboardData = new DataTransfer();
       clipboardData.setData('text/plain', 'clipboard');
-      for (let i = 0; i < count; i++) clipboardData.items.add(new File([png], 'chart.png', { type: 'image/png' }));
+      for (let i = 0; i < count; i++) clipboardData.items.add(new File([image], 'chart.png', { type: 'image/png' }));
       const event = new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData });
       input.dispatchEvent(event);
       check(event.defaultPrevented === !!count, 'intercept only image paste');
@@ -1717,6 +1717,19 @@ function createPageChecks(fixture, width, height) {
         'saved text lost an image link: ' + patched.at(-1));
       choose('.tf-language', 'zh-CN');
       await wait(() => document.documentElement.lang === 'zh-CN', 'Chinese');
+      // Older text can hold two different images under one name. Each keeps the number it is shown with after a save.
+      ctx.fillRect(0, 0, 8, 8);
+      paste(prompt, 1, await new Promise(resolve => canvas.toBlob(resolve)));
+      await click('.tf-drawer .tf-btn-sm.tf-btn-primary', '保存');
+      await wait(() => prompt.value.endsWith('[图片 4]'), 'second image saved');
+      const other = patched.at(-1).split('![图片 4]')[1];
+      check(other !== link, 'second image is not a different file');
+      await fetch('/api/points/' + created, { method: 'PATCH', body: JSON.stringify({ prompt: '![图片 1]' + link + ' ![图片 1]' + other }) });
+      await wait(() => prompt.value === '[图片 1] [图片 2]', 'images sharing a name');
+      setVal(prompt, '[图片 2](before) [图片 1]');
+      await click('.tf-drawer .tf-btn-sm.tf-btn-primary', '保存');
+      await wait(() => patched.at(-1) === '![图片 2]' + other + '(before) ![图片 1]' + link, 'swapped images saved under their numbers');
+      await audit('swapped image labels', () => prompt.value === '[图片 2](before) [图片 1]' && !find('.tf-drawer .tf-btn-sm.tf-btn-primary', '保存'));
       await closeDrawer();
       await fetch('/api/points/' + created, { method: 'DELETE' });
     } finally { window.fetch = fetch; }
