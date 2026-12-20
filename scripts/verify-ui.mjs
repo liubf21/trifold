@@ -1949,7 +1949,7 @@ function createPageChecks(fixture, width, height) {
       const graph = await (await fetch(goalUrl + '/graph')).json();
       reviewed = {
         ...graph.points.find(p => p.id === fixture.gate.id), status: 'done', pendingQuestion: null,
-        prompt: savedPrompt + '\n\n' + line,
+        prompt: savedPrompt + '\n\n' + line, updatedAt: new Date().toISOString(),
         conclusion: { summary: line, highlights: [line], artifacts: [], source: 'human_edit', updatedAt: new Date().toISOString() },
       };
       $(decision).requestSubmit();
