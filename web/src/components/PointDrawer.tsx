@@ -1,7 +1,8 @@
 import { ATTACHMENT_URL } from '../../../shared/types.ts';
 import { PointFile } from './PointFile.tsx';
 import { usePastedImages } from './PastedImages.tsx';
-import { hideImageLinks, showImageLinks } from '../lib/attachments.ts';
+import { hideImageLinks } from '../lib/attachments.ts';
+import { draftText, isDirty, openDraft, reduceDraft, type Draft, type DraftEvent } from '../lib/draft.ts';
 import type { Navigation } from '../lib/navigation.ts';
 import { HarnessIcon } from './HarnessIcon.tsx';
 import { PointEffort } from './PointEffort.tsx';
@@ -10,7 +11,7 @@ import { PointDecisions } from './PointDecisions.tsx';
 import { diagnostic, EVENT_KIND_LABEL, SOURCE_LABEL, terminalResumeCommand } from '../lib/diagnostics.ts';
 import { displayTasks, goalLabel } from '../lib/starter.ts';
 import { language, tr, type Message } from '../lib/i18n.ts';
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { memo, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore } from 'react';
 import {
   AlertCircle,
   ArrowDown,
@@ -131,7 +132,7 @@ interface PointDrawerProps {
       effort?: ReasoningEffort | null;
       conclusion?: PointConclusion | null;
     },
-  ) => Promise<void>;
+  ) => Promise<Point | undefined>;
   onDeletePoint: (pointId: string) => Promise<void>;
   onAnswerPoint: AnswerPoint;
   onRunPoint: (
@@ -264,28 +265,32 @@ export function PointDrawer({
 
   // Inline title editing
   const [editingTitle, setEditingTitle] = useState(false);
-  const [titleDraft, setTitleDraft] = useSavedDraft(original.title, editingTitle);
+  const [title, sendTitle, saveTitle] = useDraft(original.title, original.updatedAt);
+  /** A save of one of the Point's texts, for its draft to run. */
+  const update = (body: Parameters<typeof onUpdatePoint>[1], text: (saved: Point) => string) => async () => {
+    const saved = await onUpdatePoint(point.id, body);
+    return saved && { text: text(saved), at: saved.updatedAt };
+  };
 
   const commitTitle = async () => {
-    const trimmed = titleDraft.trim();
+    const trimmed = title.draft.trim();
     setEditingTitle(false);
-    if (!trimmed || trimmed === original.title) {
-      setTitleDraft(original.title);
-      return;
-    }
-    await onUpdatePoint(point.id, { title: trimmed });
+    if (!trimmed || trimmed === title.base) return sendTitle({ type: 'reset' });
+    // A title that could not be saved is shown again, not kept out of sight.
+    if (!await saveTitle(update({ title: trimmed }, saved => saved.title))) setEditingTitle(true);
   };
 
   // Unified intent/brief editing + human lock toggle
   const [actionBusy, setActionBusy] = useState<string | null>(null);
   // The box shows `[图片 1]` where the saved text holds an image link.
   const savedPrompt = useMemo(() => hideImageLinks(original.prompt), [original.prompt]);
-  const [promptDraft, setPromptDraft, setSentPrompt] = useSavedDraft(savedPrompt.shown);
-  const [savingPrompt, setSavingPrompt] = useState(false);
+  const [prompt, sendPrompt, savePrompt] = useDraft(original.prompt, original.updatedAt, hideImageLinks);
+  const savingPrompt = !!prompt.saving;
   const [togglingLock, setTogglingLock] = useState(false);
   const savedImages = point.prompt.match(ATTACHMENT_URL);
-  const images = usePastedImages([], gated ? tr('请在拍板答复框中粘贴图片。') : '');
-  const promptDirty = promptDraft !== savedPrompt.shown || images.files.length > 0;
+  const images = usePastedImages([], gated ? tr('请在拍板答复框中粘贴图片。') : '',
+    [prompt.staged, staged => sendPrompt({ type: 'stage', images: staged })]);
+  const promptDirty = useMemo(() => isDirty(prompt, hideImageLinks), [prompt]);
   const runLabel = latestRun ? tr('重跑') : tr('运行');
   const savingLabel = language() === 'en' ? tr('保存…') : '保存中…';
   const actionLabel = savingPrompt ? savingLabel : !promptDirty ? runLabel
@@ -296,10 +301,10 @@ export function PointDrawer({
       className="tf-textarea tf-quiet"
       rows={2}
       placeholder={tr('描述这个探索点的目标、边界要求与期望产出…')}
-      value={promptDraft}
+      value={prompt.draft}
       onPaste={images.onPaste}
       disabled={savingPrompt || actionBusy === 'run'}
-      onChange={(e) => setPromptDraft(e.target.value)}
+      onChange={(e) => sendPrompt({ type: 'edit', text: e.target.value })}
     />
   );
 
@@ -335,8 +340,8 @@ export function PointDrawer({
 
   // Conclusion editing
   const [editingConclusion, setEditingConclusion] = useState(false);
-  const [conclusionDraft, setConclusionDraft] = useSavedDraft(original.conclusion?.summary ?? '', editingConclusion);
-  const [savingConclusion, setSavingConclusion] = useState(false);
+  const [conclusion, sendConclusion, saveConclusion] = useDraft(original.conclusion?.summary ?? '', original.updatedAt);
+  const savingConclusion = !!conclusion.saving;
 
   // Upstream / downstream link picker
   const [linkDirection, setLinkDirection] = useState<'upstream' | 'downstream' | null>(null);
@@ -421,23 +426,8 @@ export function PointDrawer({
   const handleSavePrompt = async () => {
     if (savingPrompt) return false;
     if (!promptDirty) return true;
-    setSavingPrompt(true);
-    setSentPrompt(promptDraft);
-    try {
-      await onUpdatePoint(point.id, {
-        prompt: showImageLinks(promptDraft, savedPrompt.images),
-        images: images.files,
-        lockedByHuman: true,
-      });
-      images.setFiles([]);
-      return true;
-    } catch {
-      // App reports the save error. Keep the draft and cancel any dependent run.
-      setSentPrompt(undefined);
-      return false;
-    } finally {
-      setSavingPrompt(false);
-    }
+    // App reports a save error. The draft keeps its text and images, and any dependent run is cancelled.
+    return !!await savePrompt(update({ prompt: draftText(prompt), images: prompt.staged, lockedByHuman: true }, saved => saved.prompt));
   };
 
   const handleRun = async (mode: PointContextPlan['requestedMode']) => {
@@ -453,23 +443,19 @@ export function PointDrawer({
   const handleSaveConclusion = async (e: React.FormEvent) => {
     e.preventDefault();
     if (savingConclusion) return;
-    setSavingConclusion(true);
-    try {
-      const nextSummary = conclusionDraft.trim();
-      const nextConclusion: PointConclusion | null = nextSummary
-        ? {
-            summary: nextSummary,
-            artifacts: original.conclusion?.artifacts ?? [],
-            highlights: original.conclusion?.highlights ?? [],
-            updatedAt: new Date().toISOString(),
-            source: 'human_edit',
-          }
-        : null;
-      await onUpdatePoint(point.id, { conclusion: nextConclusion });
-      setEditingConclusion(false);
-    } finally {
-      setSavingConclusion(false);
-    }
+    const nextSummary = conclusion.draft.trim();
+    const nextConclusion: PointConclusion | null = nextSummary
+      ? {
+          summary: nextSummary,
+          artifacts: original.conclusion?.artifacts ?? [],
+          highlights: original.conclusion?.highlights ?? [],
+          updatedAt: new Date().toISOString(),
+          source: 'human_edit',
+        }
+      : null;
+    const saved = await saveConclusion(update({ conclusion: nextConclusion }, point => point.conclusion?.summary ?? ''));
+    // Text typed while it saved is still to be saved: the editor stays open on it.
+    if (saved && !saved.typed) setEditingConclusion(false);
   };
 
   const handleAddEdge = async (e: React.FormEvent) => {
@@ -589,8 +575,8 @@ export function PointDrawer({
           {editingTitle ? (
             <input
               className="tf-input"
-              value={titleDraft}
-              onChange={(e) => setTitleDraft(e.target.value)}
+              value={title.draft}
+              onChange={(e) => sendTitle({ type: 'edit', text: e.target.value })}
               onBlur={() => void commitTitle()}
               onKeyDown={(e) => {
                 if (e.key === 'Enter') {
@@ -598,7 +584,7 @@ export function PointDrawer({
                   void commitTitle();
                 } else if (e.key === 'Escape') {
                   e.stopPropagation();
-                  setTitleDraft(original.title);
+                  sendTitle({ type: 'reset' });
                   setEditingTitle(false);
                 }
               }}
@@ -881,7 +867,7 @@ export function PointDrawer({
                     type="button"
                     className="tf-btn tf-btn-sm tf-btn-ghost"
                     disabled={savingPrompt}
-                    onClick={() => { setPromptDraft(savedPrompt.shown); images.setFiles([]); }}
+                    onClick={() => sendPrompt({ type: 'reset' })}
                   >
                     {tr('撤销')}
                   </button>
@@ -941,7 +927,8 @@ export function PointDrawer({
               <button
                 type="button"
                 className="tf-btn tf-btn-sm tf-btn-ghost"
-                onClick={() => setEditingConclusion((v) => !v)}
+                disabled={savingConclusion}
+                onClick={() => { sendConclusion({ type: 'reset' }); setEditingConclusion((v) => !v); }}
               >
                 <Pencil size={12} />
                 <span>{editingConclusion ? tr('取消') : tr('编辑结论')}</span>
@@ -956,15 +943,16 @@ export function PointDrawer({
                 <textarea
                   className="tf-textarea"
                   rows={4}
-                  value={conclusionDraft}
-                  onChange={(e) => setConclusionDraft(e.target.value)}
+                  value={conclusion.draft}
+                  onChange={(e) => sendConclusion({ type: 'edit', text: e.target.value })}
                   placeholder={tr('填写或修改结论…')}
                 />
                 <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
                   <button
                     type="button"
                     className="tf-btn tf-btn-sm tf-btn-ghost"
-                    onClick={() => setEditingConclusion(false)}
+                    disabled={savingConclusion}
+                    onClick={() => { sendConclusion({ type: 'reset' }); setEditingConclusion(false); }}
                   >
                     {tr('取消')}
                   </button>
@@ -1417,22 +1405,34 @@ function MovePointBar({
 }
 
 // Replacing a long form can leave the details pane scrolled past the confirmation.
-/** A draft of a saved text. It follows the saved text while it holds no edit of its own or its editor is closed, in the
- * render that shows the new text: taking it up in an effect, a moment later, dropped what a person typed in between. */
-function useSavedDraft(saved: string, editing = true) {
-  const [draft, setDraft] = useState(saved);
-  const [seen, setSeen] = useState(saved);
-  // The draft as it was sent by a save whose text has yet to show. The save may add to it (a pasted image becomes a
-  // label in the text), so the saved text can differ from a draft that still holds nothing but what was sent.
-  const [sent, setSent] = useState<string>();
-  if (seen !== saved) {
-    setSeen(saved);
-    // The next saved text ends that wait, whoever wrote it: the same words typed again later are an edit of their own.
-    setSent(undefined);
-    // Saving may trim, so a draft that differs only by that is the saved text, not an edit.
-    if (!editing || draft === seen || draft === sent || draft.trim() === saved.trim()) setDraft(saved);
+let saves = 0;
+
+/** A draft of one saved text of the Point, kept by `reduceDraft`. `hide` is how the saved text reads in its box. */
+function useDraft(text: string, at: string, hide?: typeof hideImageLinks) {
+  const [draft, send] = useReducer((state: Draft<File>, event: DraftEvent<File>) => reduceDraft(state, event, hide),
+    null, () => openDraft<File>(text, at, hide));
+  // A saved text reaches the draft in the render that shows it: an effect, a moment later, would let typing slip in between.
+  const [seen, setSeen] = useState({ text, at });
+  if (seen.text !== text || seen.at !== at) {
+    setSeen({ text, at });
+    send({ type: 'server', text, at });
   }
-  return [draft, setDraft, setSent] as const;
+  const latest = useRef(draft);
+  latest.current = draft;
+  /** Runs a save and tells the draft how it went. False if it failed, else whether the text was typed in meanwhile. */
+  const save = async (request: () => Promise<{ text: string; at: string } | undefined>) => {
+    const id = ++saves;
+    send({ type: 'save', id });
+    const saved = await request().catch(() => undefined);
+    if (!saved) {
+      send({ type: 'failed', id });
+      return false;
+    }
+    const typed = !!latest.current.saving?.typed;
+    send({ type: 'saved', id, ...saved });
+    return { typed };
+  };
+  return [draft, send, save] as const;
 }
 
 function revealSavedDecision(element: HTMLDivElement | null) {

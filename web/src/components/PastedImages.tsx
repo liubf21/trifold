@@ -20,8 +20,10 @@ function LocalImage({ file, index }: { file: File; index: number }) {
   return url && <Thumbnail src={url} small alt={tr('粘贴的图片 {0}', index + 1)} onError={() => setFailed(true)} />;
 }
 
-export function usePastedImages(initial: File[] = [], reason = '') {
-  const [files, setFiles] = useState(initial);
+/** `held` keeps the images elsewhere, for a caller whose own state decides when they are saved. */
+export function usePastedImages(initial: File[] = [], reason = '', held?: [File[], (files: File[]) => void]) {
+  const own = useState(initial);
+  const [files, setFiles] = held ?? own;
   const [error, setError] = useState('');
   function onPaste(event: ClipboardEvent<HTMLTextAreaElement>) {
     const images = Array.from(event.clipboardData.files).filter(file => file.type.startsWith('image/'));

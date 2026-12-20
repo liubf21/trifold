@@ -865,6 +865,8 @@ export function App() {
           'warning',
         );
       }
+      // The saved Point itself: an overlapping refresh can leave the graph showing an older one.
+      return res.point;
     } catch (err) {
       pushToast(tr('保存失败：{0}', getErrorMessage(err)), 'error');
       throw err;
