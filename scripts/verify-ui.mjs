@@ -3326,6 +3326,18 @@ function createPageChecks(fixture, width, height) {
     check($('#drawer-prompt').value === prompt, 'keep what is typed the moment a save shows');
     await click('.tf-drawer section button', '保存');
     await wait(() => !find('.tf-drawer button', '撤销'), 'brief saved');
+    // That save is over. After a change from elsewhere, the saved text typed again is an edit: the next change leaves it.
+    const { id } = (await (await fetch(`/api/goals/${fixture.gate.goalId}/graph`)).json()).points.find(p => p.title === notes.title);
+    const elsewhere = body => fetch('/api/points/' + id, { method: 'PATCH', body: JSON.stringify(body) });
+    await elsewhere({ prompt: prompt + ' B' });
+    await wait(() => $('#drawer-prompt').value === prompt + ' B', 'a change from elsewhere to show');
+    setVal($('#drawer-prompt'), prompt);
+    // The new title tells when the second change has reached the page.
+    await elsewhere({ prompt: prompt + ' C', title: 'Renamed elsewhere' });
+    await wait(() => !!find('.tf-drawer-title', 'Renamed elsewhere'), 'a second change from elsewhere');
+    check($('#drawer-prompt').value === prompt, 'keep the saved text typed again when a change arrives from elsewhere');
+    await elsewhere({ prompt, title: notes.title });
+    await wait(() => !!find('.tf-drawer-title', notes.title) && !find('.tf-drawer button', '撤销'), 'brief restored');
     await wait(() => !!find('.tf-drawer form', 'Publish the notes?'), 'reopen gate after brief edit');
     await closeDrawer();
   });

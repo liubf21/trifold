@@ -1422,11 +1422,13 @@ function MovePointBar({
 function useSavedDraft(saved: string, editing = true) {
   const [draft, setDraft] = useState(saved);
   const [seen, setSeen] = useState(saved);
-  // The draft as it was sent to be saved. The save may add to it (a pasted image becomes a label in the text),
-  // so the saved text can differ from a draft that still holds nothing but what was sent.
+  // The draft as it was sent by a save whose text has yet to show. The save may add to it (a pasted image becomes a
+  // label in the text), so the saved text can differ from a draft that still holds nothing but what was sent.
   const [sent, setSent] = useState<string>();
   if (seen !== saved) {
     setSeen(saved);
+    // The next saved text ends that wait, whoever wrote it: the same words typed again later are an edit of their own.
+    setSent(undefined);
     // Saving may trim, so a draft that differs only by that is the saved text, not an edit.
     if (!editing || draft === seen || draft === sent || draft.trim() === saved.trim()) setDraft(saved);
   }
