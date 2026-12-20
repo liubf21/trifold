@@ -1,3 +1,4 @@
+import { ATTACHMENT_URL } from '../../../shared/types.ts';
 import { statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -536,4 +537,14 @@ export function compilePointPrompt(args: {
   skillInstalled?: boolean;
 }): string {
   return planPointContext({ ...args, mode: 'fresh' }).compiledPrompt;
+}
+
+// Expand only at dispatch. The persisted run and context preview keep portable URLs.
+export function expandAttachments(prompt: string, directory: string, remote: boolean) {
+  const urls = new Set(prompt.match(ATTACHMENT_URL));
+  if (!urls.size) return prompt;
+  return [prompt, '\nRead these images using a local image viewer' +
+    (remote ? ' (on the local machine, not on the remote host)' : '') + ':',
+    ...Array.from(urls, url => url + ' → ' + join(directory, url.slice('/api/attachments/'.length))),
+  ].join('\n');
 }

@@ -1,3 +1,4 @@
+import { createHash, randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -11,7 +12,7 @@ import type {
   UpdateGoalInput, UpdatePointInput, UpdateTaskInput,
 } from '../../../shared/interfaces.ts';
 import {
-  AUTO_SPAWNS, CONCURRENCY, isAutoSpawnLimit, isConcurrencyLimit, isHarness, isReasoningEffort, isStaleCode, PERMISSION_MODES, POINT_STATUSES, REASONING_EFFORTS, SESSION_EVENT_KINDS,
+  ATTACHMENT_NAME, ATTACHMENT_URL, IMAGE_FORMATS, MAX_IMAGE_BYTES, AUTO_SPAWNS, CONCURRENCY, isAutoSpawnLimit, isConcurrencyLimit, isHarness, isReasoningEffort, isStaleCode, PERMISSION_MODES, POINT_STATUSES, REASONING_EFFORTS, SESSION_EVENT_KINDS,
   type Edge, type GraphPatchOp, type Point, type PointConclusion, type PreviousPlan, type PointQuestion, type GoalRemoteConfig, type HarnessKind, type OrganizedGoalDraft, type PointStatus, type ReasoningEffort,
   type Run, type SessionEvent, type SessionEventKind, type SshHostEntry, type SshTestResult, type StaleCode,
 } from '../../../shared/types.ts';
@@ -508,6 +509,89 @@ function isLoopbackName(hostname: string): boolean {
     (isIP(hostname) === 4 && hostname.startsWith('127.'));
 }
 
+function validImage(type: string, head: Buffer) {
+  switch (type) {
+    case 'image/png': return head.toString('hex', 0, 8) === '89504e470d0a1a0a';
+    case 'image/jpeg': return head.toString('hex', 0, 3) === 'ffd8ff';
+    case 'image/gif': return /^GIF8[79]a$/.test(head.toString('latin1', 0, 6));
+    case 'image/webp': return head.length === 12 && head.toString('latin1', 0, 4) === 'RIFF' &&
+      head.toString('latin1', 8) === 'WEBP';
+    default: return false;
+  }
+}
+
+// Only rename completed uploads. A Windows destination may already hold identical bytes.
+function publishAttachment(temp: string, target: string) {
+  try {
+    fs.renameSync(temp, target);
+  } catch (err) {
+    if (!['EEXIST', 'EPERM'].includes((err as NodeJS.ErrnoException).code ?? '') ||
+        !fs.lstatSync(target).isFile()) throw err;
+    fs.unlinkSync(temp);
+  }
+}
+
+async function uploadAttachment(req: http.IncomingMessage, res: http.ServerResponse, directory: string,
+  stage?: (temp: string, name: string) => void) {
+  const type = req.headers['content-type'] ?? '';
+  if (!Object.hasOwn(IMAGE_FORMATS, type)) return sendError(res, 415, 'Unsupported image type');
+  if (Number(req.headers['content-length']) > MAX_IMAGE_BYTES) return sendError(res, 413, 'Image exceeds 10 MiB');
+  await fs.promises.mkdir(directory, { recursive: true, mode: 0o700 });
+  const temp = path.join(directory, randomUUID() + '.tmp');
+  const file = await fs.promises.open(temp, 'wx', 0o600);
+  let staged = false;
+  const hash = createHash('sha256');
+  let size = 0;
+  let head = Buffer.alloc(0);
+  const required = type === 'image/jpeg' ? 3 : type === 'image/gif' ? 6 : type === 'image/png' ? 8 : 12;
+  try {
+    for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+      size += chunk.length;
+      if (size > MAX_IMAGE_BYTES) return sendError(res, 413, 'Image exceeds 10 MiB');
+      if (head.length < required) {
+        head = Buffer.concat([head, chunk.subarray(0, required - head.length)]);
+        if (head.length === required && !validImage(type, head)) return sendError(res, 415, 'Invalid image header');
+      }
+      hash.update(chunk);
+      await file.writeFile(chunk);
+    }
+    if (head.length < required) return sendError(res, 415, 'Incomplete image header');
+    await file.close();
+    const name = hash.digest('hex') + '.' + IMAGE_FORMATS[type as keyof typeof IMAGE_FORMATS];
+    if (stage) {
+      stage(temp, name);
+      staged = true;
+    } else {
+      publishAttachment(temp, path.join(directory, name));
+    }
+    sendJson(res, 200, { url: '/api/attachments/' + name });
+  } finally {
+    await file.close();
+    if (!staged) await fs.promises.rm(temp, { force: true });
+  }
+}
+
+async function downloadAttachment(res: http.ServerResponse, directory: string, name: string) {
+  if (!ATTACHMENT_NAME.test(name)) return sendError(res, 400, 'Invalid attachment name');
+  const target = path.join(directory, name);
+  const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
+  let file;
+  try {
+    if (!(await fs.promises.lstat(target)).isFile()) return sendError(res, 404, 'Attachment unavailable');
+    file = await fs.promises.open(target, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    const stat = await file.stat();
+    if (!stat.isFile()) return sendError(res, 404, 'Attachment unavailable');
+    const type = Object.entries(IMAGE_FORMATS).find(([, ext]) => name.endsWith('.' + ext))![0];
+    res.writeHead(200, { 'Content-Type': type, 'Content-Length': stat.size });
+    await pipeline(file.createReadStream(), res);
+  } catch {
+    if (res.headersSent) res.destroy();
+    else sendError(res, 404, 'Attachment unavailable');
+  } finally {
+    await file?.close();
+  }
+}
+
 // The API can launch agents, so other websites must not reach it through the user's browser.
 // CLI/MCP clients send no Origin; the Vite proxy drops it for its own pages (web/vite.config.ts).
 function isTrustedRequest(headers: http.IncomingHttpHeaders, configuredHostname?: string): boolean {
@@ -527,6 +611,18 @@ function pointSummary({ id, taskId, title, status, harness, model, effort }: Poi
 
 export function createRequestHandler(deps: RouterDeps): http.RequestListener {
   const { store, eventBus, runner, staticDir } = deps;
+  const attachments = path.join(store.dataDir, 'attachments');
+  // The UI submits a batch with its Point write. Abandoned requests expire without deleting shared files.
+  const batches = new Map<string, { files: Map<string, string>; timer: NodeJS.Timeout }>();
+  function discard(id: string) {
+    const batch = batches.get(id);
+    if (!batch) return;
+    clearTimeout(batch.timer);
+    batches.delete(id);
+    for (const temp of batch.files.keys()) {
+      void fs.promises.rm(temp, { force: true }).catch(err => console.warn('Attachment cleanup failed', err));
+    }
+  }
   const configuredHostname = parseUrl(deps.apiUrl ?? '')?.hostname;
 
   const withoutAutoAdvance = <T>(goalId: string, work: () => Promise<T>) =>
@@ -570,7 +666,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
     }
 
     const pointMatch = pathname.match(/^\/api\/points\/([^/]+)(?:\/(.*))?$/);
-    if (pointMatch?.[2] === 'file') {
+    if (pointMatch?.[2] === 'file' || pathname === '/api/attachments' || pathname.startsWith('/api/attachments/')) {
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
       res.setHeader('Cache-Control', 'no-store');
@@ -585,7 +681,33 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
       return;
     }
 
+    const batchId = req.headers['x-trifold-upload'];
+    if (batchId !== undefined && (typeof batchId !== 'string' || !/^[a-f0-9]{32}$/.test(batchId))) {
+      return sendError(res, 400, 'Invalid attachment batch');
+    }
+    const uploading = method === 'POST' && pathname === '/api/attachments';
+    function publishImages(text: string) {
+      if (!batchId) return;
+      const batch = batches.get(String(batchId));
+      if (!batch || !Array.from(batch.files.values()).every(name => text.includes('/api/attachments/' + name))) {
+        throw new InvalidRequestError('Missing or expired attachment batch');
+      }
+      for (const [temp, name] of batch.files) publishAttachment(temp, path.join(attachments, name));
+    }
     try {
+      if (uploading) {
+        return await uploadAttachment(req, res, attachments, batchId ? (temp, name) => {
+          let batch = batches.get(batchId);
+          if (!batch) {
+            batch = { files: new Map(), timer: setTimeout(() => discard(batchId), 600_000).unref() };
+            batches.set(batchId, batch);
+          }
+          batch.files.set(temp, name);
+        } : undefined);
+      }
+      if (method === 'GET' && pathname.startsWith('/api/attachments/')) {
+        return await downloadAttachment(res, attachments, pathname.slice('/api/attachments/'.length));
+      }
       // GET /api/events — Server-Sent Events
       if (method === 'GET' && pathname === '/api/events') {
         const goalId = url.searchParams.get('goalId');
@@ -1014,6 +1136,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
               model: body.model ?? null, effort: body.effort, lockedByHuman: body.lockedByHuman,
               dependsOn: body.dependsOn, insertBefore: body.insertBefore, spawnedByRunId: run?.id,
             });
+            publishImages(created.point.prompt);
             return { created, run };
           });
           if (run) publishGraphOp(run, {
@@ -1423,6 +1546,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
               ? `上游节点「${updated.title}」结论已手动修订 (v${updated.version})`
               : `上游节点「${updated.title}」指令变更 (v${updated.version})`;
             const staledPointIds = semanticChanged ? propagateStale(store, pointId, reason) : [];
+            publishImages(updated.prompt);
             return { goalId: existing.goalId, point: updated, staledPointIds };
           });
           if (!result) return sendError(res, 404, 'Point not found');
@@ -1493,6 +1617,9 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           };
           const selected = openGate();
           const answer = body.answer.trim();
+          if (body.rerunPoint && selected.harness === 'cursor' && answer.match(ATTACHMENT_URL)) {
+            return sendError(res, 409, 'Cursor cannot read images. Save or switch harnesses to run.');
+          }
           let staledPointIds: string[] = [];
           const applyAnswer = () => store.transaction(() => {
             // A decision can change during SSH preflight.
@@ -1535,6 +1662,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
               bumpVersion: true,
             })!;
             staledPointIds = propagateStale(store, pointId, `上游节点「${updated.title}」已拍板 (v${updated.version})`);
+            publishImages(answer);
             return { point: updated, answer: { text: answer, runId: askedBy } };
           });
 
@@ -1828,6 +1956,8 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           err instanceof SshDirectoryError || err instanceof SshReadError) return sendError(res, 502, message);
       const conflict = err instanceof EdgeConflictError || err instanceof PreviewChangedError || err instanceof WorkerConflictError || err instanceof PointRunConflictError;
       sendError(res, conflict ? 409 : 500, message);
+    } finally {
+      if (batchId && (!uploading || res.statusCode >= 400)) discard(batchId);
     }
   };
 }

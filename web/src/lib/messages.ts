@@ -1,4 +1,13 @@
 export const english = {
+  'Cursor 无法读取图片。可保存，或切换执行器后运行。': 'Cursor cannot read images. Save or switch harnesses to run.',
+  '仅支持 PNG、JPEG、GIF 和 WebP 图片。': 'Only PNG, JPEG, GIF and WebP images are supported.',
+  '每张图片不能超过 10 MiB。': 'Each image must be at most 10 MiB.',
+  '图片随文字保存。': 'Images are saved with the text.',
+  '图片': 'Image',
+  '请在拍板答复框中粘贴图片。': 'Paste images into the decision box for this step.',
+  '无法预览图片': 'Image preview unavailable',
+  '粘贴的图片 {0}': 'Pasted image {0}',
+  '移除图片 {0}': 'Remove image {0}',
   '全局': 'Global',
   '总览': 'Overview',
   '{0} 个未归档目标': 'Unarchived goals: {0}',

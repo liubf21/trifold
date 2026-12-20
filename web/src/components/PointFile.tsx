@@ -1,3 +1,4 @@
+import { ATTACHMENT_NAME } from '../../../shared/types.ts';
 import { ExternalLink, FileText, X } from 'lucide-react';
 import { createContext, useContext, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
@@ -12,7 +13,7 @@ export function fileUrl(value: string) {
   return /^(?:[a-z][\w+.-]*:|[\\/]{2})/i.test(value) ? '' : value;
 }
 
-function Thumbnail({ src, alt, small, onError }: {
+export function Thumbnail({ src, alt, small, onError }: {
   src: string; alt: string; small: boolean; onError: () => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -41,6 +42,10 @@ export function PointFile({ pointId, path, alt, children }: {
   const artifact = children === undefined && alt === undefined;
   const label = path.replace(/^file:\/\//i, '');
   const name = label.split(/[\\/]/).pop() || label;
+  if (path.startsWith('/api/attachments/') && ATTACHMENT_NAME.test(path.slice('/api/attachments/'.length))) {
+    return failed === path ? <span>{alt || name}</span>
+      : <Thumbnail src={path} small alt={alt || name} onError={() => setFailed(path)} />;
+  }
   if (!fileUrl(path) || (artifact && !external && !/[\\/]|\.\w+$/.test(label))) {
     return <span className="tf-badge tf-mono" style={{ maxWidth: '100%' }} title={path}>
       <span className="tf-clamp-1">{path}</span>

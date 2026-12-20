@@ -7,12 +7,12 @@ import { basename, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { isDeepStrictEqual } from 'node:util';
 import type { EventBusLike, HarnessRunnerLike, UpdatePointRuntimeInput } from '../../../shared/interfaces.ts';
-import { archivedTaskIds, HARNESSES, HARNESS_NAMES, isHarness, REASONING_EFFORTS } from '../../../shared/types.ts';
+import { ATTACHMENT_URL, archivedTaskIds, HARNESSES, HARNESS_NAMES, isHarness, REASONING_EFFORTS } from '../../../shared/types.ts';
 import type {
   CommitOrganizedGoalsResult, Goal, GoalRemoteConfig, GraphPatchOp, HarnessKind, NativeSessionSummary, OrganizeSessionItem,
   Point, ReasoningEffort, Run, RunUsage, SessionEvent, TrifoldSettings,
 } from '../../../shared/types.ts';
-import { autoResumeCount, planPointContext } from '../core/context-compiler.ts';
+import { autoResumeCount, expandAttachments, planPointContext } from '../core/context-compiler.ts';
 import { newEventsPath, removeRunEvents } from '../core/events.ts';
 import {
   gateNotDueReason, getReadyPoints, graphPatchFields, graphPatchProblem, mergeReason, mergeStaleCodes, propagateStale,
@@ -812,6 +812,9 @@ export class HarnessRunner implements HarnessRunnerLike {
     if (autoResumeOf && task.archived) throw new WorkerConflictError('Task was archived');
     const harness = args.harness ?? current.harness;
     if (!isHarness(harness)) throw new Error('Invalid harness');
+    if (harness === 'cursor' && current.prompt.match(ATTACHMENT_URL)) {
+      throw new WorkerConflictError('Cursor cannot read images. Switch harnesses to run.');
+    }
     if (goal.remote && goal.cwd === join(store.dataDir, 'remote-workspaces', goal.id)) {
       mkdirSync(goal.cwd, { recursive: true });
     }
@@ -885,7 +888,7 @@ export class HarnessRunner implements HarnessRunnerLike {
     let liveText = '', liveTimer: NodeJS.Timeout | undefined;
     const clearLive = () => { clearTimeout(liveTimer); liveTimer = undefined; liveText = ''; };
     const execution = execute({
-      harness, model, effort, explicitEffort, settings, prompt: compiledPrompt,
+      harness, model, effort, explicitEffort, settings, prompt: expandAttachments(compiledPrompt, join(store.dataDir, 'attachments'), !!goal.remote),
       resumeId: resumeId ?? undefined,
       forkId: forkId ?? undefined,
       cwd: goal.cwd,

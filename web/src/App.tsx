@@ -801,6 +801,7 @@ export function App() {
     dependsOn: string[];
     insertBefore: string[];
     autoRun?: boolean;
+    images: File[];
   }) => {
     if (!selectedGoalId) return;
     try {
@@ -815,6 +816,7 @@ export function App() {
         taskId: targetTaskId,
         title: data.title,
         prompt: data.prompt,
+        images: data.images,
         lockedByHuman: true,
         harness: data.harness,
         model: data.model ?? undefined,
@@ -844,6 +846,7 @@ export function App() {
     body: {
       title?: string;
       prompt?: string;
+      images?: File[];
       lockedByHuman?: boolean;
       harness?: HarnessKind;
       model?: string | null;

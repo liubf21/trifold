@@ -4,8 +4,19 @@ Use the [CLI playbook](agent-playbook.md) for normal operations. The Web UI, CLI
 
 Default control-plane base URL: `http://127.0.0.1:4319` (`TRIFOLD_HOST` / `TRIFOLD_PORT`).
 `/api` returns `403` when `Origin` is present and does not exactly match the server (scheme, host and port), or when `Host` is not loopback, an IP address or the `TRIFOLD_HOST` name. CLI/MCP clients send no `Origin`; the Vite dev proxy removes it for its own pages only.
-Request bodies are JSON (max 4 MB). Error shape: `{ "error": "<message>" }`.
+Except for image uploads, request bodies are JSON (max 4 MB). Error shape: `{ "error": "<message>" }`.
 Resource IDs have a prefix and eight hexadecimal digits: `g_` (Goal), `t_` (Task), `p_` (Point), `e_` (Edge), `r_` (Run), `cr_` (CrossRead). Treat `questionId` as an opaque token.
+
+## Image attachments
+
+Both routes require a trusted host and origin. When present, `Sec-Fetch-Site` must be `same-origin` or `none`.
+
+- `POST /api/attachments` accepts raw PNG, JPEG, GIF or WebP bytes with the matching image MIME type. The limit is 10 MiB per file (413). Unsupported types and invalid signatures return 415. The response is `{ "url": "/api/attachments/<sha256>.<ext>" }`, with lowercase hexadecimal SHA-256 and extension png, jpg, gif or webp. Identical uploads share one file under the server data directory.
+- `GET /api/attachments/:name` streams a regular file with its image MIME type, nosniff, same-origin resource policy and no-store caching. Invalid names return 400 and unavailable files return 404.
+
+The web client sends the same random `X-Trifold-Upload` value (32 lowercase hexadecimal digits) on each upload and the following Point creation, edit or answer. In this mode files stay temporary until the Point write publishes them. A rejected request discards the batch. Abandoned batches expire after ten minutes. Without the header an upload is published immediately.
+
+Include the returned URL in Markdown in the prompt or answer. Workers receive local image paths at dispatch, including for SSH goals. The files remain on the Trifold host.
 
 ## Server and event stream
 

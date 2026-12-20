@@ -1,3 +1,6 @@
+import { ATTACHMENT_URL } from '../../../shared/types.ts';
+import { PointFile } from './PointFile.tsx';
+import { usePastedImages } from './PastedImages.tsx';
 import type { Navigation } from '../lib/navigation.ts';
 import { HarnessIcon } from './HarnessIcon.tsx';
 import { PointEffort } from './PointEffort.tsx';
@@ -119,6 +122,7 @@ interface PointDrawerProps {
     body: {
       title?: string;
       prompt?: string;
+      images?: File[];
       lockedByHuman?: boolean;
       harness?: HarnessKind;
       model?: string | null;
@@ -275,13 +279,16 @@ export function PointDrawer({
   };
 
   // Unified intent/brief editing + human lock toggle
+  const [actionBusy, setActionBusy] = useState<string | null>(null);
   const [promptDraft, setPromptDraft] = useState(original.prompt);
   const [savingPrompt, setSavingPrompt] = useState(false);
   const [togglingLock, setTogglingLock] = useState(false);
   useEffect(() => {
     setPromptDraft(original.prompt);
   }, [point.id, original.prompt]);
-  const promptDirty = promptDraft !== original.prompt;
+  const savedImages = point.prompt.match(ATTACHMENT_URL);
+  const images = usePastedImages(point.harness, [], gated ? tr('请在拍板答复框中粘贴图片。') : '', !!savedImages);
+  const promptDirty = promptDraft !== original.prompt || images.files.length > 0;
   const runLabel = latestRun ? tr('重跑') : tr('运行');
   const savingLabel = language() === 'en' ? tr('保存…') : '保存中…';
   const actionLabel = savingPrompt ? savingLabel : !promptDirty ? runLabel
@@ -293,7 +300,8 @@ export function PointDrawer({
       rows={2}
       placeholder={tr('描述这个探索点的目标、边界要求与期望产出…')}
       value={promptDraft}
-      disabled={savingPrompt}
+      onPaste={images.onPaste}
+      disabled={savingPrompt || actionBusy === 'run'}
       onChange={(e) => setPromptDraft(e.target.value)}
     />
   );
@@ -349,7 +357,6 @@ export function PointDrawer({
   }, [point.id]);
 
   // Header action states
-  const [actionBusy, setActionBusy] = useState<string | null>(null);
   const answeringRef = useRef(false);
   const [headerPanel, setHeaderPanel] = useState<'move' | 'delete' | null>(null);
   useEffect(() => {
@@ -427,8 +434,10 @@ export function PointDrawer({
     try {
       await onUpdatePoint(point.id, {
         prompt: promptDraft,
+        images: images.files,
         lockedByHuman: true,
       });
+      images.setFiles([]);
       return true;
     } catch {
       // App reports the save error. Keep the draft and cancel any dependent run.
@@ -439,7 +448,7 @@ export function PointDrawer({
   };
 
   const handleRun = async (mode: PointContextPlan['requestedMode']) => {
-    if (gated || actionBusy || savingPrompt || live) return;
+    if (gated || actionBusy || savingPrompt || live || images.blocked) return;
     setActionBusy('run');
     try {
       await onRunPoint(point.id, { mode }, promptDirty ? handleSavePrompt : undefined);
@@ -492,7 +501,7 @@ export function PointDrawer({
     if (tab === 'overview') setSelectedRunId('');
   }, [tab]);
   const [savedDecision, setSavedDecision] = useState<{
-    runId: string | null; prompt: string; updatedAt?: string; question?: string; answer: string;
+    runId: string | null; prompt: string; updatedAt?: string; question?: string; answer: string; images?: string[];
   } | null>(null);
   const runId = point.activeRunId ?? point.lastRunId;
   const currentDecision = savedDecision && !gated && savedDecision.runId === runId &&
@@ -520,6 +529,7 @@ export function PointDrawer({
             updatedAt: saved.conclusion?.updatedAt,
             question: point.pendingQuestion?.question,
             answer: body.answer,
+            images: body.images?.length ? saved.prompt.match(ATTACHMENT_URL)?.slice(-body.images.length) : undefined,
           });
           return saved;
         } finally {
@@ -544,6 +554,7 @@ export function PointDrawer({
         <div style={{ color: 'var(--color-muted)' }}>{tr('原问题：{0}', savedDecision.question)}</div>
       )}
       <div>{savedDecision.answer}</div>
+      {savedDecision.images?.map((path, i) => <PointFile key={path + i} pointId={point.id} path={path} />)}
     </div>
   );
 
@@ -793,7 +804,7 @@ export function PointDrawer({
                 type="button"
                 className="tf-btn tf-btn-sm tf-btn-primary"
                 style={{ flexShrink: 0 }}
-                disabled={actionBusy !== null || savingPrompt}
+                disabled={actionBusy !== null || savingPrompt || images.blocked}
                 onClick={() => void handleRun('resume')}
               >
                 {actionBusy === 'run' ? (
@@ -877,7 +888,7 @@ export function PointDrawer({
                     type="button"
                     className="tf-btn tf-btn-sm tf-btn-ghost"
                     disabled={savingPrompt}
-                    onClick={() => setPromptDraft(original.prompt)}
+                    onClick={() => { setPromptDraft(original.prompt); images.setFiles([]); }}
                   >
                     {tr('撤销')}
                   </button>
@@ -901,6 +912,10 @@ export function PointDrawer({
                 </details>
               </>
             )}
+            {savedImages && <div className="tf-pasted-images">
+              {Array.from(new Set(savedImages), path => <PointFile key={path} pointId={point.id} path={path} />)}
+            </div>}
+            {images.preview(savingPrompt || actionBusy === 'run')}
             {promptDirty && blastPoints.length > 0 && (
               <div style={{ fontSize: 'var(--text-caption)', color: 'var(--color-stale)' }}>
                 {tr('保存后会影响 {0} 个下游探索点，已完成的结果需重新检查。', blastPoints.length)}
@@ -1257,7 +1272,7 @@ export function PointDrawer({
             <button
               type="button"
               className={point.status === 'done' && !promptDirty ? 'tf-btn' : 'tf-btn tf-btn-primary'}
-              disabled={live || actionBusy !== null || savingPrompt}
+              disabled={live || actionBusy !== null || savingPrompt || images.blocked}
               onClick={() => void handleRun(runContextMode)}
               aria-label={actionLabel}
               title={live ? tr('请等当前运行结束后再继续执行。') : contextPlan ? diagnostic(contextPlan.strategySummary) : undefined}
@@ -2007,7 +2022,9 @@ function TurnPrompt({ run }: { run: Run }) {
         <span className="tf-meta"><TurnTime iso={run.startedAt} /></span>
       </header>
       <div className="tf-reply-body">
-        <div ref={preview} className="tf-reply-user-text" data-clamped={!expanded}>{text}</div>
+        <div ref={preview} className="tf-reply-user-text" data-clamped={!expanded}>
+          {run.answer && text.match(ATTACHMENT_URL) ? <MarkdownView pointId={run.pointId} text={text} /> : text}
+        </div>
         {overflows && (
           <button type="button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
             {tr(expanded ? '收起' : '展开全文')}

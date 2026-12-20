@@ -5008,6 +5008,42 @@ ol.tf-md-list {
   object-fit: contain;
 }
 
+.tf-pasted-images {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.tf-pasted-images + div {
+  scroll-margin-bottom: 8px;
+}
+
+.tf-pasted-images > div {
+  min-width: 86px;
+  min-height: 80px;
+  position: relative;
+  padding: 6px 12px 0 0;
+}
+
+.tf-pasted-images .tf-icon-btn {
+  position: absolute;
+  top: 0;
+  right: 0;
+  border-radius: 50%;
+  border-color: var(--color-border);
+  background: var(--color-surface);
+}
+
+@media (max-width: 640px) {
+  .tf-pasted-images > div {
+    padding: 12px 26px 0 0;
+  }
+  .tf-pasted-images .tf-icon-btn {
+    width: 40px;
+    height: 40px;
+  }
+}
+
 .tf-image-preview {
   margin: auto;
   padding: 0;

@@ -38,7 +38,7 @@ for (const name of requested) {
   }
 }
 // Settings refreshes the available harnesses; the new-goal flow creates the single-import target.
-if (requested.has('modals') || requested.has('responsive workspace')) requested.add('settings & auto-spawn quota');
+if (requested.has('paste images') || requested.has('modals') || requested.has('responsive workspace')) requested.add('settings & auto-spawn quota');
 if (requested.has('continuous single import')) requested.add('first step in a real new goal');
 const selected = names.filter(name => requested.has(name));
 
@@ -1619,6 +1619,93 @@ function createPageChecks(fixture, width, height) {
       check(!!find(actions + ':enabled', '重跑') && !find(actions, '停止'), 'older graph resurrected Stop');
       await closeDrawer();
     } finally { late.resolve(); window.fetch = fetch; }
+  });
+
+  scenarios.set('paste images', async () => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 160;
+    canvas.height = 96;
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#eeeeff';
+    ctx.fillRect(0, 0, 160, 96);
+    ctx.fillStyle = '#5157d7';
+    [30, 54, 42, 72].forEach((h, i) => ctx.fillRect(16 + i * 36, 84 - h, 20, h));
+    const png = await new Promise(resolve => canvas.toBlob(resolve));
+    function paste(input, count) {
+      const clipboardData = new DataTransfer();
+      clipboardData.setData('text/plain', 'clipboard');
+      for (let i = 0; i < count; i++) clipboardData.items.add(new File([png], 'chart.png', { type: 'image/png' }));
+      const event = new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData });
+      input.dispatchEvent(event);
+      check(event.defaultPrevented === !!count, 'intercept only image paste');
+    }
+    const { fetch } = window;
+    let created;
+    const sent = [];
+    window.fetch = async (path, init) => {
+      if (init?.method === 'POST' && path.endsWith('/points')) {
+        const response = await fetch(path, init);
+        created = (await response.clone().json()).point.id;
+        return response;
+      }
+      if (/\/(answer|run)$/.test(path)) {
+        sent.push(JSON.parse(init.body));
+        return Response.json({ error: 'Test attachment failure' }, { status: 409 });
+      }
+      return fetch(path, init);
+    };
+    const thumbs = '.tf-pasted-images .tf-thumbnail';
+    try {
+      await drawer(fixture.gate);
+      const box = $('.tf-drawer form textarea');
+      paste(box, 0);
+      paste(box, 2);
+      await audit('decision images', () => all(thumbs + ' img').filter(img => img.naturalWidth === 160).length === 2);
+      const second = all(thumbs + ' img')[1];
+      await click(thumbs);
+      await audit('pasted preview', () => $('.tf-image-preview[open] img')?.naturalWidth === 160);
+      await click('.tf-image-preview button');
+      await click('.tf-pasted-images .tf-icon-btn');
+      check($(thumbs + ' img') === second && second.naturalWidth === 160, 'second image lost after removal');
+      await click('.tf-drawer form button', '只保存并结束本步');
+      await wait(() => !!find('.tf-toast', 'Test attachment failure'), 'answer rejected');
+      check(!sent[0].rerunPoint && /^!\[图片 1\]\(\/api\/attachments\/[a-f0-9]{64}\.png\)$/.test(sent[0].answer) &&
+        $(thumbs + ' img') === second && !box.value, 'image-only answer or retry lost');
+      find('.tf-toast', 'Test attachment failure').querySelector('button').click();
+      await click('.tf-pasted-images .tf-icon-btn');
+      await closeDrawer();
+      await drawer(fixture.rich);
+      await click('.tf-point-actions button', '续接');
+      paste($('#cp-prompt'), 1);
+      choose('#cp-harness', 'cursor');
+      await audit('cursor images', () => !!find('.tf-modal [role="status"]', 'Cursor'));
+      check(!find('.tf-modal button:enabled', '创建并运行') && !!find('.tf-modal button:enabled', '仅创建'), 'Cursor action availability');
+      choose('#cp-harness', 'dsh');
+      await wait(() => !!find('.tf-modal button:enabled', '创建并运行'), 'DSH image support');
+      await click('.tf-modal button', '取消');
+      await closeDrawer();
+      await drawer(fixture.stale);
+      await click('.tf-point-actions button', '续接');
+      paste($('#cp-prompt'), 1);
+      await audit('unfinished upstream image', () => !!find('.tf-modal button:enabled', '仅创建') && !!$(thumbs));
+      check(!find('.tf-modal button', '创建并运行'), 'unfinished upstream can run');
+      $('#cp-prompt').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true }));
+      const saved = '.tf-drawer .tf-thumbnail img[src^="/api/attachments/"]';
+      await audit('saved image', () => !$('#cp-prompt') && $(saved)?.naturalWidth === 160);
+      check($('#drawer-prompt').value === sent[0].answer && sent.length === 1, 'image-only create started a run or lost image');
+      check(!!find('.tf-drawer [role="status"]', 'Cursor') && !!find('.tf-point-actions button:disabled', '运行'), 'saved Cursor image can run');
+      await click('.tf-drawer .tf-thumbnail');
+      await audit('saved preview', () => $('.tf-image-preview[open] img')?.naturalWidth === 160);
+      await click('.tf-image-preview button');
+      paste($('#drawer-prompt'), 1);
+      await wait(() => !!$('.tf-pasted-images .tf-icon-btn'), 'paste into existing Cursor point');
+      check(!!find('.tf-point-actions button:disabled', '保存并运行'), 'Cursor run with draft image');
+      await click('.tf-drawer .tf-btn-sm.tf-btn-primary', '保存');
+      await audit('cursor save only', () => $('#drawer-prompt').value === sent[0].answer + '\n\n' + sent[0].answer &&
+        !$('.tf-pasted-images .tf-icon-btn') && sent.length === 1);
+      await closeDrawer();
+      await fetch('/api/points/' + created, { method: 'DELETE' });
+    } finally { window.fetch = fetch; }
   });
 
   scenarios.set('human gate', async () => {

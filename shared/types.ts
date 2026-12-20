@@ -572,3 +572,8 @@ export interface TrifoldSseEvent {
   timestamp: string;
   payload?: unknown;
 }
+
+export const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+export const IMAGE_FORMATS = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp' } as const;
+export const ATTACHMENT_NAME = /^[a-f0-9]{64}\.(?:png|jpg|gif|webp)$/;
+export const ATTACHMENT_URL = /\/api\/attachments\/[a-f0-9]{64}\.(?:png|jpg|gif|webp)(?![\w.-])/g;

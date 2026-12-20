@@ -1,3 +1,4 @@
+import { usePastedImages } from './PastedImages.tsx';
 import { PointEffort } from './PointEffort.tsx';
 import { tr } from '../lib/i18n.ts';
 import { useMemo, useState } from 'react';
@@ -34,6 +35,7 @@ interface CreatePointModalProps {
     dependsOn: string[];
     insertBefore: string[];
     autoRun?: boolean;
+    images: File[];
   }) => Promise<void>;
 }
 
@@ -98,7 +100,9 @@ export function CreatePointModal({
   const validSelection = Boolean(harnessInfo) && validModel;
   const pointsById = new Map(orderedPoints.map((p) => [p.id, p]));
   const canRunNow = validSelection && dependsOn.every((id) => pointsById.get(id)?.status === 'done');
-  const primaryAutoRun = Boolean(continueFromPoint) && canRunNow;
+  const images = usePastedImages(harnessInfo?.kind);
+  const hasImages = images.files.length > 0;
+  const primaryAutoRun = Boolean(continueFromPoint) && canRunNow && !images.blocked;
 
   const toggleLink = (id: string) => {
     if (linkTab === 'dependsOn') {
@@ -116,14 +120,14 @@ export function CreatePointModal({
 
   const trimmedTitle = title.trim();
   const trimmedPrompt = prompt.trim();
-  const hasBrief = Boolean(trimmedTitle || trimmedPrompt);
+  const hasBrief = Boolean(trimmedTitle || trimmedPrompt || hasImages);
   const validTask = creatingNewTask ? Boolean(newTaskTitle.trim()) : tasks.some(t => t.id === taskId);
   const canSubmit = (manualOnly || validSelection) && hasBrief && validTask && !submitting;
 
   const submitWith = async (autoRun: boolean) => {
-    if (!canSubmit || (autoRun && !canRunNow)) return;
-    const finalTitle = trimmedTitle || deriveTitleFromPrompt(trimmedPrompt);
-    const finalPrompt = trimmedPrompt || finalTitle;
+    if (!canSubmit || (autoRun && (!canRunNow || images.blocked))) return;
+    const finalTitle = trimmedTitle || (trimmedPrompt ? deriveTitleFromPrompt(trimmedPrompt) : tr('图片'));
+    const finalPrompt = trimmedPrompt || (hasImages ? '' : finalTitle);
     setSubmittingMode(autoRun ? 'run' : 'create');
     try {
       await onCreate({
@@ -137,8 +141,11 @@ export function CreatePointModal({
         dependsOn,
         insertBefore,
         autoRun,
+        images: images.files,
       });
       onClose();
+    } catch {
+      // App reports the failure. Keep the draft for retry.
     } finally {
       setSubmittingMode(null);
     }
@@ -336,9 +343,12 @@ export function CreatePointModal({
               rows={4}
               placeholder={tr('例如：为批量完成待办事项写两个测试用例，列出操作和预期结果。')}
               value={prompt}
+              disabled={submitting}
+              onPaste={images.onPaste}
               onChange={(e) => setPrompt(e.target.value)}
               autoFocus={Boolean(continueFromPoint)}
             />
+            {images.preview(submitting)}
           </div>
 
           {/* Upstream / Downstream Links */}
@@ -470,7 +480,7 @@ export function CreatePointModal({
             <button
               type={primaryAutoRun ? 'submit' : 'button'}
               className={primaryAutoRun ? 'tf-btn tf-btn-primary' : 'tf-btn'}
-              disabled={!canSubmit}
+              disabled={!canSubmit || images.blocked}
               title={primaryAutoRun ? (continueFromPoint ? tr('创建并立即续跑（⌘/Ctrl+Enter）') : tr('创建并立即运行（⌘/Ctrl+Enter）')) : undefined}
               onClick={primaryAutoRun ? undefined : () => void submitWith(true)}
             >

@@ -5,7 +5,7 @@ import { once } from 'node:events';
 import fs, {
   existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync,
 } from 'node:fs';
-import { createServer } from 'node:http';
+import { createServer, request as httpRequest } from 'node:http';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
@@ -20,7 +20,7 @@ import type {
 } from '../shared/types.ts';
 import { HARNESSES } from '../shared/types.ts';
 import { createRequestHandler } from '../server/src/api/router.ts';
-import { planPointContext } from '../server/src/core/context-compiler.ts';
+import { expandAttachments, planPointContext } from '../server/src/core/context-compiler.ts';
 import { getReadyPoints } from '../server/src/core/graph.ts';
 import { HarnessRunner } from '../server/src/harnesses/runner.ts';
 import { cursorWorkspaceSlug, extractNativeSessionDigest, findCodexSessionFile, findCursorSessionFile } from '../server/src/harnesses/native-sessions.ts';
@@ -5210,4 +5210,106 @@ const timer = setInterval(() => {
   } finally {
     await runner.shutdown();
   }
+});
+
+test('attachment upload checks type, size, magic and origin, deduplicates and serves only regular files', async t => {
+  const { apiUrl, store } = await httpFixture(t);
+  const dir = join(store.dataDir, 'attachments');
+  const post = (type: string, body: Buffer<ArrayBuffer>, site = 'same-origin') => fetch(apiUrl + '/api/attachments', {
+    method: 'POST', headers: { 'Content-Type': type, 'Sec-Fetch-Site': site }, body,
+  });
+  const png = Buffer.from('89504e470d0a1a0a', 'hex');
+  assert.equal((await post('image/png', png, 'same-site')).status, 403);
+  assert.equal((await post('image/svg+xml', png)).status, 415);
+  assert.equal((await post('image/png', Buffer.alloc(10 * 1024 * 1024 + 1))).status, 413);
+  for (const [type, bad] of [['png', 'notapng!'], ['gif', 'GIF88a'], ['jpeg', 'abc'], ['webp', 'RIFF1234WEB'], ['webp', 'RIFF1234FAKE']]) {
+    assert.equal((await post('image/' + type, Buffer.from(bad))).status, 415);
+  }
+  // No Content-Length and no end marker. Reject as soon as the stream exceeds the limit.
+  const stream = httpRequest(apiUrl + '/api/attachments', {
+    method: 'POST', headers: { 'Content-Type': 'image/png' }, signal: AbortSignal.timeout(5000),
+  });
+  const rejected = once(stream, 'response');
+  stream.write(png);
+  stream.write(Buffer.alloc(10 * 1024 * 1024));
+  const [response] = await rejected;
+  assert.equal(response.statusCode, 413);
+  response.resume();
+  stream.destroy();
+  const samples = [
+    ['png', 'png', Buffer.concat([png], 10 * 1024 * 1024)],
+    ['jpeg', 'jpg', Buffer.from('ffd8ff', 'hex')],
+    ['gif', 'gif', Buffer.from('GIF87a')],
+    ['gif', 'gif', Buffer.from('GIF89a')],
+    ['webp', 'webp', Buffer.from('RIFF1234WEBP')],
+  ] as const;
+  for (const [type, ext, body] of samples) {
+    const url = '/api/attachments/' + createHash('sha256').update(body).digest('hex') + '.' + ext;
+    assert.deepEqual(await (await post('image/' + type, body)).json(), { url });
+    const get = await fetch(apiUrl + url, { headers: { 'Sec-Fetch-Site': 'none' } });
+    assert.equal(get.headers.get('content-type'), 'image/' + type);
+    assert.equal(get.headers.get('cache-control'), 'no-store');
+    assert.equal(get.headers.get('cross-origin-resource-policy'), 'same-origin');
+    assert.equal(get.headers.get('x-content-type-options'), 'nosniff');
+    assert.deepEqual(Buffer.from(await get.arrayBuffer()), body);
+    assert.equal((await fetch(apiUrl + url, { headers: { 'Sec-Fetch-Site': 'cross-site' } })).status, 403);
+  }
+  await post('image/gif', Buffer.from('GIF87a'));
+  assert.equal(readdirSync(dir).length, samples.length);
+  const name = 'a'.repeat(64) + '.png';
+  assert.equal((await fetch(apiUrl + '/api/attachments/' + name + '.js')).status, 400);
+  if (process.platform !== 'win32') {
+    symlinkSync(readdirSync(dir)[0], join(dir, name));
+    assert.equal((await fetch(apiUrl + '/api/attachments/' + name)).status, 404);
+  }
+});
+
+test('attachment paths expand only in the worker prompt, including SSH goals', async t => {
+  const { store, bin, create, runner, completed } = await httpFixture(t);
+  const name = 'b'.repeat(64) + '.png';
+  const text = '![图片 1](/api/attachments/' + name + ')';
+  const dir = join(store.dataDir, 'attachments');
+  const pointId = create('Review');
+  store.updatePoint(pointId, { prompt: text });
+  const remote = expandAttachments(text, dir, true);
+  assert.ok(remote.includes(join(dir, name)) && remote.includes('not on the remote host'));
+  writeFileSync(bin, `#!/usr/bin/env node
+require('node:fs').writeFileSync(process.argv[1] + '.input', require('node:fs').readFileSync(0));
+console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'OK'}}));
+`, { mode: 0o755 });
+  await runner.startPointRun({ pointId });
+  await completed;
+  assert.ok(readFileSync(bin + '.input', 'utf8').includes(join(dir, name)));
+  assert.equal(store.getPoint(pointId)?.prompt, text);
+  const [run] = store.listRunsForPoint(pointId);
+  assert.ok(run.compiledPrompt.includes(text) && !run.compiledPrompt.includes(dir));
+});
+
+test('a rejected Cursor answer discards staged images, save-only publishes them without a run', async t => {
+  const { apiUrl, store, create } = await httpFixture(t);
+  const id = create('Review');
+  const gate = store.updatePoint(id, {
+    harness: 'cursor', status: 'needs_human', pendingQuestion: { question: 'Proceed?', options: [], askedAt: new Date().toISOString() },
+  })!;
+  const headers = { 'X-Trifold-Upload': 'a'.repeat(32) };
+  const upload = async () => {
+    const res = await fetch(apiUrl + '/api/attachments', {
+      method: 'POST', headers: { ...headers, 'Content-Type': 'image/gif' }, body: 'GIF89a',
+    });
+    assert.equal(res.status, 200);
+    return (await res.json() as { url: string }).url;
+  };
+  const url = await upload();
+  const answer = '![图片 1](' + url + ')';
+  const submit = (rerunPoint: boolean) => fetch(apiUrl + '/api/points/' + id + '/answer', {
+    method: 'POST', headers, body: JSON.stringify({ questionId: gate.questionId, answer, rerunPoint }),
+  });
+  assert.equal((await submit(true)).status, 409);
+  assert.equal((await fetch(apiUrl + url)).status, 404);
+  assert.deepEqual(readdirSync(join(store.dataDir, 'attachments')), []);
+  assert.equal(await upload(), url);
+  assert.equal((await submit(false)).status, 200);
+  assert.equal(await (await fetch(apiUrl + url)).text(), 'GIF89a');
+  assert.equal(store.getPoint(id)?.pendingQuestion?.answer, answer);
+  assert.deepEqual(store.listRunsForPoint(id), []);
 });

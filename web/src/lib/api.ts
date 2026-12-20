@@ -225,6 +225,7 @@ export function deleteTask(taskId: string): Promise<{ ok: true }> {
 export function createPoint(
   goalId: string,
   body: {
+    images?: File[];
     taskId: string;
     title: string;
     prompt: string;
@@ -236,18 +237,16 @@ export function createPoint(
     insertBefore?: string[];
   },
 ): Promise<{ point: Point; edges: Edge[] }> {
-  return requestJson<{ point: Point; edges: Edge[] }>(
+  return submitWithImages<{ point: Point; edges: Edge[] }>(
     `/api/goals/${encodeURIComponent(goalId)}/points`,
-    {
-      method: 'POST',
-      body: JSON.stringify(body),
-    },
+    'POST', body,
   );
 }
 
 export function updatePoint(
   pointId: string,
   body: {
+    images?: File[];
     title?: string;
     prompt?: string;
     lockedByHuman?: boolean;
@@ -259,12 +258,9 @@ export function updatePoint(
     taskId?: string;
   },
 ): Promise<{ point: Point; staledPointIds: string[] }> {
-  return requestJson<{ point: Point; staledPointIds: string[] }>(
+  return submitWithImages<{ point: Point; staledPointIds: string[] }>(
     `/api/points/${encodeURIComponent(pointId)}`,
-    {
-      method: 'PATCH',
-      body: JSON.stringify(body),
-    },
+    'PATCH', body,
   );
 }
 
@@ -287,17 +283,15 @@ export function deletePoint(pointId: string): Promise<{ ok: true }> {
 export function answerPoint(
   pointId: string,
   body: {
+    images?: File[];
     answer: string;
     questionId: string;
     rerunPoint?: boolean;
   },
 ): Promise<{ point: Point; staledPointIds: string[]; run?: Run }> {
-  return requestJson<{ point: Point; staledPointIds: string[]; run?: Run }>(
+  return submitWithImages<{ point: Point; staledPointIds: string[]; run?: Run }>(
     `/api/points/${encodeURIComponent(pointId)}/answer`,
-    {
-      method: 'POST',
-      body: JSON.stringify(body),
-    },
+    'POST', body,
   );
 }
 
@@ -704,4 +698,23 @@ export function formatDuration(ms: number | undefined): string {
   const m = Math.floor(sec / 60);
   const s = Math.round(sec % 60);
   return `${m}m ${s}s`;
+}
+
+async function submitWithImages<T>(path: string, method: string, body: { images?: File[]; answer?: string; prompt?: string }) {
+  const { images, ...input } = body;
+  const headers = new Headers();
+  if (images?.length) {
+    const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
+    headers.set('X-Trifold-Upload', id);
+    const field = 'answer' in input ? 'answer' : 'prompt';
+    const lines = [input[field]];
+    for (const [index, file] of images.entries()) {
+      const { url } = await requestJson<{ url: string }>('/api/attachments', {
+        method: 'POST', headers: { 'Content-Type': file.type, 'X-Trifold-Upload': id }, body: file,
+      });
+      lines.push(`![图片 ${index + 1}](${url})`);
+    }
+    input[field] = lines.filter(Boolean).join('\n\n');
+  }
+  return requestJson<T>(path, { method, headers, body: JSON.stringify(input) });
 }

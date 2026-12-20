@@ -1,3 +1,5 @@
+import { ATTACHMENT_URL } from '../../../shared/types.ts';
+import { usePastedImages } from './PastedImages.tsx';
 import { useEffect, useState, type ReactNode } from 'react';
 import { Loader2 } from 'lucide-react';
 import type { Point } from '../../../shared/types.ts';
@@ -6,7 +8,7 @@ import { tr } from '../lib/i18n.ts';
 
 export type AnswerPoint = (
   pointId: string,
-  body: { answer: string; rerunPoint: boolean; questionId: string },
+  body: { answer: string; rerunPoint: boolean; questionId: string; images?: File[] },
 ) => Promise<Point | false>;
 
 // Context edits require a fresh confirmation, not a new draft. Replacing the question resets both.
@@ -16,7 +18,7 @@ export function decisionKey(point: Point) {
 }
 
 // The review board and the point panel show the same question in turn. What was typed in one continues in the other.
-const drafts = new Map<string, { text: string; reviewedId?: string }>();
+const drafts = new Map<string, { text: string; images: File[]; reviewedId?: string }>();
 
 export function DecisionForm({
   point, downstreamCount, onAnswer, disabled = false, autoAdvance = false, children,
@@ -32,13 +34,15 @@ export function DecisionForm({
   const saved = drafts.get(draftKey);
   const [draft, updateDraft] = useState(saved?.text ?? '');
   const [reviewedId, setReviewedId] = useState(saved?.reviewedId ?? point.questionId);
-  const changed = Boolean(draft) && reviewedId !== point.questionId;
+  const images = usePastedImages(point.harness, saved?.images, '', !!point.prompt.match(ATTACHMENT_URL));
+  const hasImages = images.files.length > 0;
+  const changed = (Boolean(draft) || hasImages) && reviewedId !== point.questionId;
   useEffect(() => {
-    if (draft) drafts.set(draftKey, { text: draft, reviewedId });
+    if (draft || hasImages) drafts.set(draftKey, { text: draft, images: images.files, reviewedId });
     else drafts.delete(draftKey);
-  }, [draftKey, draft, reviewedId]);
+  }, [draftKey, draft, reviewedId, images.files, hasImages]);
   function setDraft(value: string) {
-    if (!draft) setReviewedId(point.questionId);
+    if (!draft && !hasImages) setReviewedId(point.questionId);
     updateDraft(value);
   }
   const [submitting, setSubmitting] = useState<'save' | 'run' | null>(null);
@@ -49,12 +53,13 @@ export function DecisionForm({
   const busy = changed || !point.questionId || disabled || submitting !== null;
 
   async function submit(run: boolean, answer = draft.trim()) {
-    if (!point.questionId || !answer || busy) return;
+    if (!point.questionId || (!answer && !hasImages) || busy || (run && images.blocked)) return;
     setSubmitting(run ? 'run' : 'save');
     try {
-      if (await onAnswer(point.id, { answer, rerunPoint: run, questionId: point.questionId })) {
+      if (await onAnswer(point.id, { answer, rerunPoint: run, images: images.files, questionId: point.questionId })) {
         // The form is often gone by now, so do not leave this to its next render.
         drafts.delete(draftKey);
+        images.setFiles([]);
         setDraft('');
       }
     } finally {
@@ -69,7 +74,7 @@ export function DecisionForm({
       <button
         type={primary ? 'submit' : 'button'}
         className={primary ? 'tf-btn tf-btn-primary' : 'tf-btn'}
-        disabled={!answer || busy}
+        disabled={(!answer && !hasImages) || busy || (run && images.blocked)}
         onClick={primary ? undefined : () => void submit(run)}
       >
         {submitting === (run ? 'run' : 'save') && <Loader2 size={14} className="animate-spin" />}
@@ -107,7 +112,7 @@ export function DecisionForm({
           {question.answer && (
             <>
               <div>{tr('你上次的决定：{0}', question.answer)}</div>
-              <button type="button" className="tf-btn tf-btn-sm" disabled={busy} onClick={() => void submit(false, question.answer)}>
+              <button type="button" className="tf-btn tf-btn-sm" disabled={busy || hasImages} onClick={() => void submit(false, question.answer)}>
                 {tr('维持原决定')}
               </button>
             </>
@@ -135,10 +140,12 @@ export function DecisionForm({
         rows={2}
         placeholder={tr('输入决策答复…')}
         value={draft}
+        onPaste={event => { if (images.onPaste(event) && !draft && !hasImages) setReviewedId(point.questionId); }}
         onChange={(event) => setDraft(event.target.value)}
         disabled={busy}
-        required
+        required={!hasImages}
       />
+      {images.preview(busy)}
       <div className="tf-decision-footer">
         <span>
           {downstreamCount
