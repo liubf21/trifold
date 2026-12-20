@@ -2567,6 +2567,12 @@ pre {
   gap: 6px;
 }
 
+/* A long text, opened in full, scrolls inside so the choice below it stays on screen. */
+.tf-draft-conflict .tf-decisions-text[data-full] {
+  max-height: min(40vh, calc(16em * var(--leading-prose)));
+  overflow-y: auto;
+}
+
 .tf-drawer-header > .tf-notice.tf-draft-conflict {
   margin: 6px 0 10px;
 }

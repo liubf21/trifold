@@ -446,7 +446,7 @@ export function PointDrawer({
   };
 
   const handleRun = async (mode: PointContextPlan['requestedMode']) => {
-    if (gated || actionBusy || savingPrompt || live) return;
+    if (gated || actionBusy || savingPrompt || live || conflicted(prompt)) return;
     setActionBusy('run');
     try {
       await onRunPoint(point.id, { mode }, promptDirty ? () => handleSavePrompt() : undefined);
@@ -912,6 +912,7 @@ export function PointDrawer({
             </div>}
             {images.preview(savingPrompt || actionBusy === 'run')}
             <DraftConflict draft={prompt} theirs={hideImageLinks(prompt.base).shown}
+              images={[...new Set(prompt.base.match(ATTACHMENT_URL))].map(path => <PointFile key={path} pointId={point.id} path={path} />)}
               onDiscard={() => sendPrompt({ type: 'reset' })} onOverwrite={() => void handleSavePrompt(true)} />
             {promptDirty && blastPoints.length > 0 && (
               <div style={{ fontSize: 'var(--text-caption)', color: 'var(--color-stale)' }}>
@@ -1278,10 +1279,11 @@ export function PointDrawer({
             <button
               type="button"
               className={point.status === 'done' && !promptDirty ? 'tf-btn' : 'tf-btn tf-btn-primary'}
-              disabled={live || actionBusy !== null || savingPrompt}
+              disabled={live || actionBusy !== null || savingPrompt || conflicted(prompt)}
               onClick={() => void handleRun(runContextMode)}
               aria-label={actionLabel}
-              title={live ? tr('请等当前运行结束后再继续执行。') : contextPlan ? diagnostic(contextPlan.strategySummary) : undefined}
+              title={live ? tr('请等当前运行结束后再继续执行。')
+                : conflicted(prompt) ? tr('意图与要求已在别处更新，请先放弃草稿或用草稿覆盖。') : contextPlan ? diagnostic(contextPlan.strategySummary) : undefined}
             >
               {actionBusy === 'run' || savingPrompt ? (
                 <Loader2 size={16} className="animate-spin" />
@@ -1468,14 +1470,16 @@ function useDraft(text: string, at: string, hide?: typeof hideImageLinks) {
 const conflicted = (draft: Draft) => !draft.saving && !!draft.from;
 
 /** The text saved elsewhere under an edit, and the choice: drop the edit for it, or write the edit over it. */
-function DraftConflict({ draft, theirs, onDiscard, onOverwrite }: {
-  draft: Draft; theirs: string; onDiscard: () => void; onOverwrite: () => void;
+function DraftConflict({ draft, theirs, images, onDiscard, onOverwrite }: {
+  draft: Draft; theirs: string; images?: React.ReactNode[]; onDiscard: () => void; onOverwrite: () => void;
 }) {
   if (!conflicted(draft)) return null;
   return (
     <div className="tf-notice tf-draft-conflict" data-tone="warning" role="status">
       <strong>{tr('内容已在别处更新，你的草稿还没有保存。')}</strong>
       {theirs ? <Clamped text={theirs} quoted /> : <span>{tr('别处已清空这段内容。')}</span>}
+      {/* The other text's images, so one swapped under the same label can be told apart before choosing. */}
+      {!!images?.length && <div className="tf-pasted-images">{images}</div>}
       <div>
         <button type="button" className="tf-btn tf-btn-sm tf-btn-ghost" onClick={onDiscard}>{tr('放弃我的草稿')}</button>
         <button type="button" className="tf-btn tf-btn-sm tf-btn-primary" onClick={onOverwrite}>{tr('用我的草稿覆盖')}</button>
@@ -1492,7 +1496,7 @@ function revealSavedDecision(element: HTMLDivElement | null) {
 function scrollPanel(e: React.WheelEvent<HTMLElement>) {
   const target = e.target as HTMLElement;
   if (target.closest('.tf-drawer-body, .tf-session')) return;
-  const own = target.closest('textarea, .tf-point-decision');
+  const own = target.closest('textarea, .tf-point-decision, .tf-decisions-text');
   if (own && own.scrollHeight > own.clientHeight) return;
   e.currentTarget.querySelector('.tf-drawer-body, .tf-session')?.scrollBy(0, e.deltaY);
 }
