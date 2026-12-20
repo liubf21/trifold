@@ -6,6 +6,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { TrifoldEventBus } from './core/events.ts';
 import { TrifoldStore } from './core/store.ts';
+import { killProbesNow } from './harnesses/detect.ts';
 import { HarnessRunner } from './harnesses/runner.ts';
 import { createRequestHandler, removeStagedAttachments } from './api/router.ts';
 import { ensureStarterGoal } from './api/seed.ts';
@@ -100,7 +101,10 @@ function installShutdownHandlers({ server, store, runner }: { server: http.Serve
     });
   }
   // Backstop for uncaught exceptions and other exits that bypass the handlers above.
-  process.on('exit', () => runner.killAllNow());
+  process.on('exit', () => {
+    runner.killAllNow();
+    killProbesNow();
+  });
 }
 
 export async function listen(options?: ServerOptions) {

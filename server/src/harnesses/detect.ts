@@ -696,6 +696,14 @@ export function terminateProcess(
   child.kill(signal);
 }
 
+// CLI probes still running. Their timeout lives in this process, so the server must end them when it exits.
+const probes = new Set<ChildProcess>();
+
+/** Synchronous, for process exit: SIGKILL every probe, as its timeout would. */
+export function killProbesNow(): void {
+  for (const child of probes) terminateProcess(child, 'SIGKILL', { sync: true });
+}
+
 export function runCli(
   bin: string,
   args: string[],
@@ -731,6 +739,8 @@ export function runCli(
         else res(stdoutOnly ? stdout.trim() : stdout.trim() || stderr.trim());
       });
     });
+    probes.add(child);
+    child.once('close', () => probes.delete(child));
     if (timeout > 0) {
       timer = setTimeout(() => {
         timedOut = true;
