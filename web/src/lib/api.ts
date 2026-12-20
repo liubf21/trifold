@@ -1,3 +1,4 @@
+import { nextImageNumber } from './attachments.ts';
 import { tr } from './i18n.ts';
 import { useEffect, useRef, useState } from 'react';
 import type { MovePointInput, MovePointResult, RunReadyResult, UpdateGoalInput, UpdateSettingsInput, UpdateTaskInput } from '../../../shared/interfaces.ts';
@@ -284,6 +285,8 @@ export function answerPoint(
   pointId: string,
   body: {
     images?: File[];
+    /** An answer is appended to the Point's text, so its images are numbered after the ones already there. */
+    firstImage?: number;
     answer: string;
     questionId: string;
     rerunPoint?: boolean;
@@ -700,19 +703,20 @@ export function formatDuration(ms: number | undefined): string {
   return `${m}m ${s}s`;
 }
 
-async function submitWithImages<T>(path: string, method: string, body: { images?: File[]; answer?: string; prompt?: string }) {
-  const { images, ...input } = body;
+async function submitWithImages<T>(path: string, method: string, body: { images?: File[]; firstImage?: number; answer?: string; prompt?: string }) {
+  const { images, firstImage, ...input } = body;
   const headers = new Headers();
   if (images?.length) {
     const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
     headers.set('X-Trifold-Upload', id);
     const field = 'answer' in input ? 'answer' : 'prompt';
     const lines = [input[field]];
+    const first = firstImage ?? nextImageNumber(input[field] ?? '');
     for (const [index, file] of images.entries()) {
       const { url } = await requestJson<{ url: string }>('/api/attachments', {
         method: 'POST', headers: { 'Content-Type': file.type, 'X-Trifold-Upload': id }, body: file,
       });
-      lines.push(`![图片 ${index + 1}](${url})`);
+      lines.push(`![${tr('图片 {0}', first + index)}](${url})`);
     }
     input[field] = lines.filter(Boolean).join('\n\n');
   }

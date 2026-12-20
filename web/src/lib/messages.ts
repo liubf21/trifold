@@ -3,6 +3,7 @@ export const english = {
   '每张图片不能超过 10 MiB。': 'Each image must be at most 10 MiB.',
   '图片随文字保存。': 'Images are saved with the text.',
   '图片': 'Image',
+  '图片 {0}': 'Image {0}',
   '请在拍板答复框中粘贴图片。': 'Paste images into the decision box for this step.',
   '无法预览图片': 'Image preview unavailable',
   '粘贴的图片 {0}': 'Pasted image {0}',
