@@ -7,7 +7,7 @@ import { pathToFileURL } from 'node:url';
 import { TrifoldEventBus } from './core/events.ts';
 import { TrifoldStore } from './core/store.ts';
 import { HarnessRunner } from './harnesses/runner.ts';
-import { createRequestHandler } from './api/router.ts';
+import { createRequestHandler, removeStagedAttachments } from './api/router.ts';
 import { ensureStarterGoal } from './api/seed.ts';
 
 const PORT = process.env.TRIFOLD_PORT || process.env.PORT || '4319';
@@ -69,6 +69,7 @@ export function startServer(options: ServerOptions = {}) {
     if (reconciled.length > 0) {
       console.log(`[trifold] reconciled ${reconciled.length} orphaned run(s) from prior crash`);
     }
+    removeStagedAttachments(store.dataDir);
     // Unattended Goals carry on by themselves: resume what the last exit cut short, then dispatch what is ready.
     if (options.recover !== false) for (const goal of store.listGoals()) if (goal.autoAdvance) void runner.maybeAutoAdvance(goal.id);
   });

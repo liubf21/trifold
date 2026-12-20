@@ -531,11 +531,22 @@ function publishAttachment(temp: string, target: string) {
   }
 }
 
-async function uploadAttachment(req: http.IncomingMessage, res: http.ServerResponse, directory: string,
-  stage?: (temp: string, name: string) => void) {
+// After a crash or restart no batch remembers its staged uploads. Published files are left alone.
+export function removeStagedAttachments(dataDir: string) {
+  const directory = path.join(dataDir, 'attachments');
+  if (!fs.existsSync(directory)) return;
+  for (const name of fs.readdirSync(directory)) {
+    if (name.endsWith('.tmp')) fs.rmSync(path.join(directory, name), { force: true });
+  }
+}
+
+// Returns the stored name, or the status and message of a rejection. The caller answers, so every
+// temp file is gone before the client hears about a rejection.
+async function uploadAttachment(req: http.IncomingMessage, directory: string,
+  stage?: (temp: string, name: string) => void): Promise<string | [number, string]> {
   const type = req.headers['content-type'] ?? '';
-  if (!Object.hasOwn(IMAGE_FORMATS, type)) return sendError(res, 415, 'Unsupported image type');
-  if (Number(req.headers['content-length']) > MAX_IMAGE_BYTES) return sendError(res, 413, 'Image exceeds 10 MiB');
+  if (!Object.hasOwn(IMAGE_FORMATS, type)) return [415, 'Unsupported image type'];
+  if (Number(req.headers['content-length']) > MAX_IMAGE_BYTES) return [413, 'Image exceeds 10 MiB'];
   await fs.promises.mkdir(directory, { recursive: true, mode: 0o700 });
   const temp = path.join(directory, randomUUID() + '.tmp');
   const file = await fs.promises.open(temp, 'wx', 0o600);
@@ -547,15 +558,15 @@ async function uploadAttachment(req: http.IncomingMessage, res: http.ServerRespo
   try {
     for await (const chunk of req.iterator({ destroyOnReturn: false })) {
       size += chunk.length;
-      if (size > MAX_IMAGE_BYTES) return sendError(res, 413, 'Image exceeds 10 MiB');
+      if (size > MAX_IMAGE_BYTES) return [413, 'Image exceeds 10 MiB'];
       if (head.length < required) {
         head = Buffer.concat([head, chunk.subarray(0, required - head.length)]);
-        if (head.length === required && !validImage(type, head)) return sendError(res, 415, 'Invalid image header');
+        if (head.length === required && !validImage(type, head)) return [415, 'Invalid image header'];
       }
       hash.update(chunk);
       await file.writeFile(chunk);
     }
-    if (head.length < required) return sendError(res, 415, 'Incomplete image header');
+    if (head.length < required) return [415, 'Incomplete image header'];
     await file.close();
     const name = hash.digest('hex') + '.' + IMAGE_FORMATS[type as keyof typeof IMAGE_FORMATS];
     if (stage) {
@@ -564,10 +575,10 @@ async function uploadAttachment(req: http.IncomingMessage, res: http.ServerRespo
     } else {
       publishAttachment(temp, path.join(directory, name));
     }
-    sendJson(res, 200, { url: '/api/attachments/' + name });
+    return name;
   } finally {
     await file.close();
-    if (!staged) await fs.promises.rm(temp, { force: true });
+    if (!staged) fs.rmSync(temp, { force: true });
   }
 }
 
@@ -701,7 +712,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
     }
     try {
       if (uploading) {
-        return await uploadAttachment(req, res, attachments, batchId ? (temp, name) => {
+        const result = await uploadAttachment(req, attachments, batchId ? (temp, name) => {
           let batch = batches.get(batchId);
           if (!batch) {
             batch = { files: new Map(), timer: setTimeout(() => discard(batchId), 600_000).unref() };
@@ -709,6 +720,10 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           }
           batch.files.set(temp, name);
         } : undefined);
+        if (typeof result === 'string') return sendJson(res, 200, { url: '/api/attachments/' + result });
+        // One bad image drops its whole batch, before the client is told.
+        if (batchId) discard(batchId);
+        return sendError(res, ...result);
       }
       if (method === 'GET' && pathname.startsWith('/api/attachments/')) {
         return await downloadAttachment(res, attachments, pathname.slice('/api/attachments/'.length));

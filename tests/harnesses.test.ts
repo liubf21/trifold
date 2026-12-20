@@ -19,7 +19,7 @@ import type {
   PlanResult, RemoteSessionSummary, SessionEvent, SessionView, ReasoningEffort,
 } from '../shared/types.ts';
 import { HARNESSES } from '../shared/types.ts';
-import { createRequestHandler } from '../server/src/api/router.ts';
+import { createRequestHandler, removeStagedAttachments } from '../server/src/api/router.ts';
 import { expandAttachments, planPointContext } from '../server/src/core/context-compiler.ts';
 import { getReadyPoints } from '../server/src/core/graph.ts';
 import { HarnessRunner } from '../server/src/harnesses/runner.ts';
@@ -5312,4 +5312,30 @@ test('a rejected answer discards staged images, save-only publishes them without
   assert.equal(await (await fetch(apiUrl + url)).text(), 'GIF89a');
   assert.equal(store.getPoint(id)?.pendingQuestion?.answer, answer);
   assert.deepEqual(store.listRunsForPoint(id), []);
+});
+
+test('a rejected upload leaves no temp file and drops the images already staged in its batch', async t => {
+  const { apiUrl, store } = await httpFixture(t);
+  const dir = join(store.dataDir, 'attachments');
+  const post = (type: string, body: string) => fetch(apiUrl + '/api/attachments', {
+    method: 'POST', headers: { 'X-Trifold-Upload': 'b'.repeat(32), 'Content-Type': type }, body,
+  });
+  assert.equal((await post('image/gif', 'GIF89a')).status, 200);
+  assert.equal(readdirSync(dir).length, 1);
+  assert.equal((await post('image/gif', 'GIF88a')).status, 415);
+  assert.deepEqual(readdirSync(dir), []);
+  assert.equal((await post('image/gif', 'GIF89a')).status, 200);
+  assert.equal((await post('image/svg+xml', '<svg/>')).status, 415);
+  assert.deepEqual(readdirSync(dir), []);
+});
+
+test('startup removes staged uploads left by the last process and keeps published images', t => {
+  const { store } = fixture(t);
+  removeStagedAttachments(store.dataDir);
+  const dir = join(store.dataDir, 'attachments');
+  mkdirSync(dir);
+  const published = 'a'.repeat(64) + '.gif';
+  for (const name of [published, 'left-over.tmp']) writeFileSync(join(dir, name), 'GIF89a');
+  removeStagedAttachments(store.dataDir);
+  assert.deepEqual(readdirSync(dir), [published]);
 });
