@@ -5,6 +5,7 @@ import type { Navigation } from '../lib/navigation.ts';
 import { HarnessIcon } from './HarnessIcon.tsx';
 import { PointEffort } from './PointEffort.tsx';
 import { decisionKey, DecisionForm, type AnswerPoint } from './DecisionForm.tsx';
+import { PointDecisions } from './PointDecisions.tsx';
 import { diagnostic, EVENT_KIND_LABEL, SOURCE_LABEL, terminalResumeCommand } from '../lib/diagnostics.ts';
 import { displayTasks, goalLabel } from '../lib/starter.ts';
 import { language, tr, type Message } from '../lib/i18n.ts';
@@ -548,7 +549,7 @@ export function PointDrawer({
     >
       {/* A record of what was just saved, so it reads apart from the current result and run. */}
       <div style={{ fontWeight: 600, fontSize: 'var(--text-caption)', color: 'var(--color-muted)' }}>
-        {tr('你刚保存的决定，已写入「意图与要求」')}
+        {tr('你刚保存的决定')}
       </div>
       {savedDecision.question && (
         <div style={{ color: 'var(--color-muted)' }}>{tr('原问题：{0}', savedDecision.question)}</div>
@@ -923,6 +924,8 @@ export function PointDrawer({
             )}
           </section>
 
+          <PointDecisions key={point.id} decisions={point.decisions} />
+
           {/* Conclusion & Artifacts */}
           <section className="tf-section">
             <div
@@ -981,7 +984,7 @@ export function PointDrawer({
                   </button>
                 </div>
               </form>
-            ) : point.conclusion ? (
+            ) : point.conclusion?.summary || point.conclusion?.artifacts.length ? (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                 <ConclusionContent pointId={point.id} conclusion={point.conclusion} />
               </div>
@@ -995,8 +998,9 @@ export function PointDrawer({
                 {notDue
                   ? tr('上游完成后即可拍板。')
                   : needsDecision
-                  ? tr('请在上方回答问题，确认后会在这里显示你的决定。')
+                  ? tr('请在上方回答问题，确认后记入「你的决定」。')
                   : live ? tr('正在运行，完成后在这里显示结果。')
+                  : point.decisions.length ? tr('已拍板，见上方「你的决定」。')
                   : tr('点击下方「运行」，完成后在这里查看结果。')}
               </div>
             )}

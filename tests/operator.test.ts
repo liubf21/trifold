@@ -290,7 +290,7 @@ test('answer passes on one decision for the question that was read', async t => 
   assert.equal(code, 0);
   const result = JSON.parse(stdout);
   assert.deepEqual([result.point.status, result.runId], ['done', null], 'a gate without runs only records the decision');
-  assert.match(store.getPoint(gate)!.conclusion!.summary, /Which one\? → .*A, but "quoted"$/);
+  assert.equal(store.getPoint(gate)!.decisions.at(-1)?.answer, 'A, but "quoted"');
   const again = await cli(answer(old));
   assert.deepEqual([again.code, /already have been answered/.test(again.stderr)], [4, true]);
 });

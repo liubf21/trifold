@@ -59,14 +59,18 @@ export function starterPoint(point: Point): Point {
     ...asked, question: 'What would you add to your to-do list app?', options: asked.options.map(o => features.get(o) ?? o),
     answer: asked.answer && (features.get(asked.answer) ?? asked.answer),
   } : asked;
+  const decisions = point.decisions.map(d => d.question === starter.question ? {
+    ...d, question: 'What would you add to your to-do list app?', options: d.options.map(o => features.get(o) ?? o),
+    answer: features.get(d.answer) ?? d.answer,
+  } : d);
   const decision = starter.question + ' → 拍板决定：';
   const result = point.conclusion;
-  // Saving the initial choice appends the same decision to the brief, result and highlights.
+  // A choice saved before decisions were records added the same line to the brief, result and highlights.
   if (point.title === starter.choice.title && result?.source === 'human_edit' &&
       result.summary.startsWith(decision) && point.prompt === starter.choice.prompt + '\n\n' + result.summary) {
     const summary = 'Decision: ' + result.summary.slice(decision.length);
     return {
-      ...point, title, prompt: summary, pendingQuestion: question,
+      ...point, title, prompt: summary, pendingQuestion: question, decisions,
       conclusion: { ...result, summary, highlights: result.highlights.filter(h => !h.startsWith(decision)) },
     };
   }
@@ -75,6 +79,6 @@ export function starterPoint(point: Point): Point {
   if (!prompt) return point;
   return {
     ...point, title, prompt,
-    pendingQuestion: question,
+    pendingQuestion: question, decisions,
   };
 }

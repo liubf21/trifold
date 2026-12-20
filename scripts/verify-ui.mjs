@@ -1944,10 +1944,15 @@ function createPageChecks(fixture, width, height) {
       check($('.tf-drawer-body').scrollTop > 0, 'scroll past the upstream input before answering');
       const line = 'Approve the revised risk budget? → 拍板决定：Deploy after checking';
       const graph = await (await fetch(goalUrl + '/graph')).json();
+      const answeredAt = new Date().toISOString();
       reviewed = {
-        ...graph.points.find(p => p.id === fixture.gate.id), status: 'done', pendingQuestion: null,
-        prompt: savedPrompt + '\n\n' + line, updatedAt: new Date().toISOString(),
-        conclusion: { summary: line, highlights: [line], artifacts: [], source: 'human_edit', updatedAt: new Date().toISOString() },
+        ...graph.points.find(p => p.id === fixture.gate.id), status: 'done', pendingQuestion: null, prompt: savedPrompt,
+        updatedAt: answeredAt,
+        decisions: [{
+          question: 'Approve the revised risk budget?', options: [], answer: 'Deploy after checking', runId: null,
+          askedAt: answeredAt, answeredAt,
+        }],
+        conclusion: { summary: '', highlights: [line], artifacts: [], source: 'human_edit', updatedAt: answeredAt },
       };
       $(decision).requestSubmit();
       await wait(() => requests.length === 6, 'reviewed submission');
@@ -1958,8 +1963,9 @@ function createPageChecks(fixture, width, height) {
       const viewport = $('.tf-drawer-body').getBoundingClientRect();
       check(saved.top >= viewport.top && saved.bottom <= viewport.bottom,
         'keep the saved decision in view when the upstream input disappears');
-      check(find('.tf-drawer-body .tf-md', '拍板决定') && !find('.tf-drawer-body li', '拍板决定'),
-        'show the saved decision once in the current result, not again as a highlight');
+      check(find('.tf-drawer-body .tf-decisions', 'Deploy after checking') && !find('.tf-drawer-body', '拍板决定') &&
+        !$('#drawer-prompt').value.includes('Deploy after checking') && !!find('.tf-drawer-body', '已拍板，见上方「你的决定」。'),
+        'list the saved decision under Your decisions, not in the brief, the result or a highlight');
       await click('.tf-drawer button', '编辑结论');
       setVal($('.tf-drawer form textarea'), '');
       await click('.tf-drawer form button', '保存结论');
@@ -3220,19 +3226,153 @@ function createPageChecks(fixture, width, height) {
     setVal($('.tf-drawer form textarea'), 'Wait until Monday');
     await click('.tf-drawer form button[type="submit"]');
     await audit('revised decision', () => !!find('.tf-saved-decision', 'Wait until Monday'));
-    check(find('.tf-drawer-body .tf-md', 'Wait until Monday') && !find('.tf-drawer-body', 'Publish today') &&
+    // This Point was decided before decisions were records, so its result still ends with the old one. It is left as saved.
+    check(find('.tf-drawer-body .tf-decisions', 'Wait until Monday') && !find('.tf-drawer-body .tf-decisions', 'Publish today') &&
+      !find('.tf-drawer-body .tf-md', 'Wait until Monday') && !!find('.tf-drawer-body .tf-md', 'Publish today') &&
       !all('.tf-drawer-body li').some(li => li.textContent === 'Notes'),
-      'show only the new decision in the current result, without the highlights');
-    check($('#drawer-prompt').value.endsWith('拍板决定：Wait until Monday'), 'the brief is shown whole, as it is stored');
+      'show only the new decision under Your decisions, leave the result as saved, without the highlights');
+    check($('#drawer-prompt').value === prompt, 'a decision leaves the brief as it was');
     await drawer(fixture.session);
     check(!$('.tf-saved-decision'), 'do not carry a decision to another Point');
     await drawer(notes);
     check(!$('.tf-saved-decision'), 'returning to the Point must not restore the confirmation');
-    // Restore the brief so this human gate is open again for subsequent scenarios.
-    setVal($('#drawer-prompt'), prompt);
-    await click('.tf-drawer section button', '保存');
+    // Edit the brief and restore it, so this human gate is open again for subsequent scenarios.
+    for (const brief of [prompt + ' Check the dates.', prompt]) {
+      // The drawer takes up a saved brief a moment after showing it, which would drop an edit made in between.
+      await wait(() => {
+        if ($('#drawer-prompt').value !== brief) setVal($('#drawer-prompt'), brief);
+        return !!find('.tf-drawer section button', '保存');
+      }, 'brief edited');
+      await click('.tf-drawer section button', '保存');
+      await wait(() => !find('.tf-drawer button', '撤销'), 'brief saved');
+    }
     await wait(() => !!find('.tf-drawer form', 'Publish the notes?'), 'reopen gate after brief edit');
     await closeDrawer();
+  });
+
+  scenarios.set('your decisions', async () => {
+    const notes = { title: 'Sign off notes' };
+    const stored = async () => (await (await fetch(`/api/goals/${fixture.gate.goalId}/graph`)).json())
+      .points.find(p => p.title === notes.title);
+    const { id, goalId, taskId } = await stored();
+    const ask = async (question, pointId = id) => {
+      const res = await fetch('/api/points/' + pointId, {
+        method: 'PATCH', body: JSON.stringify({ status: 'needs_human', pendingQuestion: { question, options: [] } }),
+      });
+      if (!res.ok) throw new Error('ask: ' + await res.text());
+    };
+    const decide = async (question, answer, pointId = id) => {
+      await ask(question, pointId);
+      const res = await fetch(`/api/points/${pointId}/answer`, { method: 'POST', body: JSON.stringify({ answer, rerunPoint: false }) });
+      if (!res.ok) throw new Error('answer: ' + await res.text());
+    };
+    const box = '.tf-drawer-body .tf-decisions';
+    const title = () => find('.tf-drawer-body .tf-section-title', '你的决定');
+    const items = () => all(box + ' > .tf-decisions-item');
+    const lines = el => Math.round(el.clientHeight / parseFloat(getComputedStyle(el).lineHeight));
+    const numbered = (first, last, n) => [first, ...Array.from({ length: n }, (_, i) => `${i + 1}. Point ${i + 1} of the second cut.`), last].join('\n');
+    const question = numbered('The second cut is ready. What changed:', 'Can this cut be published?', 9);
+    const answer = numbered('Mostly, with changes:', 'Keep the theme.', 7);
+
+    await drawer(fixture.rich);
+    check(!$(box) && !title(), 'a Point without decisions has no decisions block');
+
+    if (!(await stored()).decisions.length) await decide('Publish the notes?', 'Publish on Monday');
+    await drawer(notes, 'one decision');
+    await wait(() => title()?.querySelector('.tf-meta').textContent === '1', 'one decision listed');
+    const headings = all('.tf-drawer-body .tf-section-title').map(el => el.textContent);
+    const at = headings.indexOf(title().textContent);
+    check(headings[at - 1] === '意图与要求' && headings[at + 1]?.startsWith('当前结论'), 'decisions sit between the brief and the result: ' + headings);
+    check(items().length === 1 && !$(box + ' .tf-decisions-earlier') && !$(box + ' .tf-decisions-more'),
+      'one short decision needs no earlier row and no expander');
+    check(!!find(box + ' button.tf-decisions-row', 'Publish the notes?') && !$('#drawer-prompt').value.includes('拍板决定'),
+      'the question is one line above its answer, and the brief holds no decision');
+
+    await decide('Use the short title?', 'Yes, the short one.');
+    await decide(question, answer);
+    await audit('several decisions', () => title()?.querySelector('.tf-meta').textContent === '3');
+    const asked = $(box + ' button.tf-decisions-row');
+    check(asked.textContent.includes('Can this cut be published?') && !asked.textContent.includes('What changed'),
+      'the closed question shows its last line');
+    const text = () => $(box + ' .tf-decisions-text:not([data-quoted])');
+    const more = () => text().nextElementSibling;
+    await wait(() => text().matches('[data-clipped]'), 'long answer cut');
+    check(lines(text()) === 5 && more()?.textContent === '展开全文' && more().getAttribute('aria-expanded') === 'false',
+      `a long answer shows five lines and an expander: ${lines(text())}`);
+    more().focus();
+    check(document.activeElement === more() && more().localName === 'button', 'the expander takes keyboard focus');
+    more().click();
+    await wait(() => text().matches('[data-full]'), 'answer opened');
+    check(text().scrollHeight <= text().clientHeight + 1 && text().textContent === answer && more().textContent === '收起全文',
+      'the open answer is whole and can be closed again');
+    more().click();
+    await wait(() => text().matches('[data-clipped]'), 'answer closed');
+    asked.click();
+    await wait(() => $(box + ' .tf-decisions-text[data-quoted][data-clipped]'), 'long question opened, cut to five lines');
+    const quoted = $(box + ' .tf-decisions-text[data-quoted]');
+    check(lines(quoted) === 5 && quoted.textContent === question && quoted.nextElementSibling?.textContent === '展开全文',
+      'an opened long question is cut like the answer');
+    asked.click();
+    await wait(() => !$(box + ' .tf-decisions-text[data-quoted]'), 'question closed');
+
+    const earlier = $(box + ' .tf-decisions-earlier');
+    check(earlier.textContent === '更早的 2 条' && earlier.getAttribute('aria-expanded') === 'false' && items().length === 1,
+      'earlier decisions start closed behind their count');
+    earlier.click();
+    await audit('earlier decisions', () => items().length === 3);
+    check(items()[1].textContent.includes('Yes, the short one.') && !items()[1].textContent.includes('Use the short title?') &&
+      items()[2].textContent.includes('Monday'), 'earlier decisions are one answer line each, newest first');
+    const row = items()[1].querySelector('button');
+    row.click();
+    await wait(() => row.getAttribute('aria-expanded') === 'true', 'earlier decision opened');
+    check(items()[1].textContent.split('Yes, the short one.').length === 2 && items()[1].textContent.includes('Use the short title?'),
+      'an opened earlier decision shows its answer once, then its question');
+    const page = $('.tf-drawer-body');
+    check(page.scrollWidth <= page.clientWidth + 1, 'decisions must not widen the details');
+    if (width <= 640) {
+      // Where a tap lands on a button, which reaches past the line it draws.
+      const small = all(box + ' button').filter(button => {
+        button.scrollIntoView({ block: 'center' });
+        const { left, top, height } = button.getBoundingClientRect();
+        return [-19, 19].some(dy => document.elementFromPoint(left + 6, top + height / 2 + dy)?.closest('button') !== button);
+      });
+      check(all(box + ' button').length >= 5 && !small.length,
+        'on a phone a finger gets 40px of every button in the block: ' + small.map(b => b.textContent.slice(0, 24)));
+    }
+
+    await ask('Publish the notes?');
+    await wait(() => !!find('.tf-drawer form', 'Publish the notes?'), 'gate open again');
+    await closeDrawer();
+
+    // A Point that was only ever decided has no written result. A gate after it still reviews the decision, and the list finds it.
+    const create = async (title, dependsOn) => (await (await fetch(`/api/goals/${goalId}/points`, {
+      method: 'POST', body: JSON.stringify({ taskId, title, prompt: title, dependsOn }),
+    })).json()).point.id;
+    const picked = await create('Pick a date', []);
+    const confirmed = await create('Confirm the date', [picked]);
+    try {
+      await decide('Which day suits everyone?', 'Thursday, after the review.', picked);
+      await ask('Is the date final?', confirmed);
+      await wait(() => !!find('.tf-node-card', 'Confirm the date'), 'gate after a decided Point');
+      await drawer({ title: 'Confirm the date' }, 'review a decided input');
+      const input = find('.tf-drawer-body .tf-section', '待审阅');
+      check(input?.textContent.includes('Pick a date') && !input.textContent.includes('暂无已提交的结论') &&
+        !!find('.tf-drawer-body .tf-section .tf-decisions', 'Thursday, after the review.') &&
+        !!find('.tf-drawer-body .tf-section .tf-decisions button', 'Which day suits everyone?'),
+        'a gate shows the decision of an input that has no written result');
+      await closeDrawer();
+      await view('列表');
+      const rows = '.tf-workspace-body tbody tr';
+      setVal($('input[aria-label="筛选探索点"]'), 'which day suits');
+      await audit('list filtered by a question', () => all(rows).length === 1 && !!find(rows, 'Pick a date'));
+      setVal($('input[aria-label="筛选探索点"]'), 'after the review');
+      await wait(() => all(rows).length === 1 && !!find(rows, 'Pick a date'), 'list filtered by an answer');
+      setVal($('input[aria-label="筛选探索点"]'), '');
+      await view('图谱');
+    } finally {
+      for (const pointId of [confirmed, picked]) await fetch('/api/points/' + pointId, { method: 'DELETE' });
+    }
+    await wait(() => cards() === fixture.count, 'graph restored after the decision checks');
   });
 
   scenarios.set('planner draft and keys', async () => {
@@ -5074,7 +5214,7 @@ fi
     for (const p of points) {
       const current = saved.find(s => s.id === p.id);
       if (p.id === choice.id) {
-        assert(current.prompt.startsWith(p.prompt) && current.prompt.endsWith('Complete multiple tasks'));
+        assert(current.prompt === p.prompt && current.decisions.at(-1).answer === 'Complete multiple tasks');
         assert.equal(current.status, 'done');
       } else assert.deepEqual(current, p, 'Changing language modified the starter');
     }

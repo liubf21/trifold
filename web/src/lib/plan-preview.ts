@@ -56,7 +56,7 @@ export function previewGraph(
       next.points.push({
         id, goalId, taskId: op.taskId, title: op.title, prompt: op.prompt, lockedByHuman: false,
         harness: op.harness ?? defaultHarness, model: op.model ?? null, effort: op.effort ?? null,
-        status: 'pending', conclusion: null, pendingQuestion: null, staleReason: null, staleCodes: [], version: 1,
+        status: 'pending', conclusion: null, pendingQuestion: null, decisions: [], staleReason: null, staleCodes: [], version: 1,
         activeRunId: null, lastRunId: null, spawnedByRunId: null, nativeSessionId: null, nativeSessionPath: null,
         sessionVersion: null, createdAt: at, updatedAt: at,
       });

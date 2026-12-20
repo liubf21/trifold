@@ -158,6 +158,18 @@ export interface PointQuestion {
   answer?: string;
 }
 
+/** A question a person answered on a Point. Kept apart from the brief and the result, which the answer leaves as they were. */
+export interface PointDecision {
+  /** Empty when the Point was decided without a recorded question. */
+  question: string;
+  options: string[];
+  answer: string;
+  /** The Run that asked, or null when a person set the question. */
+  runId: string | null;
+  askedAt: string;
+  answeredAt: string;
+}
+
 export interface PointConclusion {
   summary: string;
   artifacts: string[];
@@ -179,6 +191,8 @@ export interface Point {
   status: PointStatus;
   conclusion: PointConclusion | null;
   pendingQuestion: PointQuestion | null;
+  /** Oldest first. */
+  decisions: PointDecision[];
   /** Derived for gates in graph snapshots, never stored. */
   questionId?: string;
   staleReason: string | null;

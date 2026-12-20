@@ -282,7 +282,7 @@ export function forkPoint(
     const harness = overrides.harness ?? source.harness;
     const dependsOn = store.listEdges(goalId).filter(e => e.toPointId === sourcePointId).map(e => e.fromPointId);
     return store.createPoint({
-      goalId, taskId, dependsOn, lockedByHuman: source.lockedByHuman,
+      goalId, taskId, dependsOn, lockedByHuman: source.lockedByHuman, decisions: source.decisions,
       title: overrides.title ?? `${source.title} (alternative)`,
       prompt: overrides.prompt ?? source.prompt, harness,
       model: overrides.model === undefined && harness === source.harness ? source.model : overrides.model,
@@ -363,8 +363,9 @@ function patchBasis(store: StoreLike, goalId: string, ops: GraphPatchOp[]): unkn
   const doomed = new Set(ops.flatMap(op => op.op === 'delete_task' ? [op.taskId] : []));
   const named = [...ids].sort().map(id => {
     const point = store.getPoint(id);
-    if (point) return [id, point.taskId, point.title, point.prompt, point.harness, point.model, point.effort, point.lockedByHuman,
-      changed.has(id) && (point.activeRunId ?? point.status === 'running')];
+    // A decision is part of what a Point says, like its brief: a plan made before a new answer must be previewed again.
+    if (point) return [id, point.taskId, point.title, point.prompt, point.decisions, point.harness, point.model, point.effort,
+      point.lockedByHuman, changed.has(id) && (point.activeRunId ?? point.status === 'running')];
     const task = store.getTask(id);
     // A new description also outdates runs still going in the Task, which are not in the stale list.
     return [id, task?.title, task?.description, task?.archived,

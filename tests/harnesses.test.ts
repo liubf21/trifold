@@ -1487,7 +1487,7 @@ if (process.argv.includes('resume')) {
     assert.equal(resumed.sessionStrategy, 'resume_self');
     assert.equal(resumed.status, 'done');
     assert.match(resumed.compiledPrompt, /Use UTC/);
-    assert.match(store.getPoint(pointId)!.prompt, /Use UTC/);
+    assert.equal(store.getPoint(pointId)!.decisions.at(-1)?.answer, 'Use UTC');
     assert.equal(store.getPoint(pointId)?.lockedByHuman, true);
     assert.deepEqual(store.listRunsForPoint(unanswered).map(r => r.status), ['stopped']);
     assert.equal(store.getPoint(unanswered)?.status, 'needs_human');

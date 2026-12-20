@@ -3,7 +3,9 @@ import { useLayoutEffect, useRef, useState } from 'react';
 import type { Point, PointConclusion } from '../../../shared/types.ts';
 import { tr } from '../lib/i18n.ts';
 import { PointFile } from './PointFile.tsx';
+import { standingDecisions } from '../../../shared/human-gate.ts';
 import { MarkdownView } from './MarkdownView.tsx';
+import { DecisionList } from './PointDecisions.tsx';
 
 export function ReviewInputs({ inputs, onOpen, collapsible = false }: {
   inputs: Point[];
@@ -22,18 +24,23 @@ export function ReviewInputs({ inputs, onOpen, collapsible = false }: {
           {tr('待审阅')} ({inputs.length})
         </button>
       ) : <span className="tf-section-title">{tr('待审阅')}</span>}
-      {expanded && inputs.map(input => (
-        <div key={input.id} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-          <button type="button" className="tf-btn tf-btn-sm tf-btn-ghost" title={tr('跳转到 {0}', input.title)}
-            style={{ alignSelf: 'flex-start', maxWidth: '100%', padding: 0, fontWeight: 600, color: 'var(--color-link)' }}
-            onClick={() => onOpen(input)}>
-            <span className="tf-clamp-1">{input.title}</span>
-          </button>
-          {input.conclusion
-            ? <ConclusionContent pointId={input.id} conclusion={input.conclusion} preview />
-            : <span style={{ color: 'var(--color-muted)' }}>{tr('暂无已提交的结论')}</span>}
-        </div>
-      ))}
+      {expanded && inputs.map(input => {
+        // What later work reads of an input a person decided: the latest answer to each question.
+        const decided = standingDecisions(input.decisions);
+        return (
+          <div key={input.id} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <button type="button" className="tf-btn tf-btn-sm tf-btn-ghost" title={tr('跳转到 {0}', input.title)}
+              style={{ alignSelf: 'flex-start', maxWidth: '100%', padding: 0, fontWeight: 600, color: 'var(--color-link)' }}
+              onClick={() => onOpen(input)}>
+              <span className="tf-clamp-1">{input.title}</span>
+            </button>
+            {input.conclusion?.summary || input.conclusion?.artifacts.length
+              ? <ConclusionContent pointId={input.id} conclusion={input.conclusion} preview />
+              : !decided.length && <span style={{ color: 'var(--color-muted)' }}>{tr('暂无已提交的结论')}</span>}
+            <DecisionList decisions={decided} />
+          </div>
+        );
+      })}
     </Container>
   );
 }

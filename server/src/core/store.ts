@@ -37,7 +37,7 @@ export class PointRunConflictError extends Error {}
 
 const id = (prefix: string) => prefix + '_' + randomBytes(4).toString('hex');
 const now = () => new Date().toISOString();
-const jsonColumns = new Set(['conclusion', 'pendingQuestion', 'answer', 'usage', 'upstreamVersions', 'remote', 'staleCodes']);
+const jsonColumns = new Set(['conclusion', 'pendingQuestion', 'decisions', 'answer', 'usage', 'upstreamVersions', 'remote', 'staleCodes']);
 
 function normalizeStalePatch<T extends { staleReason?: string | null; staleCodes?: StaleCode[] }>(input: T): T {
   if (input.staleCodes !== undefined) {
@@ -200,7 +200,7 @@ export class TrifoldStore implements StoreLike {
         model TEXT, status TEXT NOT NULL DEFAULT 'pending'
           CHECK(status IN ('pending','running','needs_human','done','stale','failed')),
         locked_by_human INTEGER NOT NULL DEFAULT 0, conclusion TEXT, pendingQuestion TEXT, staleReason TEXT,
-        staleCodes TEXT NOT NULL DEFAULT '[]',
+        staleCodes TEXT NOT NULL DEFAULT '[]', decisions TEXT NOT NULL DEFAULT '[]',
         version INTEGER NOT NULL DEFAULT 1, activeRunId TEXT, lastRunId TEXT, spawnedByRunId TEXT,
         nativeSessionId TEXT, nativeSessionPath TEXT, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL,
         UNIQUE(goalId, id), FOREIGN KEY(goalId, taskId) REFERENCES tasks(goalId, id) ON DELETE CASCADE
@@ -281,6 +281,9 @@ export class TrifoldStore implements StoreLike {
     if (!pointColumns.has('staleCodes')) {
       this.db.exec("ALTER TABLE points ADD COLUMN staleCodes TEXT NOT NULL DEFAULT '[]'");
       this.backfillLegacyStaleCodes();
+    }
+    if (!pointColumns.has('decisions')) {
+      this.db.exec("ALTER TABLE points ADD COLUMN decisions TEXT NOT NULL DEFAULT '[]'");
     }
     if (pointColumns.has('sessionGoalVersion')) this.db.exec('ALTER TABLE points DROP COLUMN sessionGoalVersion');
     const runColumns = this.columns('runs');
@@ -700,10 +703,12 @@ export class TrifoldStore implements StoreLike {
       const timestamp = now();
       const harness = input.harness ?? this.getSettings().defaultHarness;
       const point = this.one<Point>(`
-        INSERT INTO points (id, goalId, taskId, title, prompt, harness, model, effort, locked_by_human, createdAt, updatedAt, spawnedByRunId)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`, id('p'), input.goalId, input.taskId,
+        INSERT INTO points (id, goalId, taskId, title, prompt, harness, model, effort, locked_by_human, createdAt, updatedAt,
+          spawnedByRunId, decisions)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`, id('p'), input.goalId, input.taskId,
         input.title, input.prompt, harness, input.model ?? null, pointEffort(harness, input.effort),
-        Number(input.lockedByHuman ?? false), timestamp, timestamp, input.spawnedByRunId ?? null)!;
+        Number(input.lockedByHuman ?? false), timestamp, timestamp, input.spawnedByRunId ?? null,
+        JSON.stringify(input.decisions ?? []))!;
       const edges: Edge[] = [];
       for (const fromPointId of input.dependsOn ?? []) {
         edges.push(this.createEdge({ goalId: point.goalId, fromPointId, toPointId: point.id }));
@@ -719,7 +724,7 @@ export class TrifoldStore implements StoreLike {
     const input = normalizeStalePatch(rawInput);
     const fields: (keyof Point)[] = [
       'title', 'prompt', 'harness', 'model', 'effort', 'lockedByHuman', 'taskId',
-      'status', 'conclusion', 'pendingQuestion', 'staleReason', 'staleCodes',
+      'status', 'conclusion', 'pendingQuestion', 'decisions', 'staleReason', 'staleCodes',
     ];
     return this.transaction(() => {
       const needsCurrent = input.harness !== undefined || input.effort !== undefined || input.taskId !== undefined;

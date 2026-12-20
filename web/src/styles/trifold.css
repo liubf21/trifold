@@ -2844,6 +2844,146 @@ pre {
   max-height: min(25%, 8rem);
 }
 
+/* What a person decided on this Point: one frame with hairlines inside, the latest whole and earlier ones a line each. */
+.tf-decisions-count {
+  margin-left: 8px;
+}
+
+.tf-decisions {
+  overflow: hidden;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-card);
+  background: var(--color-surface);
+  font-size: var(--text-body);
+  line-height: var(--leading-prose);
+  color: var(--color-ink);
+}
+
+.tf-decisions > * + * {
+  border-top: 1px solid var(--color-border);
+}
+
+.tf-decisions-item {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 14px;
+}
+
+/* Prefix, text, time. */
+.tf-decisions-row {
+  display: grid;
+  grid-template-columns: 1.25em minmax(0, 1fr) auto;
+  column-gap: 8px;
+  align-items: baseline;
+  width: 100%;
+  text-align: left;
+}
+
+/* An earlier answer opens in place: its button stays under the text, which can then be selected. */
+.tf-decisions-row > button {
+  display: grid;
+  grid-template-columns: subgrid;
+  grid-column: 1 / -1;
+  grid-row: 1;
+  align-items: baseline;
+  text-align: left;
+}
+
+.tf-decisions-row > button + .tf-decisions-body {
+  grid-column: 2;
+  grid-row: 1;
+  z-index: 1;
+}
+
+.tf-decisions-row > button > time {
+  grid-column: 3;
+}
+
+.tf-decisions-row > span:first-child,
+.tf-decisions-row > button > span:first-child,
+.tf-decisions-count,
+.tf-decisions time {
+  color: var(--color-faint);
+}
+
+button.tf-decisions-row,
+.tf-decisions-row[data-quoted] {
+  color: var(--color-muted);
+}
+
+.tf-decisions button {
+  cursor: pointer;
+}
+
+.tf-decisions button:focus-visible {
+  outline-offset: -2px;
+  border-radius: var(--radius-tight);
+}
+
+.tf-decisions-body {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  min-width: 0;
+}
+
+.tf-decisions-text {
+  max-height: calc(5em * var(--leading-prose));
+  overflow: hidden;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.tf-decisions-text[data-quoted] {
+  font-size: 0.8125rem;
+  color: var(--color-muted);
+}
+
+.tf-decisions-text[data-full] {
+  max-height: none;
+}
+
+.tf-decisions-text[data-clipped] {
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 1em * var(--leading-prose)), transparent);
+}
+
+.tf-decisions-more {
+  font-size: 0.8125rem;
+  color: var(--color-link);
+}
+
+.tf-decisions-earlier {
+  width: 100%;
+  padding: 9px 14px;
+  font-size: 0.8125rem;
+  color: var(--color-faint);
+  text-align: center;
+}
+
+.tf-decisions-earlier:hover,
+.tf-decisions-more:hover,
+button.tf-decisions-row:hover,
+.tf-decisions-row > button:hover {
+  color: var(--color-ink);
+}
+
+/* A finger gets 40px of every button here. The margin takes back what the padding adds, so the rows stay where they are.
+   Positioned, a button also lies over the text next to it, which would otherwise take the taps at its edge. */
+@media (width <= 640px) {
+  button.tf-decisions-row,
+  .tf-decisions-row > button,
+  .tf-decisions-more {
+    position: relative;
+    padding-block: 10px;
+    margin-block: -10px;
+  }
+
+  .tf-decisions-earlier {
+    min-height: 40px;
+  }
+}
+
 /* Beside the session a waiting decision is one line that leads to the details, where it is answered. */
 .tf-decision-bar {
   flex-shrink: 0;

@@ -102,7 +102,7 @@ export function pointPreview(point: Point, latestRun?: Run): string {
   if (point.status === 'needs_human' && point.pendingQuestion?.question) return point.pendingQuestion.question;
   if (point.status === 'stale' && point.staleReason) return diagnostic(point.staleReason);
   if (point.status === 'failed') return failureMessage(latestRun).split(/[\r\n]/, 1)[0];
-  return markdownPreview(point.conclusion?.summary || point.prompt) || '—';
+  return markdownPreview(point.conclusion?.summary || point.decisions.at(-1)?.answer || point.prompt) || '—';
 }
 
 function markdownUrl(value: string) {

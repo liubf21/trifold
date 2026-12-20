@@ -16,6 +16,7 @@ import type {
   PermissionMode,
   Point,
   PointConclusion,
+  PointDecision,
   PointQuestion,
   PointStatus,
   ReasoningEffort,
@@ -81,6 +82,7 @@ export interface CreatePointInput {
   dependsOn?: string[];
   insertBefore?: string[];
   spawnedByRunId?: string | null;
+  decisions?: PointDecision[];
 }
 
 export interface UpdatePointInput {
@@ -93,6 +95,7 @@ export interface UpdatePointInput {
   status?: PointStatus;
   conclusion?: PointConclusion | null;
   pendingQuestion?: PointQuestion | null;
+  decisions?: PointDecision[];
   staleReason?: string | null;
   staleCodes?: StaleCode[];
   taskId?: string;
