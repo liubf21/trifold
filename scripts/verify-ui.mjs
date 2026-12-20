@@ -1708,12 +1708,12 @@ function createPageChecks(fixture, width, height) {
       choose('.tf-language', 'en');
       await wait(() => document.documentElement.lang === 'en', 'English');
       const prompt = $('#drawer-prompt');
-      setVal(prompt, 'Compare [图片 2] with [图片 1]');
+      setVal(prompt, 'Compare [图片 2](before) with（[图片 1]）');
       paste(prompt, 1);
       await click('.tf-drawer .tf-btn-sm.tf-btn-primary', 'Save');
-      await audit('pasted image labels en', () => $('#drawer-prompt').value === 'Compare [图片 2] with [图片 1]\n\n[Image 3]');
+      await audit('pasted image labels en', () => $('#drawer-prompt').value === 'Compare [图片 2](before) with（[图片 1]）\n\n[Image 3]');
       const link = sent[0].answer.slice('![图片 1]'.length);
-      check(patched.at(-1) === 'Compare ![图片 2]' + link + ' with ![图片 1]' + link + '\n\n![Image 3]' + link,
+      check(patched.at(-1) === 'Compare ![图片 2]' + link + '(before) with（![图片 1]' + link + '）\n\n![Image 3]' + link,
         'saved text lost an image link: ' + patched.at(-1));
       choose('.tf-language', 'zh-CN');
       await wait(() => document.documentElement.lang === 'zh-CN', 'Chinese');

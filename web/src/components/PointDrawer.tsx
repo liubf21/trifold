@@ -437,7 +437,7 @@ export function PointDrawer({
     setSavingPrompt(true);
     try {
       await onUpdatePoint(point.id, {
-        prompt: showImageLinks(promptDraft, savedPrompt.urls),
+        prompt: showImageLinks(promptDraft, savedPrompt.images),
         images: images.files,
         lockedByHuman: true,
       });
@@ -918,7 +918,7 @@ export function PointDrawer({
             )}
             {savedImages && <div className="tf-pasted-images">
               {Array.from(new Set(savedImages), path => <PointFile key={path} pointId={point.id} path={path}
-                alt={Array.from(savedPrompt.urls).find(([, url]) => url === path)?.[0].slice(1, -1)} />)}
+                alt={Array.from(savedPrompt.images).find(([, image]) => image.endsWith(`(${path})`))?.[0].slice(1, -1)} />)}
             </div>}
             {images.preview(savingPrompt || actionBusy === 'run')}
             {promptDirty && blastPoints.length > 0 && (
