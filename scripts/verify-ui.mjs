@@ -2278,11 +2278,16 @@ function createPageChecks(fixture, width, height) {
       await click('.tf-timeline-tools button', '关键步骤');
       await wait(() => !!$('.tf-decision-bar') && session.reads > 0, 'the asking run');
       // The timeline is reopened while the answer is still on its way. A rejected answer brings the asking run back.
-      session.beforeAnswer = slow(false);
-      session.reads = 0;
+      // The answer is held, so the check cannot race its return. Reads are counted from the moment it is on its way.
+      let reads, reject;
+      session.beforeAnswer = () => new Promise(resolve => { reads = session.reads; reject = () => resolve(false); });
       await answerFromSession('Approve');
-      await new Promise(resolve => setTimeout(resolve, 150));
-      check(session.reads === 0, 'nothing is read while the answer is sent, reads=' + session.reads);
+      await wait(() => !!reject, 'the answer on its way');
+      await frame();
+      await frame();
+      check(session.reads === reads, 'nothing is read while the answer is sent, reads=' + (session.reads - reads));
+      session.reads = 0;
+      reject();
       await wait(() => !!find('.tf-toast', 'Decision rejected') && session.reads > 0, 'the asking run after a rejected answer');
       check(!!$('.tf-decision-bar') && !find('.tf-resume-anchor button', '查看前序轨迹'), 'a rejected answer must leave the asking run current');
       find('.tf-toast', 'Decision rejected').querySelector('button').click();
