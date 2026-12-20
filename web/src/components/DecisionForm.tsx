@@ -1,4 +1,5 @@
 import { usePastedImages } from './PastedImages.tsx';
+import { nextImageNumber } from '../lib/attachments.ts';
 import { useEffect, useState, type ReactNode } from 'react';
 import { Loader2 } from 'lucide-react';
 import type { Point } from '../../../shared/types.ts';
@@ -7,7 +8,7 @@ import { tr } from '../lib/i18n.ts';
 
 export type AnswerPoint = (
   pointId: string,
-  body: { answer: string; rerunPoint: boolean; questionId: string; images?: File[] },
+  body: { answer: string; rerunPoint: boolean; questionId: string; images?: File[]; firstImage?: number },
 ) => Promise<Point | false>;
 
 // Context edits require a fresh confirmation, not a new draft. Replacing the question resets both.
@@ -55,7 +56,7 @@ export function DecisionForm({
     if (!point.questionId || (!answer && !hasImages) || busy) return;
     setSubmitting(run ? 'run' : 'save');
     try {
-      if (await onAnswer(point.id, { answer, rerunPoint: run, images: images.files, questionId: point.questionId })) {
+      if (await onAnswer(point.id, { answer, rerunPoint: run, images: images.files, firstImage: nextImageNumber(point.prompt), questionId: point.questionId })) {
         // The form is often gone by now, so do not leave this to its next render.
         drafts.delete(draftKey);
         images.setFiles([]);

@@ -1,6 +1,7 @@
 import { ATTACHMENT_URL } from '../../../shared/types.ts';
 import { PointFile } from './PointFile.tsx';
 import { usePastedImages } from './PastedImages.tsx';
+import { hideImageLinks, showImageLinks } from '../lib/attachments.ts';
 import type { Navigation } from '../lib/navigation.ts';
 import { HarnessIcon } from './HarnessIcon.tsx';
 import { PointEffort } from './PointEffort.tsx';
@@ -281,15 +282,17 @@ export function PointDrawer({
 
   // Unified intent/brief editing + human lock toggle
   const [actionBusy, setActionBusy] = useState<string | null>(null);
-  const [promptDraft, setPromptDraft] = useState(original.prompt);
+  // The box shows `[图片 1]` where the saved text holds an image link.
+  const savedPrompt = useMemo(() => hideImageLinks(original.prompt), [original.prompt]);
+  const [promptDraft, setPromptDraft] = useState(savedPrompt.shown);
   const [savingPrompt, setSavingPrompt] = useState(false);
   const [togglingLock, setTogglingLock] = useState(false);
   useEffect(() => {
-    setPromptDraft(original.prompt);
-  }, [point.id, original.prompt]);
+    setPromptDraft(savedPrompt.shown);
+  }, [point.id, savedPrompt]);
   const savedImages = point.prompt.match(ATTACHMENT_URL);
   const images = usePastedImages([], gated ? tr('请在拍板答复框中粘贴图片。') : '');
-  const promptDirty = promptDraft !== original.prompt || images.files.length > 0;
+  const promptDirty = promptDraft !== savedPrompt.shown || images.files.length > 0;
   const runLabel = latestRun ? tr('重跑') : tr('运行');
   const savingLabel = language() === 'en' ? tr('保存…') : '保存中…';
   const actionLabel = savingPrompt ? savingLabel : !promptDirty ? runLabel
@@ -434,7 +437,7 @@ export function PointDrawer({
     setSavingPrompt(true);
     try {
       await onUpdatePoint(point.id, {
-        prompt: promptDraft,
+        prompt: showImageLinks(promptDraft, savedPrompt.urls),
         images: images.files,
         lockedByHuman: true,
       });
@@ -889,7 +892,7 @@ export function PointDrawer({
                     type="button"
                     className="tf-btn tf-btn-sm tf-btn-ghost"
                     disabled={savingPrompt}
-                    onClick={() => { setPromptDraft(original.prompt); images.setFiles([]); }}
+                    onClick={() => { setPromptDraft(savedPrompt.shown); images.setFiles([]); }}
                   >
                     {tr('撤销')}
                   </button>
@@ -914,7 +917,8 @@ export function PointDrawer({
               </>
             )}
             {savedImages && <div className="tf-pasted-images">
-              {Array.from(new Set(savedImages), path => <PointFile key={path} pointId={point.id} path={path} />)}
+              {Array.from(new Set(savedImages), path => <PointFile key={path} pointId={point.id} path={path}
+                alt={Array.from(savedPrompt.urls).find(([, url]) => url === path)?.[0].slice(1, -1)} />)}
             </div>}
             {images.preview(savingPrompt || actionBusy === 'run')}
             {promptDirty && blastPoints.length > 0 && (

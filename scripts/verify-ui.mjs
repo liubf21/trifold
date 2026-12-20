@@ -1642,7 +1642,9 @@ function createPageChecks(fixture, width, height) {
     const { fetch } = window;
     let created;
     const sent = [];
+    const patched = [];
     window.fetch = async (path, init) => {
+      if (init?.method === 'PATCH' && path.includes('/api/points/')) patched.push(JSON.parse(init.body).prompt);
       if (init?.method === 'POST' && path.endsWith('/points')) {
         const response = await fetch(path, init);
         created = (await response.clone().json()).point.id;
@@ -1689,7 +1691,9 @@ function createPageChecks(fixture, width, height) {
       $('#cp-prompt').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true }));
       const saved = '.tf-drawer .tf-thumbnail img[src^="/api/attachments/"]';
       await audit('saved image', () => !$('#cp-prompt') && $(saved)?.naturalWidth === 160);
-      check($('#drawer-prompt').value === sent[0].answer && sent.length === 1, 'image-only create started a run or lost image');
+      // The box and the thumbnail name the image; nobody reads the link itself.
+      check($('#drawer-prompt').value === '[图片 1]' && $(saved).alt === '图片 1' && sent.length === 1 &&
+        !$('.tf-drawer-body').innerText.includes('/api/attachments/'), 'image-only create started a run, lost image or shows its link');
       check(!!find('.tf-point-actions button:enabled', '运行'), 'saved image cannot run');
       await click('.tf-drawer .tf-thumbnail');
       await audit('saved preview', () => $('.tf-image-preview[open] img')?.naturalWidth === 160);
@@ -1698,8 +1702,21 @@ function createPageChecks(fixture, width, height) {
       await wait(() => !!$('.tf-pasted-images .tf-icon-btn'), 'paste into existing Cursor point');
       check(!!find('.tf-point-actions button:enabled', '保存并运行'), 'draft image cannot run');
       await click('.tf-drawer .tf-btn-sm.tf-btn-primary', '保存');
-      await audit('cursor save only', () => $('#drawer-prompt').value === sent[0].answer + '\n\n' + sent[0].answer &&
+      await audit('cursor save only', () => $('#drawer-prompt').value === '[图片 1]\n\n[图片 2]' &&
         !$('.tf-pasted-images .tf-icon-btn') && sent.length === 1);
+      // A later paste continues the numbering, in the language of the interface. Edited text keeps its images.
+      choose('.tf-language', 'en');
+      await wait(() => document.documentElement.lang === 'en', 'English');
+      const prompt = $('#drawer-prompt');
+      setVal(prompt, 'Compare [图片 2] with [图片 1]');
+      paste(prompt, 1);
+      await click('.tf-drawer .tf-btn-sm.tf-btn-primary', 'Save');
+      await audit('pasted image labels en', () => $('#drawer-prompt').value === 'Compare [图片 2] with [图片 1]\n\n[Image 3]');
+      const link = sent[0].answer.slice('![图片 1]'.length);
+      check(patched.at(-1) === 'Compare ![图片 2]' + link + ' with ![图片 1]' + link + '\n\n![Image 3]' + link,
+        'saved text lost an image link: ' + patched.at(-1));
+      choose('.tf-language', 'zh-CN');
+      await wait(() => document.documentElement.lang === 'zh-CN', 'Chinese');
       await closeDrawer();
       await fetch('/api/points/' + created, { method: 'DELETE' });
     } finally { window.fetch = fetch; }
