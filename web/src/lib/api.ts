@@ -1,7 +1,7 @@
 import { nextImageNumber } from './attachments.ts';
 import { tr } from './i18n.ts';
 import { useEffect, useRef, useState } from 'react';
-import type { MovePointInput, MovePointResult, RunReadyResult, UpdateGoalInput, UpdateSettingsInput, UpdateTaskInput } from '../../../shared/interfaces.ts';
+import type { MovePointInput, MovePointResult, MoveTaskInput, MoveTaskResult, RunReadyResult, UpdateGoalInput, UpdateSettingsInput, UpdateTaskInput } from '../../../shared/interfaces.ts';
 import type {
   CommitOrganizedGoalsResult,
   Edge,
@@ -220,6 +220,13 @@ export function updateTask(
 export function deleteTask(taskId: string): Promise<{ ok: true }> {
   return requestJson<{ ok: true }>(`/api/tasks/${encodeURIComponent(taskId)}`, {
     method: 'DELETE',
+  });
+}
+
+export function moveTask(taskId: string, body: MoveTaskInput): Promise<MoveTaskResult> {
+  return requestJson<MoveTaskResult>(`/api/tasks/${encodeURIComponent(taskId)}/move`, {
+    method: 'POST',
+    body: JSON.stringify(body),
   });
 }
 

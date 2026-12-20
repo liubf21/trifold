@@ -58,6 +58,7 @@ const usage = `Usage: trifold [--host <host>] [--port <port>] [--data-dir <dir>]
                  [--gate --question '...' [--options 'A|B']]
   unlink <fromPointId> <toPointId>
   move <pointId> [--task <id>] [--goal <id>]
+  move <taskId> --goal <id>  Move a Task (with its Points and internal dependencies) to another Goal
   fork <pointId> [--title] [--prompt] [--harness] [--model] [--effort <level|default>]  Copy a Point with its dependencies
   delete <goalId | taskId | pointId> [--yes]  Show what would be lost, or delete it with --yes
   settings [--model <harness>=<model>]... [--effort <level>] [--default-harness <kind>] [--max-auto-spawns N]

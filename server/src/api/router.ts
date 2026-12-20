@@ -9,7 +9,7 @@ import { pipeline } from 'node:stream/promises';
 import { fileURLToPath, URL } from 'node:url';
 import type {
   CreateGoalInput, CreatePointInput, EventBusLike, HarnessRunnerLike, InheritStrategy, MovePointInput,
-  UpdateGoalInput, UpdatePointInput, UpdateTaskInput,
+  MoveTaskInput, UpdateGoalInput, UpdatePointInput, UpdateTaskInput,
 } from '../../../shared/interfaces.ts';
 import {
   ATTACHMENT_NAME, IMAGE_FORMATS, MAX_IMAGE_BYTES, AUTO_SPAWNS, CONCURRENCY, isAutoSpawnLimit, isConcurrencyLimit, isHarness, isReasoningEffort, isStaleCode, PERMISSION_MODES, POINT_STATUSES, REASONING_EFFORTS, SESSION_EVENT_KINDS,
@@ -334,12 +334,15 @@ function graphWorkerRun(store: TransactionalStore, goalId: string, req: http.Inc
 }
 
 function activeMoveConflict(
-  point: { status: string; activeRunId: string | null },
-  runner: HarnessRunnerLike,
+  point: { id: string; status: string; activeRunId: string | null },
+  runner: Pick<HarnessRunnerLike, 'getLiveRunIds'> & { isLaunching?: (pointId: string) => boolean },
 ): string | null {
   // An early commit can change status before the active process exits.
   if (point.activeRunId && runner.getLiveRunIds().includes(point.activeRunId)) {
     return 'Stop the live run before moving this point';
+  }
+  if (runner.isLaunching?.(point.id)) {
+    return 'Stop the launching run before moving this point';
   }
   if (point.status === 'running' || point.activeRunId) return 'Cannot move a point with an active run';
   return null;
@@ -1338,69 +1341,116 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
         }
       }
 
-      // /api/tasks/:taskId
-      const taskMatch = pathname.match(/^\/api\/tasks\/([^/]+)$/);
+      // /api/tasks/:taskId[/move]
+      const taskMatch = pathname.match(/^\/api\/tasks\/([^/]+)(?:\/(move))?$/);
       if (taskMatch) {
         const taskId = decodeURIComponent(taskMatch[1]);
-        const existing = store.getTask(taskId);
-        if (!existing) return sendError(res, 404, 'Task not found');
-        if (method === 'PATCH') {
-          const body = await readJsonBody<{ title?: unknown; description?: unknown; archived?: unknown } & GraphCaller>(req);
-          const patch: UpdateTaskInput = {};
-          if (body.archived !== undefined) {
-            if (typeof body.archived !== 'boolean') return sendError(res, 400, 'archived must be a boolean');
-            patch.archived = body.archived;
+        const sub = taskMatch[2] || '';
+        if (sub === 'move' && method === 'POST') {
+          const body = await readJsonBody<MoveTaskInput>(req);
+          if (body?.targetGoalId === undefined) {
+            return sendError(res, 400, 'targetGoalId is required');
           }
-          if (body.title !== undefined) {
-            if (typeof body.title !== 'string' || !body.title.trim()) {
-              return sendError(res, 400, 'title must be a non-empty string');
-            }
-            patch.title = body.title.trim();
+          if (typeof body.targetGoalId !== 'string' || !body.targetGoalId.trim()) {
+            return sendError(res, 400, 'targetGoalId must be a non-empty string');
           }
-          if (body.description !== undefined) {
-            if (typeof body.description !== 'string') {
-              return sendError(res, 400, 'description must be a string');
-            }
-            patch.description = body.description.trim();
-          }
+          const targetGoalId = body.targetGoalId.trim();
           const result = store.transaction(() => {
             const current = store.getTask(taskId);
             if (!current) return null;
-            const run = graphWorkerRun(store, current.goalId, req, body);
-            if (run && (body.title !== undefined || body.description !== undefined)) {
-              throw new InvalidRequestError('Workers may only archive or restore a task');
+            const live = new Set(runner.getLiveRunIds());
+            const taskPoints = store.listPoints(current.goalId).filter(p => p.taskId === taskId);
+            for (const point of taskPoints) {
+              if (point.activeRunId && live.has(point.activeRunId)) {
+                return 'Stop live runs in this task before moving it';
+              }
+              if (runner.isLaunching(point.id)) {
+                return 'Stop launching runs in this task before moving it';
+              }
+              if (point.status === 'running' || point.activeRunId ||
+                  (live.size && store.listRunsForPoint(point.id).some(run => live.has(run.id)))) {
+                return 'Cannot move a task with an active run';
+              }
             }
-            if (run && patch.archived && !current.archived && store.getGoal(current.goalId)?.autoAdvance &&
-                store.listPoints(current.goalId).some(p => p.taskId === taskId && p.status === 'failed')) {
-              throw new WorkerConflictError('This Task has a failed Point that pauses the Goal. A person must archive it');
-            }
-            const task = store.updateTask(taskId, patch)!;
-            const staledPointIds = task.description !== current.description
-              ? propagateTaskStale(store, current.goalId, taskId, TASK_DESCRIPTION_CHANGED)
-              : [];
-            return { task, staledPointIds, run, archivedChanged: patch.archived !== undefined && task.archived !== current.archived };
+            return store.moveTask(taskId, { targetGoalId });
           });
           if (!result) return sendError(res, 404, 'Task not found');
-          if (result.run && result.archivedChanged) {
-            publishGraphOp(result.run, {
-              title: result.task.archived ? 'Agent 归档任务泳道 (archive-task)' : 'Agent 恢复任务泳道 (restore-task)',
-              text: `${result.task.title} (${result.task.id})`,
-            });
+          if (typeof result === 'string') return sendError(res, 409, result);
+          eventBus.publish({ type: 'graph.changed', goalId: result.sourceGoalId });
+          if (result.targetGoalId !== result.sourceGoalId) {
+            eventBus.publish({ type: 'graph.changed', goalId: result.targetGoalId });
           }
-          eventBus.publish({ type: 'graph.changed', goalId: existing.goalId });
-          sendJson(res, 200, { task: result.task, staledPointIds: result.staledPointIds });
+          sendJson(res, 200, result);
           return;
         }
-        if (method === 'DELETE') {
-          if (idleOnly) {
-            deleteIdle(() => store.listPoints(existing.goalId).filter(p => p.taskId === taskId), () => store.deleteTask(taskId));
-          } else await withoutAutoAdvance(existing.goalId, async () => {
-            await stopForCascade(existing.goalId, taskId);
-            store.deleteTask(taskId);
-          });
-          eventBus.publish({ type: 'graph.changed', goalId: existing.goalId });
-          sendJson(res, 200, { ok: true });
-          return;
+        if (!sub) {
+          const existing = store.getTask(taskId);
+          if (!existing) return sendError(res, 404, 'Task not found');
+          if (method === 'PATCH') {
+            const body = await readJsonBody<{ title?: unknown; description?: unknown; archived?: unknown } & GraphCaller>(req);
+            const patch: UpdateTaskInput = {};
+            if (body.archived !== undefined) {
+              if (typeof body.archived !== 'boolean') return sendError(res, 400, 'archived must be a boolean');
+              patch.archived = body.archived;
+            }
+            if (body.title !== undefined) {
+              if (typeof body.title !== 'string' || !body.title.trim()) {
+                return sendError(res, 400, 'title must be a non-empty string');
+              }
+              patch.title = body.title.trim();
+            }
+            if (body.description !== undefined) {
+              if (typeof body.description !== 'string') {
+                return sendError(res, 400, 'description must be a string');
+              }
+              patch.description = body.description.trim();
+            }
+            const result = store.transaction(() => {
+              const current = store.getTask(taskId);
+              if (!current) return null;
+              const run = graphWorkerRun(store, current.goalId, req, body);
+              if (run && (body.title !== undefined || body.description !== undefined)) {
+                throw new InvalidRequestError('Workers may only archive or restore a task');
+              }
+              if (run && patch.archived && !current.archived && store.getGoal(current.goalId)?.autoAdvance &&
+                  store.listPoints(current.goalId).some(p => p.taskId === taskId && p.status === 'failed')) {
+                throw new WorkerConflictError('This Task has a failed Point that pauses the Goal. A person must archive it');
+              }
+              const task = store.updateTask(taskId, patch)!;
+              const staledPointIds = task.description !== current.description
+                ? propagateTaskStale(store, current.goalId, taskId, TASK_DESCRIPTION_CHANGED)
+                : [];
+              return { task, staledPointIds, run, archivedChanged: patch.archived !== undefined && task.archived !== current.archived };
+            });
+            if (!result) return sendError(res, 404, 'Task not found');
+            if (result.run && result.archivedChanged) {
+              publishGraphOp(result.run, {
+                title: result.task.archived ? 'Agent 归档任务泳道 (archive-task)' : 'Agent 恢复任务泳道 (restore-task)',
+                text: `${result.task.title} (${result.task.id})`,
+              });
+            }
+            eventBus.publish({ type: 'graph.changed', goalId: result.task.goalId });
+            sendJson(res, 200, { task: result.task, staledPointIds: result.staledPointIds });
+            return;
+          }
+          if (method === 'DELETE') {
+            if (idleOnly) {
+              deleteIdle(() => store.listPoints(existing.goalId).filter(p => p.taskId === taskId), () => store.deleteTask(taskId));
+            } else await withoutAutoAdvance(existing.goalId, async () => {
+              await stopForCascade(existing.goalId, taskId);
+              store.transaction(() => {
+                const current = store.getTask(taskId);
+                if (!current) return;
+                if (current.goalId !== existing.goalId) {
+                  throw new WorkerConflictError('Task moved to another goal during deletion; retry if you still want to delete it');
+                }
+                store.deleteTask(taskId);
+              });
+            });
+            eventBus.publish({ type: 'graph.changed', goalId: existing.goalId });
+            sendJson(res, 200, { ok: true });
+            return;
+          }
         }
       }
 

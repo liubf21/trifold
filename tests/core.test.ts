@@ -1822,6 +1822,232 @@ test('Point move rejects invalid destinations and running or still-active Points
   assert.deepEqual(store.getPoint(p.id), committed);
 });
 
+test('cross-goal Task move preserves internal DAG and cross-reads, removes boundary links, stales external descendants and detaches sessions', async t => {
+  const { store, goalId, task: otherTask, run, request, eventBus } = apiFixture(t);
+  const movedTask = store.createTask({ goalId, title: 'Feature lane', description: 'LANE_RULES' });
+  const extIn = store.createPoint({ goalId, taskId: otherTask.id, title: 'External input', prompt: 'in' }).point;
+  const p1 = store.createPoint({ goalId, taskId: movedTask.id, title: 'Step 1', prompt: 'one', dependsOn: [extIn.id] }).point;
+  const extMid = store.createPoint({ goalId, taskId: otherTask.id, title: 'External bridge', prompt: 'mid', dependsOn: [p1.id] }).point;
+  const p2 = store.createPoint({ goalId, taskId: movedTask.id, title: 'Step 2', prompt: 'two', dependsOn: [p1.id, extMid.id] }).point;
+  const p3 = store.createPoint({ goalId, taskId: movedTask.id, title: 'Step 3', prompt: 'three', dependsOn: [p2.id] }).point;
+  const extOut = store.createPoint({ goalId, taskId: otherTask.id, title: 'External consumer', prompt: 'out', dependsOn: [p2.id] }).point;
+  const extGate = store.createPoint({ goalId, taskId: otherTask.id, title: 'External gate', prompt: 'decide', dependsOn: [extOut.id] }).point;
+
+  const r1 = run(p1);
+  store.updateRun(r1.id, { status: 'done', nativeSessionId: 'sess-p1' });
+  store.updatePoint(p1.id, { lockedByHuman: true });
+  store.updatePointRuntime(p1.id, {
+    status: 'done', conclusion, lastRunId: r1.id, nativeSessionId: 'sess-p1', sessionVersion: p1.version,
+  });
+  const r2 = run(p2);
+  store.updateRun(r2.id, { status: 'done', nativeSessionId: 'sess-p2' });
+  store.updatePointRuntime(p2.id, {
+    status: 'done', conclusion, lastRunId: r2.id, nativeSessionId: 'sess-p2', sessionVersion: p2.version,
+  });
+  store.updatePointRuntime(extIn.id, { status: 'done', conclusion });
+  store.updatePointRuntime(extMid.id, { status: 'done', conclusion });
+  store.updatePointRuntime(extOut.id, { status: 'done', conclusion });
+  const ts = new Date().toISOString();
+  store.updatePointRuntime(extGate.id, {
+    status: 'done',
+    conclusion: { summary: 'Ship', artifacts: [], highlights: [], source: 'human_edit', updatedAt: ts },
+    pendingQuestion: { question: 'Ship?', options: ['Ship', 'Hold'], askedAt: ts, answeredAt: ts, answer: 'Ship' },
+  });
+
+  // Internal cross-read (p2 -> p1) should survive; boundary cross-reads (p1 -> extIn, extOut -> p2) should drop.
+  store.recordCrossRead({ callerPointId: p2.id, targetPointId: p1.id, level: 'card' });
+  store.recordCrossRead({ callerPointId: p1.id, targetPointId: extIn.id, level: 'card' });
+  store.recordCrossRead({ callerPointId: extOut.id, targetPointId: p2.id, level: 'card' });
+  store.recordCrossRead({ callerPointId: extGate.id, targetPointId: extOut.id, level: 'card' });
+
+  const targetGoal = store.createGoal({ title: 'Target Project', description: 'TARGET_RULES', cwd: '/workspace/target' });
+  const existingTargetTask = store.createTask({ goalId: targetGoal.id, title: 'Existing lane' });
+
+  const published: string[] = [];
+  const origPublish = eventBus.publish.bind(eventBus);
+  eventBus.publish = ev => {
+    if (ev.type === 'graph.changed' && ev.goalId) published.push(ev.goalId);
+    return origPublish(ev);
+  };
+
+  const result = await request('POST', `tasks/${movedTask.id}/move`, { targetGoalId: targetGoal.id });
+  assert.equal(result.sourceGoalId, goalId);
+  assert.equal(result.targetGoalId, targetGoal.id);
+  assert.equal(result.task.id, movedTask.id);
+  assert.equal(result.task.goalId, targetGoal.id);
+  assert.equal(result.task.position, existingTargetTask.position + 1);
+  assert.deepEqual(result.movedPointIds, [p1.id, p2.id, p3.id]);
+  assert.equal(result.preservedEdgeCount, 2);
+  assert.equal(result.removedEdgeCount, 4);
+  assert.deepEqual(new Set(result.staledPointIds), new Set([extMid.id, extOut.id, extGate.id]));
+  assert.deepEqual(published, [goalId, targetGoal.id]);
+
+  // Source Goal keeps only external Points, external edges, and external cross-reads; external descendants are stale/reopened.
+  const source = store.getGoalGraphSnapshot(goalId, [])!;
+  assert.ok(!source.tasks.some(entry => entry.id === movedTask.id));
+  assert.deepEqual(source.points.map(p => p.id), [extIn.id, extMid.id, extOut.id, extGate.id]);
+  assert.deepEqual(source.edges.map(e => [e.fromPointId, e.toPointId]), [[extOut.id, extGate.id]]);
+  assert.deepEqual(source.crossReads.map(r => [r.callerPointId, r.targetPointId]), [[extGate.id, extOut.id]]);
+  assert.equal(store.getPoint(extIn.id)?.status, 'done');
+  assert.equal(store.getPoint(extMid.id)?.status, 'stale');
+  assert.equal(store.getPoint(extMid.id)?.staleReason, `任务「${movedTask.title}」已移出当前目标`);
+  assert.equal(store.getPoint(extOut.id)?.status, 'stale');
+  assert.equal(store.getPoint(extGate.id)?.status, 'needs_human');
+  assert.equal(store.listRunsForGoal(goalId).length, 0);
+
+  // Target Goal receives the Task, all its Points (statuses preserved, sessions detached), internal edges, internal cross-reads, and Runs.
+  const target = store.getGoalGraphSnapshot(targetGoal.id, [])!;
+  assert.deepEqual(target.tasks.map(entry => entry.id), [existingTargetTask.id, movedTask.id]);
+  assert.deepEqual(target.points.map(p => p.id), [p1.id, p2.id, p3.id]);
+  assert.deepEqual(target.edges.map(e => [e.fromPointId, e.toPointId]), [[p1.id, p2.id], [p2.id, p3.id]]);
+  assert.deepEqual(target.crossReads.map(r => [r.callerPointId, r.targetPointId]), [[p2.id, p1.id]]);
+  for (const id of [p1.id, p2.id]) {
+    const movedPoint = store.getPoint(id)!;
+    assert.equal(movedPoint.status, 'done');
+    assert.equal(movedPoint.goalId, targetGoal.id);
+    assert.equal(movedPoint.nativeSessionId, null);
+    assert.equal(movedPoint.nativeSessionPath, null);
+    assert.equal(movedPoint.sessionVersion, null);
+  }
+  assert.equal(store.getPoint(p1.id)?.lockedByHuman, true);
+  assert.equal(store.getPoint(p1.id)?.lastRunId, r1.id);
+  assert.equal(store.getPoint(p3.id)?.status, 'pending');
+  assert.deepEqual(target.runsByPoint[p1.id].map(r => [r.id, r.goalId]), [[r1.id, targetGoal.id]]);
+  assert.deepEqual(target.runsByPoint[p2.id].map(r => [r.id, r.goalId]), [[r2.id, targetGoal.id]]);
+
+  // Pending downstream Point in target Goal compiles fresh with target Goal context and card_and_read for moved upstream.
+  const plan = await request('GET', `points/${p3.id}/context?mode=auto`);
+  assert.equal(plan.sessionStrategy, 'fresh');
+  assert.equal(plan.inheritFromPointId, null);
+  assert.equal(plan.upstreams[0].delivery, 'card_and_read');
+  assert.ok(plan.compiledPrompt.includes('TARGET_RULES'));
+  assert.ok(plan.compiledPrompt.includes('LANE_RULES'));
+  assert.ok(plan.compiledPrompt.includes('Workspace cwd: /workspace/target'));
+
+  const db = new DatabaseSync(join(store.dataDir, 'trifold.sqlite'));
+  try {
+    assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
+  } finally {
+    db.close();
+  }
+});
+
+test('Task move handles empty tasks, archived tasks, same-goal no-op, rollback and validation/conflict errors', async t => {
+  const { store, goalId, task, point, run, request, runner } = apiFixture(t);
+  const targetGoalId = store.createGoal({ title: 'Destination' }).id;
+
+  // Empty archived task moves cleanly and retains archived state.
+  const emptyArchived = store.createTask({ goalId, title: 'Archived empty' });
+  store.updateTask(emptyArchived.id, { archived: true });
+  const movedEmpty = await request('POST', `tasks/${emptyArchived.id}/move`, { targetGoalId });
+  assert.equal(movedEmpty.task.goalId, targetGoalId);
+  assert.equal(movedEmpty.task.archived, true);
+  assert.deepEqual(movedEmpty.movedPointIds, []);
+  assert.equal(movedEmpty.preservedEdgeCount, 0);
+  assert.equal(movedEmpty.removedEdgeCount, 0);
+  assert.deepEqual(movedEmpty.staledPointIds, []);
+
+  // Same-goal move is a no-op that preserves native session bindings.
+  const p = point('Stay');
+  const r = run(p);
+  store.updatePointRuntime(p.id, { status: 'done', conclusion, lastRunId: r.id, nativeSessionId: 'keep-me', sessionVersion: p.version });
+  const noop = await request('POST', `tasks/${task.id}/move`, { targetGoalId: goalId });
+  assert.deepEqual(noop.movedPointIds, []);
+  assert.equal(store.getPoint(p.id)?.nativeSessionId, 'keep-me');
+
+  // Validation and 404 checks.
+  for (const body of [{}, { targetGoalId: '' }, { targetGoalId: '   ' }, { targetGoalId: 123 }]) {
+    await request('POST', `tasks/${task.id}/move`, body, 400);
+  }
+  await request('POST', `tasks/${task.id}/move`, { targetGoalId: 'g_missing' }, 404);
+  await request('POST', 'tasks/t_missing/move', { targetGoalId }, 404);
+
+  // Active run conflicts refuse the move without mutating anything.
+  const running = store.updatePoint(p.id, { status: 'running' })!;
+  await request('POST', `tasks/${task.id}/move`, { targetGoalId }, 409);
+  assert.equal(store.getTask(task.id)?.goalId, goalId);
+  assert.deepEqual(store.getPoint(p.id), running);
+
+  const committedWithActiveRun = store.updatePointRuntime(p.id, { status: 'done', activeRunId: r.id })!;
+  await request('POST', `tasks/${task.id}/move`, { targetGoalId }, 409);
+  assert.equal(store.getTask(task.id)?.goalId, goalId);
+  assert.deepEqual(store.getPoint(p.id), committedWithActiveRun);
+
+  // Clear active run, then verify pending launch (isLaunching) refuses both Task and Point moves.
+  const idle = store.updatePointRuntime(p.id, { activeRunId: null })!;
+  const launchMock = t.mock.method(runner, 'isLaunching', (pointId: string) => pointId === p.id);
+  try {
+    await request('POST', `tasks/${task.id}/move`, { targetGoalId }, 409);
+    assert.equal(store.getTask(task.id)?.goalId, goalId);
+    assert.deepEqual(store.getPoint(p.id), idle);
+    await request('POST', `points/${p.id}/move`, { targetGoalId }, 409);
+    assert.deepEqual(store.getPoint(p.id), idle);
+  } finally {
+    launchMock.mock.restore();
+  }
+
+  // Verify atomic rollback if updating runs fails.
+  const sourceBefore = store.getGoalGraphSnapshot(goalId, [])!;
+  const targetBefore = store.getGoalGraphSnapshot(targetGoalId, [])!;
+  const db = new DatabaseSync(join(store.dataDir, 'trifold.sqlite'));
+  try {
+    db.exec(`CREATE TRIGGER reject_task_move BEFORE UPDATE OF goalId ON runs
+      BEGIN SELECT RAISE(ABORT, 'Task run update rejected'); END`);
+    assert.throws(() => store.moveTask(task.id, { targetGoalId }), /Task run update rejected/);
+    assert.deepEqual(store.getGoalGraphSnapshot(goalId, [])!, sourceBefore);
+    assert.deepEqual(store.getGoalGraphSnapshot(targetGoalId, [])!, targetBefore);
+    db.exec('DROP TRIGGER reject_task_move');
+  } finally {
+    db.close();
+  }
+});
+
+test('Task PATCH notifies destination Goal and Task DELETE refuses with 409 when racing a cross-goal move', async t => {
+  const { store, goalId, task, request, runner, eventBus, handle } = apiFixture(t);
+  const targetGoalId = store.createGoal({ title: 'Moved Destination' }).id;
+  const published: string[] = [];
+  const origPublish = eventBus.publish.bind(eventBus);
+  eventBus.publish = ev => {
+    if (ev.type === 'graph.changed' && ev.goalId) published.push(ev.goalId);
+    return origPublish(ev);
+  };
+
+  // PATCH reads `existing` before awaiting the body; moving the Task before the body ends must publish to the new Goal.
+  const patchReq = new IncomingMessage(new Socket());
+  patchReq.method = 'PATCH';
+  patchReq.url = `/api/tasks/${task.id}`;
+  const patchRes = new ServerResponse(patchReq);
+  const patchEnd = t.mock.method(patchRes, 'end', () => patchRes);
+  const pendingPatch = handle(patchReq, patchRes);
+  store.moveTask(task.id, { targetGoalId });
+  patchReq.push(Buffer.from(JSON.stringify({ title: 'Renamed after move' })));
+  patchReq.push(null);
+  await pendingPatch;
+  assert.equal(patchRes.statusCode, 200);
+  const patchJson = JSON.parse(String(patchEnd.mock.calls[0].arguments[0]));
+  assert.equal(patchJson.task.goalId, targetGoalId);
+  assert.equal(patchJson.task.title, 'Renamed after move');
+  assert.deepEqual(published, [targetGoalId]);
+
+  // DELETE awaits stopForCascade; if the Task moves to another Goal during that await, refuse with 409 without deleting it.
+  published.length = 0;
+  const secondTask = store.createTask({ goalId, title: 'Racing delete lane' });
+  store.createPoint({ goalId, taskId: secondTask.id, title: 'Step', prompt: 'work' });
+  const stopMock = t.mock.method(runner, 'stopPointRun', async () => {
+    if (store.getTask(secondTask.id)?.goalId === goalId) {
+      store.moveTask(secondTask.id, { targetGoalId });
+    }
+    return null;
+  });
+  try {
+    await request('DELETE', `tasks/${secondTask.id}`, {}, 409);
+    assert.equal(store.getTask(secondTask.id)?.goalId, targetGoalId);
+    assert.deepEqual(published, []);
+  } finally {
+    stopMock.mock.restore();
+  }
+});
+
 test('session HTTP budget stops between events; exact index expands hidden events and preserves index zero', async t => {
   const { point, run, eventBus, request } = apiFixture(t);
   const p = point('A'), r = run(p);

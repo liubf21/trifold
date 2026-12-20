@@ -105,6 +105,37 @@ export function propagateStale(store: StoreLike, sourcePointId: string, reason: 
   });
 }
 
+/** Marks completed descendants outside `sourceIds` stale (and reopens human-only decisions) before boundary edges are removed. */
+export function propagateStaleOutside(
+  store: StoreLike,
+  goalId: string,
+  sourceIds: ReadonlySet<string>,
+  reason: string,
+): string[] {
+  if (sourceIds.size === 0) return [];
+  return atomic(store, () => {
+    const edges = store.listEdges(goalId);
+    const children = new Map<string, string[]>();
+    for (const { fromPointId, toPointId } of edges) {
+      const list = children.get(fromPointId);
+      if (list) list.push(toPointId);
+      else children.set(fromPointId, [toPointId]);
+    }
+    const seen = new Set(sourceIds);
+    const queue = [...sourceIds];
+    const external: string[] = [];
+    for (let i = 0; i < queue.length; i++) {
+      for (const child of children.get(queue[i]) ?? []) {
+        if (seen.has(child)) continue;
+        seen.add(child);
+        queue.push(child);
+        external.push(child);
+      }
+    }
+    return markStale(store, external.map(id => requirePoint(store, id)), reason);
+  });
+}
+
 export function invalidateAddedPrerequisite(
   store: StoreLike,
   fromPointId: string,

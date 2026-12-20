@@ -485,6 +485,25 @@ test('graph commands build and change a Goal without starting anything', async t
   assert.deepEqual((await json(['edit', applied.tasks[0].id, '--description', 'Changed'])).staledPointIds, [plan]);
   const moved = await json(['move', build, '--goal', store.createGoal({ title: 'Other', cwd: dir }).id]);
   assert.equal(moved.removedEdgeCount, 1);
+
+  // Move an entire Task (preserving internal edges) to another Goal via CLI.
+  const laneGoal = store.createGoal({ title: 'Lane Target', cwd: dir });
+  const laneTask = store.createTask({ goalId: goal.id, title: 'Portable Lane' });
+  const step1 = store.createPoint({ goalId: goal.id, taskId: laneTask.id, title: 'Step 1', prompt: 'one' }).point;
+  const step2 = store.createPoint({ goalId: goal.id, taskId: laneTask.id, title: 'Step 2', prompt: 'two', dependsOn: [step1.id] }).point;
+  const movedTaskRes = await json(['move', laneTask.id, '--goal', laneGoal.id]);
+  assert.equal(movedTaskRes.task.id, laneTask.id);
+  assert.equal(movedTaskRes.task.goalId, laneGoal.id);
+  assert.deepEqual(movedTaskRes.movedPointIds, [step1.id, step2.id]);
+  assert.equal(movedTaskRes.preservedEdgeCount, 1);
+  assert.equal(movedTaskRes.removedEdgeCount, 0);
+  assert.equal(store.getTask(laneTask.id)?.goalId, laneGoal.id);
+  assert.equal(store.listEdges(laneGoal.id).length, 1);
+  // Also verify non-JSON output for moving a Task back.
+  const moveBack = await cli(['move', laneTask.id, '--goal', goal.id]);
+  assert.equal(moveBack.code, 0, moveBack.stderr);
+  assert.match(moveBack.stdout, /Moved Task Portable Lane/);
+  assert.match(moveBack.stdout, /Preserved 1 internal dependencies/);
   await json(['edit', goal.id, '--archive']);
   assert.equal(store.getGoal(goal.id)?.archived, true);
   await json(['edit', goal.id, '--no-archive', '--max-auto-spawns', '0', '--max-concurrency', '16']);
@@ -507,6 +526,9 @@ test('graph commands build and change a Goal without starting anything', async t
     [['edit', plan, '--gate', '--question', 'x'], 4, /while it is done/],
     [['edit', 'x_1', '--title', 'x'], 2, /g_\.\.\./],
     [['move', plan], 2, /Usage/],
+    [['move', applied.tasks[0].id], 2, /Usage/],
+    [['move', applied.tasks[0].id, '--goal', goal.id, '--task', applied.tasks[0].id], 2, /Usage/],
+    [['move', goal.id, '--goal', goal.id], 2, /Usage/],
     [['unlink', plan, build], 1, /does not depend/],
   ] as [string[], number, RegExp][]) {
     const result = await cli(args);

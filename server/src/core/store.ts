@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { SQLInputValue, SQLOutputValue } from 'node:sqlite';
 import type {
-  CreateGoalInput, CreatePointInput, CreateRunInput, CreateTaskInput, MovePointInput, MovePointResult, StoreLike,
+  CreateGoalInput, CreatePointInput, CreateRunInput, CreateTaskInput, MovePointInput, MovePointResult,
+  MoveTaskInput, MoveTaskResult, StoreLike,
   UpdateGoalInput, UpdatePointInput, UpdatePointRuntimeInput, UpdateRunInput, UpdateSettingsInput,
 } from '../../../shared/interfaces.ts';
 import {
@@ -16,7 +17,7 @@ import {
 } from '../../../shared/types.ts';
 import { InvalidRemoteConfigError, normalizeGoalRemote } from '../harnesses/ssh.ts';
 import { hasCompactionEvent, removeRunEvents } from './events.ts';
-import { EdgeConflictError, invalidateAddedPrerequisite, propagateStale, questionId, wouldCreateCycle } from './graph.ts';
+import { EdgeConflictError, invalidateAddedPrerequisite, propagateStale, propagateStaleOutside, questionId, wouldCreateCycle } from './graph.ts';
 
 export { InvalidRemoteConfigError };
 
@@ -667,6 +668,95 @@ export class TrifoldStore implements StoreLike {
 
   updateTask(key: string, input: Parameters<StoreLike['updateTask']>[1]): Task | null {
     return this.update<Task>('tasks', key, input, ['title', 'description', 'archived']);
+  }
+
+  moveTask(taskId: string, input: MoveTaskInput): MoveTaskResult | null {
+    return this.transaction(() => {
+      const task = this.getTask(taskId);
+      if (!task) return null;
+      const sourceGoalId = task.goalId;
+      const targetGoalId = input.targetGoalId;
+      if (!this.getGoal(targetGoalId)) {
+        throw new TargetGoalNotFoundError(`Target goal not found: ${targetGoalId}`);
+      }
+      if (targetGoalId === sourceGoalId) {
+        return {
+          task, sourceGoalId, targetGoalId,
+          movedPointIds: [], preservedEdgeCount: 0, removedEdgeCount: 0, staledPointIds: [],
+        };
+      }
+
+      const movedPoints = this.all<Point>('SELECT * FROM points WHERE taskId = ? ORDER BY rowid', taskId);
+      const movedIds = new Set(movedPoints.map(p => p.id));
+      const staledPointIds = propagateStaleOutside(
+        this, sourceGoalId, movedIds, `任务「${task.title}」已移出当前目标`,
+      );
+
+      this.db.exec('PRAGMA defer_foreign_keys = ON');
+      const timestamp = now();
+      const movedTask = this.one<Task>(`
+        UPDATE tasks
+        SET goalId = ?, position = (SELECT coalesce(max(position) + 1, 0) FROM tasks WHERE goalId = ?), updatedAt = ?
+        WHERE id = ? RETURNING *`,
+        targetGoalId, targetGoalId, timestamp, taskId,
+      )!;
+
+      let preservedEdgeCount = 0;
+      let removedEdgeCount = 0;
+      if (movedPoints.length > 0) {
+        const removedEdges = this.db.prepare(`
+          DELETE FROM edges
+          WHERE goal_id = ?
+            AND ((from_point_id IN (SELECT id FROM points WHERE taskId = ?)
+                  AND to_point_id NOT IN (SELECT id FROM points WHERE taskId = ?))
+              OR (from_point_id NOT IN (SELECT id FROM points WHERE taskId = ?)
+                  AND to_point_id IN (SELECT id FROM points WHERE taskId = ?)))
+        `).run(sourceGoalId, taskId, taskId, taskId, taskId);
+        removedEdgeCount = Number(removedEdges.changes);
+
+        this.db.prepare(`
+          DELETE FROM cross_reads
+          WHERE (callerPointId IN (SELECT id FROM points WHERE taskId = ?)
+                 AND targetPointId NOT IN (SELECT id FROM points WHERE taskId = ?))
+             OR (callerPointId NOT IN (SELECT id FROM points WHERE taskId = ?)
+                 AND targetPointId IN (SELECT id FROM points WHERE taskId = ?))
+        `).run(taskId, taskId, taskId, taskId);
+
+        // Cross-goal moves detach inheritable native session pointers so the new Goal never
+        // silently inherits the old Goal's brief/cwd, while Run history stays intact for read-session.
+        this.db.prepare(`
+          UPDATE points
+          SET goalId = ?, nativeSessionId = NULL, nativeSessionPath = NULL, sessionVersion = NULL,
+              updatedAt = MAX(?, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', updatedAt, '+0.001 seconds'), ''))
+          WHERE taskId = ?
+        `).run(targetGoalId, timestamp, taskId);
+
+        const preserved = this.db.prepare(`
+          UPDATE edges
+          SET goal_id = ?
+          WHERE goal_id = ?
+            AND from_point_id IN (SELECT id FROM points WHERE taskId = ?)
+            AND to_point_id IN (SELECT id FROM points WHERE taskId = ?)
+        `).run(targetGoalId, sourceGoalId, taskId, taskId);
+        preservedEdgeCount = Number(preserved.changes);
+
+        this.db.prepare(`
+          UPDATE runs
+          SET goalId = ?
+          WHERE pointId IN (SELECT id FROM points WHERE taskId = ?)
+        `).run(targetGoalId, taskId);
+      }
+
+      return {
+        task: movedTask,
+        sourceGoalId,
+        targetGoalId,
+        movedPointIds: movedPoints.map(p => p.id),
+        preservedEdgeCount,
+        removedEdgeCount,
+        staledPointIds,
+      };
+    });
   }
 
   deleteTask(key: string): boolean {

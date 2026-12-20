@@ -40,3 +40,22 @@ test('decision waiting-for-exit labels exist in English dictionary', () => {
     'The worker that asked is still running. Trifold will stop it automatically. If you’ve submitted Save & run, click Stop to shorten the wait.',
   );
 });
+
+test('move task labels exist in English dictionary', () => {
+  for (const key of [
+    '移动任务',
+    '移动任务「{0}」',
+    '移动任务到其他目标',
+    '包含 {0} 个探索点。',
+    '包含 {0} 个探索点，将保留 {1} 条任务内依赖连线。',
+    '暂无其他可移入的活跃目标，请先新建目标。',
+    '该任务中仍有运行中的探索点，请先停止后再移动。',
+    '跨目标移动将断开本目标内的 {0} 条跨任务依赖连线。',
+    '跨目标移动将断开本目标内的 {0} 条跨任务依赖连线，并使下游节点需要重跑。',
+    '移动后将保留完整运行历史，后续运行会在新目标下开启新会话。',
+    '已将任务「{0}」移入「{1}」',
+    '已将任务「{0}」移入「{1}」，本目标 {2} 个下游探索点需要重跑',
+  ]) {
+    assert.ok(dict[key], `missing English translation for ${key}`);
+  }
+});

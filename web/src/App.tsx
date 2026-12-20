@@ -54,6 +54,7 @@ import {
   importNativeSession,
   importRemoteSession,
   movePoint,
+  moveTask,
   pickDirectory,
   planGoal,
   runPoint,
@@ -72,6 +73,7 @@ import { getReadyPoints, stoppedByPerson } from '../../shared/ready-points.ts';
 import { confirmAction } from './lib/confirm.ts';
 import { directInputs, projectTasks, getHarnessShortName, harnessStatusLabel, isPointLive } from './lib/layout.ts';
 import { GoalModal } from './components/GoalModal.tsx';
+import { MoveTaskModal } from './components/MoveTaskModal.tsx';
 import { PathField } from './components/PathField.tsx';
 import { Sidebar, TrifoldLogo } from './components/Sidebar.tsx';
 import { shortPath } from './lib/path.ts';
@@ -193,6 +195,7 @@ export function App() {
   }>({ open: false });
   const [importMode, setImportMode] = useState<ImportMode | null>(null);
   const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(null);
+  const [movingTaskId, setMovingTaskId] = useState<string | null>(null);
 
   // One planner call per goal can be stopped.
   const planAborts = useRef(new Map<string, AbortController>());
@@ -888,6 +891,26 @@ export function App() {
     pushToast(tr('已移入「{0}」·「{1}」', goalLabel(goal), task?.title ?? tr('主线任务')));
   };
 
+  const handleMoveTask = async (taskId: string, targetGoal: Goal) => {
+    const task = tasks.find((t) => t.id === taskId);
+    const res = await moveTask(taskId, { targetGoalId: targetGoal.id });
+    if (res.sourceGoalId !== res.targetGoalId) {
+      closeRemovedPoint(res.movedPointIds);
+      setFocusedTaskId((cur) => (cur === taskId ? null : cur));
+    }
+    setMovingTaskId(null);
+    await refreshGraph(res.sourceGoalId, { silent: true });
+    const title = task?.title ?? res.task.title;
+    if (res.staledPointIds.length > 0) {
+      pushToast(
+        tr('已将任务「{0}」移入「{1}」，本目标 {2} 个下游探索点需要重跑', title, goalLabel(targetGoal), res.staledPointIds.length),
+        'warning',
+      );
+    } else {
+      pushToast(tr('已将任务「{0}」移入「{1}」', title, goalLabel(targetGoal)));
+    }
+  };
+
   const handleDeletePoint = async (pointId: string) => {
     if (!selectedGoalId) return;
     deletingPointIdsRef.current.add(pointId);
@@ -1285,6 +1308,10 @@ export function App() {
         }}
         onCreateTask={handleCreateTask}
         onUpdateTask={handleUpdateTask}
+        onMoveTask={(taskId) => {
+          setSidebarOpen(false);
+          setMovingTaskId(taskId);
+        }}
         onDeleteTask={handleDeleteTask}
         onOpenCreatePoint={(taskId) =>
           setCreatePointModal({ open: true, taskId })
@@ -1743,6 +1770,22 @@ export function App() {
           onUpdate={handleUpdateGoal}
         />
       )}
+
+      {movingTaskId && (() => {
+        const task = tasks.find((t) => t.id === movingTaskId);
+        return task ? (
+          <MoveTaskModal
+            key={task.id}
+            task={task}
+            goals={goals}
+            points={points}
+            edges={edges}
+            liveRunIds={stoppableRunIds}
+            onClose={() => setMovingTaskId(null)}
+            onConfirm={handleMoveTask}
+          />
+        ) : null;
+      })()}
 
       {importMode && (
         <ImportSessionModal
