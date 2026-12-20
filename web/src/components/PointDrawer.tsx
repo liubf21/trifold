@@ -277,17 +277,17 @@ export function PointDrawer({
     setEditingTitle(false);
     if (!trimmed || trimmed === title.base) return sendTitle({ type: 'reset' });
     // A title that could not be saved is shown again, not kept out of sight.
-    if (!await saveTitle(update({ title: trimmed }, saved => saved.title))) setEditingTitle(true);
+    if (await saveTitle(update({ title: trimmed }, saved => saved.title)) === false) setEditingTitle(true);
   };
 
   // Unified intent/brief editing + human lock toggle
   const [actionBusy, setActionBusy] = useState<string | null>(null);
   // The box shows `[图片 1]` where the saved text holds an image link.
-  const savedPrompt = useMemo(() => hideImageLinks(original.prompt), [original.prompt]);
   const [prompt, sendPrompt, savePrompt] = useDraft(original.prompt, original.updatedAt, hideImageLinks);
   const savingPrompt = !!prompt.saving;
   const [togglingLock, setTogglingLock] = useState(false);
-  const savedImages = point.prompt.match(ATTACHMENT_URL);
+  // The thumbnails are the draft's images, the ones a save writes: not the saved text's, which can change under an edit.
+  const draftImages = useMemo(() => new Set(draftText(prompt).match(ATTACHMENT_URL)), [prompt.draft, prompt.images]);
   const images = usePastedImages([], gated ? tr('请在拍板答复框中粘贴图片。') : '',
     [prompt.staged, staged => sendPrompt({ type: 'stage', images: staged })]);
   const promptDirty = useMemo(() => isDirty(prompt, hideImageLinks), [prompt]);
@@ -592,7 +592,8 @@ export function PointDrawer({
               aria-label={tr('编辑探索点标题')}
             />
           ) : (
-            <button type="button" className="tf-drawer-title" onClick={() => setEditingTitle(true)}
+            // One save at a time, as for the brief: a title is not edited again while it saves.
+            <button type="button" className="tf-drawer-title" disabled={!!title.saving} onClick={() => setEditingTitle(true)}
               title={`${point.title}\n${tr('点击编辑标题')}`}>
               <span className="tf-clamp-1">{point.title}</span>
               <Pencil size={14} aria-hidden="true" />
@@ -891,9 +892,9 @@ export function PointDrawer({
                 </details>
               </>
             )}
-            {savedImages && <div className="tf-pasted-images">
-              {Array.from(new Set(savedImages), path => <PointFile key={path} pointId={point.id} path={path}
-                alt={Array.from(savedPrompt.images).find(([, image]) => image.endsWith(`(${path})`))?.[0].slice(1, -1)} />)}
+            {draftImages.size > 0 && <div className="tf-pasted-images">
+              {Array.from(draftImages, path => <PointFile key={path} pointId={point.id} path={path}
+                alt={Array.from(prompt.images).find(([, image]) => image.endsWith(`(${path})`))?.[0].slice(1, -1)} />)}
             </div>}
             {images.preview(savingPrompt || actionBusy === 'run')}
             {promptDirty && blastPoints.length > 0 && (
@@ -1419,11 +1420,17 @@ function useDraft(text: string, at: string, hide?: typeof hideImageLinks) {
   }
   const latest = useRef(draft);
   latest.current = draft;
-  /** Runs a save and tells the draft how it went. False if it failed, else whether the text was typed in meanwhile. */
+  const busy = useRef(false);
+  /**
+   * Runs a save and tells the draft how it went. False if it failed, else whether the text was typed in meanwhile.
+   * While one save waits no other is sent, and nothing is returned: two could be answered in either order.
+   */
   const save = async (request: () => Promise<{ text: string; at: string } | undefined>) => {
+    if (busy.current) return;
+    busy.current = true;
     const id = ++saves;
     send({ type: 'save', id });
-    const saved = await request().catch(() => undefined);
+    const saved = await request().catch(() => undefined).finally(() => { busy.current = false; });
     if (!saved) {
       send({ type: 'failed', id });
       return false;

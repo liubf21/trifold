@@ -2543,6 +2543,15 @@ pre {
   }
 }
 
+/* While the title saves it cannot be edited: no text cursor, no pencil. */
+.tf-drawer-title:disabled {
+  cursor: default;
+}
+
+.tf-drawer-title:disabled svg {
+  opacity: 0;
+}
+
 /* The current tab's line sits on the header's own. */
 .tf-drawer-tabs {
   margin: 4px 4px -1px;

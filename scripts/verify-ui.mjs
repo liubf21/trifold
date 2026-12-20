@@ -1797,8 +1797,9 @@ function createPageChecks(fixture, width, height) {
       await wait(() => reads.length > before, 'a later read to overtake it');
       reads.splice(0, reads.length - 1).forEach(answer => answer());
       await wait(() => !prompt.disabled, 'the save to end');
-      check(prompt.value === '[图片 2](before) [图片 1] more\n\n[图片 3]' && all(saved).length === 2,
-        'a finished save shows its text and image label before the graph does: ' + prompt.value);
+      // The thumbnails are the draft's, so the new image shows with its label.
+      check(prompt.value === '[图片 2](before) [图片 1] more\n\n[图片 3]' && all(saved).length === 3,
+        'a finished save shows its text, image label and image before the graph does: ' + prompt.value);
       setVal(prompt, prompt.value + ' typed');
       reads.splice(0).forEach(answer => answer());
       reads = undefined;
@@ -1817,8 +1818,8 @@ function createPageChecks(fixture, width, height) {
       paste(prompt, 1);
       await save();
       await wait(() => patched.length > sentSaves, 'the save to be sent');
-      await elsewhere({ prompt: 'Elsewhere' });
-      await wait(() => !$(saved), 'the change from elsewhere to show');
+      await elsewhere({ prompt: 'Elsewhere', title: 'Renamed again' });
+      await wait(() => !!find('.tf-drawer-title', 'Renamed again'), 'the change from elsewhere to show');
       answer();
       await wait(() => !!find('.tf-toast', 'Test conflict'), 'the save to be refused');
       refuse = undefined;
@@ -1852,7 +1853,50 @@ function createPageChecks(fixture, width, height) {
       refuse = undefined;
       find('.tf-toast', 'Test conflict').querySelector('button').click();
       $(title).dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-      await wait(() => !$(title) && !!find('.tf-drawer-title', 'Renamed elsewhere'), 'the title left as saved');
+      await wait(() => !$(title) && !!find('.tf-drawer-title', 'Renamed again'), 'the title left as saved');
+      // A title saves once at a time. While one save waits the title cannot be edited again, so an older answer
+      // cannot land on top of a newer title.
+      hold = new Promise(resolve => { release = resolve; });
+      const titleSaves = patched.length;
+      await click('.tf-drawer-title');
+      setVal($(title), 'First title');
+      $(title).dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      await wait(() => patched.length > titleSaves, 'the title save to be sent');
+      await audit('title saving', () => !$(title) && $('.tf-drawer-title')?.disabled === true);
+      release();
+      hold = undefined;
+      await wait(() => !!find('.tf-drawer-title:enabled', 'First title'), 'the title saved');
+      check(patched.length === titleSaves + 1, 'a title was saved more than once');
+      // An open editor with nothing typed shows a title changed elsewhere, and closing it saves nothing.
+      await click('.tf-drawer-title');
+      await elsewhere({ title: 'Titled elsewhere' });
+      await wait(() => $(title)?.value === 'Titled elsewhere', 'an open title editor to show the new title');
+      $(title).dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
+      await wait(() => !$(title) && !!find('.tf-drawer-title', 'Titled elsewhere'), 'the title editor to close');
+      check(patched.length === titleSaves + 1, 'closing a title editor with nothing typed saved it');
+      // Someone else puts another image behind the same name while the brief is edited. The draft goes on showing
+      // the image it had, keeps its Save even when the words come to match, and saves the image it shows.
+      const shown = () => all(saved).map(img => img.getAttribute('src')).join();
+      const mine = shown();
+      const theirs = [link, other].map(url => url.slice(1, -1)).find(url => url !== mine);
+      check(/^\/api\/attachments\/[a-f0-9]{64}\.png$/.test(mine) && !!theirs, 'expected one saved image and another to swap in: ' + mine);
+      const swap = async (words, title) => {
+        await elsewhere({ prompt: words + '\n\n![图片 1](' + theirs + ')', title });
+        await wait(() => !!find('.tf-drawer-title', title), 'the swapped image to reach the page');
+      };
+      setVal(prompt, 'Mine, edited\n\n[图片 1]');
+      await swap('Theirs', 'Swapped elsewhere');
+      await audit('image swapped under an edit', () => !!find('.tf-drawer .tf-btn-sm.tf-btn-primary', '保存'));
+      check(shown() === mine, 'an edited draft shows the image swapped in elsewhere: ' + shown());
+      await swap('Mine, edited', 'Swapped again');
+      check(shown() === mine && !!find('.tf-drawer .tf-btn-sm.tf-btn-primary', '保存') && !!find('.tf-drawer button', '撤销'),
+        'the same words with another image took the draft\'s image or its Save: ' + shown());
+      await save();
+      await wait(() => !find('.tf-drawer button', '撤销'), 'the edited draft saved');
+      check(patched.at(-1) === 'Mine, edited\n\n![图片 1](' + mine + ')' && shown() === mine, 'saved another image than the one shown: ' + patched.at(-1));
+      // A draft with no edit takes the new image, and so does Undo.
+      await swap('Theirs', 'Swapped unedited');
+      await wait(() => shown() === theirs, 'a draft with no edit to show the new image');
       await closeDrawer();
       await fetch('/api/points/' + created, { method: 'DELETE' });
     } finally { window.fetch = fetch; }
