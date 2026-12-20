@@ -2051,6 +2051,8 @@ function createPageChecks(fixture, width, height) {
       rerun: false,
       // Milliseconds an earlier Run's replies take to come back.
       pastDelay: 0,
+      // Milliseconds the graph takes to come back after the answer.
+      graphDelay: 0,
       // Answers as another window would: this page only learns that the graph changed.
       elsewhere: text => { answer = state.answer = text; state.emit('graph.changed'); },
       // The page reloads the real graph, so the gate asks again.
@@ -2060,16 +2062,23 @@ function createPageChecks(fixture, width, height) {
         data: JSON.stringify({ type, goalId, pointId: id, runId: 'continued', payload }),
       })),
     };
+    const resumed = asked => ({ ...asked, id: 'continued', status: 'running', mode: 'resume',
+      sessionStrategy: 'resume_self', answer: { text: answer, runId: asked.id }, compiledPrompt: prompt });
     window.fetch = async (path, init) => {
       if (path === url + '/answer') {
         answer = state.answer = JSON.parse(init.body).answer;
-        return Response.json({ point: { status: 'running', activeRunId: 'continued', prompt: fixture.gate.prompt }, staledPointIds: [] });
+        // As the server does, the response carries the run it started.
+        const graph = await (await fetch('/api/goals/' + goalId + '/graph')).json();
+        return Response.json({
+          point: { status: 'running', activeRunId: 'continued', pendingQuestion: null, prompt: fixture.gate.prompt },
+          staledPointIds: [], run: resumed(graph.runsByPoint[id][0]),
+        });
       }
       if (answer && path.endsWith('/graph')) {
+        if (state.graphDelay) await new Promise(resolve => setTimeout(resolve, state.graphDelay));
         const graph = await (await fetch(path, init)).json();
         const runs = graph.runsByPoint[id];
-        runs.unshift({ ...runs[0], id: 'continued', status: 'running', mode: 'resume',
-          sessionStrategy: 'resume_self', answer: { text: answer, runId: runs[0].id }, compiledPrompt: prompt });
+        runs.unshift(resumed(runs[0]));
         if (state.rerun) runs.unshift({ ...runs[0], id: 'rerun', answer: undefined });
         graph.liveRunIds.push(runs[0].id);
         Object.assign(graph.points.find(p => p.id === id), {
@@ -2111,8 +2120,6 @@ function createPageChecks(fixture, width, height) {
     $('.tf-decision-bar').click();
     await click('.tf-drawer-body form button', option);
     await click('.tf-drawer-body form button[type="submit"]');
-    // Reopening the timeline before the graph refresh can read the previous run as current.
-    await wait(() => !!$('.tf-drawer .tf-saved-decision'), 'decision saved');
     await click('.tf-drawer [role="tab"]', '轨迹');
   }
   scenarios.set('session after answer', async () => {
@@ -2206,6 +2213,8 @@ function createPageChecks(fixture, width, height) {
 
   scenarios.set('replies after answering elsewhere', async () => {
     const session = continueAfterAnswer();
+    // The timeline is reopened before the graph comes back, so the answer alone has to name the new run.
+    session.graphDelay = 300;
     try {
       await drawer(fixture.gate);
       await click('.tf-drawer [role="tab"]', '轨迹');
@@ -3084,8 +3093,9 @@ function createPageChecks(fixture, width, height) {
       answers.push(JSON.parse(init.body));
       return Promise.resolve(Response.json({ point: { status: answers.length === 2 ? 'stale' : 'done' }, staledPointIds: [] }));
     };
+    const field = form => $(form + ' textarea, ' + form + ' input:not([type="radio"])');
     const submit = async (form, button) => {
-      const input = $(form + ' textarea, ' + form + ' input:not([type="radio"])');
+      const input = field(form);
       Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), 'value').set.call(input, 'Yes');
       input.dispatchEvent(new Event('input', { bubbles: true }));
       await click(form + ' button', button);
@@ -3102,8 +3112,9 @@ function createPageChecks(fixture, width, height) {
       await drawer({ title: 'Sign off notes' });
       check($(form + ' button[type="submit"].tf-btn-primary')?.textContent === '确认决定' &&
         $(form).textContent.includes('没有下游探索点'), 'planned leaf should explain the end of this branch');
-      const input = await submit(form, '确认决定');
-      await wait(() => input.value === '', 'saved answer cleared');
+      await submit(form, '确认决定');
+      // These answers change nothing on the server, so each question comes back. It must come back empty.
+      await wait(() => field(form)?.value === '', 'saved answer cleared');
       check(!!find('.tf-toast', '本分支已结束'), 'saved leaf should not promise future work');
       check(asked === 1 && answers.length === 1 && answers[0].rerunPoint === false,
         `saving only should not warn: asked=${asked}, answers=${JSON.stringify(answers)}`);
@@ -3120,7 +3131,7 @@ function createPageChecks(fixture, width, height) {
       setVal(planned.querySelector('textarea'), 'Yes');
       await frame();
       planned.requestSubmit();
-      await wait(() => !planned.querySelector('textarea').value, 'planned inbox decision');
+      await wait(() => find('form', 'Publish the notes?')?.querySelector('textarea').value === '', 'planned inbox decision');
       check(!!find('.tf-toast', '上游内容已变更'), 'an answer to changed inputs must say that later steps stay blocked');
       const worker = find('form', 'Approve the revised risk budget?');
       check(worker.querySelector('button[type="submit"].tf-btn-primary')?.textContent === '确认并继续执行',
@@ -3128,7 +3139,7 @@ function createPageChecks(fixture, width, height) {
       setVal(worker.querySelector('textarea'), 'Proceed');
       await frame();
       worker.requestSubmit();
-      await wait(() => !worker.querySelector('textarea').value, 'worker inbox decision');
+      await wait(() => find('form', 'Approve the revised risk budget?')?.querySelector('textarea').value === '', 'worker inbox decision');
       check(asked === 2 && runs === 0 && answers.length === 3 && answers.every(a => a.questionId) &&
         answers[1].rerunPoint === false && answers[2].rerunPoint === true,
         'unexpected inbox decision requests: ' + JSON.stringify(answers));

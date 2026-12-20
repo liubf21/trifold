@@ -916,8 +916,18 @@ export function App() {
     if (!goal || (body.rerunPoint && !await confirmRun(unfinishedInputTitles(pointId, scope?.inputs)))) return false;
     try {
       const res = await answerPoint(pointId, body);
+      const { run } = res;
+      // Show the answered Point and its new run now. Until the graph comes back, the run that asked would still look current.
+      setSnapshot(prev => prev?.goal.id === goal.id ? {
+        ...prev,
+        points: prev.points.map(p => p.id === pointId ? { ...p, ...res.point } : p),
+        ...(run && !prev.runsByPoint[pointId]?.some(r => r.id === run.id) && {
+          runsByPoint: { ...prev.runsByPoint, [pointId]: [run, ...prev.runsByPoint[pointId] ?? []] },
+          liveRunIds: [...prev.liveRunIds, run.id],
+        }),
+      } : prev);
       refreshInbox.current?.(goal.id);
-      await refreshGraph(goal.id, { silent: true });
+      void refreshGraph(goal.id, { silent: true });
       if (res.point.status === 'stale') {
         pushToast(tr('决定已保存，但上游内容已变更，下游不会继续。请检查后重跑此探索点。'), 'warning');
       } else if (res.staledPointIds.length > 0) {
