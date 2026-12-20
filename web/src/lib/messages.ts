@@ -637,6 +637,7 @@ export const english = {
   '包含 {0} 个探索点，将保留 {1} 条任务内依赖连线。': 'Contains {0} points; {1} internal dependencies will be preserved.',
   '暂无其他可移入的活跃目标，请先新建目标。': 'No other active goals available. Create a goal first.',
   '该任务中仍有运行中的探索点，请先停止后再移动。': 'Stop active runs in this task before moving it.',
+  '跨目标移动将断开本目标内的 {0} 条跨任务依赖连线。': 'Moving to another goal disconnects {0} cross-task dependencies in this goal.',
   '跨目标移动将断开本目标内的 {0} 条跨任务依赖连线，并使下游节点需要重跑。': 'Moving to another goal disconnects {0} cross-task dependencies in this goal and marks downstream points stale.',
   '移动后将保留完整运行历史，后续运行会在新目标下开启新会话。': 'Run history is kept, and future runs start fresh sessions in the destination goal.',
   '已将任务「{0}」移入「{1}」': 'Moved task “{0}” to “{1}”',

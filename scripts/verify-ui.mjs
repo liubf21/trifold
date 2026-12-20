@@ -5008,14 +5008,14 @@ function createPageChecks(fixture, width, height) {
       const srcGraph = await api(`goals/${src.id}/graph`);
       const keepTask = srcGraph.tasks[0];
       const { task: portable } = await api(`goals/${src.id}/tasks`, 'POST', { title: 'Portable Lane' });
+      const { point: extIn } = await api(`goals/${src.id}/points`, 'POST', {
+        taskId: keepTask.id, title: 'External Input', prompt: 'Before lane',
+      });
       const { point: p1 } = await api(`goals/${src.id}/points`, 'POST', {
-        taskId: portable.id, title: 'Lane Step 1', prompt: 'Step 1',
+        taskId: portable.id, title: 'Lane Step 1', prompt: 'Step 1', dependsOn: [extIn.id],
       });
       const { point: p2 } = await api(`goals/${src.id}/points`, 'POST', {
         taskId: portable.id, title: 'Lane Step 2', prompt: 'Step 2', dependsOn: [p1.id],
-      });
-      await api(`goals/${src.id}/points`, 'POST', {
-        taskId: keepTask.id, title: 'External Consumer', prompt: 'After lane', dependsOn: [p2.id],
       });
 
       await goal(src.title);
@@ -5028,12 +5028,26 @@ function createPageChecks(fixture, width, height) {
       await audit('sidebar edit form shows move button', () => visible($(moveBtn)));
       await click(moveBtn);
       const dialog = 'dialog[aria-label="移动任务"]';
-      await audit('move task modal', () => visible($(dialog)) &&
+      await audit('move task modal incoming-only boundary warning', () => visible($(dialog)) &&
         $(dialog).textContent.includes('包含 2 个探索点，将保留 1 条任务内依赖连线') &&
-        $(dialog).textContent.includes('跨目标移动将断开本目标内的 1 条跨任务依赖连线'));
+        $(dialog).textContent.includes('跨目标移动将断开本目标内的 1 条跨任务依赖连线。') &&
+        !$(dialog).textContent.includes('需要重跑'));
+      await click(`${dialog} button[aria-label="关闭窗口"]`);
+      await wait(() => !$(dialog), 'move task modal closed');
+
+      await api(`goals/${src.id}/points`, 'POST', {
+        taskId: keepTask.id, title: 'External Consumer', prompt: 'After lane', dependsOn: [p2.id],
+      });
+      await wait(() => cards() === 4, 'external consumer visible');
+      await openSidebar();
+      await click('button[aria-label="编辑任务 Portable Lane"]');
+      await click(moveBtn);
+      await audit('move task modal with outgoing boundary warning', () => visible($(dialog)) &&
+        $(dialog).textContent.includes('包含 2 个探索点，将保留 1 条任务内依赖连线') &&
+        $(dialog).textContent.includes('跨目标移动将断开本目标内的 2 条跨任务依赖连线，并使下游节点需要重跑。'));
       choose(`${dialog} [aria-label="移入目标"]`, dst.id);
       await click(`${dialog} button[type="submit"]`, '确认移动');
-      await audit('task moved out of source', () => !$(dialog) && !find('.tf-lane', 'Portable Lane') && cards() === 1);
+      await audit('task moved out of source', () => !$(dialog) && !find('.tf-lane', 'Portable Lane') && cards() === 2);
 
       await goal(dst.title);
       await audit('task arrived in target', () => !!find('.tf-lane', 'Portable Lane') && cards() === 2);

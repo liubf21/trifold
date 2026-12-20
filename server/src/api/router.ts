@@ -1429,7 +1429,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
                 text: `${result.task.title} (${result.task.id})`,
               });
             }
-            eventBus.publish({ type: 'graph.changed', goalId: existing.goalId });
+            eventBus.publish({ type: 'graph.changed', goalId: result.task.goalId });
             sendJson(res, 200, { task: result.task, staledPointIds: result.staledPointIds });
             return;
           }
@@ -1438,7 +1438,14 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
               deleteIdle(() => store.listPoints(existing.goalId).filter(p => p.taskId === taskId), () => store.deleteTask(taskId));
             } else await withoutAutoAdvance(existing.goalId, async () => {
               await stopForCascade(existing.goalId, taskId);
-              store.deleteTask(taskId);
+              store.transaction(() => {
+                const current = store.getTask(taskId);
+                if (!current) return;
+                if (current.goalId !== existing.goalId) {
+                  throw new WorkerConflictError('Task moved to another goal during deletion; retry if you still want to delete it');
+                }
+                store.deleteTask(taskId);
+              });
             });
             eventBus.publish({ type: 'graph.changed', goalId: existing.goalId });
             sendJson(res, 200, { ok: true });

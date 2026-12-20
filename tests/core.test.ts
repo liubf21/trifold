@@ -1933,7 +1933,7 @@ test('cross-goal Task move preserves internal DAG and cross-reads, removes bound
 });
 
 test('Task move handles empty tasks, archived tasks, same-goal no-op, rollback and validation/conflict errors', async t => {
-  const { store, goalId, task, point, run, request } = apiFixture(t);
+  const { store, goalId, task, point, run, request, runner } = apiFixture(t);
   const targetGoalId = store.createGoal({ title: 'Destination' }).id;
 
   // Empty archived task moves cleanly and retains archived state.
@@ -1973,8 +1973,20 @@ test('Task move handles empty tasks, archived tasks, same-goal no-op, rollback a
   assert.equal(store.getTask(task.id)?.goalId, goalId);
   assert.deepEqual(store.getPoint(p.id), committedWithActiveRun);
 
-  // Clear active run, then verify atomic rollback if updating runs fails.
-  store.updatePointRuntime(p.id, { activeRunId: null });
+  // Clear active run, then verify pending launch (isLaunching) refuses both Task and Point moves.
+  const idle = store.updatePointRuntime(p.id, { activeRunId: null })!;
+  const launchMock = t.mock.method(runner, 'isLaunching', (pointId: string) => pointId === p.id);
+  try {
+    await request('POST', `tasks/${task.id}/move`, { targetGoalId }, 409);
+    assert.equal(store.getTask(task.id)?.goalId, goalId);
+    assert.deepEqual(store.getPoint(p.id), idle);
+    await request('POST', `points/${p.id}/move`, { targetGoalId }, 409);
+    assert.deepEqual(store.getPoint(p.id), idle);
+  } finally {
+    launchMock.mock.restore();
+  }
+
+  // Verify atomic rollback if updating runs fails.
   const sourceBefore = store.getGoalGraphSnapshot(goalId, [])!;
   const targetBefore = store.getGoalGraphSnapshot(targetGoalId, [])!;
   const db = new DatabaseSync(join(store.dataDir, 'trifold.sqlite'));
@@ -1987,6 +1999,52 @@ test('Task move handles empty tasks, archived tasks, same-goal no-op, rollback a
     db.exec('DROP TRIGGER reject_task_move');
   } finally {
     db.close();
+  }
+});
+
+test('Task PATCH notifies destination Goal and Task DELETE refuses with 409 when racing a cross-goal move', async t => {
+  const { store, goalId, task, request, runner, eventBus, handle } = apiFixture(t);
+  const targetGoalId = store.createGoal({ title: 'Moved Destination' }).id;
+  const published: string[] = [];
+  const origPublish = eventBus.publish.bind(eventBus);
+  eventBus.publish = ev => {
+    if (ev.type === 'graph.changed' && ev.goalId) published.push(ev.goalId);
+    return origPublish(ev);
+  };
+
+  // PATCH reads `existing` before awaiting the body; moving the Task before the body ends must publish to the new Goal.
+  const patchReq = new IncomingMessage(new Socket());
+  patchReq.method = 'PATCH';
+  patchReq.url = `/api/tasks/${task.id}`;
+  const patchRes = new ServerResponse(patchReq);
+  const patchEnd = t.mock.method(patchRes, 'end', () => patchRes);
+  const pendingPatch = handle(patchReq, patchRes);
+  store.moveTask(task.id, { targetGoalId });
+  patchReq.push(Buffer.from(JSON.stringify({ title: 'Renamed after move' })));
+  patchReq.push(null);
+  await pendingPatch;
+  assert.equal(patchRes.statusCode, 200);
+  const patchJson = JSON.parse(String(patchEnd.mock.calls[0].arguments[0]));
+  assert.equal(patchJson.task.goalId, targetGoalId);
+  assert.equal(patchJson.task.title, 'Renamed after move');
+  assert.deepEqual(published, [targetGoalId]);
+
+  // DELETE awaits stopForCascade; if the Task moves to another Goal during that await, refuse with 409 without deleting it.
+  published.length = 0;
+  const secondTask = store.createTask({ goalId, title: 'Racing delete lane' });
+  store.createPoint({ goalId, taskId: secondTask.id, title: 'Step', prompt: 'work' });
+  const stopMock = t.mock.method(runner, 'stopPointRun', async () => {
+    if (store.getTask(secondTask.id)?.goalId === goalId) {
+      store.moveTask(secondTask.id, { targetGoalId });
+    }
+    return null;
+  });
+  try {
+    await request('DELETE', `tasks/${secondTask.id}`, {}, 409);
+    assert.equal(store.getTask(secondTask.id)?.goalId, targetGoalId);
+    assert.deepEqual(published, []);
+  } finally {
+    stopMock.mock.restore();
   }
 });
 

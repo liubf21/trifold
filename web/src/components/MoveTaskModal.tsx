@@ -41,9 +41,15 @@ export function MoveTaskModal({
   const internalEdgeCount = edges.filter(
     (e) => taskPointIds.has(e.fromPointId) && taskPointIds.has(e.toPointId),
   ).length;
-  const boundaryEdgeCount = edges.filter(
-    (e) => taskPointIds.has(e.fromPointId) !== taskPointIds.has(e.toPointId),
-  ).length;
+  let incomingBoundaryEdgeCount = 0;
+  let outgoingBoundaryEdgeCount = 0;
+  for (const edge of edges) {
+    const fromInside = taskPointIds.has(edge.fromPointId);
+    const toInside = taskPointIds.has(edge.toPointId);
+    if (fromInside && !toInside) outgoingBoundaryEdgeCount += 1;
+    else if (!fromInside && toInside) incomingBoundaryEdgeCount += 1;
+  }
+  const boundaryEdgeCount = incomingBoundaryEdgeCount + outgoingBoundaryEdgeCount;
   const hasActiveRun = taskPoints.some(
     (p) => isPointLive(p, liveRunIds) || p.status === 'running' || Boolean(p.activeRunId),
   );
@@ -142,7 +148,9 @@ export function MoveTaskModal({
 
           {boundaryEdgeCount > 0 && (
             <div style={{ fontSize: 'var(--text-caption)', color: 'var(--color-muted)' }}>
-              {tr('跨目标移动将断开本目标内的 {0} 条跨任务依赖连线，并使下游节点需要重跑。', boundaryEdgeCount)}
+              {outgoingBoundaryEdgeCount > 0
+                ? tr('跨目标移动将断开本目标内的 {0} 条跨任务依赖连线，并使下游节点需要重跑。', boundaryEdgeCount)
+                : tr('跨目标移动将断开本目标内的 {0} 条跨任务依赖连线。', boundaryEdgeCount)}
             </div>
           )}
 
