@@ -798,8 +798,9 @@ export function PointDrawer({
                 type="button"
                 className="tf-btn tf-btn-sm tf-btn-primary"
                 style={{ flexShrink: 0 }}
-                disabled={actionBusy !== null || savingPrompt}
+                disabled={actionBusy !== null || savingPrompt || conflicted(prompt)}
                 onClick={() => void handleRun('resume')}
+                title={conflicted(prompt) ? tr('意图与要求已在别处更新，请先放弃草稿或用草稿覆盖。') : undefined}
               >
                 {actionBusy === 'run' ? (
                   <Loader2 size={12} className="animate-spin" />

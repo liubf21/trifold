@@ -1505,6 +1505,18 @@ function createPageChecks(fixture, width, height) {
     await drawer(fixture.interrupted);
     resume('.tf-drawer');
     check(visible(find('.tf-drawer button', '取消自动续跑')), '.tf-drawer: missing 取消自动续跑 button');
+    // While the brief waits on a choice between the draft and a text saved elsewhere, resuming is off and says why.
+    const box = $('#drawer-prompt');
+    const saved = box.value;
+    setVal(box, saved + ' mine');
+    await fetch('/api/points/' + fixture.interrupted.id, { method: 'PATCH', body: JSON.stringify({ prompt: saved + ' elsewhere' }) });
+    await wait(() => !!find('.tf-draft-conflict', 'elsewhere'), 'the brief saved elsewhere to show under the draft');
+    const held = find('.tf-drawer button', '从断点续跑');
+    check(held.disabled && held.title.includes('意图与要求已在别处更新'), '从断点续跑 should be off, saying why, while the brief waits on the choice');
+    await click('.tf-draft-conflict button', '放弃我的草稿');
+    await wait(() => !find('.tf-draft-conflict'), 'the draft to be dropped');
+    resume('.tf-drawer');
+    await fetch('/api/points/' + fixture.interrupted.id, { method: 'PATCH', body: JSON.stringify({ prompt: saved }) });
     await closeDrawer();
   });
   scenarios.set('stale', async () => {
