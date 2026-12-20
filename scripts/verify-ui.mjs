@@ -2024,6 +2024,8 @@ function createPageChecks(fixture, width, height) {
     $('.tf-decision-bar').click();
     await click('.tf-drawer-body form button', option);
     await click('.tf-drawer-body form button[type="submit"]');
+    // Reopening the timeline before the graph refresh can read the previous run as current.
+    await wait(() => !!$('.tf-drawer .tf-saved-decision'), 'decision saved');
     await click('.tf-drawer [role="tab"]', '轨迹');
   }
   scenarios.set('session after answer', async () => {
