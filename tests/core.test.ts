@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
+import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { Worker } from 'node:worker_threads';
 import { isActiveHumanGate } from '../shared/human-gate.ts';
@@ -707,7 +708,10 @@ test('Markdown math delimiters preserve code and prices; previews are one clean 
         displayBlocks === undefined ? helpers[name](text) : helpers[name](text, displayBlocks),
       );
       const html = renderToStaticMarkup(createElement(helpers.MarkdownView, { text: ssrInput }));
-      process.stdout.write(JSON.stringify({ values, html }));
+      const { RemoteFiles } = await vite.ssrLoadModule('/src/components/PointFile.tsx');
+      const remote = renderToStaticMarkup(createElement(RemoteFiles.Provider, { value: true },
+        createElement(helpers.MarkdownView, { pointId: 'remote', text: '![Plot](plot.png) [Results](result.csv)' })));
+      process.stdout.write(JSON.stringify({ values, html, remote }));
     } finally {
       await vite.close();
     }
@@ -719,7 +723,9 @@ test('Markdown math delimiters preserve code and prices; previews are one clean 
     }),
     encoding: 'utf8',
   });
-  const parsed = JSON.parse(output) as { values: string[]; html: string };
+  const parsed = JSON.parse(output) as { values: string[]; html: string; remote: string };
+  assert.match(parsed.remote, /tf-remote-file/);
+  assert.doesNotMatch(parsed.remote, /<img|\/api\/points/);
   assert.deepEqual(parsed.values, cases.map(([, , expected]) => expected));
   assert.ok(!parsed.html.includes('katex-error'), parsed.html);
   assert.ok(parsed.html.includes('Next paragraph'), parsed.html);
@@ -3814,6 +3820,73 @@ test('DELETE edge scopes graph.changed SSE notifications to the deleted edge goa
 
   await request('DELETE', 'edges/' + edge.id, {}, 404);
   assert.equal(targetFrames.length, 1);
+});
+
+test('Point files stay inside the local Goal and only stream bounded regular files', async t => {
+  const { goalId, goal, store, point, handle } = apiFixture(t);
+  const cwd = join(goal.cwd, 'project');
+  mkdirSync(cwd);
+  store.updateGoal(goalId, { cwd });
+  const base = await serveApi(t, handle) + '/api/points/' + point('Files').id + '/file?path=';
+  const get = (path: string, headers?: Record<string, string>) => fetch(base + encodeURIComponent(path), { headers });
+  const source = join(cwd, 'report 1.js');
+  writeFileSync(source, 'report');
+  for (const name of ['report 1.js', source, fs.realpathSync(source), pathToFileURL(source).href + '#L10']) {
+    const response = await get(name);
+    assert.equal(await response.text(), 'report');
+    assert.match(response.headers.get('content-type')!, /^text\/plain/);
+    assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(response.headers.get('cross-origin-resource-policy'), 'same-origin');
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+  }
+  writeFileSync(join(cwd, 'aA.txt'), 'wrong file');
+  for (const name of ['100%.png', 'a%41.txt', 'notes#1.txt']) {
+    writeFileSync(join(cwd, name), name);
+    assert.equal(await (await get(name)).text(), name);
+  }
+  for (const site of ['cross-site', 'same-site']) {
+    assert.equal((await get(source, { 'Sec-Fetch-Site': site })).status, 403);
+  }
+  for (const name of ['', '\0', 'file://[']) assert.equal((await get(name)).status, 400);
+  writeFileSync(join(goal.cwd, 'private'), 'private');
+  for (const name of ['../private', '../missing', join(goal.cwd, 'project-other', 'private'), 'missing']) {
+    const response = await get(name);
+    assert.equal(response.status, 403);
+    assert.deepEqual(await response.json(), { error: 'Outside workspace' });
+  }
+  assert.equal((await fetch(base + '%2e%2e%2fprivate')).status, 403);
+  mkdirSync(join(cwd, 'folder'));
+  assert.equal((await get('folder')).status, 403);
+  symlinkSync(goal.cwd, join(cwd, 'outside'), 'junction');
+  assert.equal((await get('outside/private')).status, 403);
+  assert.equal((await get('outside/missing')).status, 403);
+  const alias = join(goal.cwd, 'alias');
+  symlinkSync(cwd, alias, 'junction');
+  store.updateGoal(goalId, { cwd: alias });
+  assert.equal(await (await get(source)).text(), 'report');
+  if (process.platform !== 'win32') {
+    symlinkSync('../private', join(cwd, 'escape'));
+    assert.equal((await get('escape')).status, 403);
+    execFileSync('mkfifo', [join(cwd, 'pipe')]);
+    assert.equal((await get('pipe')).status, 403);
+  }
+  writeFileSync(join(cwd, 'large'), '');
+  fs.truncateSync(join(cwd, 'large'), 25 * 1024 * 1024 + 1);
+  assert.equal((await get('large')).status, 413);
+  for (const ext of ['svg', 'html', 'pdf', 'bin']) {
+    writeFileSync(join(cwd, 'out.' + ext), 'sample');
+    const result = await get('out.' + ext);
+    assert.equal(result.status, 200);
+    if (ext === 'pdf') {
+      assert.equal(result.headers.get('content-type'), 'application/pdf');
+      assert.equal(result.headers.has('content-security-policy'), false);
+    } else if (ext === 'svg') {
+      assert.equal(result.headers.get('content-type'), 'image/svg+xml');
+      assert.match(result.headers.get('content-security-policy')!, /sandbox/);
+    } else assert.match(result.headers.get('content-disposition')!, /^attachment/);
+  }
+  store.updateGoal(goalId, { remote: { sshTarget: 'host', remoteCwd: '/work' } });
+  assert.equal((await get(source)).status, 409);
 });
 
 test('static file serving enforces root containment, serves .ttf fonts, and handles read errors', async t => {

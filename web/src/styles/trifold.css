@@ -804,17 +804,18 @@ pre {
 }
 
 .tf-path {
+  display: block;
   margin-top: 12px;
   padding-top: 10px;
   border-top: 1px solid var(--color-border);
   overflow-wrap: anywhere;
 }
 
-.tf-path > span {
+.tf-path > span:first-child {
   color: var(--color-muted);
 }
 
-.tf-path > div {
+.tf-path > span + span {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -4937,6 +4938,97 @@ ol.tf-md-list {
   color: var(--color-link);
   text-decoration: underline;
   text-underline-offset: 2px;
+}
+
+.tf-md .tf-md-link > .tf-md-code {
+  color: inherit;
+}
+
+.tf-file-card,
+.tf-thumbnail,
+.tf-remote-file {
+  display: inline-flex;
+  max-width: 100%;
+  vertical-align: middle;
+  align-items: center;
+  gap: 8px;
+  border: 1px solid var(--color-card-border);
+  border-radius: var(--radius-card);
+  background: var(--color-surface);
+  color: var(--color-link);
+  padding: 7px 10px;
+  font-size: var(--text-caption);
+  line-height: 1.4;
+}
+
+.tf-file-card > span {
+  min-width: 0;
+  font-weight: 500;
+}
+
+.tf-file-card .tf-clamp-1 {
+  display: block;
+}
+
+.tf-file-card small {
+  font-size: inherit;
+  font-weight: 400;
+  color: var(--color-muted);
+}
+
+.tf-file-card svg {
+  flex-shrink: 0;
+}
+
+.tf-remote-file {
+  border-style: dashed;
+  color: var(--color-body);
+}
+
+.tf-remote-file .tf-path {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+
+.tf-thumbnail {
+  padding: 0;
+  overflow: hidden;
+  cursor: zoom-in;
+}
+
+.tf-thumbnail:hover,
+.tf-file-card:hover {
+  border-color: var(--color-accent);
+  background: var(--color-surface-hover);
+}
+
+.tf-thumbnail img {
+  object-fit: contain;
+}
+
+.tf-image-preview {
+  margin: auto;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-card);
+  background: var(--color-surface);
+}
+
+.tf-image-preview::backdrop {
+  background: rgb(0 0 0 / 65%);
+}
+
+.tf-image-preview img {
+  width: 92vw;
+  max-height: 84dvh;
+  object-fit: contain;
+}
+
+.tf-image-preview .tf-icon-btn {
+  display: flex;
+  margin: 6px 6px 6px auto;
 }
 
 .tf-md-hr {

@@ -153,6 +153,7 @@ export const english = {
   '上游 {0} 项': 'Inputs: {0}',
   '，': ', ',
   '上游': 'Upstream',
+  '远程文件，无法预览': 'Remote file · Preview unavailable',
   '待审阅': 'To review',
   '+ 探索点': '+ Point',
   '+ 任务': '+ Task',

@@ -4,7 +4,8 @@ import http from 'node:http';
 import { isIP } from 'node:net';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { URL } from 'node:url';
+import { pipeline } from 'node:stream/promises';
+import { fileURLToPath, URL } from 'node:url';
 import type {
   CreateGoalInput, CreatePointInput, EventBusLike, HarnessRunnerLike, InheritStrategy, MovePointInput,
   UpdateGoalInput, UpdatePointInput, UpdateTaskInput,
@@ -364,6 +365,54 @@ function isWithinDir(root: string, target: string): boolean {
   return rel !== '' && rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel);
 }
 
+// Workspace content is untrusted. Never serve it as executable app assets.
+const FILE_TYPES: Record<string, string> = {
+  '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif',
+  '.avif': 'image/avif', '.webp': 'image/webp', '.svg': 'image/svg+xml', '.pdf': 'application/pdf',
+  '.html': 'text/html', '.htm': 'text/html',
+};
+
+async function servePointFile(res: http.ServerResponse, cwd: string, name: string) {
+  // URLSearchParams already returned a literal path. Only an explicit file URL needs conversion.
+  if (/^file:/i.test(name)) {
+    try { name = fileURLToPath(name); }
+    catch { return sendError(res, 400, 'Invalid file URL'); }
+  }
+  if (!name || name.includes('\0')) return sendError(res, 400, 'Invalid file path');
+
+  // An unresolved path must not disclose whether a file outside the workspace exists.
+  const root = cwd && await fs.promises.realpath(cwd).catch(() => null);
+  const realFile = root && await fs.promises.realpath(path.resolve(cwd, name)).catch(() => null);
+  if (!root || !realFile || !isWithinDir(root, realFile)) return sendError(res, 403, 'Outside workspace');
+
+  let file: fs.promises.FileHandle | undefined;
+  try {
+    const { O_RDONLY, O_NONBLOCK } = fs.constants;
+    file = await fs.promises.open(realFile, O_RDONLY | (O_NONBLOCK ?? 0));
+    const stat = await file.stat();
+    if (!stat.isFile()) return sendError(res, 403, 'Not a regular file');
+    if (stat.size > 25 * 1024 * 1024) return sendError(res, 413, 'File exceeds 25 MiB');
+
+    const ext = path.extname(realFile).toLowerCase();
+    const type = FILE_TYPES[ext] ?? (/\.(txt|md|log|json|csv|ya?ml|toml|xml|css|[cm]?[jt]sx?|py|rs|go|java|c|cpp|h|sh|sql)$/.test(ext)
+      ? 'text/plain; charset=utf-8' : 'application/octet-stream');
+    if (type !== 'application/pdf') {
+      res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'; style-src 'unsafe-inline'");
+    }
+    if (type === 'application/octet-stream' || type === 'text/html') {
+      res.setHeader('Content-Disposition', "attachment; filename*=UTF-8''" + encodeURIComponent(path.basename(realFile)).replace(/'/g, '%27'));
+    }
+    res.writeHead(200, { 'Content-Type': type, 'Content-Length': stat.size });
+    if (!stat.size) return res.end();
+    await pipeline(file.createReadStream({ end: stat.size - 1 }), res);
+  } catch {
+    if (res.headersSent) res.destroy();
+    else sendError(res, 404, 'File unavailable');
+  } finally {
+    await file?.close();
+  }
+}
+
 function serveStatic(res: http.ServerResponse, staticDir: string, pathname: string): void {
   if (!fs.existsSync(staticDir)) {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -518,6 +567,17 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
     if (!pathname.startsWith('/api')) {
       serveStatic(res, staticDir, pathname);
       return;
+    }
+
+    const pointMatch = pathname.match(/^\/api\/points\/([^/]+)(?:\/(.*))?$/);
+    if (pointMatch?.[2] === 'file') {
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+      res.setHeader('Cache-Control', 'no-store');
+      const site = req.headers['sec-fetch-site'];
+      if (site !== undefined && site !== 'same-origin' && site !== 'none') {
+        return sendError(res, 403, 'Cross-origin file request rejected');
+      }
     }
 
     if (!isTrustedRequest(req.headers, configuredHostname)) {
@@ -1217,10 +1277,17 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
       }
 
       // /api/points/:pointId ...
-      const pointMatch = pathname.match(/^\/api\/points\/([^/]+)(?:\/(.*))?$/);
       if (pointMatch) {
         const pointId = decodeURIComponent(pointMatch[1]);
         const sub = pointMatch[2] || '';
+
+        if (sub === 'file' && method === 'GET') {
+          const point = store.getPoint(pointId);
+          const goal = point && store.getGoal(point.goalId);
+          if (!goal) return sendError(res, 404, 'Point not found');
+          if (goal.remote) return sendError(res, 409, 'Remote files are unavailable');
+          return servePointFile(res, goal.cwd, url.searchParams.get('path') ?? '');
+        }
 
         if (!sub && method === 'PATCH') {
           const body = await readJsonBody<Record<string, unknown>>(req);

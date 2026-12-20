@@ -10,6 +10,7 @@ import { language, tr } from '../lib/i18n.ts';
 import { computeStaleBlastRadius, directInputs, getStatusPresentation, isPointLive } from '../lib/layout.ts';
 import { displayTasks, goalLabel, showEnglishStarter, starterPoint } from '../lib/starter.ts';
 import type { AnswerPoint } from './DecisionForm.tsx';
+import { RemoteFiles } from './PointFile.tsx';
 import { NeedsHumanCard } from './InboxView.tsx';
 import { markdownPreview } from './MarkdownView.tsx';
 
@@ -158,10 +159,12 @@ export function GlobalInbox({ goals, current, refreshRef, onOpen, onAnswer }: {
               ) : <>
                 {visible.map(({ point, task, live, doneAt, detail, decision }) => {
                   const status = getStatusPresentation(point.status, live);
-                  if (decision) return <NeedsHumanCard key={point.id} point={point} taskTitle={task}
-                    downstreamCount={decision.downstreamCount} autoAdvance={goal.autoAdvance}
-                    inputs={decision.inputs} onOpenDetail={onOpen}
-                    onAnswer={(id, body) => onAnswer(decision, id, body)} />;
+                  if (decision) return <RemoteFiles.Provider key={point.id} value={!!decision.goal.remote}>
+                    <NeedsHumanCard point={point} taskTitle={task}
+                      downstreamCount={decision.downstreamCount} autoAdvance={goal.autoAdvance}
+                      inputs={decision.inputs} onOpenDetail={onOpen}
+                      onAnswer={(id, body) => onAnswer(decision, id, body)} />
+                  </RemoteFiles.Provider>;
                   return (
                     <button className="tf-global-row" data-status={point.status} key={point.id} onClick={() => onOpen(point)}>
                       <span className={`tf-badge ${status.badgeClass}`}>

@@ -1,4 +1,4 @@
-import { memo } from 'react';
+import { memo, useMemo } from 'react';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import { fromMarkdown } from 'mdast-util-from-markdown';
 import { visit } from 'unist-util-visit';
@@ -8,6 +8,7 @@ import rehypeKatex from 'rehype-katex';
 import 'katex/dist/katex.min.css';
 import type { Point, Run } from '../../../shared/types.ts';
 import { diagnostic, failureMessage } from '../lib/diagnostics.ts';
+import { PointFile, fileUrl } from './PointFile.tsx';
 
 function normalizeProse(
   text: string,
@@ -104,6 +105,15 @@ export function pointPreview(point: Point, latestRun?: Run): string {
   return markdownPreview(point.conclusion?.summary || point.prompt) || '—';
 }
 
+function markdownUrl(value: string) {
+  if (/^https?:\/\//i.test(value)) return value;
+  // Strip the fragment before decoding so %23 stays part of the filename.
+  const path = value.split('#', 1)[0];
+  if (path.startsWith('?')) return '';
+  if (/^file:/i.test(path)) return fileUrl(path);
+  try { return fileUrl(decodeURIComponent(path)); } catch { return fileUrl(path); }
+}
+
 const components: Components = {
   table: ({ children }) => <div className="tf-md-table-wrap"><table>{children}</table></div>,
   a: ({ href, children, node }) => {
@@ -156,11 +166,32 @@ export const MessagePreview = memo(function MessagePreview({ text, truncated }: 
   );
 });
 
-export const MarkdownView = memo(function MarkdownView({ text, className }: { text: string; className?: string }) {
+export const MarkdownView = memo(function MarkdownView({ text, className, pointId }: {
+  text: string; className?: string; pointId: string;
+}) {
+  const renderers = useMemo<Components>(() => ({
+    ...components,
+    a: ({ href, children, node }) => {
+      if (!href) return <>{children}</>;
+      // A linked image has its own preview control. Keep it outside the link.
+      if (node?.children.some(child => child.type === 'element' && child.tagName === 'img')) {
+        return <>{children} <PointFile pointId={pointId} path={href}>{href}</PointFile></>;
+      }
+      const label = node?.children[0];
+      const code = label?.type === 'element' && label.tagName === 'code' && node?.children.length === 1
+        ? label.children[0] : null;
+      return <PointFile pointId={pointId} path={href}>
+        {code?.type === 'text' ? code.value : children}
+      </PointFile>;
+    },
+    img: ({ src, alt }) => typeof src === 'string' && src
+      ? <PointFile pointId={pointId} path={src} alt={alt ?? ''} /> : <>{alt}</>,
+  }), [pointId]);
   return (
     <div className={className ? `tf-md ${className}` : 'tf-md'}>
       <ReactMarkdown
-        components={components}
+        components={renderers}
+        urlTransform={markdownUrl}
         remarkPlugins={[remarkGfm, remarkMath]}
         rehypePlugins={[[rehypeKatex, { throwOnError: false, strict: false }]]}
       >

@@ -968,7 +968,7 @@ export function PointDrawer({
               </form>
             ) : point.conclusion ? (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                <ConclusionContent conclusion={point.conclusion} />
+                <ConclusionContent pointId={point.id} conclusion={point.conclusion} />
               </div>
             ) : (
               <div
@@ -1666,10 +1666,7 @@ function SessionPanel({
         </summary>
         {point.conclusion && (
           <div className="tf-session-conclusion">
-            <MarkdownView text={point.conclusion.summary} />
-            {point.conclusion.artifacts.map((a, i) => (
-              <span key={i} className="tf-badge tf-mono">{a}</span>
-            ))}
+            <ConclusionContent pointId={point.id} conclusion={point.conclusion} />
           </div>
         )}
       </details>
@@ -2189,7 +2186,7 @@ function SessionReplyCard({
         ) : isUser ? (
           <div className="tf-reply-user-text">{current.text}</div>
         ) : (
-          <MarkdownView text={current.text} />
+          <MarkdownView pointId={pointId} text={current.text} />
         )}
         {!showRaw && current.truncated && !loading && (
           <div className="tf-reply-more">
@@ -2311,7 +2308,7 @@ function SessionEventRow({
           {showRaw ? (
             !loading && !error && <pre className="tf-raw">{JSON.stringify(current, null, 2)}</pre>
           ) : event.kind === 'message' && !isError ? (
-            <MarkdownView text={current.text} />
+            <MarkdownView pointId={pointId} text={current.text} />
           ) : (
             <pre>{current.text}</pre>
           )}

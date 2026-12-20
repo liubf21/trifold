@@ -83,6 +83,7 @@ import { InboxView } from './components/InboxView.tsx';
 import { ListView } from './components/ListView.tsx';
 import { UsagePanel, useUsageLedger } from './components/UsagePanel.tsx';
 import { PointDrawer, type LiveStream } from './components/PointDrawer.tsx';
+import { RemoteFiles } from './components/PointFile.tsx';
 import { RunProgressProvider } from './components/RunProgress.tsx';
 import { ImportSessionModal, type ImportMode, type ImportSelection } from './components/ImportSessionModal.tsx';
 import { CreatePointModal } from './components/CreatePointModal.tsx';
@@ -1469,6 +1470,7 @@ export function App() {
               <span>{tr('加载目标图谱…')}</span>
             </div>
           ) : (
+            <RemoteFiles.Provider value={!!selectedGoal.remote}>
             <RunProgressProvider key={selectedGoalId} ref={recordProgress} snapshot={snapshot} connected={sseState.connected}>
               <div className="tf-view">
               <div className="tf-viewbar">
@@ -1678,6 +1680,7 @@ export function App() {
                 />
               )}
             </RunProgressProvider>
+            </RemoteFiles.Provider>
           )}
         </div>
       </main>

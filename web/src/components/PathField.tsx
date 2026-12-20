@@ -17,17 +17,17 @@ export function PathField({ label, path }: { label: string; path: string }) {
     }
   }
   return (
-    <div className="tf-path">
+    <span className="tf-path">
       <span>{label}</span>
-      <div>
+      <span>
         <strong className="tf-clamp-1" title={path}>{short}</strong>
         <button type="button" className="tf-btn tf-btn-sm tf-btn-ghost"
           onClick={() => void copy()}>
           {result?.ok ? <Check size={14} /> : <Copy size={14} />}
           <span>{!result ? tr('复制') : result.ok ? tr('已复制') : tr('请手动复制')}</span>
         </button>
-      </div>
+      </span>
       {result && !result.ok && short !== path && <code>{path}</code>}
-    </div>
+    </span>
   );
 }

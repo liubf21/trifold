@@ -2,6 +2,7 @@ import { ChevronDown, ChevronRight, ChevronUp } from 'lucide-react';
 import { useLayoutEffect, useRef, useState } from 'react';
 import type { Point, PointConclusion } from '../../../shared/types.ts';
 import { tr } from '../lib/i18n.ts';
+import { PointFile } from './PointFile.tsx';
 import { MarkdownView } from './MarkdownView.tsx';
 
 export function ReviewInputs({ inputs, onOpen, collapsible = false }: {
@@ -29,7 +30,7 @@ export function ReviewInputs({ inputs, onOpen, collapsible = false }: {
             <span className="tf-clamp-1">{input.title}</span>
           </button>
           {input.conclusion
-            ? <ConclusionContent conclusion={input.conclusion} preview />
+            ? <ConclusionContent pointId={input.id} conclusion={input.conclusion} preview />
             : <span style={{ color: 'var(--color-muted)' }}>{tr('暂无已提交的结论')}</span>}
         </div>
       ))}
@@ -39,7 +40,7 @@ export function ReviewInputs({ inputs, onOpen, collapsible = false }: {
 
 /** What a Point concluded: the text and the files it names. Its highlights are for the next agent and stay unseen.
  * `preview` caps the text at a few lines so a long upstream does not push the question away; the files stay visible. */
-export function ConclusionContent({ conclusion, preview = false }: { conclusion: PointConclusion; preview?: boolean }) {
+export function ConclusionContent({ pointId, conclusion, preview = false }: { pointId: string; conclusion: PointConclusion; preview?: boolean }) {
   const text = useRef<HTMLDivElement>(null);
   const [full, setFull] = useState(false);
   const [overflows, setOverflows] = useState(false);
@@ -52,7 +53,7 @@ export function ConclusionContent({ conclusion, preview = false }: { conclusion:
     observer.observe(el);
     return () => observer.disconnect();
   }, [preview, full, conclusion]);
-  const body = <MarkdownView text={conclusion.summary} />;
+  const body = <MarkdownView pointId={pointId} text={conclusion.summary} />;
   return (
     <>
       {preview ? (
@@ -71,16 +72,9 @@ export function ConclusionContent({ conclusion, preview = false }: { conclusion:
       )}
 
       {conclusion.artifacts.length > 0 && (
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
           {conclusion.artifacts.map((art, i) => (
-            <span
-              key={i}
-              className="tf-badge tf-mono"
-              style={{ maxWidth: '100%' }}
-              title={art}
-            >
-              <span className="tf-clamp-1">{art}</span>
-            </span>
+            <PointFile key={i} pointId={pointId} path={art} />
           ))}
         </div>
       )}

@@ -89,15 +89,22 @@ function seedNativeSessions(home) {
     ['fixture-simulation', 'risk', 'Previously imported simulation'],
   ]) {
     writeFileSync(join(sessions, `rollout-2026-01-01T00-00-00-${id}.jsonl`), [
-      { type: 'session_meta', payload: { id, cwd: '/workspace/' + project } },
+      { type: 'session_meta', payload: { id, cwd: project === 'risk' ? join(home, 'workspace/risk') : '/workspace/' + project } },
       { type: 'event_msg', payload: { type: 'user_message', message } },
       { type: 'event_msg', payload: { type: 'agent_message', message: 'Completed ' + id } },
     ].map(row => JSON.stringify(row)).join('\n'));
   }
 }
 
-function seed({ store, eventBus }) {
-  const goal = title => store.createGoal({ title, cwd: '/workspace/risk', description: 'Review exposure limits.' });
+function seed({ store, eventBus }, home) {
+  const cwd = join(home, 'workspace/risk');
+  mkdirSync(cwd, { recursive: true });
+  writeFileSync(join(cwd, 'chart #1%.svg'), '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 100">' +
+    '<rect width="180" height="100" fill="#eeeeff"/><path d="M15 80 L60 42 L90 60 L165 18" stroke="#5157d7" stroke-width="5" fill="none"/></svg>');
+  writeFileSync(join(cwd, 'invalid.png'), 'not an image');
+  writeFileSync(join(cwd, 'trials#1.csv'), 'trial,value');
+  writeFileSync(join(cwd, 'a%41.txt'), 'literal percent');
+  const goal = title => store.createGoal({ title, cwd, description: 'Review exposure limits.' });
   const main = goal('Portfolio risk review');
   const target = goal('Next release');
   const archive = goal('Completed release');
@@ -230,7 +237,8 @@ function seed({ store, eventBus }) {
   });
   const prior = run({ ...session, prompt: 'Run simulation and summarize progress' }, 'fixture-simulation');
   const longReply = '[Docs](https://example.org/guide) http://a.test **Checkpoint** `https://code.test` ' +
-    'https://example.org/' + 'b'.repeat(200) + ' ' + 'a'.repeat(4200);
+    'https://example.org/' + 'b'.repeat(200) + ' ' + '\n\n![Trend](chart%20%231%25.svg) ![Invalid](invalid.png)\n\n' +
+    '[Results](trials%231.csv#L10) · [Notes](a%2541.txt) · ![External](https://example.org/chart.png) ![Skipped](data:image/png;base64,AA) [unsafe](javascript:alert)\n\n' + 'a'.repeat(4200);
   eventBus.appendSessionEvent(prior.eventsPath, {
     timestamp: now, kind: 'user', title: '指令', text: 'Run simulation and summarize progress',
   });
@@ -255,7 +263,10 @@ function seed({ store, eventBus }) {
     usage: { inputTokens: 1234567, outputTokens: 9821, cachedInputTokens: 555555, costUsd: 1.23 } });
   store.updatePointRuntime(session.id, {
     status: 'done', lastRunId: trace.id, nativeSessionId: trace.nativeSessionId,
-    conclusion: { ...conclusion('Trials complete', ['trials.csv']), highlights: ['No limit breaches'] },
+    conclusion: {
+      ...conclusion('Trials complete'), highlights: ['No limit breaches'],
+      artifacts: ['chart #1%.svg', 'trials#1.csv', 'a%41.txt', 'PR #12', 'https://example.org/notes'],
+    },
   });
   return {
     target, archive, destination, rich, spawned, interrupted, failed, stale, blocked, gate, session, research, delivery,
@@ -1653,7 +1664,7 @@ function createPageChecks(fixture, width, height) {
       check(short && all(inputs + ' .tf-conclusion-toggle').length === 1 && long.nextElementSibling === more &&
         collapsed <= 160 && long.scrollHeight > long.clientHeight + 1 &&
         more.ariaExpanded === 'false' && more.textContent === '展开全文', 'a long input should open as a short preview');
-      const file = find(inputs + ' .tf-badge', 'exposure.csv');
+      const file = find(inputs + ' .tf-file-card', 'exposure.csv');
       check(visible(file) && !long.contains(file), 'the long input’s file should stay visible outside the clipped preview');
       const answer = () => $(decision + ' textarea').getBoundingClientRect().top - details.getBoundingClientRect().top + details.scrollTop;
       check(answer() <= 700, `the answer box sits ${Math.round(answer())}px down the details`);
@@ -1672,10 +1683,19 @@ function createPageChecks(fixture, width, height) {
           name + ' should defer rendering review inputs');
         check(!find('form', 'Publish the notes?').querySelector('button[aria-expanded]'), 'no inputs to review');
         toggle.click();
-        await audit(name + ' inputs to review', () => toggle.ariaExpanded === 'true' && form.textContent.includes('trials.csv'));
+        await audit(name + ' inputs to review', () => toggle.ariaExpanded === 'true' && form.textContent.includes('trials#1.csv'));
         check([fixture.rich.title, 'Position limits', fixture.session.title, 'Trials complete']
           .every(text => form.innerText.includes(text)), name + ' missing input details');
         check(!form.innerText.includes('No limit breaches'), name + ' should not list highlights');
+        const base = '/api/points/' + fixture.session.id + '/file?path=';
+        for (const name of ['trials#1.csv', 'a%41.txt']) {
+          const file = form.querySelector('a[title="' + name + '"]');
+          check(file?.target === '_blank' && file.textContent === name &&
+            file.getAttribute('href') === base + encodeURIComponent(name), 'artifact path changed: ' + name);
+        }
+        check(form.querySelector('.tf-thumbnail img')?.getAttribute('src') === base + encodeURIComponent('chart #1%.svg') &&
+          find(selector + ' .tf-badge', 'PR #12') &&
+          form.querySelector('a.tf-file-card[href="https://example.org/notes"]'), name + ' artifact links');
         check(form.scrollWidth <= form.clientWidth + 1, name + ' inputs overflow the card');
         const expand = form.querySelector('.tf-conclusion-preview[data-clipped] + .tf-conclusion-toggle');
         check(expand?.ariaExpanded === 'false', name + ' long input should open as a short preview');
@@ -2176,7 +2196,7 @@ function createPageChecks(fixture, width, height) {
     const anchor = '.tf-resume-anchor';
     await audit('resume anchor', () => visible($(anchor)) && !!find('.tf-timeline', '200 / 204'));
     const result = $('.tf-session-card').textContent;
-    check(result.includes('Trials complete') && result.includes('trials.csv') && !result.includes('No limit breaches'),
+    check(result.includes('Trials complete') && result.includes('trials#1.csv') && !result.includes('No limit breaches'),
       'the current result shows its text and files, not its highlights');
     check($('.tf-session').scrollTop === 0, 'a different Point should open at the top');
     const bar = $(anchor);
@@ -2253,6 +2273,22 @@ function createPageChecks(fixture, width, height) {
     await click(reply + ' button', '展开全文');
     await audit('reply expanded', () => !find(reply + ' button', '展开全文') &&
       ($(reply + ' .tf-md')?.textContent?.length ?? 0) > 4200);
+    const thumb = $(reply + ' .tf-thumbnail');
+    thumb.scrollIntoView({ block: 'center' });
+    await audit('reply files', () => thumb.querySelector('img')?.naturalWidth > 0 &&
+      !!find(reply + ' .tf-file-card', 'invalid.png'));
+    check(all(reply + ' img').length === 1 && $(reply + ' a[href="https://example.org/chart.png"]')?.target === '_blank' &&
+      !find(reply + ' a', 'unsafe'), 'unsafe or broken file links');
+    for (const [name, text] of [['trials#1.csv', 'trial,value'], ['a%41.txt', 'literal percent']]) {
+      const link = $(reply + ' a[title="' + name + '"]');
+      check(link?.target === '_blank' && await (await fetch(link.href)).text() === text, 'wrong Markdown file: ' + name);
+    }
+    thumb.focus();
+    thumb.click();
+    await audit('image preview', () => $('.tf-image-preview[open] img')?.naturalWidth > 0);
+    check(document.activeElement === $('.tf-image-preview button'), 'preview close button must have focus');
+    $('.tf-image-preview button').click();
+    await wait(() => !$('.tf-image-preview') && document.activeElement === thumb, 'restore thumbnail focus');
     await click(reply + ' button', '原始 JSON');
     await audit('reply raw JSON', () => !!$(reply + ' pre') &&
       $(reply + ' pre').textContent.includes('"checkpoint"'));
@@ -3581,8 +3617,9 @@ function createPageChecks(fixture, width, height) {
     check(all(md + ' .katex').every(visible), `${md}: hidden KaTeX output`);
     check($(md + ' pre code')?.textContent.trim() === '\\(not_math\\)', `${md} pre code: literal changed`);
     check($(md + ' del')?.textContent === 'old', `${md} del: missing strikethrough`);
-    check($(md + ' code[title="./src/risk.rs"]')?.textContent === 'risk.rs' && !$(md + ' a'),
-      `${md}: relative link must be a code chip`);
+    const link = $(md + ' a[title="./src/risk.rs"]');
+    check(link?.querySelector('code')?.textContent === 'risk.rs' && link.target === '_blank' &&
+      link.pathname === '/api/points/' + fixture.rich.id + '/file', 'relative file link must open in a new tab');
   }
 
   async function switchTheme(theme) {
@@ -4878,7 +4915,7 @@ fi
     }
     assert.equal(store.listRunsForGoal(starter.id).length, 0);
     store.deleteGoal(starter.id);
-    const fixture = seed(app);
+    const fixture = seed(app, home);
     // Shown as waiting for an automatic resume until the page stops it.
     runner.getResumingPointIds = () => store.listRunsForPoint(fixture.interrupted.id)[0].status === 'interrupted' ? [fixture.interrupted.id] : [];
     // The remaining scenarios require the Chinese override to survive reload.
