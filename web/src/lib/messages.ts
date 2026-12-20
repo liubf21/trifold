@@ -132,6 +132,7 @@ export const english = {
   '别处已清空这段内容。': 'It was cleared elsewhere.',
   '放弃我的草稿': 'Discard my draft',
   '用我的草稿覆盖': 'Overwrite with my draft',
+  '意图与要求已在别处更新，请先放弃草稿或用草稿覆盖。': 'The brief was changed elsewhere. Discard or overwrite with your draft first.',
   '已保存，{0} 个下游探索点需要重跑': 'Changes saved · Downstream points to rerun: {0}',
   '创建探索点失败：{0}': 'Could not create point: {0}',
   '探索点已创建，但启动运行失败：{0}': 'Point created but could not start run: {0}',

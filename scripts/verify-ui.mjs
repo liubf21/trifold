@@ -1753,7 +1753,7 @@ function createPageChecks(fixture, width, height) {
       await audit('unfinished upstream image', () => !!find('.tf-modal button:enabled', '仅创建') && !!$(thumbs));
       check(!find('.tf-modal button', '创建并运行'), 'unfinished upstream can run');
       $('#cp-prompt').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true }));
-      const saved = '.tf-drawer .tf-thumbnail img[src^="/api/attachments/"]';
+      const saved = '.tf-drawer :not(.tf-draft-conflict) > .tf-pasted-images .tf-thumbnail img[src^="/api/attachments/"]';
       await audit('saved image', () => !$('#cp-prompt') && $(saved)?.naturalWidth === 160);
       // The box and the thumbnail name the image; nobody reads the link itself.
       check($('#drawer-prompt').value === '[图片 1]' && $(saved).alt === '图片 1' && sent.length === 1 &&
@@ -1903,6 +1903,8 @@ function createPageChecks(fixture, width, height) {
       setVal(prompt, 'Mine, edited\n\n[图片 1]');
       await swap('Theirs', 'Swapped elsewhere');
       await audit('image swapped under an edit', () => !!find('.tf-draft-conflict', 'Theirs'));
+      const told = all('.tf-draft-conflict img').map(img => img.getAttribute('src')).join();
+      check(told === theirs, 'the notice should show the image saved elsewhere: ' + told);
       check(shown() === mine, 'an edited draft shows the image swapped in elsewhere: ' + shown());
       await swap('Mine, edited', 'Swapped again');
       check(shown() === mine && !!find('.tf-draft-conflict', 'Mine, edited'),
@@ -2146,6 +2148,33 @@ function createPageChecks(fixture, width, height) {
           await wait(() => sent.at(-1).status === 200 && !notice() && field.shows(mine), 'the ' + name + ' draft to be written over the other tab\'s');
           check(sent.at(-1).baseUpdatedAt === newer.updatedAt && field.read(await stored()) === mine,
             'writing over should be made on the Point the other tab saved');
+        });
+        // A long text from elsewhere, opened in full, scrolls inside the notice: the choice under it stays on screen.
+        // While the brief waits on that choice, Run (which would save it first) is off and says why.
+        await part('a long ' + name + ' saved elsewhere', async () => {
+          const theirs = ('Long ' + name + ' from elsewhere. ').repeat(120).trim();
+          await field.open();
+          setVal(field.box(), 'Mine long ' + name);
+          await other(theirs);
+          await wait(() => !!notice()?.textContent.includes('Long ' + name), 'the long ' + name + ' to show under the draft');
+          await click('.tf-draft-conflict .tf-decisions-more');
+          const text = notice().querySelector('.tf-decisions-text');
+          await wait(() => text.hasAttribute('data-full'), 'the long ' + name + ' to open in full');
+          await audit('long ' + name + ' changed elsewhere, opened in full');
+          check(text.scrollHeight > text.clientHeight, 'the long ' + name + ' should scroll inside the notice');
+          for (const button of notice().querySelectorAll(':scope > :last-child button')) {
+            // The details body scrolls, so there a choice only has to be reachable. The title's sits in the header,
+            // which does not scroll: scrolling it there by script would hide a choice a person cannot reach.
+            if (name !== 'title') button.scrollIntoView({ block: 'nearest' });
+            await frame();
+            const box = button.getBoundingClientRect();
+            check(box.top >= 0 && box.bottom <= innerHeight, `the ${name} choice "${button.textContent}" is off screen: ${Math.round(box.top)}..${Math.round(box.bottom)} of ${innerHeight}`);
+          }
+          const run = $('.tf-drawer button[title*="意图与要求已在别处更新"]');
+          check(name === 'brief' ? !!run?.disabled : !run, 'Run should be off, saying why, only while the brief waits on the choice');
+          await click('.tf-draft-conflict button', '放弃我的草稿');
+          await wait(() => !notice() && field.shows(theirs), 'the long ' + name + ' to be taken');
+          check(!$('.tf-drawer button[title*="意图与要求已在别处更新"]'), 'Run should be back once the choice is made');
         });
       }
       // A box emptied by hand stays empty, saves as empty and opens empty.
