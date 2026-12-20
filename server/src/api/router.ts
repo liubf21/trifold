@@ -619,8 +619,13 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
     if (!batch) return;
     clearTimeout(batch.timer);
     batches.delete(id);
+    // Synchronous: the handler that rejects a batch must not finish while its temp files remain.
     for (const temp of batch.files.keys()) {
-      void fs.promises.rm(temp, { force: true }).catch(err => console.warn('Attachment cleanup failed', err));
+      try {
+        fs.rmSync(temp, { force: true });
+      } catch (err) {
+        console.warn('Attachment cleanup failed', err);
+      }
     }
   }
   const configuredHostname = parseUrl(deps.apiUrl ?? '')?.hostname;
