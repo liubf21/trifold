@@ -1225,7 +1225,8 @@ export function PointDrawer({
         <SessionPanel
           key={point.id}
           point={point}
-          deleting={deleting}
+          // While an answer is being sent, the run that asked is about to become an earlier turn. Read nothing until the new run is known.
+          paused={deleting || actionBusy === 'answer'}
           runs={runs}
           selectedRunId={selectedRunId}
           setSelectedRunId={setSelectedRunId}
@@ -1489,10 +1490,10 @@ function RunTelemetry({ run, sessionEvents }: {
 }
 
 function SessionPanel({
-  point, deleting, runs, selectedRunId, setSelectedRunId, runningId, liveEventTick, liveStream,
+  point, paused, runs, selectedRunId, setSelectedRunId, runningId, liveEventTick, liveStream,
   crossReads, pointsById, scope, onScopeChange, onNavigatePoint,
 }: Pick<PointDrawerProps, 'point' | 'liveEventTick' | 'liveStream' | 'crossReads' | 'onNavigatePoint'> & {
-  deleting: boolean;
+  paused: boolean;
   runs: Run[];
   selectedRunId: string;
   setSelectedRunId: (id: string) => void;
@@ -1544,7 +1545,7 @@ function SessionPanel({
   // A folded turn reads nothing until it is opened, as earlier turns do.
   const timeline = useSessionTimeline(
     point.id, run?.id, scope, query, refresh + (run?.id === runs[0]?.id ? liveEventTick : 0),
-    deleting || (replies && !!run && !openTurns.has(run.id)),
+    paused || (replies && !!run && !openTurns.has(run.id)),
   );
 
   function selectRun(id: string) {
@@ -1856,7 +1857,7 @@ function SessionPanel({
       {replies && runs.slice(1).reverse().map((past, index) => (
         <PastTurn
           key={past.id} run={past} number={index + 1} answered={answered.has(past.id)}
-          query={query} refresh={refresh} deleting={deleting}
+          query={query} refresh={refresh} deleting={paused}
           pointsById={pointsById} onNavigatePoint={onNavigatePoint}
           open={openTurns.has(past.id)}
           onToggle={open => {

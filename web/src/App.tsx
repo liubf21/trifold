@@ -920,7 +920,8 @@ export function App() {
       // Show the answered Point and its new run now. Until the graph comes back, the run that asked would still look current.
       setSnapshot(prev => prev?.goal.id === goal.id ? {
         ...prev,
-        points: prev.points.map(p => p.id === pointId ? { ...p, ...res.point } : p),
+        // A slow answer can come back after the graph has already moved on. The newer Point stays.
+        points: prev.points.map(p => p.id === pointId && res.point.updatedAt > p.updatedAt ? res.point : p),
         ...(run && !prev.runsByPoint[pointId]?.some(r => r.id === run.id) && {
           runsByPoint: { ...prev.runsByPoint, [pointId]: [run, ...prev.runsByPoint[pointId] ?? []] },
           liveRunIds: [...prev.liveRunIds, run.id],

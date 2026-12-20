@@ -2053,6 +2053,10 @@ function createPageChecks(fixture, width, height) {
       pastDelay: 0,
       // Milliseconds the graph takes to come back after the answer.
       graphDelay: 0,
+      // Awaited while the answer is on its way. Returning false rejects the answer.
+      beforeAnswer: () => true,
+      // Set once the graph shows the resumed run finished, as a later refresh would.
+      finished: false,
       // Answers as another window would: this page only learns that the graph changed.
       elsewhere: text => { answer = state.answer = text; state.emit('graph.changed'); },
       // The page reloads the real graph, so the gate asks again.
@@ -2069,10 +2073,13 @@ function createPageChecks(fixture, width, height) {
         answer = state.answer = JSON.parse(init.body).answer;
         // As the server does, the response carries the run it started.
         const graph = await (await fetch('/api/goals/' + goalId + '/graph')).json();
-        return Response.json({
-          point: { status: 'running', activeRunId: 'continued', pendingQuestion: null, prompt: fixture.gate.prompt },
-          staledPointIds: [], run: resumed(graph.runsByPoint[id][0]),
-        });
+        const point = { ...graph.points.find(p => p.id === id), status: 'running', activeRunId: 'continued',
+          pendingQuestion: null, updatedAt: new Date().toISOString() };
+        if (await state.beforeAnswer() === false) {
+          answer = state.answer = undefined;
+          return Response.json({ error: 'Decision rejected' }, { status: 409 });
+        }
+        return Response.json({ point, staledPointIds: [], run: resumed(graph.runsByPoint[id][0]) });
       }
       if (answer && path.endsWith('/graph')) {
         if (state.graphDelay) await new Promise(resolve => setTimeout(resolve, state.graphDelay));
@@ -2083,7 +2090,7 @@ function createPageChecks(fixture, width, height) {
         graph.liveRunIds.push(runs[0].id);
         Object.assign(graph.points.find(p => p.id === id), {
           status: 'running', activeRunId: runs[0].id, pendingQuestion: null,
-        });
+        }, state.finished && { status: 'done', activeRunId: null, updatedAt: new Date(Date.now() + 60000).toISOString() });
         return Response.json(graph);
       }
       if (path.startsWith(url + '/session?')) {
@@ -2257,6 +2264,62 @@ function createPageChecks(fixture, width, height) {
       const reopened = $('.tf-session');
       check(answerInView(reopened) && reopened.scrollTop + reopened.clientHeight < reopened.scrollHeight - 48,
         'reopened replies must show the answer, scrollTop=' + reopened.scrollTop);
+      await closeDrawer();
+    } finally { session.restore(); }
+  });
+
+  scenarios.set('timeline while the answer is sent', async () => {
+    const session = continueAfterAnswer();
+    const slow = ok => () => new Promise(resolve => setTimeout(resolve, 300, ok));
+    try {
+      await drawer(fixture.gate);
+      await click('.tf-drawer [role="tab"]', '轨迹');
+      // Key steps read the latest run without unfolding anything.
+      await click('.tf-timeline-tools button', '关键步骤');
+      await wait(() => !!$('.tf-decision-bar') && session.reads > 0, 'the asking run');
+      // The timeline is reopened while the answer is still on its way. A rejected answer brings the asking run back.
+      session.beforeAnswer = slow(false);
+      session.reads = 0;
+      await answerFromSession('Approve');
+      await new Promise(resolve => setTimeout(resolve, 150));
+      check(session.reads === 0, 'nothing is read while the answer is sent, reads=' + session.reads);
+      await wait(() => !!find('.tf-toast', 'Decision rejected') && session.reads > 0, 'the asking run after a rejected answer');
+      check(!!$('.tf-decision-bar') && !find('.tf-resume-anchor button', '查看前序轨迹'), 'a rejected answer must leave the asking run current');
+      find('.tf-toast', 'Decision rejected').querySelector('button').click();
+      // An accepted answer goes straight to the run it started.
+      session.beforeAnswer = slow(true);
+      await answerFromSession('Approve');
+      await audit('answered slowly', () => !!find('.tf-resume-anchor button', '查看前序轨迹'));
+      await click('.tf-timeline-tools button', '只看回复');
+      await audit('replies after a slow answer', () => !!find('[data-latest] .tf-reply-user-text', 'Approve'));
+      check(session.pastReads === 0 && !$('.tf-turn:not([data-latest]) .tf-timeline'),
+        'the run that asked must not be read as the current one, pastReads=' + session.pastReads);
+      await closeDrawer();
+    } finally { session.restore(); }
+  });
+
+  scenarios.set('answer returns after a newer state', async () => {
+    const session = continueAfterAnswer();
+    let release;
+    session.beforeAnswer = () => new Promise(resolve => { release = resolve; });
+    const status = () => $('.tf-drawer .tf-point-status')?.textContent;
+    try {
+      await drawer(fixture.gate);
+      await wait(() => !!$('.tf-drawer-body form') && !find('.tf-toast', '已确认决定'), 'the gate asks again');
+      const asking = status();
+      await click('.tf-drawer-body form button', 'Approve');
+      await click('.tf-drawer-body form button[type="submit"]');
+      // Before the answer comes back, the graph already shows the resumed run finished.
+      session.finished = true;
+      session.emit('graph.changed');
+      await wait(() => status() !== asking && !$('.tf-drawer-body form'), 'finished Point');
+      const finished = status();
+      // Hold the refresh that follows the answer, so only the answer could change the Point.
+      session.graphDelay = 1000;
+      release();
+      await wait(() => !!find('.tf-toast', '已确认决定'), 'late answer');
+      await frame();
+      check(status() === finished, 'a late answer must not replace the newer Point: ' + status());
       await closeDrawer();
     } finally { session.restore(); }
   });
