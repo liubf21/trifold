@@ -587,12 +587,48 @@ async function move(argv: string[]) {
   const { values, positionals } = parseArgs({
     args: argv, allowPositionals: true, options: { task: string, goal: string, json: boolean },
   });
-  if (positionals.length !== 1 || (!values.task && !values.goal)) {
-    throw new CliError('Usage: trifold move <pointId> [--task <id>] [--goal <id>]', EXIT.usage);
+  if (positionals.length !== 1) {
+    throw new CliError('Usage: trifold move <pointId> [--task <id>] [--goal <id>] | trifold move <taskId> --goal <id>', EXIT.usage);
+  }
+  const [target] = positionals;
+  if (target.startsWith('t_')) {
+    if (!values.goal || values.task) {
+      throw new CliError('Usage: trifold move <taskId> --goal <id>', EXIT.usage);
+    }
+    const {
+      task, sourceGoalId, targetGoalId, movedPointIds, preservedEdgeCount, removedEdgeCount, staledPointIds,
+    } = await request<{
+      task: Task;
+      sourceGoalId: string;
+      targetGoalId: string;
+      movedPointIds: string[];
+      preservedEdgeCount: number;
+      removedEdgeCount: number;
+      staledPointIds: string[];
+    }>(`tasks/${id(target)}/move`, { targetGoalId: values.goal });
+    if (values.json) {
+      return printJson({
+        task: { id: task.id, title: task.title, goalId: task.goalId, archived: task.archived },
+        sourceGoalId, targetGoalId, movedPointIds, preservedEdgeCount, removedEdgeCount, staledPointIds,
+      });
+    }
+    const notes = [
+      preservedEdgeCount ? `Preserved ${preservedEdgeCount} internal dependencies.` : '',
+      removedEdgeCount ? `Removed ${removedEdgeCount} dependencies of the old Goal.` : '',
+    ].filter(Boolean).join(' ');
+    const count = movedPointIds.length;
+    console.log(
+      `Moved Task ${task.title} (${task.id}) (${count} point${count === 1 ? '' : 's'}) to Goal ${targetGoalId}.` +
+      (notes ? ' ' + notes : '') + staleNote(staledPointIds),
+    );
+    return;
+  }
+  if (target.startsWith('g_') || (!values.task && !values.goal)) {
+    throw new CliError('Usage: trifold move <pointId> [--task <id>] [--goal <id>] | trifold move <taskId> --goal <id>', EXIT.usage);
   }
   const { point, removedEdgeCount, staledPointIds } = await request<{
     point: Point; removedEdgeCount: number; staledPointIds: string[];
-  }>(`points/${id(positionals[0])}/move`, { targetTaskId: values.task, targetGoalId: values.goal });
+  }>(`points/${id(target)}/move`, { targetTaskId: values.task, targetGoalId: values.goal });
   if (values.json) {
     return printJson({ point: { ...summary(point), goalId: point.goalId, taskId: point.taskId }, removedEdgeCount, staledPointIds });
   }

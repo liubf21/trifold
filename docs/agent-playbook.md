@@ -73,13 +73,13 @@ These operations write immediately unless marked **preview**. Substitute real ID
 | Remove a dependency | `trifold unlink "$a" "$b"` | Remove A → B by Point IDs. |
 | Revise instructions | `trifold edit "$point" --prompt "$brief"` | A changed prompt locks the brief and invalidates completed work downstream. Planner patches cannot rewrite a locked title or prompt. |
 | Try an alternative | `trifold fork "$point" --title 'Alternative'` | Copies the brief and incoming edges, not outgoing edges or Run history. This is not a native session fork. |
-| Reorganize | `trifold move "$point" --task "$task"` | Same Goal preserves edges. For another Goal also pass `--goal "$other"`. Wait for worker exit first. |
+| Reorganize | `trifold move "$point" --task "$task"` / `trifold move "$task" --goal "$other"` | Moving a Point within the same Goal preserves edges; pass `--goal "$other"` for another Goal. Moving a Task to another Goal moves all its Points and preserves internal edges while dropping boundary edges. Wait for worker exit first. |
 | Create a Task | `trifold create-task --goal "$goal" --title 'PR #12' [--description '...']` | Adds an empty Task swimlane without starting a Run or consuming spawn quota. |
 | Hide or restore a Task | `trifold archive-task "$task"` / `trifold restore-task "$task"` | Archive skips planning and waves; preserves history, edges and active Runs. Unfinished archived inputs can still block consumers. |
 | Archive a Goal | `trifold edit "$goal" --archive` | Clears pinning and auto-advance, not live work. Restore with `--no-archive` before enabling automation again. |
 | Delete a Goal, Task or Point | `trifold delete "$id"` | **Preview.** Check cascade scope. With `--yes` refuses active Runs and pending launches. Cannot undo workspace edits. |
 
-Cross-Goal moves keep the Point ID and Run history but drop incident edges, cross-reads and the native binding. Check `staledPointIds` in the source and rebuild dependencies in the destination. If only the destination Goal is given, the first active Task is used or created. See [move, deletion and retention rules](http-api.md#goals-tasks-points--edges).
+Cross-Goal Point moves keep the Point ID and Run history but drop incident edges, cross-reads and the native binding; cross-Goal Task moves keep the Task, its Points, internal edges, internal cross-reads and Run history while dropping boundary edges/cross-reads and native bindings. Check `staledPointIds` in the source and rebuild any needed dependencies in the destination. For a Point move where only the destination Goal is given, the first active Task is used or created. See [move, deletion and retention rules](http-api.md#goals-tasks-points--edges).
 
 #### Choose a harness and effort
 

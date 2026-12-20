@@ -4993,6 +4993,61 @@ function createPageChecks(fixture, width, height) {
     } finally { observer.disconnect(); }
     await closeDrawer();
   });
+  scenarios.set('move task to another goal', async () => {
+    const api = async (path, method = 'GET', body) => {
+      const res = await fetch('/api/' + path, {
+        method,
+        ...(body ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {}),
+      });
+      if (!res.ok) throw new Error(`${method} ${path} -> ${res.status}`);
+      return res.json();
+    };
+    const { goal: src } = await api('goals', 'POST', { title: 'Task Move Source' });
+    const { goal: dst } = await api('goals', 'POST', { title: 'Task Move Target' });
+    try {
+      const srcGraph = await api(`goals/${src.id}/graph`);
+      const keepTask = srcGraph.tasks[0];
+      const { task: portable } = await api(`goals/${src.id}/tasks`, 'POST', { title: 'Portable Lane' });
+      const { point: p1 } = await api(`goals/${src.id}/points`, 'POST', {
+        taskId: portable.id, title: 'Lane Step 1', prompt: 'Step 1',
+      });
+      const { point: p2 } = await api(`goals/${src.id}/points`, 'POST', {
+        taskId: portable.id, title: 'Lane Step 2', prompt: 'Step 2', dependsOn: [p1.id],
+      });
+      await api(`goals/${src.id}/points`, 'POST', {
+        taskId: keepTask.id, title: 'External Consumer', prompt: 'After lane', dependsOn: [p2.id],
+      });
+
+      await goal(src.title);
+      await wait(() => !!find('.tf-lane', 'Portable Lane'), 'portable lane visible');
+      const moveBtn = 'button[aria-label="移动任务「Portable Lane」"]';
+      check(!$(`.tf-lane ${moveBtn}`), 'move task button should not appear on canvas lane header');
+      await openSidebar();
+      check(!$(`.tf-nav-actions ${moveBtn}`), 'move task button should not clutter sidebar row actions');
+      await click('button[aria-label="编辑任务 Portable Lane"]');
+      await audit('sidebar edit form shows move button', () => visible($(moveBtn)));
+      await click(moveBtn);
+      const dialog = 'dialog[aria-label="移动任务"]';
+      await audit('move task modal', () => visible($(dialog)) &&
+        $(dialog).textContent.includes('包含 2 个探索点，将保留 1 条任务内依赖连线') &&
+        $(dialog).textContent.includes('跨目标移动将断开本目标内的 1 条跨任务依赖连线'));
+      choose(`${dialog} [aria-label="移入目标"]`, dst.id);
+      await click(`${dialog} button[type="submit"]`, '确认移动');
+      await audit('task moved out of source', () => !$(dialog) && !find('.tf-lane', 'Portable Lane') && cards() === 1);
+
+      await goal(dst.title);
+      await audit('task arrived in target', () => !!find('.tf-lane', 'Portable Lane') && cards() === 2);
+      const dstGraph = await api(`goals/${dst.id}/graph`);
+      check(
+        dstGraph.tasks.some(t => t.id === portable.id) &&
+        dstGraph.edges.some(e => e.fromPointId === p1.id && e.toPointId === p2.id),
+        'moved task did not preserve internal edge in target goal',
+      );
+    } finally {
+      await api(`goals/${src.id}`, 'DELETE').catch(() => {});
+      await api(`goals/${dst.id}`, 'DELETE').catch(() => {});
+    }
+  });
   async function run(names) {
     await audit('initial graph', () => cards() === fixture.count && !!find(...fitAll));
     check(innerWidth === width && innerHeight === height, `unexpected viewport ${innerWidth}x${innerHeight}`);

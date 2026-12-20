@@ -115,6 +115,20 @@ export interface MovePointResult {
   staledPointIds: string[];
 }
 
+export interface MoveTaskInput {
+  targetGoalId: string;
+}
+
+export interface MoveTaskResult {
+  task: Task;
+  sourceGoalId: string;
+  targetGoalId: string;
+  movedPointIds: string[];
+  preservedEdgeCount: number;
+  removedEdgeCount: number;
+  staledPointIds: string[];
+}
+
 export type UpdatePointRuntimeInput = Pick<UpdatePointInput,
   'status' | 'conclusion' | 'pendingQuestion' | 'staleReason' | 'staleCodes' | 'bumpVersion'
 > & Partial<Pick<Point, 'activeRunId' | 'lastRunId' | 'nativeSessionId' | 'nativeSessionPath' | 'sessionVersion'>>;
@@ -190,6 +204,7 @@ export interface StoreLike {
   getTask(id: string): Task | null;
   createTask(input: CreateTaskInput): Task;
   updateTask(id: string, input: UpdateTaskInput): Task | null;
+  moveTask(taskId: string, input: MoveTaskInput): MoveTaskResult | null;
   deleteTask(id: string): boolean;
 
   listPoints(goalId: string): Point[];
