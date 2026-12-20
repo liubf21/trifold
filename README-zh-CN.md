@@ -9,12 +9,12 @@
 [![MIT 许可证](https://img.shields.io/badge/license-MIT-171717.svg)](./LICENSE)
 [![CI](https://github.com/liubf21/trifold/actions/workflows/ci.yml/badge.svg)](https://github.com/liubf21/trifold/actions/workflows/ci.yml)
 
-Trifold 把 Claude Code、Codex 等编程工具的本地会话连成一张任务图。Agent 拿到上游结论后，可以直接查阅另一款工具的原始输出。你改了一个决定，Trifold 会标出哪些工作需要重新检查。[观看演示](https://www.youtube.com/watch?v=VIDEO_ID)
+Trifold 把 Claude Code、Codex 等编程工具的本地会话连成一张任务图。Agent 拿到上游结论后，可以直接查阅另一款工具的原始输出。你改了一个决定，Trifold 会标出哪些工作需要重新检查。[观看演示](https://www.youtube.com/watch?v=QFqc9opBEv8)
 
 
 ![Trifold 用一张依赖图连接 Claude Code、Codex 和 Antigravity：并行运行、点开卡片看轨迹和上游原始输出、人工拍板、局部重跑、自动推进](https://raw.githubusercontent.com/liubf21/trifold/main/docs/assets/trifold-demo.gif)
 
-[![在 YouTube 看完整演示](https://raw.githubusercontent.com/liubf21/trifold/main/docs/assets/trifold-watch.svg)](https://www.youtube.com/watch?v=VIDEO_ID)
+[![在 YouTube 看完整演示](https://raw.githubusercontent.com/liubf21/trifold/main/docs/assets/trifold-watch.svg)](https://www.youtube.com/watch?v=QFqc9opBEv8)
 
 ## 用 Trifold 排查 Trifold 的画布卡顿
 

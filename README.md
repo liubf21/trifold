@@ -9,12 +9,12 @@
 [![MIT License](https://img.shields.io/badge/license-MIT-171717.svg)](./LICENSE)
 [![CI](https://github.com/liubf21/trifold/actions/workflows/ci.yml/badge.svg)](https://github.com/liubf21/trifold/actions/workflows/ci.yml)
 
-Trifold connects local sessions from Claude Code, Codex and other coding agents in one task graph. Each agent can check the original tool output behind an upstream result. Change a decision and Trifold flags the work that depends on it. [Watch the demo](https://www.youtube.com/watch?v=VIDEO_ID).
+Trifold connects local sessions from Claude Code, Codex and other coding agents in one task graph. Each agent can check the original tool output behind an upstream result. Change a decision and Trifold flags the work that depends on it. [Watch the demo](https://www.youtube.com/watch?v=TyLbg0RUDTc).
 
 
 ![Trifold connects Claude Code, Codex and Antigravity in one dependency graph: parallel runs, card trajectories with upstream raw output, human decisions, selective reruns and automatic follow-up tasks](https://raw.githubusercontent.com/liubf21/trifold/main/docs/assets/trifold-demo-en.gif)
 
-[![Watch full demo on YouTube](https://raw.githubusercontent.com/liubf21/trifold/main/docs/assets/trifold-watch-en.svg)](https://www.youtube.com/watch?v=VIDEO_ID)
+[![Watch full demo on YouTube](https://raw.githubusercontent.com/liubf21/trifold/main/docs/assets/trifold-watch-en.svg)](https://www.youtube.com/watch?v=TyLbg0RUDTc)
 
 ## How we used Trifold to fix Trifold
 
