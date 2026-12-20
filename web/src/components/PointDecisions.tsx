@@ -36,7 +36,7 @@ function useClamp(text: string, on = true) {
   return { ref, toggle, state: { 'data-full': full || undefined, 'data-clipped': on && !full && overflows || undefined } };
 }
 
-function Clamped({ text, quoted }: { text: string; quoted?: boolean }) {
+export function Clamped({ text, quoted }: { text: string; quoted?: boolean }) {
   const { ref, toggle, state } = useClamp(text);
   return (
     <div className="tf-decisions-body">

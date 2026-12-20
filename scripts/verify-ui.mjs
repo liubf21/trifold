@@ -1824,7 +1824,7 @@ function createPageChecks(fixture, width, height) {
       await wait(() => !find('.tf-drawer button', '撤销'), 'typed text saved');
       check(patched.at(-1) === withImage + ' typed' && all(saved).length === 3, 'the next save lost the image: ' + patched.at(-1));
       // A change from elsewhere shows while a save is on its way, and the save is then refused.
-      // The draft and its pasted image stay, still to be saved.
+      // The draft and its pasted image stay, with the text saved elsewhere under them and the choice between the two.
       let answer;
       refuse = new Promise(resolve => { answer = resolve; });
       const sentSaves = patched.length;
@@ -1838,9 +1838,10 @@ function createPageChecks(fixture, width, height) {
       await wait(() => !!find('.tf-toast', 'Test conflict'), 'the save to be refused');
       refuse = undefined;
       find('.tf-toast', 'Test conflict').querySelector('button').click();
-      await audit('refused save keeps the draft', () => !prompt.disabled && !!find('.tf-drawer button', '撤销') && !!find('.tf-drawer .tf-btn-sm.tf-btn-primary', '保存'));
+      await audit('refused save keeps the draft', () => !prompt.disabled && !!find('.tf-draft-conflict', 'Elsewhere'));
       check(prompt.value === 'Mine' && all('.tf-pasted-images .tf-icon-btn').length === 1, 'a refused save lost the draft or its image: ' + prompt.value);
-      await save();
+      const over = () => click('.tf-draft-conflict button', '用我的草稿覆盖');
+      await over();
       await wait(() => prompt.value === 'Mine\n\n[图片 1]' && !find('.tf-drawer button', '撤销') && all(saved).length === 1, 'the kept draft saved');
       // A result typed in while it saves stays in its open editor, still to be saved.
       let release;
@@ -1889,7 +1890,8 @@ function createPageChecks(fixture, width, height) {
       await wait(() => !$(title) && !!find('.tf-drawer-title', 'Titled elsewhere'), 'the title editor to close');
       check(patched.length === titleSaves + 1, 'closing a title editor with nothing typed saved it');
       // Someone else puts another image behind the same name while the brief is edited. The draft goes on showing
-      // the image it had, keeps its Save even when the words come to match, and saves the image it shows.
+      // the image it had, stays unsaved even when the words come to match, and saves the image it shows once the
+      // person writes it over the other.
       const shown = () => all(saved).map(img => img.getAttribute('src')).join();
       const mine = shown();
       const theirs = [link, other].map(url => url.slice(1, -1)).find(url => url !== mine);
@@ -1900,13 +1902,13 @@ function createPageChecks(fixture, width, height) {
       };
       setVal(prompt, 'Mine, edited\n\n[图片 1]');
       await swap('Theirs', 'Swapped elsewhere');
-      await audit('image swapped under an edit', () => !!find('.tf-drawer .tf-btn-sm.tf-btn-primary', '保存'));
+      await audit('image swapped under an edit', () => !!find('.tf-draft-conflict', 'Theirs'));
       check(shown() === mine, 'an edited draft shows the image swapped in elsewhere: ' + shown());
       await swap('Mine, edited', 'Swapped again');
-      check(shown() === mine && !!find('.tf-drawer .tf-btn-sm.tf-btn-primary', '保存') && !!find('.tf-drawer button', '撤销'),
-        'the same words with another image took the draft\'s image or its Save: ' + shown());
-      await save();
-      await wait(() => !find('.tf-drawer button', '撤销'), 'the edited draft saved');
+      check(shown() === mine && !!find('.tf-draft-conflict', 'Mine, edited'),
+        'the same words with another image took the draft\'s image or left nothing to save: ' + shown());
+      await over();
+      await wait(() => !$('.tf-draft-conflict') && !find('.tf-drawer button', '撤销'), 'the edited draft saved');
       check(patched.at(-1) === 'Mine, edited\n\n![图片 1](' + mine + ')' && shown() === mine, 'saved another image than the one shown: ' + patched.at(-1));
       // A draft with no edit takes the new image, and so does Undo.
       await swap('Theirs', 'Swapped unedited');
@@ -1991,6 +1993,193 @@ function createPageChecks(fixture, width, height) {
       await closeDrawer();
       await fetch('/api/points/' + created, { method: 'DELETE' });
     } finally { window.fetch = fetch; }
+  });
+
+  // Two tabs on one Point. The other tab is played by plain requests; this one is the page.
+  scenarios.set('edits in two tabs', async () => {
+    const { fetch } = window;
+    const goalId = fixture.stale.goalId;
+    const json = (method, body) => ({ method, body: JSON.stringify(body) });
+    const { point: made } = await (await fetch('/api/goals/' + goalId + '/points', json('POST', { title: 'Two tabs', prompt: 'Saved brief' }))).json();
+    const url = '/api/points/' + made.id;
+    const stored = async () => (await (await fetch('/api/goals/' + goalId + '/graph')).json()).points.find(p => p.id === made.id);
+    // Every save this tab sends, with its answer once it has one. `hold` keeps a save from reaching the server yet.
+    const sent = [];
+    let hold;
+    // The time of the newest Point this tab has read.
+    let told = '';
+    window.fetch = async (path, init) => {
+      if (path.endsWith('/graph')) {
+        const response = await fetch(path, init);
+        const at = (await response.clone().json()).points.find(p => p.id === made.id)?.updatedAt ?? '';
+        if (at > told) told = at;
+        return response;
+      }
+      if (path !== url || init?.method !== 'PATCH') return fetch(path, init);
+      const save = JSON.parse(init.body);
+      sent.push(save);
+      await hold;
+      const response = await fetch(path, init);
+      save.status = response.status;
+      return response;
+    };
+    const title = '.tf-drawer-heading input';
+    const result = '.tf-drawer form textarea';
+    const notice = () => $('.tf-drawer .tf-draft-conflict');
+    const refusal = () => find('.tf-toast', '内容已在别处更新');
+    const enter = () => $(title).dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    const fields = {
+      title: {
+        write: text => ({ title: text }),
+        read: point => point.title,
+        open: () => click('.tf-drawer-title'),
+        box: () => $(title),
+        save: enter,
+        plain: () => false,
+        shows: text => !$(title) && !!find('.tf-drawer-title:enabled', text),
+      },
+      brief: {
+        write: text => ({ prompt: text }),
+        read: point => point.prompt,
+        open: () => {},
+        box: () => $('#drawer-prompt'),
+        save: () => click('.tf-drawer .tf-btn-sm.tf-btn-primary', '保存'),
+        plain: () => !!find('.tf-drawer .tf-btn-sm.tf-btn-primary', '保存') || !!find('.tf-drawer button', '撤销'),
+        shows: text => $('#drawer-prompt')?.value === text && !find('.tf-drawer button', '撤销'),
+      },
+      result: {
+        write: text => ({ conclusion: { summary: text, artifacts: [], highlights: [], updatedAt: new Date().toISOString(), source: 'human_edit' } }),
+        read: point => point.conclusion?.summary,
+        open: () => click('.tf-drawer button', '编辑结论'),
+        box: () => $(result),
+        save: () => click('.tf-drawer form button', '保存结论'),
+        plain: () => !!find('.tf-drawer form button', '保存结论'),
+        shows: text => !$(result) && !!find('.tf-drawer-body .tf-md', text),
+      },
+    };
+    async function reopen() {
+      if ($('.tf-drawer')) await closeDrawer();
+      const point = await stored();
+      await click('.tf-node-card', point.title);
+      await wait(() => drawerShows(point), 'the drawer to open again');
+    }
+    // One part failing leaves the others to be checked, each from a drawer opened anew.
+    async function part(name, run) {
+      try {
+        await run();
+      } catch (error) {
+        check(false, name + ': ' + error.message);
+        hold = undefined;
+        for (const toast of all('.tf-toast button')) toast.click();
+        await reopen();
+      }
+    }
+    const settle = async () => { for (let i = 0; i < 12; i++) await frame(); };
+    try {
+      await wait(() => !!find('.tf-node-card', 'Two tabs'), 'the new Point to show');
+      await reopen();
+      for (const [name, field] of Object.entries(fields)) {
+        const other = async text => {
+          const { point } = await (await fetch(url, json('PATCH', field.write(text)))).json();
+          await wait(() => told >= point.updatedAt, 'this tab to read the ' + name + ' saved in the other');
+          await settle();
+          return point;
+        };
+        // This tab's save is on its way when the other tab saves. The server refuses it. Closing that notice and
+        // leaving the box send nothing more: the title used to be saved again right then, over the other tab's.
+        await part(name + ' saved in both tabs', async () => {
+          const [mine, theirs] = ['Mine ' + name, 'Theirs ' + name];
+          await field.open();
+          setVal(field.box(), mine);
+          const count = sent.length;
+          let release;
+          hold = new Promise(resolve => { release = resolve; });
+          await field.save();
+          await wait(() => sent.length > count, 'the ' + name + ' save to be sent');
+          hold = undefined;
+          await other(theirs);
+          console.debug('refusal expected', 409, location.origin + url);
+          release();
+          await wait(() => !!refusal() && field.box()?.value === mine, 'the ' + name + ' save to be refused, with the draft left in its box');
+          check(sent[count].status === 409, 'a ' + name + ' save made before the other tab\'s should be refused: ' + sent[count].status);
+          refusal().querySelector('button').click();
+          field.box().dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
+          await settle();
+          const kept = field.read(await stored());
+          check(sent.length === count + 1 && kept === theirs,
+            'closing the notice of a refused ' + name + ' save, or leaving its box, saved it again over the other tab\'s: ' + kept);
+          // The other tab's text is shown under the draft, with the choice between the two in place of a plain save.
+          await wait(() => !!notice()?.textContent.includes(theirs), 'the other tab\'s ' + name + ' to show under the refused draft, with the choice between them');
+          await audit(name + ' refused for another tab', () => !refusal());
+          check(field.box().value === mine && !field.plain(), 'a refused ' + name + ' draft should stay, with no plain save: ' + field.box().value);
+          await click('.tf-draft-conflict button', '放弃我的草稿');
+          await wait(() => !notice() && field.shows(theirs), 'the other tab\'s ' + name + ' to be taken');
+          check(sent.length === count + 1 && field.read(await stored()) === theirs, 'dropping a ' + name + ' draft should send nothing');
+        });
+        // This tab only types, the other saves, this tab reads the saved Point. Its draft is still an edit of the
+        // older text: a save used to go through then, on the newer Point, and write over the other tab's with no word.
+        await part(name + ' typed before the other tab saved', async () => {
+          const [mine, theirs] = ['Mine again ' + name, 'Theirs again ' + name];
+          await field.open();
+          setVal(field.box(), mine);
+          const count = sent.length;
+          const newer = await other(theirs);
+          await wait(() => !!notice()?.textContent.includes(theirs), 'the other tab\'s ' + name + ' to show under the draft, with the choice between them');
+          await audit(name + ' changed in another tab');
+          check(field.box().value === mine && !field.plain() && sent.length === count,
+            'an edited ' + name + ' should stay, unsent, with no plain save: ' + field.box().value);
+          field.box().dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
+          await settle();
+          check(sent.length === count && field.box()?.value === mine, 'leaving the box of an edited ' + name + ' sent it');
+          if (name === 'title') {
+            // Enter is a plain save. It names the Point the title was typed on, so the server refuses it.
+            console.debug('refusal expected', 409, location.origin + url);
+            enter();
+            await wait(() => !!refusal() && $(title)?.value === mine, 'a plain save of the older title to be refused');
+            check(sent.at(-1).status === 409 && sent.at(-1).baseUpdatedAt < newer.updatedAt, 'a plain save should name the older Point');
+            refusal().querySelector('button').click();
+            await wait(() => !refusal() && !!notice(), 'the choice to show again');
+          }
+          const kept = field.read(await stored());
+          check(kept === theirs, 'an edit made before the other tab\'s save wrote over it unasked: ' + kept);
+          await click('.tf-draft-conflict button', '用我的草稿覆盖');
+          await wait(() => sent.at(-1).status === 200 && !notice() && field.shows(mine), 'the ' + name + ' draft to be written over the other tab\'s');
+          check(sent.at(-1).baseUpdatedAt === newer.updatedAt && field.read(await stored()) === mine,
+            'writing over should be made on the Point the other tab saved');
+        });
+      }
+      // A box emptied by hand stays empty, saves as empty and opens empty.
+      await part('an emptied brief', async () => {
+        const box = () => $('#drawer-prompt');
+        check(box().value !== '', 'expected a brief to empty');
+        setVal(box(), '');
+        await frame();
+        if (box().value !== '') throw new Error('the saved text came back into the emptied box: ' + box().value);
+        await fields.brief.save();
+        await wait(() => sent.at(-1).prompt === '' && sent.at(-1).status === 200 && fields.brief.shows(''), 'the empty brief to be saved');
+        check((await stored()).prompt === '', 'an emptied brief was saved with text');
+        await reopen();
+        check(box().value === '', 'an emptied brief opened with text again: ' + box().value);
+      });
+      await part('an emptied result', async () => {
+        const shown = (await stored()).conclusion.summary;
+        await fields.result.open();
+        setVal($(result), '');
+        await frame();
+        if ($(result).value !== '') throw new Error('the saved text came back into the emptied box: ' + $(result).value);
+        await fields.result.save();
+        await wait(() => sent.at(-1).status === 200 && !$(result), 'the empty result to be saved');
+        check(!(await stored()).conclusion?.summary, 'an emptied result was saved with text');
+        await reopen();
+        check(!find('.tf-drawer-body .tf-md', shown), 'an emptied result opened with text again');
+        await fields.result.open();
+        await audit('emptied brief and result', () => $(result)?.value === '' && $('#drawer-prompt').value === '');
+      });
+      await closeDrawer();
+    } finally {
+      window.fetch = fetch;
+      await fetch(url, { method: 'DELETE' });
+    }
   });
 
   scenarios.set('human gate', async () => {

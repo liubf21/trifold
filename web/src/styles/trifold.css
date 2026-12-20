@@ -2552,6 +2552,25 @@ pre {
   opacity: 0;
 }
 
+/* Under an edit whose saved text changed elsewhere: that text, then the choice between the two. */
+.tf-notice.tf-draft-conflict {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  margin: 0;
+}
+
+.tf-draft-conflict > :last-child {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.tf-drawer-header > .tf-notice.tf-draft-conflict {
+  margin: 6px 0 10px;
+}
+
 /* The current tab's line sits on the header's own. */
 .tf-drawer-tabs {
   margin: 4px 4px -1px;
