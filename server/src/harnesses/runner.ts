@@ -1061,14 +1061,22 @@ export class HarnessRunner implements HarnessRunnerLike {
 
   private async autoResume(pointId: string, entry: ResumeTimer) {
     const { store } = this.options;
+    let waiting = false;
     try {
       // The Point stayed `failed` while it waited, so a newer run, a closed switch, an archive, a move, another harness
       // or a deleted Point all cancel the resume here, without any other code having to remember it.
       if (this.shutdownPromise || this.resumeTimers.get(pointId) !== entry) return;
       const point = store.getPoint(pointId);
       const goal = point && store.getGoal(point.goalId);
-      const run = point && goal && this.resumable(point, goal)?.run;
+      const pending = point && goal && this.resumable(point, goal);
+      const run = pending && pending.run;
       if (!run || run.id !== entry.runId) return;
+      // The wait ends on the wall clock, which a timer counts only to its own millisecond: wait out what is left.
+      if (pending.delayMs > 0) {
+        entry.timer = setTimeout(() => void this.autoResume(pointId, entry), pending.delayMs).unref();
+        waiting = true;
+        return;
+      }
       if (this.deferredGoals) {
         this.deferredGoals.add(run.goalId);
         return;
@@ -1084,7 +1092,7 @@ export class HarnessRunner implements HarnessRunnerLike {
       console.error('Auto-resume failed to start point', pointId, error);
     } finally {
       // Still this entry: nothing was launched, so nobody else tells the UI that the wait is over.
-      if (this.resumeTimers.get(pointId) === entry) {
+      if (!waiting && this.resumeTimers.get(pointId) === entry) {
         this.resumeTimers.delete(pointId);
         const goalId = store.getPoint(pointId)?.goalId;
         if (goalId) this.options.eventBus.publish({ type: 'graph.changed', goalId, pointId });
