@@ -305,6 +305,9 @@ async function connect(browser, profile, report) {
   const ws = new WebSocket(url);
   await once(ws, 'open', { signal: AbortSignal.timeout(10_000) });
   const pending = new Map();
+  // A scenario that means the server to refuse one request says so first: console.debug('refusal expected', status, url).
+  const refusals = [];
+  const refused = [];
   let load;
   let seq = 0;
   ws.onmessage = ({ data }) => {
@@ -320,12 +323,19 @@ async function connect(browser, profile, report) {
       report('pageerror: ' + (params.exceptionDetails.exception?.description ?? params.exceptionDetails.text));
     } else if (method === 'Runtime.consoleAPICalled' && ['error', 'assert'].includes(params.type)) {
       report('console.error: ' + params.args.map(arg => arg.value ?? arg.description).join(' '));
+    } else if (method === 'Runtime.consoleAPICalled' && params.args[0]?.value === 'refusal expected') {
+      refusals.push(`HTTP ${params.args[1].value} ${params.args[2].value}`);
     } else if (method === 'Network.responseReceived' && params.response.status >= 400) {
-      report(`HTTP ${params.response.status} ${params.response.url}`);
+      const refusal = refusals.indexOf(`HTTP ${params.response.status} ${params.response.url}`);
+      if (refusal < 0) report(`HTTP ${params.response.status} ${params.response.url}`);
+      else refused.push(...refusals.splice(refusal, 1).map(() => params.response.url));
     } else if (method === 'Network.loadingFailed' && !params.canceled) {
       report(`Network: ${params.type} ${params.errorText}`);
     } else if (method === 'Log.entryAdded' && params.entry.level === 'error') {
-      report('Chrome: ' + params.entry.text);
+      // Chrome logs the refusal too.
+      const logged = params.entry.source === 'network' ? refused.indexOf(params.entry.url) : -1;
+      if (logged < 0) report('Chrome: ' + params.entry.text);
+      else refused.splice(logged, 1);
     }
   };
   ws.onclose = () => {
@@ -1681,6 +1691,8 @@ function createPageChecks(fixture, width, height) {
     let created;
     const sent = [];
     const patched = [];
+    // The status of each save the server answered.
+    const answered = [];
     // Set to hold graph reads or a save back, or to refuse a save once released, so requests are answered in a chosen order.
     let reads, refuse, hold;
     window.fetch = async (path, init) => {
@@ -1704,7 +1716,9 @@ function createPageChecks(fixture, width, height) {
         sent.push(JSON.parse(init.body));
         return Response.json({ error: 'Test attachment failure' }, { status: 409 });
       }
-      return fetch(path, init);
+      const response = await fetch(path, init);
+      if (init?.method === 'PATCH') answered.push(response.status);
+      return response;
     };
     const thumbs = '.tf-pasted-images .tf-thumbnail';
     try {
@@ -1897,6 +1911,83 @@ function createPageChecks(fixture, width, height) {
       // A draft with no edit takes the new image, and so does Undo.
       await swap('Theirs', 'Swapped unedited');
       await wait(() => shown() === theirs, 'a draft with no edit to show the new image');
+      // A save is held up, the drawer is closed and opened again, and a newer save of the same text is answered first.
+      // The older save was made on the text before that one: the server refuses it, and the newer text stays.
+      const stored = async () => (await (await fetch('/api/goals/' + fixture.stale.goalId + '/graph')).json()).points.find(p => p.id === created);
+      let titled = 'Swapped unedited';
+      const fields = {
+        title: {
+          read: point => point.title,
+          type: async text => {
+            await click('.tf-drawer-title');
+            setVal($(title), text);
+            $(title).dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+          },
+          shows: text => !!find('.tf-drawer-title:enabled', text),
+        },
+        brief: {
+          read: point => point.prompt,
+          type: async text => {
+            setVal($('#drawer-prompt'), text);
+            await save();
+          },
+          shows: text => $('#drawer-prompt')?.value === text && !find('.tf-drawer button', '撤销'),
+        },
+        result: {
+          read: point => point.conclusion?.summary,
+          type: async text => {
+            await click('.tf-drawer button', '编辑结论');
+            setVal($(result), text);
+            await click('.tf-drawer form button', '保存结论');
+          },
+          shows: text => !$(result) && !!find('.tf-drawer-body .tf-md', text),
+        },
+      };
+      const refusal = () => find('.tf-toast', '内容已在别处更新');
+      for (const [name, field] of Object.entries(fields)) {
+        const [older, newer] = ['Late ' + name, 'Newer ' + name];
+        const [saves, answers] = [patched.length, answered.length];
+        hold = new Promise(resolve => { release = resolve; });
+        await field.type(older);
+        await wait(() => patched.length > saves, 'the older ' + name + ' save to be sent');
+        hold = undefined;
+        await closeDrawer();
+        await click('.tf-node-card', titled);
+        await wait(() => drawerShows({ title: titled }), 'the drawer to open again');
+        await field.type(newer);
+        await wait(() => answered.length > answers && field.shows(newer), 'the newer ' + name + ' to be saved');
+        console.debug('refusal expected', 409, location.origin + '/api/points/' + created);
+        release();
+        await wait(() => answered.length > answers + 1, 'the older ' + name + ' save to be answered');
+        const kept = field.read(await stored());
+        check(kept === newer, 'a ' + name + ' save answered late wrote over the newer one: ' + kept);
+        if (name === 'title') titled = kept;
+        await wait(() => !!refusal() || field.shows(older), 'the older ' + name + ' save to be refused, or to show');
+        check(answered.at(-1) === 409 && !!refusal(), 'a ' + name + ' save made on an older text should be refused, and say so');
+        refusal()?.querySelector('button').click();
+        await audit('late ' + name + ' save refused', () => !refusal() && field.shows(kept));
+      }
+      // The same from another tab: the Point is changed there while a save is held up. The save is refused, the draft
+      // stays, and saved again on the Point as it now is, it goes through.
+      const [saves, answers] = [patched.length, answered.length];
+      hold = new Promise(resolve => { release = resolve; });
+      setVal($('#drawer-prompt'), 'Mine, in this tab');
+      await save();
+      await wait(() => patched.length > saves, 'the save to be sent');
+      hold = undefined;
+      await elsewhere({ title: 'Other tab' });
+      await wait(() => !!find('.tf-drawer-title', 'Other tab'), 'the change from the other tab to show');
+      console.debug('refusal expected', 409, location.origin + '/api/points/' + created);
+      release();
+      await wait(() => !!refusal(), 'a save made before the other tab\'s change to be refused');
+      refusal().querySelector('button').click();
+      await audit('save refused for another tab', () => !refusal() && !!find('.tf-drawer .tf-btn-sm.tf-btn-primary', '保存'));
+      check($('#drawer-prompt').value === 'Mine, in this tab' && !!find('.tf-drawer button', '撤销'), 'a refused save lost its draft: ' + $('#drawer-prompt').value);
+      await save();
+      await wait(() => answered.length === answers + 2 && !find('.tf-drawer button', '撤销'), 'the kept draft to be saved');
+      const both = await stored();
+      check(answered.at(-1) === 200 && both.prompt === 'Mine, in this tab' && both.title === 'Other tab',
+        'saving again after a refusal should keep both changes: ' + both.title + ' / ' + both.prompt);
       await closeDrawer();
       await fetch('/api/points/' + created, { method: 'DELETE' });
     } finally { window.fetch = fetch; }

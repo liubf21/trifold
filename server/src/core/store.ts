@@ -497,7 +497,10 @@ export class TrifoldStore implements StoreLike {
       values.push(value !== null && jsonColumns.has(name) ? JSON.stringify(value) : value as SQLInputValue);
     }
     if (table !== 'runs') {
-      fields.push('updatedAt = ?');
+      // A write never leaves a Point its time, not even the second of two in one millisecond: `baseUpdatedAt` tells
+      // the Point an edit was made on from a later one by it.
+      fields.push(table === 'points'
+        ? "updatedAt = MAX(?, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', updatedAt, '+0.001 seconds'), ''))" : 'updatedAt = ?');
       values.push(now());
     }
     if (bumpVersion) fields.push('version = version + 1');

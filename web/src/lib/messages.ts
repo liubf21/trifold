@@ -127,6 +127,7 @@ export const english = {
   '主线任务': 'Main task',
   '已移入「{0}」·「{1}」': 'Moved to “{0}” · “{1}”',
   '保存失败：{0}': 'Could not save: {0}',
+  '保存失败：内容已在别处更新，核对后再保存一次': 'Could not save: this was changed elsewhere. Check your draft and save again',
   '已保存，{0} 个下游探索点需要重跑': 'Changes saved · Downstream points to rerun: {0}',
   '创建探索点失败：{0}': 'Could not create point: {0}',
   '探索点已创建，但启动运行失败：{0}': 'Point created but could not start run: {0}',

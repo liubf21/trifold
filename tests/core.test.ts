@@ -3937,6 +3937,66 @@ test('PATCH point validates inputs without partial writes and commits update + s
   assert.deepEqual(store.getPoint(b.id), snapshotB);
 });
 
+test('PATCH point with baseUpdatedAt refuses an edit made on an older Point and writes nothing', async t => {
+  const { store, point, request, handle, eventBus } = apiFixture(t);
+  const api = await serveApi(t, handle);
+  const a = point('Source'), b = point('Downstream', a);
+  store.updatePoint(b.id, { status: 'done', conclusion });
+  const patch = async (body: object) => {
+    const res = await fetch(api + '/api/points/' + a.id, { method: 'PATCH', body: JSON.stringify(body) });
+    return { status: res.status, json: await res.json() as { point: Point; error?: string } };
+  };
+  const publish = t.mock.method(eventBus, 'publish');
+
+  // Two edits made on the same Point and sent together: one is saved, the other is refused and handed the saved one.
+  // A title, a brief and a result are each told apart, though a title does not bump `version`.
+  for (const edit of [
+    (text: string) => ({ title: text }),
+    (text: string) => ({ prompt: text }),
+    (text: string) => ({ conclusion: { summary: text, artifacts: [], highlights: [] } }),
+  ]) {
+    const baseUpdatedAt = store.getPoint(a.id)!.updatedAt;
+    publish.mock.resetCalls();
+    const answers = await Promise.all(['First', 'Second'].map(text => patch({ ...edit(text), baseUpdatedAt })));
+    const saved = answers.filter(answer => answer.status === 200);
+    const refused = answers.filter(answer => answer.status === 409);
+    assert.deepEqual([saved.length, refused.length], [1, 1], JSON.stringify(answers));
+    assert.deepEqual(store.getPoint(a.id), saved[0].json.point);
+    assert.deepEqual(refused[0].json.point, saved[0].json.point);
+    assert.match(refused[0].json.error!, /baseUpdatedAt/);
+    assert.notEqual(saved[0].json.point.updatedAt, baseUpdatedAt);
+    assert.equal(publish.mock.callCount(), 1, 'a refused edit changes nothing to announce');
+
+    // The older edit answered late is refused however often it is sent; made again on the saved Point, it is saved.
+    await request('PATCH', 'points/' + a.id, { ...edit('Late'), baseUpdatedAt }, 409);
+    assert.deepEqual(store.getPoint(a.id), saved[0].json.point);
+    await request('PATCH', 'points/' + a.id, { ...edit('Late'), baseUpdatedAt: saved[0].json.point.updatedAt });
+  }
+  assert.equal(store.getPoint(a.id)!.title, 'Late');
+  assert.equal(store.getPoint(a.id)!.prompt, 'Late');
+  assert.equal(store.getPoint(a.id)!.conclusion?.summary, 'Late');
+
+  // A refused brief does not mark the Points built on it stale.
+  store.updatePoint(b.id, { status: 'done', conclusion });
+  const refused = await request('PATCH', 'points/' + a.id, { prompt: 'Refused', baseUpdatedAt: 'not the saved time' }, 409);
+  assert.equal(refused.staledPointIds, undefined);
+  assert.equal(store.getPoint(b.id)!.status, 'done');
+
+  // Any other change to the Point counts, here its lock: the edit was made on a Point that is no longer the saved one.
+  const before = store.getPoint(a.id)!;
+  await request('PATCH', 'points/' + a.id, { lockedByHuman: !before.lockedByHuman });
+  await request('PATCH', 'points/' + a.id, { title: 'On the old lock', baseUpdatedAt: before.updatedAt }, 409);
+
+  // Without the field nothing is compared, as before: the CLI and older pages save over whatever is there.
+  await request('PATCH', 'points/' + a.id, { baseUpdatedAt: 5, title: 'Not a time' }, 400);
+  const plain = await request('PATCH', 'points/' + a.id, { title: 'No base' });
+  assert.equal(plain.point.title, 'No base');
+
+  // Two writes in the same millisecond still get two times, or the second could pass for the first.
+  const times = new Set(Array.from({ length: 50 }, (_, index) => store.updatePoint(a.id, { title: 'T' + index })!.updatedAt));
+  assert.equal(times.size, 50);
+});
+
 test('DELETE edge scopes graph.changed SSE notifications to the deleted edge goal', async t => {
   const { store, goalId, point, request, eventBus } = apiFixture(t);
   const a = point('A'), b = point('B', a);

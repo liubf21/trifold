@@ -1492,12 +1492,17 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             }
             patch.taskId = body.taskId.trim();
           }
+          if (body.baseUpdatedAt !== undefined && typeof body.baseUpdatedAt !== 'string') {
+            return sendError(res, 400, 'baseUpdatedAt must be a string');
+          }
           const conclusionInput = body.conclusion !== undefined ? parsePointConclusion(body.conclusion) : undefined;
           const questionInput = body.pendingQuestion !== undefined ? parsePointQuestion(body.pendingQuestion) : undefined;
 
           const result = store.transaction(() => {
             const existing = store.getPoint(pointId);
             if (!existing) return null;
+            // An edit made on an older Point than the stored one would undo whatever was written since.
+            if (body.baseUpdatedAt !== undefined && body.baseUpdatedAt !== existing.updatedAt) return { changed: existing };
             if (patch.taskId !== undefined && patch.taskId !== existing.taskId) {
               const conflict = activeMoveConflict(existing, runner);
               if (conflict) throw new PointRunConflictError(conflict);
@@ -1570,6 +1575,9 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             return { goalId: existing.goalId, point: updated, staledPointIds };
           });
           if (!result) return sendError(res, 404, 'Point not found');
+          if ('changed' in result) {
+            return sendJson(res, 409, { error: 'Point changed since baseUpdatedAt', point: result.changed });
+          }
 
           eventBus.publish({ type: 'graph.changed', goalId: result.goalId, pointId });
           sendJson(res, 200, { point: result.point, staledPointIds: result.staledPointIds });

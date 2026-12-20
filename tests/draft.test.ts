@@ -31,6 +31,8 @@ interface World {
   /** The save on its way. */
   patch?: {
     id: number; text: string; images: number[];
+    /** The time of the saved text the page had when it sent this. The server refuses the save if it has stored another since. */
+    base: string;
     /** The text was the person's own, not just the saved one. */
     edited: boolean;
     /** The person typed since. */
@@ -79,9 +81,14 @@ const write = (w: World, text: string, tie = false): World => {
   const clock = w.clock + (tie ? 0 : 1);
   return { ...w, server: { text, at: stamp(clock) }, clock };
 };
-/** The server saves the text and adds the images after it, as the web client's upload does. */
+/**
+ * The server saves the text and adds the images after it, as the web client's upload does. It refuses a save made on
+ * an older text than the one it holds, however the save got that late: held up on its way, or sent from a drawer since
+ * closed and opened again. To the page that is one more save that failed.
+ */
 const land = (tie: boolean) => (w: World): World | undefined => {
   if (!w.patch || w.patch.result !== undefined) return;
+  if (w.patch.base !== w.server.at) return { ...w, patch: { ...w.patch, result: null } };
   const { text, images, typed } = w.patch;
   const first = nextImageNumber(text);
   const links = images.map((image, index) => `![图片 ${first + index}](${url(image)})`);
@@ -99,6 +106,8 @@ const steps: Record<string, (w: World) => World | undefined> = {
   type: w => ({ ...edit(w, `${box(w)} w${w.count}`), count: w.count + 1 }),
   // Typing an old text back in, which also deletes every image label.
   back: w => box(w) === 'Brief' ? undefined : edit(w, 'Brief'),
+  // Deleting everything in the box.
+  clear: w => box(w) === '' ? undefined : edit(w, ''),
   paste: w => w.plain ? undefined : {
     ...w, client: send(w, { type: 'stage', images: [...w.held, w.count + 1] }), held: [...w.held, w.count + 1], count: w.count + 1,
   },
@@ -109,7 +118,7 @@ const steps: Record<string, (w: World) => World | undefined> = {
   },
   save: w => w.patch || (w.intent === null && !w.held.length) ? undefined : {
     ...w, client: send(w, { type: 'save', id: w.count }), count: w.count + 1,
-    patch: { id: w.count, text: box(w), images: w.held, edited: w.intent !== null, typed: false, shown: false },
+    patch: { id: w.count, text: box(w), images: w.held, base: w.known.at, edited: w.intent !== null, typed: false, shown: false },
   },
   // Saving again while a save is on its way, as a title could: nothing more is sent.
   again: w => w.patch && { ...w, client: send(w, { type: 'save', id: w.count }), count: w.count + 1 },
@@ -153,6 +162,8 @@ function check(w: World, path: string[]) {
   const { client } = w;
   const where = `after ${path.join(', ')}`;
   assert.equal(client.base, w.known.text, `the newest saved text is the base ${where}`);
+  // A save names this time as the text it was made on.
+  assert.equal(client.at, w.known.at, `the time of the newest saved text ${where}`);
   // Text typed and not saved stays as typed; a box with nothing typed shows the saved text.
   assert.equal(client.draft, w.plain ? box(w) : hide(box(w)).shown, `the box shows something else than the person's text ${where}`);
   // A save writes that text with, behind each label, the image the person was shown: none lost, swapped or added twice.
@@ -189,7 +200,7 @@ function explore(w: World, names: string[], longest: number, path: string[] = []
   return orders;
 }
 
-const everyday = ['type', 'back', 'paste', 'save', 'land', 'reject', 'reply', 'elsewhere', 'unpaste', 'fetch', 'show'];
+const everyday = ['type', 'back', 'clear', 'paste', 'save', 'land', 'reject', 'reply', 'elsewhere', 'unpaste', 'fetch', 'show'];
 
 test('no order of typing, pasting, saving and updates from elsewhere loses text or an image', t => {
   let orders = 0;
@@ -307,6 +318,32 @@ test('an older text shown late, a stale answer and an undo', () => {
   assert.equal(reduceDraft(draft, { type: 'failed', id: 9 }), draft);
   const undone = reduceDraft(draft, { type: 'reset' });
   assert.deepEqual([undone.draft, undone.staged, isDirty(undone)], ['new', [], false]);
+});
+
+test('an emptied box stays empty, and is an edit', () => {
+  // Fourth re-review: a reducer that put the saved text back into an emptied box passed every test.
+  let w = run('Brief', 'clear');
+  assert.deepEqual([w.client.draft, isDirty(w.client, hide)], ['', true]);
+  w = run(w, 'elsewhere', 'fetch', 'show', 'save', 'land', 'reply');
+  assert.deepEqual([w.server.text, w.client.draft, isDirty(w.client, hide)], ['', '', false]);
+  // An image label goes with the rest, and so does the image.
+  w = run(withImage, 'clear', 'save', 'land', 'reply');
+  assert.equal(w.server.text, '');
+});
+
+test('a save made on a text since replaced is refused, and is saved once made on the newer one', () => {
+  // Fourth re-review: a save held up while the drawer was closed and opened again was answered after a newer save and
+  // wrote over it. The server now refuses it. The drawer that sent the newer text sees nothing of that; a drawer whose
+  // own save is the late one keeps its text unsaved.
+  let w = run('Brief', 'type', 'save', 'elsewhere', 'land');
+  assert.deepEqual([w.patch?.result, w.server.text], [null, 'Elsewhere 2']);
+  w = run(w, 'reply');
+  assert.deepEqual([w.client.draft, isDirty(w.client, hide), w.client.base], ['Brief w0', true, 'Brief']);
+  // Saved again before the page has shown the newer text, it is refused again.
+  w = run(w, 'save', 'land', 'reply');
+  assert.equal(w.server.text, 'Elsewhere 2');
+  w = run(w, 'fetch', 'show', 'save', 'land', 'reply');
+  assert.deepEqual([w.server.text, isDirty(w.client, hide)], ['Brief w0', false]);
 });
 
 test('a title saves once at a time, and an edit dropped while it saves is not saved later', () => {

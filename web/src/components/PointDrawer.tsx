@@ -131,6 +131,7 @@ interface PointDrawerProps {
       model?: string | null;
       effort?: ReasoningEffort | null;
       conclusion?: PointConclusion | null;
+      baseUpdatedAt?: string;
     },
   ) => Promise<Point | undefined>;
   onDeletePoint: (pointId: string) => Promise<void>;
@@ -266,9 +267,13 @@ export function PointDrawer({
   // Inline title editing
   const [editingTitle, setEditingTitle] = useState(false);
   const [title, sendTitle, saveTitle] = useDraft(original.title, original.updatedAt);
-  /** A save of one of the Point's texts, for its draft to run. */
-  const update = (body: Parameters<typeof onUpdatePoint>[1], text: (saved: Point) => string) => async () => {
-    const saved = await onUpdatePoint(point.id, body);
+  /**
+   * A save of one of the Point's texts, for its draft to run. It names the saved Point the draft was made on, and the
+   * server refuses it if the Point changed since: a save answered late, after the drawer was closed and opened again or
+   * from another tab, cannot write over a newer text.
+   */
+  const update = (body: Parameters<typeof onUpdatePoint>[1], text: (saved: Point) => string) => async (baseUpdatedAt: string) => {
+    const saved = await onUpdatePoint(point.id, { ...body, baseUpdatedAt });
     return saved && { text: text(saved), at: saved.updatedAt };
   };
 
@@ -1425,12 +1430,12 @@ function useDraft(text: string, at: string, hide?: typeof hideImageLinks) {
    * Runs a save and tells the draft how it went. False if it failed, else whether the text was typed in meanwhile.
    * While one save waits no other is sent, and nothing is returned: two could be answered in either order.
    */
-  const save = async (request: () => Promise<{ text: string; at: string } | undefined>) => {
+  const save = async (request: (at: string) => Promise<{ text: string; at: string } | undefined>) => {
     if (busy.current) return;
     busy.current = true;
     const id = ++saves;
     send({ type: 'save', id });
-    const saved = await request().catch(() => undefined).finally(() => { busy.current = false; });
+    const saved = await request(latest.current.at).catch(() => undefined).finally(() => { busy.current = false; });
     if (!saved) {
       send({ type: 'failed', id });
       return false;
