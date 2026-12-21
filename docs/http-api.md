@@ -130,7 +130,7 @@ Each affected Goal receives a `graph.changed` event after commit. Moving a Task 
 
 **Session filters.** `kinds` takes a comma-separated list of [event kinds](../shared/types.ts). `previewChars` limits each row instead of applying a page budget. An exact `eventIndex` selects one event from the requested Run, ignoring filters, paging and preview limits; only an explicit `maxChars` bounds its text.
 
-**Inheritance overrides.** In `mode=auto`, `inheritFromPointId` prefers a compatible direct input. Explicit `inheritStrategy` bypasses automatic topology and compaction decisions, not session conflicts. `append` mutates the source thread (`append_upstream`); `fork` isolates a branch (`fork_upstream`) on Claude Code and Codex only, otherwise starting fresh. See [automatic selection](agent-playbook.md#12-context-compilation-and-kv-cache-reuse).
+**Inheritance overrides.** In `mode=auto`, `inheritFromPointId` prefers a compatible direct input. Explicit `inheritStrategy` bypasses automatic topology and compaction decisions, not session conflicts. `append` mutates the source thread (`append_upstream`); `fork` isolates a branch (`fork_upstream`) on Claude Code, Codex and AGY (via `agy acp` `session/fork` + `agy --conversation`), otherwise starting fresh. See [automatic selection](agent-playbook.md#12-context-compilation-and-kv-cache-reuse).
 
 **Breaking change from #32.** A direct `run` on any `needs_human` Point returns 409, even with `refuseNeedsHuman: false`. Use `answer` instead.
 

@@ -7,6 +7,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
+- Support `fork_upstream` for AGY via a two-step flow: a short-lived `agy acp` process executes ACP `session/fork` against the local conversation store to obtain an isolated conversation ID, then Trifold runs the turn with `agy --conversation <forkedId> -p=...` (failing closed if the installed AGY binary does not advertise ACP `session/fork`), and update `scripts/bench-kv-cache.mjs` to include the AGY fork arm.
+- Persist structured `Run.freshReason` (and `PointContextPlan.freshReason`) on `fresh` launches, derive `UsageSummary.compactionFallbacks` and `UsageSummary.freshReasons` from persisted `Run.freshReason` (while staying fail-closed for `compaction_unverifiable` and legacy `null` records), append a fallback system event when inheritance downgrades to `fresh`, and display fresh-session cause breakdowns in the usage ledger and Point drawer.
 - The address keeps the Goal, view, open Point, its tab and timeline filter, so refreshing, Back and Forward, and shared links return to the same place. A link to a missing Goal or Point opens the default view with a notice.
 - While a decision's question is scrolled out of view in its details, the action bar shows Back to question, which scrolls to it and puts the cursor in the answer box.
 - `PATCH /api/points/:pointId` takes an optional `baseUpdatedAt`, the `updatedAt` of the Point an edit was made on, and answers `409` with the stored Point, writing nothing, if the Point changed since. Without it the last write wins, as before.

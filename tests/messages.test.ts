@@ -41,6 +41,23 @@ test('decision waiting-for-exit labels exist in English dictionary', () => {
   );
 });
 
+test('fresh session reason labels exist in English dictionary', () => {
+  for (const key of [
+    '洁净新会话原因',
+    '显式新建',
+    '无上游起点',
+    '上游无可继承会话',
+    '跨执行器',
+    '上游已压缩降级',
+    '压缩状态未确认',
+    '会话冲突',
+    '执行器不支持分叉',
+    '原因未记录',
+  ]) {
+    assert.ok(dict[key], `missing English translation for ${key}`);
+  }
+});
+
 test('move task labels exist in English dictionary', () => {
   for (const key of [
     '移动任务',

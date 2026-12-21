@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import type { InheritStrategy } from '../../../shared/interfaces.ts';
 import type {
   Edge,
+  FreshReason,
   Goal,
   HarnessKind,
   Point,
@@ -82,7 +83,12 @@ function sessionConflict(source: Point, target: Point, points: Point[], edges: E
   return other ? `「${source.title}」与「${other.title}」共享会话，但无法确认两者在同一条续接链上` : null;
 }
 
-function autoInheritanceBlock(source: Point): string | null {
+type InheritanceBlock = {
+  code: Extract<FreshReason, 'compaction_fallback' | 'compaction_unverifiable' | 'session_conflict'>;
+  reason: string;
+};
+
+function autoInheritanceBlock(source: Point): InheritanceBlock | null {
   let compacted = source.sessionCompacted;
   if (!compacted) {
     try {
@@ -90,10 +96,15 @@ function autoInheritanceBlock(source: Point): string | null {
         ? dshSessionCompacted(source.nativeSessionPath, source.nativeSessionId)
         : nativeSessionCompacted(source);
     } catch {
-      return `无法验证 ${source.harness.toUpperCase()} 原生会话的压缩状态`;
+      return {
+        code: 'compaction_unverifiable',
+        reason: `无法验证 ${source.harness.toUpperCase()} 原生会话的压缩状态`,
+      };
     }
   }
-  return compacted ? `「${source.title}」的原生上下文已发生有损压缩` : null;
+  return compacted
+    ? { code: 'compaction_fallback', reason: `「${source.title}」的原生上下文已发生有损压缩` }
+    : null;
 }
 
 function freshToolHint(skillInstalled: boolean, upstreams: UpstreamContextItem[], harness: HarnessKind): string {
@@ -307,6 +318,8 @@ export function planPointContext(args: {
   inheritStrategy?: InheritStrategy;
   extraInstruction?: string;
   skillInstalled?: boolean;
+  /** Cached AGY ACP session/fork probe result; false degrades automatic fan-out/cross-Task to fresh. */
+  agyForkSupported?: boolean | null;
   /** The run Trifold is resuming by itself after a temporary failure. */
   autoResumeOf?: Run;
 }): PointContextPlan {
@@ -330,13 +343,18 @@ export function planPointContext(args: {
   const upstreamPoints = allPoints.filter((p) => upstreamIds.has(p.id));
 
   let sessionStrategy: SessionStrategy = 'fresh';
+  let freshReason: FreshReason | null = null;
   let inheritBase: Point | null = null;
   let fallbackReason: string | null = null;
   let fallbackPointId: string | undefined;
 
   const canReuse = (p: Point) => p.harness === harness && /^\w[\w-]*$/.test(p.nativeSessionId ?? '');
-  if (requestedMode === 'resume' && canReuse(point)) {
-    sessionStrategy = 'resume_self';
+  if (requestedMode === 'resume') {
+    if (canReuse(point)) {
+      sessionStrategy = 'resume_self';
+    }
+  } else if (requestedMode === 'fresh') {
+    freshReason = 'explicit_fresh';
   } else if (requestedMode === 'auto') {
     const candidates = upstreamPoints
       .filter(canReuse)
@@ -356,20 +374,33 @@ export function planPointContext(args: {
     if (chosen) {
       const upstreamOutDegree = edges.filter((e) => e.fromPointId === chosen.id).length;
       const singleLine = chosen.taskId === point.taskId && upstreamOutDegree === 1;
-      const blocked = (inheritStrategy === 'auto' ? autoInheritanceBlock(chosen) : null)
-        ?? sessionConflict(chosen, point, allPoints, edges);
+      const conflict = sessionConflict(chosen, point, allPoints, edges);
+      const blocked: InheritanceBlock | null =
+        (inheritStrategy === 'auto' ? autoInheritanceBlock(chosen) : null)
+        ?? (conflict ? { code: 'session_conflict', reason: conflict } : null);
       if (blocked) {
-        fallbackReason = blocked;
+        fallbackReason = blocked.reason;
+        freshReason = blocked.code;
       } else if (inheritStrategy === 'append' || (inheritStrategy === 'auto' && singleLine)) {
         sessionStrategy = 'append_upstream';
         inheritBase = chosen;
-      } else if (harness === 'codex' || harness === 'claude') {
+      } else if (
+        harness === 'codex' || harness === 'claude' ||
+        (harness === 'agy' && (inheritStrategy === 'fork' || args.agyForkSupported !== false))
+      ) {
         sessionStrategy = 'fork_upstream';
         inheritBase = chosen;
       } else {
         fallbackReason = `${harness.toUpperCase()} 不支持分叉继承`;
+        freshReason = 'fork_unsupported';
       }
       if (fallbackReason) fallbackPointId = chosen.id;
+    } else if (upstreamPoints.length === 0) {
+      freshReason = 'no_upstream';
+    } else if (upstreamPoints.some((u) => u.harness !== harness && /^\w[\w-]*$/.test(u.nativeSessionId ?? ''))) {
+      freshReason = 'cross_harness';
+    } else {
+      freshReason = 'no_inheritable_session';
     }
   }
 
@@ -534,6 +565,7 @@ export function planPointContext(args: {
     harness,
     requestedMode,
     sessionStrategy,
+    freshReason,
     fallbackReason,
     inheritFromPointId: inheritBase?.id ?? null,
     inheritFromTitle: inheritBase?.title ?? null,

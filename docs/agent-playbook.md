@@ -104,7 +104,7 @@ Cross-Goal Point moves keep the Point ID and Run history but drop incident edges
 
 For `auto`, `inheritStrategy` (`auto`, `append`, or `fork`; invalid values return `400`) applies the first matching row for the selected direct upstream:
 
-| Selected direct upstream | Claude Code / Codex | AGY / DSH / Cursor |
+| Selected direct upstream | Claude Code / Codex / AGY | DSH / Cursor |
 | --- | --- | --- |
 | No matching native session, or another Point besides the source and target shares its ID | `fresh` | `fresh` |
 | Explicit `append` | `append_upstream` | `append_upstream` |
@@ -112,6 +112,8 @@ For `auto`, `inheritStrategy` (`auto`, `append`, or `fork`; invalid values retur
 | Automatic inheritance after detected lossy compaction | `fresh` | `fresh` |
 | Same Task and exactly one outgoing edge | `append_upstream` | `append_upstream` |
 | Fan-out or cross-Task | `fork_upstream` | `fresh` |
+
+AGY forks use a two-step flow: a short-lived `agy acp` process executes ACP `session/fork` against the local conversation store to obtain an isolated conversation ID, then Trifold runs the turn via `agy --conversation <forkedId> -p=...`. Trifold probes and caches ACP `session/fork` capability per AGY binary: under automatic inheritance (`inheritStrategy: 'auto'`), an older AGY without ACP fork degrades cleanly to `fresh` (`freshReason: 'fork_unsupported'`); an explicit `inheritStrategy: 'fork'` fails closed.
 
 Completed ancestors sharing one continuous append chain ending at the source are safe; a sibling, later writer or unfinished competing owner is not. See the [selection logic](../server/src/core/context-compiler.ts).
 
@@ -121,9 +123,9 @@ An inherited prefix replaces that input's card. Human decisions without session 
 
 Use `trifold status --goal "$goal" --json` for `usage` and `graph` for `runsByPoint`. The UI also shows [Task and Point totals](http-api.md#goal-status-and-accounting).
 
-- `Run.sessionStrategy` records the launch, not the next preview. Legacy Runs and imports can have no strategy. `kvCacheAttempted` means intent, not a hit.
-- `hitRate` is total cached input divided by total input for comparable observations, not a mean of per-Run percentages. `null` means unknown. Check `observed` counts before comparing cost or tokens. Reasoning tokens may be included in output. `compactionFallbacks` is a subset of fresh starts.
-- Use persisted `Run.usage`. Codex and AGY resume/append (and Codex fork) deduct a captured pre-launch baseline once when reported input covers it. Never subtract it again or add cumulative stream totals. Claude, AGY, Cursor and DSH normalize `inputTokens` to include cache reads and writes; Claude cost uses reported per-turn data, not session totals.
+- `Run.sessionStrategy` records the launch, not the next preview; `Run.freshReason` records the structured cause when `sessionStrategy` is `fresh` (`explicit_fresh`, `no_upstream`, `no_inheritable_session`, `cross_harness`, `compaction_fallback`, `compaction_unverifiable`, `session_conflict`, or `fork_unsupported`). Legacy Runs and imports can have neither. `kvCacheAttempted` means intent, not a hit.
+- `hitRate` is total cached input divided by total input for comparable observations, not a mean of per-Run percentages. `null` means unknown. Check `observed` counts before comparing cost or tokens. Reasoning tokens may be included in output. `compactionFallbacks` is a subset of fresh starts (derived from `Run.freshReason`—or legacy `Run.usage.compactionFallbacks`—and left unobserved when `freshReason` is absent or `compaction_unverifiable`); `freshReasons` breaks down all `fresh` runs by cause.
+- Use persisted `Run.usage`. Codex and AGY resume, append and fork deduct a captured pre-launch baseline once when reported input covers it. Never subtract it again or add cumulative stream totals. Claude, AGY, Cursor and DSH normalize `inputTokens` to include cache reads and writes; Claude cost uses reported per-turn data, not session totals.
 - `Run.usage.contextTokens` records the input tokens of the latest single main-thread model request when reported (Codex rollout `last_token_usage`, Claude main-thread `assistant` usage, DSH final `step_end`, AGY native transcript); `contextWindow` is recorded only when explicitly reported by the harness (never guessed from model names). Both are per-Run snapshots and are never summed into Goal, Task or Point ledgers.
 
 #### Harness limits
@@ -245,7 +247,7 @@ Each spawn is atomic, not the pair. If the second hits the limit, include the ex
 node scripts/bench-kv-cache.mjs --harness all --trials 1 --effort low --json
 ```
 
-`all` covers Claude Code, Codex and AGY. Outside macOS, Claude workers need `--full-access`, which lifts write limits for **all** selected arms. The benchmark isolates the store and workspace, not native history or provider caches. It excludes warmup. Keep fresh → fork → append order for Claude Code and Codex, fresh → append for AGY. Fork before mutating the source. Fresh does not mean cold cache.
+`all` covers Claude Code, Codex and AGY. Outside macOS, Claude workers need `--full-access`, which lifts write limits for **all** selected arms. The benchmark isolates the store and workspace, not native history or provider caches. It excludes warmup. Keep fresh → fork → append order for Claude Code, Codex and AGY. Fork before mutating the source. Fresh does not mean cold cache.
 
 Compare complete successful trials on the same model. Missing or failed samples cause exit 1. Summary means cover passed samples only; check observation counts. TTFT starts at spawn and ends at the first non-system event, not necessarily visible text. Never report stub metrics as evidence.
 

@@ -1162,6 +1162,11 @@ test('usage ledger weights comparable inputs and counts every persisted Run in i
     runCount: 6, inputTokens: 1305, cachedInputTokens: 107, uncachedInputTokens: 910,
     outputTokens: 16, reasoningTokens: 5, costUsd: 0.25, hitRate: 0.09, compactionFallbacks: 1,
     strategies: { append_upstream: 1, fork_upstream: 1, resume_self: 1, fresh: 2, unknown: 1 },
+    freshReasons: {
+      explicit_fresh: 0, no_upstream: 0, no_inheritable_session: 0, cross_harness: 0,
+      compaction_fallback: 0, compaction_unverifiable: 0, session_conflict: 0, fork_unsupported: 0,
+      unknown: 2,
+    },
     observed: { inputTokens: 4, cachedInputTokens: 4, uncachedInputTokens: 2, outputTokens: 3,
       reasoningTokens: 1, costUsd: 2, hitRate: 2, compactionFallbacks: 2 },
   });
@@ -1211,6 +1216,34 @@ test('usage ledger distinguishes missing counters, zero and unknown launch histo
   assert.equal(retry.strategies.fresh, 1);
   assert.equal(retry.compactionFallbacks, null, 'fresh alone does not establish why the session was new');
   assert.equal(retry.observed.compactionFallbacks, 0);
+  assert.equal(retry.freshReasons.unknown, 1);
+});
+
+test('usage ledger derives compactionFallbacks and freshReasons from persisted Run.freshReason', async t => {
+  const { store, goalId, point, request } = apiFixture(t);
+  const p = point('Fresh reasons');
+  const addFresh = (freshReason: Run['freshReason'], usage: Run['usage'] = null) => {
+    const r = store.createRun({
+      goalId, pointId: p.id, harness: 'agy', model: 'm', mode: 'fresh',
+      sessionStrategy: 'fresh', freshReason, eventsPath: 'r.jsonl', compiledPrompt: 'p',
+    });
+    if (usage !== null) store.updateRun(r.id, { status: 'done', usage });
+  };
+  addFresh('compaction_fallback');
+  addFresh('no_upstream', { inputTokens: 10, cachedInputTokens: 0 });
+  addFresh('cross_harness');
+  addFresh('compaction_unverifiable');
+  addFresh(null);
+
+  const { usage } = await request('GET', `goals/${goalId}/usage`);
+  assert.equal(usage.strategies.fresh, 5);
+  assert.equal(usage.compactionFallbacks, 1);
+  assert.equal(usage.observed.compactionFallbacks, 3, 'unverifiable and legacy null remain unobserved');
+  assert.equal(usage.freshReasons.compaction_fallback, 1);
+  assert.equal(usage.freshReasons.no_upstream, 1);
+  assert.equal(usage.freshReasons.cross_harness, 1);
+  assert.equal(usage.freshReasons.compaction_unverifiable, 1);
+  assert.equal(usage.freshReasons.unknown, 1);
 });
 
 async function serveApi(t: TestContext, handle: ReturnType<typeof createRequestHandler>) {
@@ -2698,16 +2731,19 @@ for (const harness of HARNESSES) {
     }
     store.updatePointRuntime(tip.id, { status: 'done', nativeSessionId: 'thread', conclusion });
     const left = point('Left', tip), right = point('Right', tip);
-    const canFork = harness === 'codex' || harness === 'claude';
+    const canFork = harness === 'codex' || harness === 'claude' || harness === 'agy';
     for (const branch of [left, right]) {
       const plan = await context(branch);
       assert.equal(plan.sessionStrategy, canFork ? 'fork_upstream' : 'fresh');
       assert.equal(plan.inheritNativeSessionId, canFork ? 'thread' : null);
+      assert.equal(plan.freshReason, canFork ? null : 'fork_unsupported');
       if (!canFork) assert.match(plan.fallbackReason, /不支持分叉/);
     }
     assert.equal((await context(left, '?inheritStrategy=append')).sessionStrategy, 'append_upstream');
     assert.equal((await context(left, '?mode=fresh')).sessionStrategy, 'fresh');
+    assert.equal((await context(left, '?mode=fresh')).freshReason, 'explicit_fresh');
     assert.equal((await context(tip, '?mode=resume')).sessionStrategy, 'resume_self');
+    assert.equal((await context(tip, '?mode=resume')).freshReason, null);
   });
 }
 
@@ -2771,7 +2807,7 @@ for (const harness of ['codex', 'agy', 'dsh', 'cursor'] as const) {
     const b = store.createPoint({ ...base, title: 'B', dependsOn: [a.id] }).point;
     store.updatePointRuntime(a.id, { status: 'done', nativeSessionId: 'parent', conclusion });
     const context = (strategy = 'auto') => request('GET', 'points/' + b.id + '/context?inheritStrategy=' + strategy);
-    const isolated = harness === 'codex' ? 'fork_upstream' : 'fresh';
+    const isolated = harness === 'codex' || harness === 'agy' ? 'fork_upstream' : 'fresh';
     assert.equal((await context()).sessionStrategy, 'append_upstream');
     assert.equal((await context('fork')).sessionStrategy, isolated);
 

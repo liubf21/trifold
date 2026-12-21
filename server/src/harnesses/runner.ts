@@ -21,8 +21,9 @@ import {
 import { buildDeterministicOrganizePlan, buildOrganizePrompt, validateOrganizePlan } from '../core/session-organizer.ts';
 import { ensureActiveTask, TargetGoalNotFoundError } from '../core/store.ts';
 import {
-  agyModelEffort, claudeSandboxError, cursorCliError, cursorSandboxError, detectHarnesses, dshVersionError,
-  harnessCommand, resolveEffort, resolveHarnessBin, terminateProcess, withHarnessPath,
+  ACP_CLIENT_INFO, agyModelEffort, cachedAgyAcpForkSupport, checkAgyAcpFork, claudeSandboxError, cursorCliError, cursorSandboxError,
+  detectHarnesses, dshVersionError, harnessCommand, hasAgyAcpForkCapability, resolveEffort, resolveHarnessBin,
+  terminateProcess, withHarnessPath,
 } from './detect.ts';
 import {
   cursorSessionIdFromPath, dshSessionCompacted, dshSessionIdFromPath, findCursorSessionFile, findDshSessionFile, hasCursorChatStore, readDshSession,
@@ -136,6 +137,120 @@ async function cliProbe(
   clearTimeout(timer);
   if (args.stopped?.()) throw new Error('Stopped before launch');
   return code === 0 ? output.trim() : '';
+}
+
+/**
+ * AGY print mode (`-p`) has no `--fork` flag, while `agy acp` implements standard ACP `session/fork`
+ * over the same local conversation store. Fork via a short-lived ACP session, wait for clean exit,
+ * then execute the turn with `agy --conversation <forkedId> -p=...` to preserve sandbox/mode/effort.
+ */
+async function forkAgySession(
+  bin: string, args: Invocation, env: NodeJS.ProcessEnv, sourceSessionId: string,
+): Promise<string> {
+  let cwd = args.cwd;
+  try { cwd = realpathSync(args.cwd); } catch { /* Keep the configured cwd if realpath fails. */ }
+  const child = spawnHarness(bin, ['acp'], { cwd: args.cwd, env });
+  let stderr = '';
+  child.stderr.setEncoding('utf8').on('data', chunk => { stderr = (stderr + chunk).slice(-4096); });
+  child.stdin.on('error', () => { /* ACP exited before reading the request. */ });
+  const closed = new Promise<number | null>(resolve => {
+    child.once('close', resolve);
+    child.once('error', () => resolve(null));
+  });
+  args.onSpawn?.(child);
+  if (args.stopped?.()) {
+    terminate(child, 'SIGKILL');
+    await closed;
+    throw new Error('Stopped before launch');
+  }
+  const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  const send = (payload: unknown) => {
+    if (!child.stdin.destroyed && child.stdin.writable) {
+      child.stdin.write(JSON.stringify(payload) + '\n');
+    }
+  };
+  let timer: NodeJS.Timeout | undefined;
+  let forkedId: string;
+  try {
+    forkedId = await new Promise<string>((resolve, reject) => {
+      let done = false;
+      const finish = (fn: () => void) => {
+        if (done) return;
+        done = true;
+        fn();
+      };
+      timer = setTimeout(() => finish(() => reject(new Error('AGY ACP session/fork timed out'))), 20_000);
+      child.once('error', error => finish(() => reject(error)));
+      child.once('close', () => finish(() => {
+        if (args.stopped?.()) return reject(new Error('Stopped before launch'));
+        const detail = stderr.trim();
+        reject(new Error(detail
+          ? `AGY ACP session/fork exited early: ${detail}`
+          : 'AGY ACP session/fork exited before returning a session ID'));
+      }));
+      lines.on('line', line => {
+        if (done) return;
+        const trimmed = line.trim();
+        if (!trimmed) return;
+        let msg: Record<string, unknown>;
+        try { msg = JSON.parse(trimmed) as Record<string, unknown>; } catch { return; }
+        // Ignore agent-to-client requests and notifications; match JSON-RPC responses only.
+        if (typeof msg.method === 'string') return;
+        if (msg.id === 1) {
+          if (msg.error) {
+            const err = msg.error as { message?: string };
+            return finish(() => reject(new Error(`AGY ACP initialize failed: ${err.message || JSON.stringify(msg.error)}`)));
+          }
+          if (!hasAgyAcpForkCapability(msg)) {
+            return finish(() => reject(new Error(
+              'AGY CLI does not advertise ACP session/fork support. Update AGY, or run with mode: "fresh" or inheritStrategy: "append".',
+            )));
+          }
+          send({ jsonrpc: '2.0', id: 2, method: 'session/fork', params: { sessionId: sourceSessionId, cwd, mcpServers: [] } });
+        } else if (msg.id === 2) {
+          if (msg.error) {
+            const err = msg.error as { message?: string };
+            return finish(() => reject(new Error(`AGY ACP session/fork failed: ${err.message || JSON.stringify(msg.error)}`)));
+          }
+          const id = (msg.result as { sessionId?: unknown } | undefined)?.sessionId;
+          if (typeof id !== 'string' || !/^\w[\w-]*$/.test(id) || id === sourceSessionId) {
+            return finish(() => reject(new Error('AGY ACP session/fork did not return a distinct valid session ID')));
+          }
+          finish(() => resolve(id));
+        }
+      });
+      send({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: ACP_CLIENT_INFO },
+      });
+    });
+  } finally {
+    clearTimeout(timer);
+    lines.close();
+    child.stdin.end();
+    let termTimer: NodeJS.Timeout | undefined;
+    let killTimer: NodeJS.Timeout | undefined;
+    const stopGracefully = new Promise<void>(resolve => {
+      termTimer = setTimeout(() => {
+        terminate(child, 'SIGTERM');
+        killTimer = setTimeout(() => {
+          terminate(child, 'SIGKILL');
+          resolve();
+        }, 1500);
+      }, 3000);
+      closed.finally(() => {
+        clearTimeout(termTimer);
+        clearTimeout(killTimer);
+        resolve();
+      });
+    });
+    await stopGracefully;
+    await closed;
+  }
+  if (args.stopped?.()) throw new Error('Stopped before launch');
+  return forkedId;
 }
 
 async function claudeWriteGrants(bin: string, args: Invocation, env: NodeJS.ProcessEnv): Promise<string[]> {
@@ -629,9 +744,15 @@ async function execute(
         'Remove them, or choose full access in Settings (permissionMode: full-access) to run without write limits.');
     }
   }
+  let launchArgs = args;
+  if (harness === 'agy' && args.forkId) {
+    const forkedId = await forkAgySession(bin, args, env, args.forkId);
+    launchArgs = { ...args, resumeId: forkedId, forkId: undefined };
+  }
+  // Start TTFT/duration at the worker turn spawn so AGY's pre-turn ACP fork does not skew cache comparisons.
   const start = retry.start ?? performance.now();
-  const child = harness === 'dsh' ? spawnDsh(bin, args, env)
-    : spawnHarness(bin, command(args, plain, noEphemeral), { cwd, env });
+  const child = harness === 'dsh' ? spawnDsh(bin, launchArgs, env)
+    : spawnHarness(bin, command(launchArgs, plain, noEphemeral), { cwd, env });
   let stderr = '', output = '', failure = '';
   const limit = planning?.timeoutMs ?? args.timeoutMs;
   let killTimer: NodeJS.Timeout | undefined;
@@ -645,7 +766,7 @@ async function execute(
   child.once('close', () => { clearTimeout(timeout); clearTimeout(killTimer); });
   let ttftMs: number | undefined;
   const markFirstEvent = () => { ttftMs ??= Math.round(performance.now() - start); };
-  const parser = stream(args, markFirstEvent);
+  const parser = stream(launchArgs, markFirstEvent);
   const closed = new Promise<number | null>(resolve => child.once('close', resolve));
   child.on('error', error => { failure = error.message; });
   child.stdin.on('error', (error: NodeJS.ErrnoException) => { if (error.code !== 'EPIPE') failure = error.message; });
@@ -791,8 +912,19 @@ export class HarnessRunner implements HarnessRunnerLike {
   async startPointRun(args: Args<'startPointRun'>, applyAnswer?: ApplyAnswer, autoResumeOf?: Run) {
     const { store } = this.options;
     this.checkDispatch();
-    const point = store.getPoint(args.pointId);
+    let point = store.getPoint(args.pointId);
     if (!point) throw new Error('Point not found');
+    const selectedHarness = args.harness ?? point.harness;
+    const targetPointId = point.id;
+    let agyForkSupported = selectedHarness === 'agy' ? cachedAgyAcpForkSupport() : null;
+    if (selectedHarness === 'agy' && (args.mode ?? 'auto') === 'auto' &&
+        (args.inheritStrategy ?? 'auto') === 'auto' && agyForkSupported === null &&
+        store.listEdges(point.goalId).some(e => e.toPointId === targetPointId)) {
+      agyForkSupported = await checkAgyAcpFork();
+      this.checkDispatch();
+      point = store.getPoint(args.pointId);
+      if (!point) throw new Error('Point not found');
+    }
     if (!applyAnswer && point.status === 'needs_human') {
       throw new WorkerConflictError(gateNotDueReason(store, point) ?? 'This Point is waiting for a decision. Answer the human gate before running');
     }
@@ -804,12 +936,13 @@ export class HarnessRunner implements HarnessRunnerLike {
     if (goal.remote && !(await this.preflight(goal.remote, [point])).length) {
       throw new WorkerConflictError('SSH launch cancelled');
     }
-    return this.launchPointRun(args, point, goal, applyAnswer, autoResumeOf);
+    return this.launchPointRun(args, point, goal, applyAnswer, autoResumeOf, agyForkSupported);
   }
 
   // No await between validating the checked workspace and claiming the Point.
   private launchPointRun(
     args: Args<'startPointRun'>, selected: Point, checked: Goal, applyAnswer?: ApplyAnswer, autoResumeOf?: Run,
+    agyForkSupported: boolean | null = null,
   ) {
     const { store, eventBus, apiUrl, cliPath } = this.options;
     const { pointId, mode = 'auto', inheritFromPointId, inheritStrategy, extraInstruction } = args;
@@ -840,6 +973,7 @@ export class HarnessRunner implements HarnessRunnerLike {
     const compilePlan = (target: Point) => planPointContext({
       goal, task, point: target, allPoints: store.listPoints(goalId), edges: store.listEdges(goalId),
       previousRuns: store.listRunsForPoint(pointId), apiUrl, cliPath, harness, mode, inheritFromPointId, inheritStrategy, extraInstruction,
+      agyForkSupported: harness === 'agy' ? (agyForkSupported ?? cachedAgyAcpForkSupport()) : null,
       autoResumeOf,
     });
     const preview = compilePlan(current);
@@ -880,7 +1014,7 @@ export class HarnessRunner implements HarnessRunnerLike {
     clearTimeout(this.resumeTimers.get(pointId)?.timer);
     this.resumeTimers.delete(pointId);
     let run = store.createRun({
-      goalId, pointId, mode: persistedMode, sessionStrategy, harness, model, compiledPrompt, eventsPath: newEventsPath(store.runsDir),
+      goalId, pointId, mode: persistedMode, sessionStrategy, freshReason: plan.freshReason, harness, model, compiledPrompt, eventsPath: newEventsPath(store.runsDir),
       answer: decision?.answer,
       pointVersion: point.version,
       upstreamVersions: Object.fromEntries(plan.upstreams.map(u => [u.pointId, u.version])),
@@ -893,6 +1027,14 @@ export class HarnessRunner implements HarnessRunnerLike {
         title: sessionStrategy === 'fork_upstream' ? 'Fork 继承上游会话（复用 KV Cache）' : '同任务续接上游会话（复用 KV Cache）',
         text: plan.strategySummary,
         targetPointId: plan.inheritFromPointId ?? undefined,
+        status: 'ok',
+      });
+    } else if (sessionStrategy === 'fresh' && plan.fallbackReason) {
+      this.append(run, {
+        timestamp: now(),
+        kind: 'system',
+        title: '降级为洁净新会话',
+        text: plan.fallbackReason,
         status: 'ok',
       });
     }
@@ -1359,6 +1501,15 @@ export class HarnessRunner implements HarnessRunnerLike {
       };
     };
     let eligible = wave.candidates;
+    let agyForkSupported = cachedAgyAcpForkSupport();
+    if (agyForkSupported === null &&
+        eligible.some(p => p.harness === 'agy' && wave.edges.some(e => e.toPointId === p.id))) {
+      agyForkSupported = await checkAgyAcpFork();
+      if (this.shutdownPromise) return report([]);
+      wave = select();
+      if (wave.pausedReason) return report([]);
+      eligible = wave.candidates;
+    }
     if (goal.remote && eligible.length) {
       // One SSH check per workspace. Never widen the requested wave while waiting.
       const checked = await this.preflight(goal.remote, eligible);
@@ -1370,7 +1521,7 @@ export class HarnessRunner implements HarnessRunnerLike {
     const startedRuns: Run[] = [];
     for (const point of eligible) {
       try {
-        startedRuns.push(this.launchPointRun({ pointId: point.id }, point, goal).run);
+        startedRuns.push(this.launchPointRun({ pointId: point.id }, point, goal, undefined, undefined, agyForkSupported).run);
       } catch (error) {
         if (!automatic) throw error;
         console.error('Auto-advance failed to start point', point.id, error);

@@ -23,7 +23,7 @@ const fresh = { strategy: 'fresh', options: { mode: 'fresh' } };
 const fork = { strategy: 'fork_upstream', options: { mode: 'auto', inheritStrategy: 'fork' } };
 const append = { strategy: 'append_upstream', options: { mode: 'auto', inheritStrategy: 'append' } };
 // Append mutates the seed. Fork must always take its snapshot first.
-const arms = { codex: [fresh, fork, append], agy: [fresh, append], claude: [fresh, fork, append] };
+const arms = { codex: [fresh, fork, append], agy: [fresh, fork, append], claude: [fresh, fork, append] };
 if (![...Object.keys(arms), 'all'].includes(values.harness) ||
     !['low', 'medium', 'high'].includes(effort) || !Number.isSafeInteger(trials) || trials < 1) {
   console.error('Usage: node scripts/bench-kv-cache.mjs --harness codex|agy|claude|all --trials N --effort low|medium|high [--model ID] [--full-access] [--json]');

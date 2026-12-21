@@ -37,6 +37,7 @@ import {
   ensureActiveTask, InvalidPointEffortError, InvalidEdgeEndpointError, InvalidRemoteConfigError, InvalidTargetTaskError, PointRunConflictError, TargetGoalNotFoundError,
   type TrifoldStore,
 } from '../core/store.ts';
+import { cachedAgyAcpForkSupport, checkAgyAcpFork } from '../harnesses/detect.ts';
 import {
   type HarnessRunner, InvalidNativeSessionError, nativeSessionPoints, SessionPlannerError, SshPrecheckError, WorkerConflictError,
 } from '../harnesses/runner.ts';
@@ -1801,7 +1802,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           if (!validInheritStrategy(inheritStrategy)) {
             return sendError(res, 400, 'inheritStrategy must be one of: auto, append, fork');
           }
-          const plan = planPointContext({
+          const planArgs = {
             goal,
             task,
             point: existing,
@@ -1814,7 +1815,16 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             mode,
             inheritFromPointId,
             inheritStrategy,
-          });
+          };
+          let agyForkSupported = harness === 'agy' ? cachedAgyAcpForkSupport() : null;
+          let plan = planPointContext({ ...planArgs, agyForkSupported });
+          if (plan.sessionStrategy === 'fork_upstream' && harness === 'agy' &&
+              (inheritStrategy ?? 'auto') === 'auto' && agyForkSupported === null) {
+            agyForkSupported = await checkAgyAcpFork();
+            if (agyForkSupported === false) {
+              plan = planPointContext({ ...planArgs, agyForkSupported: false });
+            }
+          }
           sendJson(res, 200, plan);
           return;
         }

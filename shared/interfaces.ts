@@ -142,6 +142,7 @@ export interface CreateRunInput {
   model: string;
   mode: 'fresh' | 'resume';
   sessionStrategy?: Run['sessionStrategy'];
+  freshReason?: Run['freshReason'];
   eventsPath: string;
   compiledPrompt: string;
   answer?: Run['answer'];

@@ -10,9 +10,9 @@ import type {
   UpdateGoalInput, UpdatePointInput, UpdatePointRuntimeInput, UpdateRunInput, UpdateSettingsInput,
 } from '../../../shared/interfaces.ts';
 import {
-  AUTO_SPAWNS, CONCURRENCY, HARNESSES, isAutoSpawnLimit, isConcurrencyLimit, isHarness, isReasoningEffort, parseAutoSpawnLimit,
+  AUTO_SPAWNS, CONCURRENCY, FRESH_REASONS, HARNESSES, isAutoSpawnLimit, isConcurrencyLimit, isHarness, isReasoningEffort, parseAutoSpawnLimit,
   parseConcurrencyLimit, PERMISSION_MODES, supportsSeparateEffort,
-  type CrossReadRecord, type Edge, type Goal, type GoalGraphSnapshot, type GoalUsageLedger, type GoalUsageSummary,
+  type CrossReadRecord, type Edge, type FreshReason, type Goal, type GoalGraphSnapshot, type GoalUsageLedger, type GoalUsageSummary,
   type HarnessKind, type PermissionMode, type Point, type ReasoningEffort, type Run, type StaleCode, type Task, type TrifoldSettings, type UsageSummary,
 } from '../../../shared/types.ts';
 import { InvalidRemoteConfigError, normalizeGoalRemote } from '../harnesses/ssh.ts';
@@ -100,6 +100,12 @@ function isUsageValue(value: number | undefined): value is number {
   return value !== undefined && Number.isFinite(value) && value >= 0;
 }
 
+function emptyFreshReasons(): Record<FreshReason | 'unknown', number> {
+  const counts = { unknown: 0 } as Record<FreshReason | 'unknown', number>;
+  for (const reason of FRESH_REASONS) counts[reason] = 0;
+  return counts;
+}
+
 class UsageTotals {
   readonly summary: UsageSummary = {
     runCount: 0, inputTokens: null, cachedInputTokens: null, uncachedInputTokens: null,
@@ -107,6 +113,7 @@ class UsageTotals {
     observed: { inputTokens: 0, cachedInputTokens: 0, uncachedInputTokens: 0, outputTokens: 0,
       reasoningTokens: 0, costUsd: 0, hitRate: 0, compactionFallbacks: 0 },
     strategies: { fresh: 0, append_upstream: 0, fork_upstream: 0, resume_self: 0, unknown: 0 },
+    freshReasons: emptyFreshReasons(),
   };
   private comparableInput = 0;
   private hits = 0;
@@ -116,18 +123,24 @@ class UsageTotals {
     this.summary.observed[key]++;
   }
 
-  record({ usage, sessionStrategy }: Pick<Run, 'usage' | 'sessionStrategy'>) {
-    const { strategies, observed } = this.summary;
+  record({ usage, sessionStrategy, freshReason }: Pick<Run, 'usage' | 'sessionStrategy' | 'freshReason'>) {
+    const { strategies, freshReasons, observed } = this.summary;
     this.summary.runCount++;
     const strategy = sessionStrategy && Object.hasOwn(strategies, sessionStrategy) ? sessionStrategy : 'unknown';
     strategies[strategy]++;
+    if (strategy === 'fresh') {
+      const reason = freshReason && Object.hasOwn(freshReasons, freshReason) ? freshReason : 'unknown';
+      freshReasons[reason]++;
+      if (usage && (usage.compactionFallbacks === 0 || usage.compactionFallbacks === 1)) {
+        this.add('compactionFallbacks', usage.compactionFallbacks);
+      } else if (reason !== 'unknown' && reason !== 'compaction_unverifiable') {
+        this.add('compactionFallbacks', reason === 'compaction_fallback' ? 1 : 0);
+      }
+    }
     if (!usage) return;
     for (const key of ['inputTokens', 'cachedInputTokens', 'outputTokens', 'reasoningTokens', 'costUsd'] as const) {
       const value = usage[key];
       if (isUsageValue(value)) this.add(key, value);
-    }
-    if (sessionStrategy === 'fresh' && (usage.compactionFallbacks === 0 || usage.compactionFallbacks === 1)) {
-      this.add('compactionFallbacks', usage.compactionFallbacks);
     }
     // Cache reads can span turns. Never subtract unmatched counters or average per-Run ratios.
     const { inputTokens: input, cachedInputTokens: cached } = usage;
@@ -295,6 +308,9 @@ export class TrifoldStore implements StoreLike {
     if (!runColumns.has('answer')) this.db.exec('ALTER TABLE runs ADD COLUMN answer TEXT');
     if (!runColumns.has('sessionStrategy')) {
       this.db.exec('ALTER TABLE runs ADD COLUMN sessionStrategy TEXT');
+    }
+    if (!runColumns.has('freshReason')) {
+      this.db.exec('ALTER TABLE runs ADD COLUMN freshReason TEXT');
     }
     if (!runColumns.has('upstreamVersions')) {
       this.db.exec("ALTER TABLE runs ADD COLUMN upstreamVersions TEXT NOT NULL DEFAULT '{}'");
@@ -943,15 +959,15 @@ export class TrifoldStore implements StoreLike {
   createRun(input: CreateRunInput): Run {
     // Prefer versions used to compile the prompt; otherwise snapshot atomically with the insert.
     return this.one<Run>(`
-      INSERT INTO runs (id, pointId, goalId, harness, model, mode, sessionStrategy, eventsPath, compiledPrompt, answer,
+      INSERT INTO runs (id, pointId, goalId, harness, model, mode, sessionStrategy, freshReason, eventsPath, compiledPrompt, answer,
                         nativeSessionId, nativeSessionPath, startedAt, pointVersion, upstreamVersions)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
         coalesce(?, (SELECT version FROM points WHERE id = ?)),
         coalesce(?, (SELECT json_group_object(p.id, p.version)
           FROM edges e JOIN points p ON p.id = e.from_point_id
           WHERE e.goal_id = ? AND e.to_point_id = ?))
       ) RETURNING *`, id('r'), input.pointId, input.goalId,
-      input.harness, input.model, input.mode, input.sessionStrategy ?? null, input.eventsPath, input.compiledPrompt,
+      input.harness, input.model, input.mode, input.sessionStrategy ?? null, input.freshReason ?? null, input.eventsPath, input.compiledPrompt,
       JSON.stringify(input.answer) ?? null,
       input.nativeSessionId ?? null, input.nativeSessionPath ?? null, now(),
       input.pointVersion ?? null, input.pointId,
@@ -998,9 +1014,9 @@ export class TrifoldStore implements StoreLike {
         }
       }
       // Stream only accounting fields, not prompts, raw events or cumulative native transcripts.
-      const rows = this.db.prepare('SELECT pointId, sessionStrategy, usage FROM runs WHERE goalId = ?');
+      const rows = this.db.prepare('SELECT pointId, sessionStrategy, freshReason, usage FROM runs WHERE goalId = ?');
       for (const row of rows.iterate(goalId)) {
-        const run = hydrate<Pick<Run, 'pointId' | 'sessionStrategy' | 'usage'>>(row);
+        const run = hydrate<Pick<Run, 'pointId' | 'sessionStrategy' | 'freshReason' | 'usage'>>(row);
         total.record(run);
         const group = points.get(run.pointId);
         if (group) {

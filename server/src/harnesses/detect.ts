@@ -3,6 +3,7 @@ import type { ChildProcess } from 'node:child_process';
 import { accessSync, constants, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import pkg from '../../../package.json' with { type: 'json' };
 import type { HarnessDetectionOptions } from '../../../shared/interfaces.ts';
 import { HARNESSES, REASONING_EFFORTS, supportsSeparateEffort } from '../../../shared/types.ts';
 import type { HarnessKind, HarnessStatus, ReasoningEffort, TrifoldSettings } from '../../../shared/types.ts';
@@ -791,6 +792,76 @@ interface CachedHarnessProbe {
 
 const detectCache = new Map<HarnessKind, CachedHarnessProbe>();
 const inflightProbes = new Map<HarnessKind, { key: string; promise: Promise<RawHarnessProbe> }>();
+const agyForkCache = new Map<string, boolean>();
+const agyForkInflight = new Map<string, Promise<boolean>>();
+
+export const ACP_CLIENT_INFO = { name: 'trifold', version: pkg.version } as const;
+
+export function hasAgyAcpForkCapability(msg: Record<string, unknown>): boolean {
+  if (typeof msg.method === 'string' || msg.error) return false;
+  const result = msg.result as {
+    agentCapabilities?: { sessionCapabilities?: { fork?: unknown }; session_capabilities?: { fork?: unknown } };
+  } | undefined;
+  const caps = result?.agentCapabilities;
+  const sessionCaps = caps?.sessionCapabilities ?? caps?.session_capabilities;
+  return typeof sessionCaps?.fork === 'object' && sessionCaps.fork !== null;
+}
+
+export function parseAgyAcpForkSupport(output: string): boolean | null {
+  for (const line of output.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    let msg: Record<string, unknown>;
+    try { msg = JSON.parse(trimmed) as Record<string, unknown>; } catch { continue; }
+    if (typeof msg.method === 'string' || msg.id !== 1) continue;
+    if (msg.error) return null;
+    return hasAgyAcpForkCapability(msg);
+  }
+  return null;
+}
+
+export function cachedAgyAcpForkSupport(): boolean | null {
+  const bin = resolveHarnessBin('agy');
+  if (!bin) return null;
+  return agyForkCache.get(cacheKey('agy', bin)) ?? null;
+}
+
+export async function checkAgyAcpFork(): Promise<boolean | null> {
+  const bin = resolveHarnessBin('agy');
+  if (!bin) return null;
+  const key = cacheKey('agy', bin);
+  const cached = agyForkCache.get(key);
+  if (cached !== undefined) return cached;
+  const inflight = agyForkInflight.get(key);
+  if (inflight) return inflight;
+  const promise = runCli(bin, ['acp'], 5000, {
+    stdoutOnly: true,
+    input: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: ACP_CLIENT_INFO },
+    }) + '\n',
+  })
+    .then(
+      (out) => {
+        const parsed = parseAgyAcpForkSupport(out);
+        if (parsed !== null) {
+          if (agyForkCache.size >= 16) agyForkCache.clear();
+          agyForkCache.set(key, parsed);
+          return parsed;
+        }
+        return false;
+      },
+      // Do not cache probe errors/timeouts so a transient failure cannot stick across later launches.
+      () => false,
+    )
+    .finally(() => {
+      if (agyForkInflight.get(key) === promise) agyForkInflight.delete(key);
+    });
+  agyForkInflight.set(key, promise);
+  return promise;
+}
 
 function fileStamp(path: string | null): string {
   if (!path) return '';
