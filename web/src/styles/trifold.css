@@ -3928,8 +3928,8 @@ button.tf-turn-head:hover strong { color: var(--color-link); }
   gap: 20px;
 }
 
-.tf-modal .tf-field > :is(label, span),
-.tf-modal .tf-field .tf-settings-label-row > span {
+:is(.tf-modal, .tf-create-dock) .tf-field > :is(label, span),
+:is(.tf-modal, .tf-create-dock) .tf-field .tf-settings-label-row > span {
   font-size: 0.8125rem;
   font-weight: 500;
   color: var(--color-ink);
@@ -3938,6 +3938,210 @@ button.tf-turn-head:hover strong { color: var(--color-link); }
 .tf-modal .tf-field > .tf-input,
 .tf-modal .tf-field .tf-select {
   height: 40px;
+}
+
+.tf-create-dock .tf-field > .tf-input,
+.tf-create-dock .tf-field .tf-select {
+  height: 36px;
+}
+
+/* Non-modal draggable floating composer for creating / continuing a Point */
+.tf-create-dock {
+  --dock-bg: #f7f7fa;
+  --dock-header: #f1f2f6;
+  --dock-footer: #f4f5f8;
+  --dock-border: color-mix(in srgb, var(--color-accent) 12%, var(--color-border-strong));
+  --dock-divider: var(--color-border);
+  --dock-shadow:
+    0 12px 32px rgba(18, 23, 46, 0.13),
+    0 2px 6px rgba(18, 23, 46, 0.06);
+  position: fixed;
+  left: 50%;
+  top: 50%;
+  z-index: 35;
+  width: min(580px, calc(100vw - 40px));
+  max-height: min(86dvh, 760px);
+  transform: translate(calc(-50% + var(--dock-dx, 0px)), calc(-50% + var(--dock-dy, 0px)));
+  display: flex;
+  flex-direction: column;
+  background: var(--dock-bg);
+  border: 1px solid var(--dock-border);
+  border-radius: var(--radius-card);
+  box-shadow: var(--dock-shadow);
+  overflow: hidden;
+}
+
+[data-theme="dark"] .tf-create-dock {
+  --dock-bg: #1c1d24;
+  --dock-header: #22232c;
+  --dock-footer: #1f2028;
+  --dock-border: color-mix(in srgb, var(--color-accent) 16%, var(--color-border-strong));
+  --dock-divider: var(--color-border);
+  --dock-shadow:
+    0 14px 36px rgba(0, 0, 0, 0.56),
+    0 3px 10px rgba(0, 0, 0, 0.32);
+}
+
+.tf-create-dock[data-minimized="true"] {
+  left: auto;
+  top: auto;
+  right: 16px;
+  bottom: 16px;
+  transform: none;
+  width: min(360px, calc(100vw - 32px));
+  background: var(--dock-header);
+}
+
+.tf-create-dock-card {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  max-height: 100%;
+  overflow: hidden;
+}
+
+.tf-create-dock-header,
+.tf-create-dock-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 10px 10px 14px;
+  flex-shrink: 0;
+  background: var(--dock-header);
+}
+
+.tf-create-dock-header {
+  border-bottom: 1px solid var(--dock-divider);
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+
+.tf-create-dock[data-dragging="true"] .tf-create-dock-header {
+  cursor: grabbing;
+}
+
+.tf-create-dock-grip {
+  color: var(--color-muted);
+  flex-shrink: 0;
+}
+
+.tf-create-dock-heading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.tf-create-dock-heading h2 {
+  margin: 0;
+  font-size: 0.9375rem;
+  line-height: 1.35rem;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.tf-create-dock-heading .tf-badge,
+.tf-create-dock-bar .tf-badge {
+  background: var(--color-surface);
+  border-color: var(--dock-divider);
+}
+
+.tf-create-dock-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.tf-create-dock-actions .tf-icon-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--color-ink) 7%, transparent);
+}
+
+.tf-create-dock-bar {
+  padding: 6px 8px 6px 12px;
+}
+
+.tf-create-dock-summary {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px;
+  border-radius: var(--radius-tight);
+  text-align: left;
+  cursor: pointer;
+}
+
+.tf-create-dock-summary:hover {
+  background: color-mix(in srgb, var(--color-ink) 6%, transparent);
+}
+
+.tf-create-dock-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 9999px;
+  background: var(--color-accent);
+  flex-shrink: 0;
+}
+
+.tf-create-dock-bar-title {
+  font-size: 0.8125rem;
+  font-weight: 600;
+  color: var(--color-ink);
+  flex-shrink: 0;
+}
+
+.tf-create-dock-bar-preview {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--text-caption);
+  color: var(--color-muted);
+}
+
+.tf-create-dock-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 14px 16px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.tf-create-dock-card .tf-create-fields {
+  gap: 12px;
+}
+
+.tf-create-dock-links {
+  max-height: 150px;
+  overflow-y: auto;
+  background: var(--color-surface);
+  border: 1px solid var(--dock-divider);
+  border-radius: var(--radius-tight);
+  padding: 5px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.tf-create-dock-footer {
+  flex-shrink: 0;
+  padding: 10px 16px;
+  background: var(--dock-footer);
+  border-top: 1px solid var(--dock-divider);
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.tf-create-dock-footer .tf-btn {
+  height: 34px;
+  padding: 0 12px;
 }
 
 .tf-link-tabs {
@@ -4502,6 +4706,7 @@ button.tf-turn-head:hover strong { color: var(--color-link); }
     transition-delay: 0s;
     visibility: visible;
     transform: translateX(0);
+    z-index: 45;
   }
 
   .tf-sidebar-scrim {
@@ -4509,7 +4714,7 @@ button.tf-turn-head:hover strong { color: var(--color-link); }
     position: fixed;
     inset: 0;
     background: var(--backdrop-scrim);
-    z-index: 15;
+    z-index: 44;
   }
 }
 
@@ -4521,6 +4726,46 @@ button.tf-turn-head:hover strong { color: var(--color-link); }
   /* A full-width drawer must not leave run buttons underneath in the tab order. */
   .tf-workspace-body:has(> .tf-drawer) > .tf-view > :not([inert]) {
     visibility: hidden;
+  }
+
+  /* Narrow/mobile viewports degrade the floating dock to a bottom-docked sheet above the full-width drawer. */
+  .tf-create-dock,
+  .tf-create-dock[data-minimized="true"] {
+    left: 0;
+    right: 0;
+    top: auto;
+    bottom: 0;
+    transform: none;
+    z-index: 40;
+    width: 100%;
+    max-width: none;
+    max-height: min(82dvh, 640px);
+    border-left: 0;
+    border-right: 0;
+    border-bottom: 0;
+    border-radius: var(--radius-card) var(--radius-card) 0 0;
+    box-shadow: 0 -8px 28px rgba(18, 23, 46, 0.16);
+  }
+
+  [data-theme="dark"] .tf-create-dock {
+    box-shadow: 0 -10px 32px rgba(0, 0, 0, 0.55);
+  }
+
+  .tf-create-dock-header {
+    cursor: default;
+    touch-action: auto;
+  }
+
+  .tf-create-dock-grip {
+    display: none;
+  }
+
+  .tf-create-dock-body {
+    padding: 12px 14px 14px;
+  }
+
+  .tf-create-dock-footer {
+    padding: 10px 14px calc(10px + env(safe-area-inset-bottom, 0px));
   }
 }
 

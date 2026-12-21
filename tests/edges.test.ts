@@ -3,7 +3,11 @@ import test from 'node:test';
 import type { Edge, Point, Task } from '../shared/types.ts';
 import {
   BADGE_CLEARANCE,
+  CANVAS_PAD,
+  COL_GAP,
   LANE_HEADER_HEIGHT,
+  LANE_PADDING_X,
+  NODE_WIDTH,
   computeFocusLineage,
   computeGraphLayout,
 } from '../web/src/lib/layout.ts';
@@ -39,13 +43,14 @@ test('no line runs behind a card it does not join', () => {
   }
 });
 
-test('each Task gets a full-width left-aligned horizontal lane and boxes never overlap', () => {
-  const tasks = [0, 1, 2].map(i => ({ id: `t${i}`, title: '', position: i }) as unknown as Task);
+test('each Task gets a left-aligned horizontal lane sized to its own span and boxes never overlap', () => {
+  const tasks = [0, 1, 2, 3].map(i => ({ id: `t${i}`, title: '', position: i }) as unknown as Task);
   const points = ['t0-a', 't0-b', 't1-c', 't1-d', 't2-e'].map((id, i) => ({ id, taskId: id.slice(0, 2), title: '', status: 'pending', createdAt: String(i) }) as unknown as Point);
   const edges = [['t0-a', 't0-b'], ['t0-b', 't1-c'], ['t1-c', 't1-d'], ['t0-a', 't2-e']].map(([from, to]) =>
     ({ id: `${from}>${to}`, fromPointId: from, toPointId: to }) as unknown as Edge);
+  assert.equal(COL_GAP, Math.round(NODE_WIDTH * (1 - 0.618)));
   for (const archived of [new Map(), new Map([['t1-c', [points[0]!]]])]) {
-    const { lanes, nodes, nodesById, edges: drawn } = computeGraphLayout(tasks, points, edges, [], archived);
+    const { lanes, nodes, nodesById, edges: drawn, width } = computeGraphLayout(tasks, points, edges, [], archived);
     assert.equal(drawn.length, edges.length);
     for (const n of nodes) {
       const l = lanes.find(lane => lane.taskId === n.taskId)!;
@@ -53,9 +58,21 @@ test('each Task gets a full-width left-aligned horizontal lane and boxes never o
     }
     for (const [i, a] of lanes.entries()) for (const b of lanes.slice(i + 1)) {
       assert.equal(a.x, b.x, 'lanes share the same left edge');
-      assert.equal(a.width, b.width, 'lanes share the same width');
       assert.ok(a.y + a.height < b.y, `${b.taskId} stacks strictly below ${a.taskId}`);
     }
+    // Each lane hugs its own rightmost column rather than stretching to the widest Task.
+    const [t0, t1, t2, t3] = lanes;
+    assert.equal(t0!.width, t1!.width, 'lanes with the same column depth share the same width');
+    assert.ok(t2!.width < t0!.width, 'a 1-column lane stays narrower than a 2-column lane');
+    assert.equal(t3!.width, t2!.width, 'an empty lane matches a 1-column lane width');
+    for (const lane of lanes) {
+      const laneNodes = nodes.filter(n => n.taskId === lane.taskId);
+      if (laneNodes.length === 0) continue;
+      const rightEdge = Math.max(...laneNodes.map(n => n.x + n.width));
+      assert.equal(lane.x + lane.width, rightEdge + LANE_PADDING_X, `${lane.taskId} ends LANE_PADDING_X past its rightmost card`);
+    }
+    assert.equal(width, Math.max(...lanes.map(l => l.x + l.width)) + CANVAS_PAD);
+    assert.equal(nodesById.get('t0-b')!.x - (nodesById.get('t0-a')!.x + NODE_WIDTH), COL_GAP);
     // Cross-Task downstream still starts at column 0 in its own lane (backward edge is allowed).
     assert.equal(nodesById.get('t1-c')!.col, 0);
     assert.equal(nodesById.get('t1-c')!.x, nodesById.get('t0-a')!.x);

@@ -12,6 +12,7 @@ import { claudeMessage, cursorUserText, decodeZstdTranscript, hasNativeCompactio
 const codexRoot = () => join(codexHome(), 'sessions');
 const agyRoot = () => join(homedir(), '.gemini/antigravity');
 const brainRoot = () => join(agyRoot(), 'brain');
+const cliBrainRoot = () => join(homedir(), '.gemini/antigravity-cli/brain');
 const agySummariesDb = () => join(agyRoot(), 'conversation_summaries.db');
 const cliRoot = () => join(homedir(), '.gemini/antigravity-cli/conversations');
 
@@ -62,10 +63,12 @@ export function findCodexSessionFile(threadId: string): string | null {
 
 export function findAgySessionFile(id: string): string | null {
   if (!/^[\w-]+$/.test(id)) return null;
-  const dir = join(brainRoot(), id);
-  for (const relative of ['.system_generated/logs/transcript.jsonl', 'transcript.jsonl']) {
-    const path = join(dir, relative);
-    if (safeFile(brainRoot(), path)) return path;
+  for (const root of [brainRoot(), cliBrainRoot()]) {
+    const dir = join(root, id);
+    for (const relative of ['.system_generated/logs/transcript.jsonl', 'transcript.jsonl']) {
+      const path = join(dir, relative);
+      if (safeFile(root, path)) return path;
+    }
   }
   const db = join(cliRoot(), id + '.db');
   return safeFile(cliRoot(), db) ? db : null;
@@ -882,7 +885,11 @@ export async function listNativeSessions({ harness = 'all', limit = 50 }: {
   }
   if (harness === 'all' || harness === 'agy') {
     const deadline = scanDeadline();
-    const ids = new Set([...names(brainRoot()), ...names(cliRoot()).filter(n => n.endsWith('.db')).map(n => n.slice(0, -3))]);
+    const ids = new Set([
+      ...names(brainRoot()),
+      ...names(cliBrainRoot()),
+      ...names(cliRoot()).filter(n => n.endsWith('.db')).map(n => n.slice(0, -3)),
+    ]);
     for (const id of ids) {
       if (performance.now() >= deadline) break;
       const meta = agyMetaById.get(id);

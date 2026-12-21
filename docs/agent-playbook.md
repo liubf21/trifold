@@ -113,7 +113,7 @@ For `auto`, `inheritStrategy` (`auto`, `append`, or `fork`; invalid values retur
 | Same Task and exactly one outgoing edge | `append_upstream` | `append_upstream` |
 | Fan-out or cross-Task | `fork_upstream` | `fresh` |
 
-AGY forks use a two-step flow: a short-lived `agy acp` process executes ACP `session/fork` against the local conversation store to obtain an isolated conversation ID, then Trifold runs the turn via `agy --conversation <forkedId> -p=...` (failing closed if the installed AGY binary does not advertise ACP `session/fork`).
+AGY forks use a two-step flow: a short-lived `agy acp` process executes ACP `session/fork` against the local conversation store to obtain an isolated conversation ID, then Trifold runs the turn via `agy --conversation <forkedId> -p=...`. Trifold probes and caches ACP `session/fork` capability per AGY binary: under automatic inheritance (`inheritStrategy: 'auto'`), an older AGY without ACP fork degrades cleanly to `fresh` (`freshReason: 'fork_unsupported'`); an explicit `inheritStrategy: 'fork'` fails closed.
 
 Completed ancestors sharing one continuous append chain ending at the source are safe; a sibling, later writer or unfinished competing owner is not. See the [selection logic](../server/src/core/context-compiler.ts).
 
@@ -123,9 +123,10 @@ An inherited prefix replaces that input's card. Human decisions without session 
 
 Use `trifold status --goal "$goal" --json` for `usage` and `graph` for `runsByPoint`. The UI also shows [Task and Point totals](http-api.md#goal-status-and-accounting).
 
-- `Run.sessionStrategy` records the launch, not the next preview; `Run.freshReason` records the structured cause when `sessionStrategy` is `fresh` (`explicit_fresh`, `no_upstream`, `no_inheritable_session`, `cross_harness`, `compaction_fallback`, `compaction_unverifiable`, `session_conflict`, `fork_unsupported`, or `no_self_session`). Legacy Runs and imports can have neither. `kvCacheAttempted` means intent, not a hit.
+- `Run.sessionStrategy` records the launch, not the next preview; `Run.freshReason` records the structured cause when `sessionStrategy` is `fresh` (`explicit_fresh`, `no_upstream`, `no_inheritable_session`, `cross_harness`, `compaction_fallback`, `compaction_unverifiable`, `session_conflict`, or `fork_unsupported`). Legacy Runs and imports can have neither. `kvCacheAttempted` means intent, not a hit.
 - `hitRate` is total cached input divided by total input for comparable observations, not a mean of per-Run percentages. `null` means unknown. Check `observed` counts before comparing cost or tokens. Reasoning tokens may be included in output. `compactionFallbacks` is a subset of fresh starts (derived from `Run.freshReason`—or legacy `Run.usage.compactionFallbacks`—and left unobserved when `freshReason` is absent or `compaction_unverifiable`); `freshReasons` breaks down all `fresh` runs by cause.
-- Use persisted `Run.usage`. Codex resume, append and fork deduct a captured pre-launch baseline once when reported input covers it. Never subtract it again or add cumulative stream totals. Claude input includes cache reads and writes; cost uses reported per-turn data, not session totals.
+- Use persisted `Run.usage`. Codex and AGY resume, append and fork deduct a captured pre-launch baseline once when reported input covers it. Never subtract it again or add cumulative stream totals. Claude, AGY, Cursor and DSH normalize `inputTokens` to include cache reads and writes; Claude cost uses reported per-turn data, not session totals.
+- `Run.usage.contextTokens` records the input tokens of the latest single main-thread model request when reported (Codex rollout `last_token_usage`, Claude main-thread `assistant` usage, DSH final `step_end`, AGY native transcript); `contextWindow` is recorded only when explicitly reported by the harness (never guessed from model names). Both are per-Run snapshots and are never summed into Goal, Task or Point ledgers.
 
 #### Harness limits
 
@@ -370,7 +371,7 @@ Omit `--desktop-only` for responsive changes. The full gate is `npm run build:we
 ### 3.4 End-to-End Verification & Public-Safety Pre-Push Checklist
 
 - Before a milestone commit or push, run the full applicable gates above and review the diff. Exclude local paths, private model names, identifiers, credentials and store files. Use only `https://registry.npmjs.org/` for lockfile URLs.
-- Follow the [PR-only policy](../AGENTS.md#2-public-safety--hygiene-rules-hard-constraints). Obtain independent explicit approval for commit, topic push, PR creation, merge, tagging and publication. Never push directly to `main`. Squash only after [CI](../.github/workflows/ci.yml) passes on the current revision and review threads are resolved. See [tag release requirements](../CONTRIBUTING.md#release).
+- Follow the [PR-only policy](../AGENTS.md#2-public-safety--hygiene-rules-hard-constraints). Never push directly to `main`; squash only after [CI](../.github/workflows/ci.yml) passes on the current revision and review threads are resolved. See [tag release requirements](../CONTRIBUTING.md#release).
 
 ### 3.5 Review limits
 

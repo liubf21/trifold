@@ -21,7 +21,6 @@ export const FRESH_REASON_LABEL: Record<FreshReason | 'unknown', Message> = {
   compaction_unverifiable: '压缩状态未确认',
   session_conflict: '会话冲突',
   fork_unsupported: '执行器不支持分叉',
-  no_self_session: '无本节点会话',
   unknown: '原因未记录',
 };
 
@@ -47,7 +46,8 @@ export function useUsageLedger(snapshot: GoalGraphSnapshot | null) {
 }
 
 const compactTokens = new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 });
-const compact = (n: number) => compactTokens.format(n).replace('K', 'k');
+export const formatCompactTokens = (n: number) => compactTokens.format(n).replace('K', 'k');
+const compact = formatCompactTokens;
 const percent = (rate: number) => (rate * 100).toFixed(1) + '%';
 
 export function usageBadge(usage?: UsageSummary) {

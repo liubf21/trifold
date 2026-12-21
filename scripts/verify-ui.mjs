@@ -260,7 +260,7 @@ function seed({ store, eventBus }, home) {
     });
   }
   store.updateRun(trace.id, { status: 'done', endedAt: now,
-    usage: { inputTokens: 1234567, outputTokens: 9821, cachedInputTokens: 555555, costUsd: 1.23 } });
+    usage: { inputTokens: 1234567, outputTokens: 9821, cachedInputTokens: 555555, contextTokens: 46231, contextWindow: 258400, costUsd: 1.23 } });
   store.updatePointRuntime(session.id, {
     status: 'done', lastRunId: trace.id, nativeSessionId: trace.nativeSessionId,
     conclusion: {
@@ -543,13 +543,13 @@ function createPageChecks(fixture, width, height) {
         check(false, `${describe(el)} horizontal overflow=${el.scrollWidth - el.clientWidth}px`);
       }
     }
-    for (const box of all('.tf-drawer, .tf-sidebar, .tf-import')) {
+    for (const box of all('.tf-drawer, .tf-sidebar, .tf-import, .tf-create-dock')) {
       if (!visible(box)) continue;
       const { left, right } = box.getBoundingClientRect();
       for (const el of box.querySelectorAll('button, input, textarea, select, a, summary, [role="button"]')) {
         if (!visible(el) || el.closest('.tf-md-table-wrap, .tf-md-pre, .katex-display')) continue;
         const rect = el.getBoundingClientRect();
-        if (rect.left < left - 1 || rect.right > right) {
+        if (rect.left < left - 1 || rect.right > right + 1) {
           check(false, `.${box.className} ${describe(el)} bounds=${rect.left}..${rect.right}, container=${left}..${right}`);
         }
       }
@@ -590,6 +590,8 @@ function createPageChecks(fixture, width, height) {
       check(false, `${name}: ${error.message}`);
       // A broken panel should not prevent auditing unrelated views.
       $(modal + ' [aria-label="关闭窗口"]')?.click();
+      $('.tf-create-dock [aria-label="关闭窗口"]')?.click();
+      $('.tf-confirm[open] .tf-btn-primary')?.click();
       $('[aria-label="关闭探索点面板"]')?.click();
       if (overlayNav) $('[aria-label="关闭侧边栏"]')?.click();
       await frame();
@@ -823,7 +825,7 @@ function createPageChecks(fixture, width, height) {
     const picker = $('#cp-harness');
     check(picker?.options.length === 1 && picker.value === 'codex',
       `only Codex is ready; found ${picker?.options.length} choices`);
-    const cp = modal + '[aria-label="新建探索点"]';
+    const cp = '.tf-create-dock[aria-label="新建探索点"]';
     const dialog = modal + '[aria-label="设置"]';
     async function permission(label, count) {
       await click(cp + ' button', '本地执行器');
@@ -847,13 +849,15 @@ function createPageChecks(fixture, width, height) {
     await audit('explicit tool reselection', () => $(cp + ' [aria-label="模型"]')?.value === 'default' &&
       !$(cp + ' option[value="alternate"]') && !!$(cp + ' button[type="submit"]:enabled') &&
       $('#cp-title').value === 'Permission change');
-    await click(modal + ' button', '取消');
+    await click(cp + ' button', '取消');
+    await click('.tf-confirm[open] button', '放弃草稿');
+    await wait(() => !$(cp), 'permission draft closed');
   });
   scenarios.set('settings & auto-spawn quota', checkSettings);
   scenarios.set('modals', async () => {
     await click('.tf-viewbar button', '新建点');
-    const cp = modal + '[aria-label="新建探索点"]';
-    await audit('create point', () => !!$(cp + ' .tf-modal') && !!$(cp + ' #cp-task option[value="__new__"]'));
+    const cp = '.tf-create-dock[aria-label="新建探索点"]';
+    await audit('create point', () => !!$(cp + ' .tf-create-dock-card') && !!$(cp + ' #cp-task option[value="__new__"]'));
     const footerLabels = (sel) => all(sel + ' form > div:last-child button').map(b => b.textContent.trim()).join('|');
     check(footerLabels(cp) === '取消|仅创建|创建并运行' &&
       $(cp + ' button[type="submit"]')?.textContent.trim() === '仅创建',
@@ -894,8 +898,8 @@ function createPageChecks(fixture, width, height) {
     await click('.tf-drawer form button[type="submit"]', '关联');
     await audit('drawer downstream added', () => !!find('.tf-drawer', fixture.interrupted.title));
     await click('.tf-point-actions button', '续接');
-    const contModal = modal + '[aria-label="续接探索点"]';
-    await audit('continue modal from drawer', () => !!$(contModal + ' .tf-modal') &&
+    const contModal = '.tf-create-dock[aria-label="续接探索点"]';
+    await audit('continue modal from drawer', () => !!$(contModal + ' .tf-create-dock-card') &&
       $('#cp-harness')?.value === 'dsh' && !!find(contModal, '上游 · Temporary check') && !!find(contModal + ' [role="tab"]', '上游 (1)') &&
       !!find(contModal + ' button[type="submit"]', '仅创建'));
     await click(contModal + ' button', '取消');
@@ -907,7 +911,7 @@ function createPageChecks(fixture, width, height) {
     const canvasContinueBtn = `.tf-node-continue-btn[aria-label="在「${fixture.rich.title}」后续接探索点"]`;
     await wait(() => visible($(canvasContinueBtn)), 'canvas continue + handle should appear for selected node');
     await click(canvasContinueBtn);
-    await audit('continue modal from canvas', () => !!$(contModal + ' .tf-modal') &&
+    await audit('continue modal from canvas', () => !!$(contModal + ' .tf-create-dock-card') &&
       !!find(contModal, `上游 · ${fixture.rich.title}`) && !!find(contModal + ' [role="tab"]', '上游 (1)') &&
       !!find(contModal + ' button', '仅创建') && !!find(contModal + ' button[type="submit"]', '创建并运行'));
     check(footerLabels(contModal) === '取消|仅创建|创建并运行',
@@ -1109,10 +1113,175 @@ function createPageChecks(fixture, width, height) {
     await click('.tf-node-card', point.title);
     await audit(name, () => drawerShows(point));
   }
+  scenarios.set('floating create dock', async () => {
+    const dockSel = '.tf-create-dock';
+    const contSel = `${dockSel}[aria-label="续接探索点"]`;
+    const createSel = `${dockSel}[aria-label="新建探索点"]`;
+    const main = $(nav + ' button[aria-current="true"]').title;
+    await drawer(fixture.rich, 'floating dock source point');
+    await click('.tf-point-actions button', '续接');
+    await audit('floating continue dock open', () => visible($(contSel + ' #cp-prompt')));
+    const dock = $(contSel);
+    check(dock.getAttribute('role') === 'dialog' && dock.getAttribute('aria-modal') === 'false' &&
+      !dock.closest('.tf-modal-backdrop') && !$('.tf-modal-backdrop'),
+      'create dock must be non-modal without a blocking backdrop');
+    check(document.activeElement === $('#cp-prompt'), 'continue dock should focus prompt on open');
+
+    const checkGeometry = (label, expectCentered = false) => {
+      const dRect = $(dockSel).getBoundingClientRect();
+      check(dRect.left >= -1 && dRect.top >= -1 && dRect.right <= innerWidth + 1 && dRect.bottom <= innerHeight + 1,
+        `${label}: dock escaped viewport ${JSON.stringify(dRect)} in ${innerWidth}x${innerHeight}`);
+      check($(dockSel).scrollWidth <= $(dockSel).clientWidth + 1,
+        `${label}: dock horizontal overflow scroll=${$(dockSel).scrollWidth}, client=${$(dockSel).clientWidth}`);
+      if (splitView) {
+        if (expectCentered) {
+          check(Math.abs(dRect.left + dRect.right - innerWidth) <= 2 && Math.abs(dRect.top + dRect.bottom - innerHeight) <= 2,
+            `${label}: expected dock centered like original modal, got ${JSON.stringify(dRect)} in ${innerWidth}x${innerHeight}`);
+        }
+      } else {
+        check(Math.abs(dRect.bottom - innerHeight) <= 2 && Math.abs(dRect.left) <= 1 && Math.abs(dRect.right - innerWidth) <= 1,
+          `${label}: narrow dock should attach cleanly to bottom edge ${JSON.stringify(dRect)}`);
+      }
+    };
+    checkGeometry('initial expanded', true);
+
+    setVal($('#cp-title'), 'Floating draft title');
+    setVal($('#cp-prompt'), 'Draft body comparing nodes');
+
+    let draggedRect = null;
+    if (splitView) {
+      // Drag the floating window by its header and verify it moves freely within viewport bounds.
+      const header = $(contSel + ' .tf-create-dock-header');
+      const beforeDrag = $(contSel).getBoundingClientRect();
+      const startX = beforeDrag.left + 80;
+      const startY = beforeDrag.top + 16;
+      header.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 1, button: 0, clientX: startX, clientY: startY, bubbles: true }));
+      header.dispatchEvent(new PointerEvent('pointermove', { pointerId: 1, button: 0, clientX: startX - 220, clientY: startY - 60, bubbles: true }));
+      header.dispatchEvent(new PointerEvent('pointerup', { pointerId: 1, button: 0, clientX: startX - 220, clientY: startY - 60, bubbles: true }));
+      await frame();
+      draggedRect = $(contSel).getBoundingClientRect();
+      check(draggedRect.left < beforeDrag.left - 100 && draggedRect.top < beforeDrag.top - 20,
+        `dragging header should move floating dock: before=${JSON.stringify(beforeDrag)}, after=${JSON.stringify(draggedRect)}`);
+      checkGeometry('after drag');
+
+      // Canvas remains pannable while the dock is open.
+      const beforePan = $('.tf-canvas-viewport > div').style.transform;
+      $('.tf-canvas-viewport').dispatchEvent(new WheelEvent('wheel', { deltaX: 48, deltaY: 28 }));
+      await frame();
+      check($('.tf-canvas-viewport > div').style.transform !== beforePan,
+        'canvas must remain pannable while floating create dock is open');
+      // Clicking another node opens it in PointDrawer without losing the draft or dragged position.
+      await click('.tf-node-card', fixture.session.title);
+      await audit('switch node while drafting', () => drawerShows(fixture.session) &&
+        $('#cp-title')?.value === 'Floating draft title' && $('#cp-prompt')?.value === 'Draft body comparing nodes');
+      await click('.tf-drawer [role="tab"]', '轨迹');
+      await wait(() => !!$('.tf-timeline'), 'drawer session tab with dock open');
+      check($('#cp-title')?.value === 'Floating draft title' && $('#cp-prompt')?.value === 'Draft body comparing nodes',
+        'switching drawer tabs dropped create dock draft');
+      // Switching views preserves the draft.
+      await click('.tf-viewtab', '列表');
+      await audit('list view keeps dock draft', () => !!$('.tf-list-view') &&
+        $('#cp-title')?.value === 'Floating draft title' && $('#cp-prompt')?.value === 'Draft body comparing nodes');
+      await click('.tf-viewtab', '待处理');
+      await audit('inbox view keeps dock draft', () => !!$('.tf-inbox-view') &&
+        $('#cp-title')?.value === 'Floating draft title' && $('#cp-prompt')?.value === 'Draft body comparing nodes');
+      await click('.tf-viewtab', '图谱');
+      await audit('graph view keeps dock draft', () => !!$('.tf-canvas') &&
+        $('#cp-title')?.value === 'Floating draft title' && $('#cp-prompt')?.value === 'Draft body comparing nodes');
+      // Collapsing and expanding desktop sidebar preserves the draft.
+      if (!overlayNav) {
+        await click('.tf-sidebar-toggle');
+        await frame();
+        check($('#cp-title')?.value === 'Floating draft title' && $('#cp-prompt')?.value === 'Draft body comparing nodes',
+          'collapsing sidebar dropped create dock draft');
+        await click('.tf-sidebar-toggle');
+        await frame();
+      }
+    }
+
+    // Minimize -> compact single-line bar with unsaved indicator, then expand.
+    await click(contSel + ' [aria-label="最小化窗口"]');
+    await audit('floating dock minimized', () => $(contSel)?.dataset.minimized === 'true' && !$('#cp-prompt'));
+    const barRect = $(contSel).getBoundingClientRect();
+    check(barRect.height <= 56 && $(contSel).textContent.includes('未保存') &&
+      $(contSel).textContent.includes('Floating draft title'),
+      'minimized dock should be a compact bar with unsaved badge and summary: ' + JSON.stringify(barRect));
+    checkGeometry('minimized');
+
+    // On narrow/mobile, minimizing lets the user inspect PointDrawer and switch nodes while keeping the bar docked.
+    if (!splitView) {
+      await click('.tf-drawer [role="tab"]', '轨迹');
+      await wait(() => !!$('.tf-timeline'), 'mobile drawer usable while dock minimized');
+      await closeDrawer();
+      await click('.tf-node-card', fixture.session.title);
+      await wait(() => drawerShows(fixture.session), 'mobile switched node while dock minimized');
+    }
+
+    await click(contSel + ' [aria-label="展开窗口"]');
+    await audit('floating dock expanded', () => $(contSel)?.dataset.minimized === 'false' &&
+      $('#cp-title')?.value === 'Floating draft title' && $('#cp-prompt')?.value === 'Draft body comparing nodes');
+    check(document.activeElement === $('#cp-prompt'), 'expanding continue dock should restore focus to prompt');
+    if (splitView && draggedRect) {
+      const restoredRect = $(contSel).getBoundingClientRect();
+      check(Math.abs(restoredRect.left - draggedRect.left) <= 2 && Math.abs(restoredRect.top - draggedRect.top) <= 2,
+        `expanding should restore dragged position: expected=${JSON.stringify(draggedRect)}, got=${JSON.stringify(restoredRect)}`);
+      // Double-clicking the header resets back to centered position.
+      $(contSel + ' .tf-create-dock-header').dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+      await frame();
+      checkGeometry('after double-click recenter', true);
+    }
+
+    // Clicking continue on a different node asks before replacing the unsaved draft.
+    await click('.tf-drawer [role="tab"]', '详情');
+    await wait(() => !!find('.tf-point-actions button', '续接'), 'drawer overview ready for second node');
+    await click('.tf-point-actions button', '续接');
+    await wait(() => !!$('.tf-confirm[open]') && $('.tf-confirm[open]').textContent.includes('替换当前未保存草稿'),
+      'replace draft confirmation');
+    await click('.tf-confirm[open] button', '取消');
+    await wait(() => !$('.tf-confirm[open]'), 'cancelled replace draft');
+    check($('#cp-title')?.value === 'Floating draft title' && $('#cp-prompt')?.value === 'Draft body comparing nodes' &&
+      !!find(contSel, `上游 · ${fixture.rich.title}`), 'cancelling replace must keep existing draft');
+
+    // Escape inside dock asks before discarding unsaved draft and leaves PointDrawer open.
+    $('#cp-prompt').focus();
+    $('#cp-prompt').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    await wait(() => !!$('.tf-confirm[open]') && $('.tf-confirm[open]').textContent.includes('放弃未保存的草稿'),
+      'escape unsaved confirmation');
+    await click('.tf-confirm[open] button', '取消');
+    await wait(() => !$('.tf-confirm[open]'), 'cancelled escape discard');
+    check(drawerShows(fixture.session) && $('#cp-prompt')?.value === 'Draft body comparing nodes',
+      'cancelling escape discard must keep both dock draft and PointDrawer');
+
+    // Close button asks and discards on confirm.
+    await click(contSel + ' [aria-label="关闭窗口"]');
+    await wait(() => !!$('.tf-confirm[open]'), 'close unsaved confirmation');
+    await click('.tf-confirm[open] button', '放弃草稿');
+    await audit('floating dock discarded', () => !$(dockSel));
+
+    // Empty dock closes immediately on Escape without confirmation.
+    await closeDrawer();
+    await click('.tf-viewbar button', '新建点');
+    await wait(() => visible($(createSel + ' #cp-title')), 'empty create dock open');
+    $('#cp-title').focus();
+    $('#cp-title').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    await wait(() => !$(createSel), 'empty dock closed immediately on Escape');
+    check(!$('.tf-confirm[open]'), 'empty dock must not prompt before closing');
+
+    // Switching Goal resets the draft.
+    await click('.tf-viewbar button', '新建点');
+    await wait(() => visible($(createSel + ' #cp-title')), 'create dock open before goal switch');
+    setVal($('#cp-title'), 'Cleared on goal switch');
+    await goal(fixture.target.title);
+    await wait(() => !$(dockSel) && !!find('.tf-workspace-body', 'Backlog'), 'goal switch cleared dock');
+    await goal(main);
+    await wait(() => cards() === fixture.count && !$(dockSel), 'back on main goal without stale dock');
+  });
+
   scenarios.set('continuation after health changes', async () => {
     const { fetch } = window;
     const dialog = modal + '[aria-label="设置"]';
-    const cp = modal + '[aria-label="续接探索点"]';
+    const cp = '.tf-create-dock[aria-label="续接探索点"]';
+    const createDock = '.tf-create-dock[aria-label="新建探索点"]';
     const shortcut = () => $('#cp-prompt').dispatchEvent(new KeyboardEvent('keydown',
       { key: 'Enter', ctrlKey: true, bubbles: true, cancelable: true }));
     const created = [];
@@ -1179,8 +1348,8 @@ function createPageChecks(fixture, width, height) {
         $('.tf-command-form button').disabled, 'offline guidance should offer manual creation, not AI planning');
       find('.tf-lane', fixture.destination.title).querySelector('button[aria-label*="新增探索点"]').click();
       await audit('second empty lane', () => $('#cp-task')?.value === fixture.destination.id);
-      check(!$('#cp-harness') && !find(modal + ' button', '创建并运行'), 'offline first step offers a run');
-      await click(modal + ' button', '取消');
+      check(!$('#cp-harness') && !find(createDock + ' button', '创建并运行'), 'offline first step offers a run');
+      await click(createDock + ' button', '取消');
       // Worker-restricted Claude Code (e.g. Linux / older CLI) still keeps read-only planning enabled.
       await openSidebar();
       await click('.tf-harness-summary');
@@ -1224,8 +1393,10 @@ function createPageChecks(fixture, width, height) {
       await click('.tf-viewbar button', '新建点');
       setVal($('#cp-title'), 'Unavailable default');
       await audit('unavailable default requires selection', () => $('#cp-harness')?.value === '' &&
-        !!$('#cp-harness option[value="agy"]') && $(modal + ' button[type="submit"]')?.disabled);
-      await click(modal + ' button', '取消');
+        !!$('#cp-harness option[value="agy"]') && $(createDock + ' button[type="submit"]')?.disabled);
+      await click(createDock + ' button', '取消');
+      await click('.tf-confirm[open] button', '放弃草稿');
+      await wait(() => !$(createDock), 'unavailable default dock discarded');
     } finally { window.fetch = fetch; }
     await openSidebar();
     await click('.tf-harness-summary');
@@ -1352,7 +1523,7 @@ function createPageChecks(fixture, width, height) {
     await closeSidebar();
     await click('.tf-viewbar button', '新建点');
     await audit('custom default for creation', () => $('#cp-harness')?.value === 'cursor');
-    await click(modal + ' button', '取消');
+    await click('.tf-create-dock button', '取消');
     await openSidebar();
     await click('.tf-sidebar button[aria-label="打开设置"]');
     choose(defaults, 'codex');
@@ -1756,14 +1927,16 @@ function createPageChecks(fixture, width, height) {
       await click('.tf-point-actions button', '续接');
       paste($('#cp-prompt'), 1);
       choose('#cp-harness', 'cursor');
-      await audit('cursor images', () => !!find('.tf-modal button:enabled', '创建并运行') && !!find('.tf-modal button:enabled', '仅创建'));
-      await click('.tf-modal button', '取消');
+      await audit('cursor images', () => !!find('.tf-create-dock button:enabled', '创建并运行') && !!find('.tf-create-dock button:enabled', '仅创建'));
+      await click('.tf-create-dock button', '取消');
+      await click('.tf-confirm[open] button', '放弃草稿');
+      await wait(() => !$('.tf-create-dock'), 'cursor image draft discarded');
       await closeDrawer();
       await drawer(fixture.stale);
       await click('.tf-point-actions button', '续接');
       paste($('#cp-prompt'), 1);
-      await audit('unfinished upstream image', () => !!find('.tf-modal button:enabled', '仅创建') && !!$(thumbs));
-      check(!find('.tf-modal button', '创建并运行'), 'unfinished upstream can run');
+      await audit('unfinished upstream image', () => !!find('.tf-create-dock button:enabled', '仅创建') && !!$(thumbs));
+      check(!find('.tf-create-dock button', '创建并运行'), 'unfinished upstream can run');
       $('#cp-prompt').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true }));
       const saved = '.tf-drawer :not(.tf-draft-conflict) > .tf-pasted-images .tf-thumbnail img[src^="/api/attachments/"]';
       await audit('saved image', () => !$('#cp-prompt') && $(saved)?.naturalWidth === 160);
@@ -2531,6 +2704,8 @@ function createPageChecks(fixture, width, height) {
     await audit('session index', () => rows() === 200 && !!find('.tf-timeline', '200 / 204'));
     check(!!find('.tf-run-telemetry span[title*="当前已加载的时间线事件"]', '报错 1 次') &&
       !find('.tf-run-telemetry span', '工具'), 'Timeline errors must be scoped and visible without tool calls');
+    const contextDd = find('.tf-run-telemetry dd[title="46,231 / 258,400 Token"]', '46.2k / 258.4k (17.9%)');
+    check(!!contextDd && !!find('.tf-run-telemetry dt', '上下文'), 'Single-request context window must appear in RunTelemetry');
     await click('.tf-timeline-tools button', '全部轨迹');
     const more = '加载全部（剩余 5 条）';
     await audit('session first page', () => rows() === 200 && !!find('.tf-timeline button', more));
@@ -3038,7 +3213,7 @@ function createPageChecks(fixture, width, height) {
         'drawer downstream picker showed archived point: ' + JSON.stringify(downOpts));
       await click('.tf-point-actions button', '续接');
       const contModal = '[role="dialog"][aria-label="续接探索点"]';
-      await wait(() => !!$(contModal + ' .tf-modal'), 'continue archived point modal');
+      await wait(() => !!$(contModal + ' .tf-create-dock-card'), 'continue archived point modal');
       const contLabels = all(contModal + ' label').map(el => el.textContent);
       check(contLabels.some(t => t.includes(fixture.gate.title)) &&
         contLabels.some(t => t.includes(fixture.rich.title)) &&
@@ -3055,7 +3230,7 @@ function createPageChecks(fixture, width, height) {
       await closeDrawer();
       find('.tf-lane', 'Risk analysis').querySelector('button[aria-label*="新增探索点"]').click();
       const createModal = '[role="dialog"][aria-label="新建探索点"]';
-      await wait(() => !!$(createModal + ' .tf-modal'), 'create point modal');
+      await wait(() => !!$(createModal + ' .tf-create-dock-card'), 'create point modal');
       const createLabels = all(createModal + ' label').map(el => el.textContent);
       check(createLabels.some(t => t.includes(fixture.rich.title)) &&
         !createLabels.some(t => t.includes(fixture.gate.title)) &&
@@ -4830,7 +5005,7 @@ function createPageChecks(fixture, width, height) {
     await audit('first step form', () => !!$('#cp-task'));
     check($('#cp-task').value === task.id && $('#cp-task').selectedOptions[0].text === 'Main task', 'incorrect task in form');
     setVal($('#cp-title'), 'First note');
-    await click(modal + ' button[type="submit"]', 'Create without running');
+    await click('.tf-create-dock button[type="submit"]', 'Create without running');
     await audit('first step saved', () => cards() === 1 && !!find('.tf-drawer', 'Main task'));
     await click('[aria-label="Close point panel"]');
     check(!find('.tf-next-step', 'three steps'), 'empty guidance remained after creation');

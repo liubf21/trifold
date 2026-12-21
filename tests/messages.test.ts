@@ -52,7 +52,6 @@ test('fresh session reason labels exist in English dictionary', () => {
     '压缩状态未确认',
     '会话冲突',
     '执行器不支持分叉',
-    '无本节点会话',
     '原因未记录',
   ]) {
     assert.ok(dict[key], `missing English translation for ${key}`);
@@ -73,6 +72,26 @@ test('move task labels exist in English dictionary', () => {
     '移动后将保留完整运行历史，后续运行会在新目标下开启新会话。',
     '已将任务「{0}」移入「{1}」',
     '已将任务「{0}」移入「{1}」，本目标 {2} 个下游探索点需要重跑',
+  ]) {
+    assert.ok(dict[key], `missing English translation for ${key}`);
+  }
+});
+
+test('floating create point dock labels exist in English dictionary', () => {
+  for (const key of [
+    '图片 ({0})',
+    '最小化窗口',
+    '最小化',
+    '展开窗口',
+    '展开',
+    '拖动移动窗口，双击回到居中',
+    '未保存',
+    '放弃未保存的草稿？',
+    '放弃草稿',
+    '替换当前未保存草稿？',
+    '替换草稿',
+    '当前窗口有未保存内容，切换到续接「{0}」会清空现有草稿。',
+    '当前窗口有未保存内容，打开新的创建表单会清空现有草稿。',
   ]) {
     assert.ok(dict[key], `missing English translation for ${key}`);
   }

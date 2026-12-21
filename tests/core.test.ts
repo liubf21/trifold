@@ -1165,7 +1165,7 @@ test('usage ledger weights comparable inputs and counts every persisted Run in i
     freshReasons: {
       explicit_fresh: 0, no_upstream: 0, no_inheritable_session: 0, cross_harness: 0,
       compaction_fallback: 0, compaction_unverifiable: 0, session_conflict: 0, fork_unsupported: 0,
-      no_self_session: 0, unknown: 2,
+      unknown: 2,
     },
     observed: { inputTokens: 4, cachedInputTokens: 4, uncachedInputTokens: 2, outputTokens: 3,
       reasoningTokens: 1, costUsd: 2, hitRate: 2, compactionFallbacks: 2 },

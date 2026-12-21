@@ -318,6 +318,8 @@ export function planPointContext(args: {
   inheritStrategy?: InheritStrategy;
   extraInstruction?: string;
   skillInstalled?: boolean;
+  /** Cached AGY ACP session/fork probe result; false degrades automatic fan-out/cross-Task to fresh. */
+  agyForkSupported?: boolean | null;
   /** The run Trifold is resuming by itself after a temporary failure. */
   autoResumeOf?: Run;
 }): PointContextPlan {
@@ -350,8 +352,6 @@ export function planPointContext(args: {
   if (requestedMode === 'resume') {
     if (canReuse(point)) {
       sessionStrategy = 'resume_self';
-    } else {
-      freshReason = 'no_self_session';
     }
   } else if (requestedMode === 'fresh') {
     freshReason = 'explicit_fresh';
@@ -384,7 +384,10 @@ export function planPointContext(args: {
       } else if (inheritStrategy === 'append' || (inheritStrategy === 'auto' && singleLine)) {
         sessionStrategy = 'append_upstream';
         inheritBase = chosen;
-      } else if (harness === 'codex' || harness === 'claude' || harness === 'agy') {
+      } else if (
+        harness === 'codex' || harness === 'claude' ||
+        (harness === 'agy' && (inheritStrategy === 'fork' || args.agyForkSupported !== false))
+      ) {
         sessionStrategy = 'fork_upstream';
         inheritBase = chosen;
       } else {

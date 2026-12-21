@@ -21,8 +21,9 @@ import {
 import { buildDeterministicOrganizePlan, buildOrganizePrompt, validateOrganizePlan } from '../core/session-organizer.ts';
 import { ensureActiveTask, TargetGoalNotFoundError } from '../core/store.ts';
 import {
-  agyModelEffort, claudeSandboxError, cursorCliError, cursorSandboxError, detectHarnesses, dshVersionError,
-  harnessCommand, resolveEffort, resolveHarnessBin, terminateProcess, withHarnessPath,
+  agyModelEffort, cachedAgyAcpForkSupport, checkAgyAcpFork, claudeSandboxError, cursorCliError, cursorSandboxError,
+  detectHarnesses, dshVersionError, harnessCommand, hasAgyAcpForkCapability, resolveEffort, resolveHarnessBin,
+  terminateProcess, withHarnessPath,
 } from './detect.ts';
 import {
   cursorSessionIdFromPath, dshSessionCompacted, dshSessionIdFromPath, findCursorSessionFile, findDshSessionFile, hasCursorChatStore, readDshSession,
@@ -31,7 +32,8 @@ import {
 import {
   addDshUsage, compactionEvent, parseCursorNativeTranscript, parseCursorStreamLine, parseDshStreamLine,
   extractJsonFromText, extractUsageFromEvents, isTransientFailure, RUN_TIMED_OUT, parseAgyNativeTranscript, parseAgyStreamLine, parseClaudeNativeTranscript,
-  parseClaudeStreamLine, parseCodexNativeRollout, parseCodexStreamLine, readCodexCumulativeUsage,
+  parseClaudeStreamLine, parseCodexNativeRollout, parseCodexStreamLine, readAgyTranscriptUsage, readCodexCumulativeUsage, readCodexRolloutUsage,
+  type CumulativeTokenCounts,
 } from './parsers.ts';
 import { readRemoteSession, RemoteSessionChangedError } from './remote-sessions.ts';
 import { sameGoalRemote, testSshWorkspace } from './ssh.ts';
@@ -192,15 +194,14 @@ async function forkAgySession(
         if (!trimmed) return;
         let msg: Record<string, unknown>;
         try { msg = JSON.parse(trimmed) as Record<string, unknown>; } catch { return; }
+        // Ignore agent-to-client requests and notifications; match JSON-RPC responses only.
+        if (typeof msg.method === 'string') return;
         if (msg.id === 1) {
           if (msg.error) {
             const err = msg.error as { message?: string };
             return finish(() => reject(new Error(`AGY ACP initialize failed: ${err.message || JSON.stringify(msg.error)}`)));
           }
-          const result = msg.result as { agentCapabilities?: { sessionCapabilities?: { fork?: unknown }; session_capabilities?: { fork?: unknown } } } | undefined;
-          const caps = result?.agentCapabilities;
-          const sessionCaps = caps?.sessionCapabilities ?? caps?.session_capabilities;
-          if (!sessionCaps || sessionCaps.fork == null) {
+          if (!hasAgyAcpForkCapability(msg)) {
             return finish(() => reject(new Error(
               'AGY CLI does not advertise ACP session/fork support. Update AGY, or run with mode: "fresh" or inheritStrategy: "append".',
             )));
@@ -222,7 +223,7 @@ async function forkAgySession(
         jsonrpc: '2.0',
         id: 1,
         method: 'initialize',
-        params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'trifold', version: '0.11.0' } },
+        params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'trifold', version: '0.12.0' } },
       });
     });
   } finally {
@@ -238,7 +239,7 @@ async function forkAgySession(
           terminate(child, 'SIGKILL');
           resolve();
         }, 1500);
-      }, 250);
+      }, 3000);
       closed.finally(() => {
         clearTimeout(termTimer);
         clearTimeout(killTimer);
@@ -500,6 +501,9 @@ function stream(args: Invocation, markFirstEvent: () => void) {
   let turnStart = 0;
   let turnEnded = false;
   let sessionId: string | undefined;
+  let sessionModel: string | undefined;
+  let lastContextTokens: number | undefined;
+  let lastContextWindow: number | undefined;
   let lastError = '';
   let seen = false;
   let unpriced = false;
@@ -583,11 +587,22 @@ function stream(args: Invocation, markFirstEvent: () => void) {
       sessionId = frame.sessionId;
       args.onSession?.(sessionId);
     }
+    if (frame.model) sessionModel = frame.model;
+    if (args.harness !== 'dsh') {
+      if (frame.contextTokens !== undefined) lastContextTokens = frame.contextTokens;
+      if (frame.usage?.contextTokens !== undefined) lastContextTokens = frame.usage.contextTokens;
+      const reportedWindow = args.harness === 'claude' && sessionModel && frame.contextWindows
+        ? frame.contextWindows[sessionModel]
+        : (sessionModel ? frame.contextWindows?.[sessionModel] : undefined) ?? frame.usage?.contextWindow;
+      if (reportedWindow !== undefined) lastContextWindow = reportedWindow;
+    }
     if (args.harness === 'dsh' && frame.usage) {
       result.usage = addDshUsage(result.usage, frame.usage);
     } else if (frame.usage && !frame.step) {
       const previous = result.usage;
       result.usage = { ...frame.usage };
+      // For Claude, lastContextWindow is authoritative so a helper-only follow-up result never replaces or leaks a window.
+      if (args.harness === 'claude' && sessionModel && frame.contextWindows) delete result.usage.contextWindow;
       // Claude Code takes another turn, with its own result row, when a background task ends.
       if (args.harness === 'claude' && previous) {
         for (const key of [...tokenKeys, 'costUsd'] as const) {
@@ -629,6 +644,13 @@ function stream(args: Invocation, markFirstEvent: () => void) {
   return { line, finish() {
     pending.forEach((_, index) => flush(index));
     const missingFinal = requiresFinal && finalMessage === undefined && seen;
+    if (args.harness !== 'dsh' && (lastContextTokens !== undefined || lastContextWindow !== undefined)) {
+      result.usage = {
+        ...result.usage,
+        ...(lastContextTokens !== undefined ? { contextTokens: lastContextTokens } : {}),
+        ...(lastContextWindow !== undefined ? { contextWindow: lastContextWindow } : {}),
+      };
+    }
     if (requiresFinal) {
       if (!finalMessage?.trim()) result.message = '';
       if (args.harness === 'dsh' && result.usage && Object.keys(result.usage).length) {
@@ -722,12 +744,13 @@ async function execute(
         'Remove them, or choose full access in Settings (permissionMode: full-access) to run without write limits.');
     }
   }
-  const start = retry.start ?? performance.now();
   let launchArgs = args;
   if (harness === 'agy' && args.forkId) {
     const forkedId = await forkAgySession(bin, args, env, args.forkId);
     launchArgs = { ...args, resumeId: forkedId, forkId: undefined };
   }
+  // Start TTFT/duration at the worker turn spawn so AGY's pre-turn ACP fork does not skew cache comparisons.
+  const start = retry.start ?? performance.now();
   const child = harness === 'dsh' ? spawnDsh(bin, launchArgs, env)
     : spawnHarness(bin, command(launchArgs, plain, noEphemeral), { cwd, env });
   let stderr = '', output = '', failure = '';
@@ -889,8 +912,18 @@ export class HarnessRunner implements HarnessRunnerLike {
   async startPointRun(args: Args<'startPointRun'>, applyAnswer?: ApplyAnswer, autoResumeOf?: Run) {
     const { store } = this.options;
     this.checkDispatch();
-    const point = store.getPoint(args.pointId);
+    let point = store.getPoint(args.pointId);
     if (!point) throw new Error('Point not found');
+    const selectedHarness = args.harness ?? point.harness;
+    const targetPointId = point.id;
+    if (selectedHarness === 'agy' && (args.mode ?? 'auto') === 'auto' &&
+        (args.inheritStrategy ?? 'auto') === 'auto' && cachedAgyAcpForkSupport() === null &&
+        store.listEdges(point.goalId).some(e => e.toPointId === targetPointId)) {
+      await checkAgyAcpFork();
+      this.checkDispatch();
+      point = store.getPoint(args.pointId);
+      if (!point) throw new Error('Point not found');
+    }
     if (!applyAnswer && point.status === 'needs_human') {
       throw new WorkerConflictError(gateNotDueReason(store, point) ?? 'This Point is waiting for a decision. Answer the human gate before running');
     }
@@ -938,6 +971,7 @@ export class HarnessRunner implements HarnessRunnerLike {
     const compilePlan = (target: Point) => planPointContext({
       goal, task, point: target, allPoints: store.listPoints(goalId), edges: store.listEdges(goalId),
       previousRuns: store.listRunsForPoint(pointId), apiUrl, cliPath, harness, mode, inheritFromPointId, inheritStrategy, extraInstruction,
+      agyForkSupported: harness === 'agy' ? cachedAgyAcpForkSupport() : null,
       autoResumeOf,
     });
     const preview = compilePlan(current);
@@ -964,9 +998,14 @@ export class HarnessRunner implements HarnessRunnerLike {
     const { compiledPrompt, sessionStrategy, inheritNativeSessionId: inheritedId } = plan;
     const forkId = sessionStrategy === 'fork_upstream' ? inheritedId : null;
     const resumeId = sessionStrategy === 'fork_upstream' ? null : inheritedId;
-    // Resume writes to the same rollout, so snapshot its totals before spawning.
-    const baselinePath = harness === 'codex' && inheritedId ? nativeFile('codex', inheritedId) : null;
-    const baseline = baselinePath ? readCodexCumulativeUsage(baselinePath) : null;
+    // Resume writes to the same transcript/rollout, so snapshot cumulative totals before spawning.
+    const baselinePath = (harness === 'codex' || harness === 'agy') && inheritedId
+      ? nativeFile(harness, inheritedId) : null;
+    const baseline = baselinePath
+      ? harness === 'codex'
+        ? readCodexCumulativeUsage(baselinePath)
+        : readAgyTranscriptUsage(baselinePath)?.cumulative ?? null
+      : null;
     const persistedMode: 'fresh' | 'resume' = inheritedId ? 'resume' : 'fresh';
     const initialNativeId = sessionStrategy === 'resume_self' ? resumeId : null;
     // Any new run, by a person or by Trifold, replaces a resume that was still waiting.
@@ -1078,7 +1117,7 @@ export class HarnessRunner implements HarnessRunnerLike {
         }
         // The leader is gone, but a tool child in its group may not be: clean the group before `finish` releases it.
         if (active) terminate(active.child, 'SIGKILL');
-        this.finish(run, point, result, active);
+        this.finish(run, point, result, active, baseline);
       })
       .catch(error => console.error('Failed to finalize run', run.id, error));
     if (active) active.finished = finished;
@@ -1087,7 +1126,10 @@ export class HarnessRunner implements HarnessRunnerLike {
     return { run, point: running };
   }
 
-  private finish(run: Run, initial: Point, result: Result, active: Active | undefined) {
+  private finish(
+    run: Run, initial: Point, result: Result, active: Active | undefined,
+    baseline: CumulativeTokenCounts | null = null,
+  ) {
     const { stopping: stopped = false, shutdown = false, interrupted = false } = active ?? {};
     const { store, eventBus } = this.options;
     const { goalId, pointId, id: runId } = run;
@@ -1105,6 +1147,23 @@ export class HarnessRunner implements HarnessRunnerLike {
           if (dshSessionCompacted(path, run.nativeSessionId)) this.append(run, compactionEvent(endedAt, 'dsh'));
         } catch (error) {
           console.warn('Cannot check DSH compaction for run', run.id, error);
+        }
+      }
+      if ((run.harness === 'codex' || run.harness === 'agy') && path) {
+        try {
+          const snapshot = run.harness === 'codex' ? readCodexRolloutUsage(path) : readAgyTranscriptUsage(path);
+          const grew = snapshot !== null && (!baseline || snapshot.cumulative.inputTokens > baseline.inputTokens);
+          if (snapshot && grew && (snapshot.contextTokens !== undefined || snapshot.contextWindow !== undefined)) {
+            result.usage = {
+              ...result.usage,
+              ...(result.usage?.contextTokens === undefined && snapshot.contextTokens !== undefined
+                ? { contextTokens: snapshot.contextTokens } : {}),
+              ...(result.usage?.contextWindow === undefined && snapshot.contextWindow !== undefined
+                ? { contextWindow: snapshot.contextWindow } : {}),
+            };
+          }
+        } catch (error) {
+          console.warn('Cannot read native context usage for run', run.id, error);
         }
       }
       updated = store.transaction(() => {
@@ -1440,6 +1499,14 @@ export class HarnessRunner implements HarnessRunnerLike {
       };
     };
     let eligible = wave.candidates;
+    if (cachedAgyAcpForkSupport() === null &&
+        eligible.some(p => p.harness === 'agy' && wave.edges.some(e => e.toPointId === p.id))) {
+      await checkAgyAcpFork();
+      if (this.shutdownPromise) return report([]);
+      wave = select();
+      if (wave.pausedReason) return report([]);
+      eligible = wave.candidates;
+    }
     if (goal.remote && eligible.length) {
       // One SSH check per workspace. Never widen the requested wave while waiting.
       const checked = await this.preflight(goal.remote, eligible);
