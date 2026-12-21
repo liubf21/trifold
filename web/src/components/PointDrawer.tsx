@@ -57,7 +57,7 @@ import {
   formatRelativeTime,
   getErrorMessage,
 } from '../lib/api.ts';
-import { COST_NOTE, formatCost, SESSION_STRATEGY_LABEL, UsagePanel, zeroOutput } from './UsagePanel.tsx';
+import { COST_NOTE, formatCost, FRESH_REASON_LABEL, SESSION_STRATEGY_LABEL, UsagePanel, zeroOutput } from './UsagePanel.tsx';
 import { markdownPreview, MarkdownView } from './MarkdownView.tsx';
 import { RunProgress } from './RunProgress.tsx';
 import { ResizeHandle } from './ResizeHandle.tsx';
@@ -1085,7 +1085,11 @@ export function PointDrawer({
                 <div className="tf-context" role="group" aria-label={tr('上次运行实际输入')}>
                   <div className="tf-context-head">
                     <span>{tr('上次运行实际输入')}</span>
-                    <strong>{tr(SESSION_STRATEGY_LABEL[latestRun.sessionStrategy ?? 'unknown'])}</strong>
+                    <strong>
+                      {tr(SESSION_STRATEGY_LABEL[latestRun.sessionStrategy ?? 'unknown'])}
+                      {latestRun.sessionStrategy === 'fresh' && latestRun.freshReason &&
+                        ` · ${tr(FRESH_REASON_LABEL[latestRun.freshReason])}`}
+                    </strong>
                   </div>
                   {latestRun.usage && <RunTelemetry run={latestRun} />}
                   <PromptText key={`last-${latestRun.id}`} label={tr('查看实际发送的 Prompt')} text={latestRun.compiledPrompt} />

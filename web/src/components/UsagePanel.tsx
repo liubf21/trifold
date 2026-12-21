@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { GoalGraphSnapshot, GoalUsageLedger, Run, SessionStrategy, UsageSummary } from '../../../shared/types.ts';
+import type { FreshReason, GoalGraphSnapshot, GoalUsageLedger, Run, SessionStrategy, UsageSummary } from '../../../shared/types.ts';
 import { fetchGoalUsage } from '../lib/api.ts';
 import { tr, type Message } from '../lib/i18n.ts';
 
@@ -11,6 +11,18 @@ export const SESSION_STRATEGY_LABEL: Record<SessionStrategy | 'unknown', Message
   resume_self: '续跑探索点',
   fresh: '洁净新会话',
   unknown: '未知',
+};
+export const FRESH_REASON_LABEL: Record<FreshReason | 'unknown', Message> = {
+  explicit_fresh: '显式新建',
+  no_upstream: '无上游起点',
+  no_inheritable_session: '上游无可继承会话',
+  cross_harness: '跨执行器',
+  compaction_fallback: '上游已压缩降级',
+  compaction_unverifiable: '压缩状态未确认',
+  session_conflict: '会话冲突',
+  fork_unsupported: '执行器不支持分叉',
+  no_self_session: '无本节点会话',
+  unknown: '原因未记录',
 };
 
 export function useUsageLedger(snapshot: GoalGraphSnapshot | null) {
@@ -107,6 +119,15 @@ export function UsagePanel({ usage, runs, point = false }: {
       </div>
       {usage.compactionFallbacks !== null &&
         <span>{tr('其中压缩降级 {0} 次', usage.compactionFallbacks)}</span>}
+      {strategies.fresh > 0 && usage.freshReasons && (
+        <>
+          <strong>{tr('洁净新会话原因')}</strong>
+          <div className="tf-strategies">
+            {Object.entries(usage.freshReasons).map(([key, count]) => count > 0 &&
+              <span key={key}>{tr(FRESH_REASON_LABEL[key as keyof typeof FRESH_REASON_LABEL])} <b>{count}</b></span>)}
+          </div>
+        </>
+      )}
       {zero > 0 && <strong className="tf-zero-output">{tr('有输入但输出为零：{0} 次', zero)}</strong>}
     </div>
   );

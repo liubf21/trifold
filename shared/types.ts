@@ -204,12 +204,28 @@ export interface RunUsage {
 type UsageMetric = 'inputTokens' | 'cachedInputTokens' | 'uncachedInputTokens' | 'outputTokens'
   | 'reasoningTokens' | 'costUsd' | 'hitRate' | 'compactionFallbacks';
 
+export const FRESH_REASONS = [
+  'explicit_fresh',
+  'no_upstream',
+  'no_inheritable_session',
+  'cross_harness',
+  'compaction_fallback',
+  'compaction_unverifiable',
+  'session_conflict',
+  'fork_unsupported',
+  'no_self_session',
+] as const;
+
+export type FreshReason = (typeof FRESH_REASONS)[number];
+
 /** Sums over observed Runs, null without evidence. hitRate is a token-weighted fraction. */
 export type UsageSummary = Record<UsageMetric, number | null> & {
   runCount: number;
   observed: Record<UsageMetric, number>;
   /** compactionFallbacks is a subset of fresh, never an additional strategy. */
   strategies: Record<SessionStrategy | 'unknown', number>;
+  /** Breakdown of fresh launches by recorded cause; legacy fresh runs count under unknown. */
+  freshReasons: Record<FreshReason | 'unknown', number>;
 };
 
 export interface GoalUsageSummary {
@@ -235,6 +251,8 @@ export interface Run {
   mode: 'fresh' | 'resume';
   /** Strategy used at launch; unknown for legacy runs and native imports. */
   sessionStrategy?: SessionStrategy | null;
+  /** Structured cause when sessionStrategy is fresh; null for non-fresh runs or legacy records. */
+  freshReason?: FreshReason | null;
   status: RunStatus;
   pid: number | null;
   nativeSessionId: string | null;
@@ -491,6 +509,7 @@ export interface PointContextPlan {
   harness: HarnessKind;
   requestedMode: 'auto' | 'fresh' | 'resume';
   sessionStrategy: SessionStrategy;
+  freshReason: FreshReason | null;
   fallbackReason: string | null;
   inheritFromPointId: string | null;
   inheritFromTitle: string | null;

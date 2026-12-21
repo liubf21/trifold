@@ -845,19 +845,35 @@ test('KV benchmark runs matching strategies through an isolated server and prese
   const { bin, store } = fixture(t);
   writeFileSync(bin, `#!/usr/bin/env node
 const fs = require('node:fs');
+const readline = require('node:readline');
 const args = process.argv.slice(2);
+if (args[0] === 'acp') {
+  const rl = readline.createInterface({ input: process.stdin });
+  rl.on('line', line => {
+    if (!line.trim()) return;
+    const msg = JSON.parse(line);
+    if (msg.method === 'initialize') {
+      console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { fork: {} } } } }));
+    } else if (msg.method === 'session/fork') {
+      if (msg.params?.sessionId !== 'seed') process.exit(3);
+      console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'branch' } }));
+    }
+  });
+  return;
+}
 const claude = args.includes('--verbose');
 const agy = args.includes('stream-json') && !claude;
-const fork = claude ? args.includes('--fork-session') : args[1] === 'fork';
-const append = agy ? args.includes('--conversation') : claude ? args.includes('--resume') && !fork : args[1] === 'resume';
+const agyConv = agy && args.includes('--conversation') ? args[args.indexOf('--conversation') + 1] : null;
+const fork = agy ? agyConv === 'branch' : claude ? args.includes('--fork-session') : args[1] === 'fork';
+const append = agy ? agyConv === 'seed' : claude ? args.includes('--resume') && !fork : args[1] === 'resume';
 const inherited = fork || append;
 const prompt = agy ? args.at(-1) : fs.readFileSync(0, 'utf8');
 const send = row => console.log(JSON.stringify(row));
 if (!process.env.TRIFOLD_API_URL.endsWith(':' + process.env.TRIFOLD_PORT)) process.exit(2);
 const seed = prompt.includes('Seed the lookup table');
 if (seed) fs.writeFileSync('table', prompt);
-const source_id = agy ? args[args.indexOf('--conversation') + 1] : claude ? args[args.indexOf('--resume') + 1] : args.at(-2);
-if (inherited && source_id !== 'seed') process.exit(3);
+const source_id = agy ? agyConv : claude ? args[args.indexOf('--resume') + 1] : args.at(-2);
+if (inherited && source_id !== (agy && fork ? 'branch' : 'seed')) process.exit(3);
 if (inherited && prompt.includes('K017=')) process.exit(4);
 const source = inherited ? fs.readFileSync('table', 'utf8') : prompt;
 const lookup = key => source.split(key + '=')[1].split('\\n')[0];
@@ -866,7 +882,7 @@ if (claude) {
   send({type:'system',subtype:'init',session_id:seed || append ? 'seed' : fork ? 'branch' : 'fresh'});
   send({type:'result',result:answer,usage:{input_tokens:10,cache_read_input_tokens:append ? 90 : fork ? 80 : 0,cache_creation_input_tokens:append ? 0 : fork ? 10 : 90}});
 } else if (agy) {
-  send({event:'init',conversation_id:seed || append ? 'seed' : 'fresh',init:{}});
+  send({event:'init',conversation_id:seed || append ? 'seed' : fork ? 'branch' : 'fresh',init:{}});
   send({event:'result',result:{status:'SUCCESS',response:answer}});
 } else {
   send({type:'thread.started',thread_id:seed || append ? 'seed' : fork ? 'branch' : 'fresh'});
@@ -882,14 +898,15 @@ if (claude) {
   assert.equal(report.warmups.length, 6);
   assert.deepEqual(report.samples.map((s: { strategy: string }) => s.strategy),
     ['fresh', 'fork_upstream', 'append_upstream', 'fresh', 'fork_upstream', 'append_upstream',
-      'fresh', 'append_upstream', 'fresh', 'append_upstream',
+      'fresh', 'fork_upstream', 'append_upstream', 'fresh', 'fork_upstream', 'append_upstream',
       'fresh', 'fork_upstream', 'append_upstream', 'fresh', 'fork_upstream', 'append_upstream']);
   assert.deepEqual(report.summary.map((s: { harness: string; strategy: string }) => [s.harness, s.strategy]), [
-    ['codex', 'fresh'], ['codex', 'fork_upstream'], ['codex', 'append_upstream'], ['agy', 'fresh'], ['agy', 'append_upstream'],
+    ['codex', 'fresh'], ['codex', 'fork_upstream'], ['codex', 'append_upstream'],
+    ['agy', 'fresh'], ['agy', 'fork_upstream'], ['agy', 'append_upstream'],
     ['claude', 'fresh'], ['claude', 'fork_upstream'], ['claude', 'append_upstream'],
   ]);
-  assert.deepEqual(report.summary.map((s: { means: { hitRate: number | null } }) => s.means.hitRate), [0, 0.8, 0.9, null, null, 0, 0.8, 0.9]);
-  assert.deepEqual(report.summary.map((s: { observed: { hitRate: number } }) => s.observed.hitRate), [2, 2, 2, 0, 0, 2, 2, 2]);
+  assert.deepEqual(report.summary.map((s: { means: { hitRate: number | null } }) => s.means.hitRate), [0, 0.8, 0.9, null, null, null, 0, 0.8, 0.9]);
+  assert.deepEqual(report.summary.map((s: { observed: { hitRate: number } }) => s.observed.hitRate), [2, 2, 2, 0, 0, 0, 2, 2, 2]);
   for (const group of report.summary) {
     assert.equal(group.attempts, 2);
     assert.equal(group.passRate, 1);
@@ -1857,6 +1874,159 @@ send({event:'result',result:{status:'SUCCESS',response:'Hi'}});
   assert.equal(store.getPoint(p.id)?.conclusion?.summary, 'Hi');
   assert.equal(store.getPoint(b.id)?.status, 'stale');
   assert.deepEqual(runner.getLiveRunIds(), []);
+});
+
+function nextRunCompleted(bus: TrifoldEventBus): Promise<void> {
+  return new Promise<void>(resolve => {
+    const prev = bus.publish.bind(bus);
+    bus.publish = event => {
+      prev(event);
+      if (event.type === 'run.completed') {
+        bus.publish = prev;
+        resolve();
+      }
+    };
+  });
+}
+
+test('AGY two-step fork calls ACP session/fork, then runs print mode on the isolated forked conversation', async t => {
+  const { goalId, taskId, store, bus, bin, runner } = fixture(t, 'TRIFOLD_AGY_BIN');
+  const log = bin + '.log';
+  writeFileSync(bin, `#!/usr/bin/env node
+const fs = require('node:fs');
+const readline = require('node:readline');
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ args }) + '\\n');
+if (args[0] === 'acp') {
+  const rl = readline.createInterface({ input: process.stdin });
+  rl.on('line', line => {
+    if (!line.trim()) return;
+    const msg = JSON.parse(line);
+    fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ acp: msg }) + '\\n');
+    if (msg.method === 'initialize') {
+      console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { fork: {} } } } }));
+    } else if (msg.method === 'session/fork') {
+      console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'forked-agy-1' } }));
+    }
+  });
+  return;
+}
+const convIdx = args.indexOf('--conversation');
+const conv = convIdx >= 0 ? args[convIdx + 1] : 'root-agy-1';
+console.log(JSON.stringify({ event: 'init', conversation_id: conv, init: {} }));
+console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: 'Done ' + conv } }));
+`, { mode: 0o755 });
+
+  const root = store.createPoint({ goalId, taskId, title: 'Root', prompt: 'Seed', harness: 'agy' }).point;
+  const left = store.createPoint({ goalId, taskId, title: 'Left', prompt: 'Branch A', harness: 'agy', dependsOn: [root.id] }).point;
+  store.createPoint({ goalId, taskId, title: 'Right', prompt: 'Branch B', harness: 'agy', dependsOn: [root.id] });
+
+  const done1 = nextRunCompleted(bus);
+  const r1 = (await runner.startPointRun({ pointId: root.id })).run;
+  await done1;
+  assert.equal(store.getRun(r1.id)?.sessionStrategy, 'fresh');
+  assert.equal(store.getRun(r1.id)?.freshReason, 'no_upstream');
+  assert.equal(store.getPoint(root.id)?.nativeSessionId, 'root-agy-1');
+
+  const done2 = nextRunCompleted(bus);
+  const r2 = (await runner.startPointRun({ pointId: left.id })).run;
+  await done2;
+  const saved2 = store.getRun(r2.id)!;
+  assert.equal(saved2.status, 'done', saved2.error ?? '');
+  assert.equal(saved2.sessionStrategy, 'fork_upstream');
+  assert.equal(saved2.freshReason, null);
+  assert.equal(saved2.nativeSessionId, 'forked-agy-1');
+  assert.equal(store.getPoint(left.id)?.nativeSessionId, 'forked-agy-1');
+  assert.equal(store.getPoint(root.id)?.nativeSessionId, 'root-agy-1', 'source conversation remains untouched');
+  const entries = readFileSync(log, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+  const forkReq = entries.find(e => e.acp?.method === 'session/fork');
+  assert.equal(forkReq?.acp?.params?.sessionId, 'root-agy-1');
+  const printRun = entries.filter(e => Array.isArray(e.args) && e.args[0] !== 'acp').at(-1);
+  assert.ok(printRun?.args.includes('--conversation'));
+  assert.equal(printRun.args[printRun.args.indexOf('--conversation') + 1], 'forked-agy-1');
+  assert.equal(bus.readSessionEvents(saved2.eventsPath)[0].title, 'Fork 继承上游会话（复用 KV Cache）');
+});
+
+test('AGY two-step fork fails closed when ACP lacks fork capability or returns the source session ID', async t => {
+  const { goalId, taskId, store, bus, bin, runner } = fixture(t, 'TRIFOLD_AGY_BIN');
+  const modeFile = bin + '.mode';
+  writeFileSync(bin, `#!/usr/bin/env node
+const fs = require('node:fs');
+const readline = require('node:readline');
+const mode = fs.readFileSync(${JSON.stringify(modeFile)}, 'utf8').trim();
+if (process.argv[2] !== 'acp') process.exit(99);
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', line => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    const sessionCapabilities = mode === 'no-cap' ? { list: {} } : { fork: {} };
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities } } }));
+  } else if (msg.method === 'session/fork') {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'source-agy' } }));
+  }
+});
+`, { mode: 0o755 });
+
+  const root = store.createPoint({ goalId, taskId, title: 'Root', prompt: 'Seed', harness: 'agy' }).point;
+  store.updatePointRuntime(root.id, { status: 'done', nativeSessionId: 'source-agy', conclusion: { summary: 'Ok', artifacts: [], highlights: [], updatedAt: new Date().toISOString(), source: 'stream_extract' } });
+  const child = store.createPoint({ goalId, taskId, title: 'Child', prompt: 'Fork', harness: 'agy', dependsOn: [root.id] }).point;
+
+  writeFileSync(modeFile, 'no-cap');
+  let done = nextRunCompleted(bus);
+  const r1 = (await runner.startPointRun({ pointId: child.id, inheritStrategy: 'fork' })).run;
+  await done;
+  assert.equal(store.getRun(r1.id)?.status, 'failed');
+  assert.match(store.getRun(r1.id)?.error ?? '', /does not advertise ACP session\/fork/);
+  assert.equal(store.getPoint(child.id)?.nativeSessionId, null);
+
+  writeFileSync(modeFile, 'same-id');
+  done = nextRunCompleted(bus);
+  const r2 = (await runner.startPointRun({ pointId: child.id, inheritStrategy: 'fork' })).run;
+  await done;
+  assert.equal(store.getRun(r2.id)?.status, 'failed');
+  assert.match(store.getRun(r2.id)?.error ?? '', /distinct valid session ID/);
+  assert.equal(store.getPoint(child.id)?.nativeSessionId, null);
+});
+
+test('runner persists freshReason, compactionFallbacks ledger count, and fallback system event on compaction downgrade', async t => {
+  const { goalId, taskId, store, bus, bin, runner } = fixture(t, 'TRIFOLD_AGY_BIN');
+  writeFileSync(bin, `#!/usr/bin/env node
+console.log(JSON.stringify({ event: 'init', conversation_id: 'fresh-after-compact', init: {} }));
+console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: 'Recovered fresh' } }));
+`, { mode: 0o755 });
+  const root = store.createPoint({ goalId, taskId, title: 'Compacted Root', prompt: 'Seed', harness: 'agy' }).point;
+  const seedRun = store.createRun({
+    goalId, pointId: root.id, harness: 'agy', model: 'm', mode: 'fresh',
+    sessionStrategy: 'fresh', freshReason: 'no_upstream',
+    eventsPath: join(store.runsDir, 'seed.jsonl'), compiledPrompt: 'Seed', nativeSessionId: 'compacted-cid',
+  });
+  bus.appendSessionEvent(seedRun.eventsPath, {
+    timestamp: new Date().toISOString(), kind: 'system', title: 'Context compacted', text: 'compacted', contextCompacted: true,
+  });
+  store.updateRun(seedRun.id, { status: 'done' });
+  store.updatePointRuntime(root.id, {
+    status: 'done', nativeSessionId: 'compacted-cid', sessionVersion: root.version,
+    conclusion: { summary: 'Done', artifacts: [], highlights: [], updatedAt: new Date().toISOString(), source: 'stream_extract' },
+  });
+  const child = store.createPoint({ goalId, taskId, title: 'Child', prompt: 'Next', harness: 'agy', dependsOn: [root.id] }).point;
+
+  const done = nextRunCompleted(bus);
+  const childRun = (await runner.startPointRun({ pointId: child.id })).run;
+  await done;
+  const saved = store.getRun(childRun.id)!;
+  assert.equal(saved.status, 'done');
+  assert.equal(saved.sessionStrategy, 'fresh');
+  assert.equal(saved.freshReason, 'compaction_fallback');
+  const events = bus.readSessionEvents(saved.eventsPath);
+  assert.equal(events[0].title, '降级为洁净新会话');
+  assert.match(events[0].text, /有损压缩/);
+
+  const ledger = store.getGoalUsage(goalId)!;
+  assert.equal(ledger.usage.compactionFallbacks, 1);
+  assert.equal(ledger.usage.observed.compactionFallbacks, 2);
+  assert.equal(ledger.usage.freshReasons.no_upstream, 1);
+  assert.equal(ledger.usage.freshReasons.compaction_fallback, 1);
 });
 
 function setPlatform(t: TestContext, value: NodeJS.Platform) {

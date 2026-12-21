@@ -136,6 +136,121 @@ async function cliProbe(
   return code === 0 ? output.trim() : '';
 }
 
+/**
+ * AGY print mode (`-p`) has no `--fork` flag, while `agy acp` implements standard ACP `session/fork`
+ * over the same local conversation store. Fork via a short-lived ACP session, wait for clean exit,
+ * then execute the turn with `agy --conversation <forkedId> -p=...` to preserve sandbox/mode/effort.
+ */
+async function forkAgySession(
+  bin: string, args: Invocation, env: NodeJS.ProcessEnv, sourceSessionId: string,
+): Promise<string> {
+  let cwd = args.cwd;
+  try { cwd = realpathSync(args.cwd); } catch { /* Keep the configured cwd if realpath fails. */ }
+  const child = spawnHarness(bin, ['acp'], { cwd: args.cwd, env });
+  let stderr = '';
+  child.stderr.setEncoding('utf8').on('data', chunk => { stderr = (stderr + chunk).slice(-4096); });
+  child.stdin.on('error', () => { /* ACP exited before reading the request. */ });
+  const closed = new Promise<number | null>(resolve => {
+    child.once('close', resolve);
+    child.once('error', () => resolve(null));
+  });
+  args.onSpawn?.(child);
+  if (args.stopped?.()) {
+    terminate(child, 'SIGKILL');
+    await closed;
+    throw new Error('Stopped before launch');
+  }
+  const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  const send = (payload: unknown) => {
+    if (!child.stdin.destroyed && child.stdin.writable) {
+      child.stdin.write(JSON.stringify(payload) + '\n');
+    }
+  };
+  let timer: NodeJS.Timeout | undefined;
+  let forkedId: string;
+  try {
+    forkedId = await new Promise<string>((resolve, reject) => {
+      let done = false;
+      const finish = (fn: () => void) => {
+        if (done) return;
+        done = true;
+        fn();
+      };
+      timer = setTimeout(() => finish(() => reject(new Error('AGY ACP session/fork timed out'))), 20_000);
+      child.once('error', error => finish(() => reject(error)));
+      child.once('close', () => finish(() => {
+        if (args.stopped?.()) return reject(new Error('Stopped before launch'));
+        const detail = stderr.trim();
+        reject(new Error(detail
+          ? `AGY ACP session/fork exited early: ${detail}`
+          : 'AGY ACP session/fork exited before returning a session ID'));
+      }));
+      lines.on('line', line => {
+        if (done) return;
+        const trimmed = line.trim();
+        if (!trimmed) return;
+        let msg: Record<string, unknown>;
+        try { msg = JSON.parse(trimmed) as Record<string, unknown>; } catch { return; }
+        if (msg.id === 1) {
+          if (msg.error) {
+            const err = msg.error as { message?: string };
+            return finish(() => reject(new Error(`AGY ACP initialize failed: ${err.message || JSON.stringify(msg.error)}`)));
+          }
+          const result = msg.result as { agentCapabilities?: { sessionCapabilities?: { fork?: unknown }; session_capabilities?: { fork?: unknown } } } | undefined;
+          const caps = result?.agentCapabilities;
+          const sessionCaps = caps?.sessionCapabilities ?? caps?.session_capabilities;
+          if (!sessionCaps || sessionCaps.fork == null) {
+            return finish(() => reject(new Error(
+              'AGY CLI does not advertise ACP session/fork support. Update AGY, or run with mode: "fresh" or inheritStrategy: "append".',
+            )));
+          }
+          send({ jsonrpc: '2.0', id: 2, method: 'session/fork', params: { sessionId: sourceSessionId, cwd, mcpServers: [] } });
+        } else if (msg.id === 2) {
+          if (msg.error) {
+            const err = msg.error as { message?: string };
+            return finish(() => reject(new Error(`AGY ACP session/fork failed: ${err.message || JSON.stringify(msg.error)}`)));
+          }
+          const id = (msg.result as { sessionId?: unknown } | undefined)?.sessionId;
+          if (typeof id !== 'string' || !/^\w[\w-]*$/.test(id) || id === sourceSessionId) {
+            return finish(() => reject(new Error('AGY ACP session/fork did not return a distinct valid session ID')));
+          }
+          finish(() => resolve(id));
+        }
+      });
+      send({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'trifold', version: '0.11.0' } },
+      });
+    });
+  } finally {
+    clearTimeout(timer);
+    lines.close();
+    child.stdin.end();
+    let termTimer: NodeJS.Timeout | undefined;
+    let killTimer: NodeJS.Timeout | undefined;
+    const stopGracefully = new Promise<void>(resolve => {
+      termTimer = setTimeout(() => {
+        terminate(child, 'SIGTERM');
+        killTimer = setTimeout(() => {
+          terminate(child, 'SIGKILL');
+          resolve();
+        }, 1500);
+      }, 250);
+      closed.finally(() => {
+        clearTimeout(termTimer);
+        clearTimeout(killTimer);
+        resolve();
+      });
+    });
+    await stopGracefully;
+    await closed;
+  }
+  if (args.stopped?.()) throw new Error('Stopped before launch');
+  return forkedId;
+}
+
 async function claudeWriteGrants(bin: string, args: Invocation, env: NodeJS.ProcessEnv): Promise<string[]> {
   const error = claudeSandboxError(await cliProbe(bin, args, env, ['--version']));
   if (error) throw new Error(error + ' Update Claude Code before running this Point.');
@@ -536,8 +651,13 @@ async function execute(
     }
   }
   const start = retry.start ?? performance.now();
-  const child = harness === 'dsh' ? spawnDsh(bin, args, env)
-    : spawnHarness(bin, command(args, plain, noEphemeral), { cwd, env });
+  let launchArgs = args;
+  if (harness === 'agy' && args.forkId) {
+    const forkedId = await forkAgySession(bin, args, env, args.forkId);
+    launchArgs = { ...args, resumeId: forkedId, forkId: undefined };
+  }
+  const child = harness === 'dsh' ? spawnDsh(bin, launchArgs, env)
+    : spawnHarness(bin, command(launchArgs, plain, noEphemeral), { cwd, env });
   let stderr = '', output = '', failure = '';
   const limit = planning?.timeoutMs ?? args.timeoutMs;
   let killTimer: NodeJS.Timeout | undefined;
@@ -551,7 +671,7 @@ async function execute(
   child.once('close', () => { clearTimeout(timeout); clearTimeout(killTimer); });
   let ttftMs: number | undefined;
   const markFirstEvent = () => { ttftMs ??= Math.round(performance.now() - start); };
-  const parser = stream(args, markFirstEvent);
+  const parser = stream(launchArgs, markFirstEvent);
   const closed = new Promise<number | null>(resolve => child.once('close', resolve));
   child.on('error', error => { failure = error.message; });
   child.stdin.on('error', (error: NodeJS.ErrnoException) => { if (error.code !== 'EPIPE') failure = error.message; });
@@ -780,7 +900,7 @@ export class HarnessRunner implements HarnessRunnerLike {
     clearTimeout(this.resumeTimers.get(pointId)?.timer);
     this.resumeTimers.delete(pointId);
     let run = store.createRun({
-      goalId, pointId, mode: persistedMode, sessionStrategy, harness, model, compiledPrompt, eventsPath: newEventsPath(store.runsDir),
+      goalId, pointId, mode: persistedMode, sessionStrategy, freshReason: plan.freshReason, harness, model, compiledPrompt, eventsPath: newEventsPath(store.runsDir),
       pointVersion: point.version,
       upstreamVersions: Object.fromEntries(plan.upstreams.map(u => [u.pointId, u.version])),
       nativeSessionId: initialNativeId, nativeSessionPath: initialNativeId ? point.nativeSessionPath : null,
@@ -792,6 +912,14 @@ export class HarnessRunner implements HarnessRunnerLike {
         title: sessionStrategy === 'fork_upstream' ? 'Fork 继承上游会话（复用 KV Cache）' : '同任务续接上游会话（复用 KV Cache）',
         text: plan.strategySummary,
         targetPointId: plan.inheritFromPointId ?? undefined,
+        status: 'ok',
+      });
+    } else if (sessionStrategy === 'fresh' && plan.fallbackReason) {
+      this.append(run, {
+        timestamp: now(),
+        kind: 'system',
+        title: '降级为洁净新会话',
+        text: plan.fallbackReason,
         status: 'ok',
       });
     }

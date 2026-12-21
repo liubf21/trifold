@@ -7,6 +7,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
+- Support `fork_upstream` for AGY via a two-step flow: a short-lived `agy acp` process executes ACP `session/fork` against the local conversation store to obtain an isolated conversation ID, then Trifold runs the turn with `agy --conversation <forkedId> -p=...` (failing closed if the installed AGY binary does not advertise ACP `session/fork`), and update `scripts/bench-kv-cache.mjs` to include the AGY fork arm.
+- Persist structured `Run.freshReason` (and `PointContextPlan.freshReason`) on `fresh` launches, derive `UsageSummary.compactionFallbacks` and `UsageSummary.freshReasons` from persisted `Run.freshReason` (while staying fail-closed for `compaction_unverifiable` and legacy `null` records), append a fallback system event when inheritance downgrades to `fresh`, and display fresh-session cause breakdowns in the usage ledger and Point drawer.
 - Global inbox now shows recently completed (last hour, up to 3 per Goal) unarchived frontier Points under each Goal—hiding completed upstreams once a downstream progresses—ordered after active items, with completion-only Goals listed below active ones.
 - Active workers can run `create-task` (CLI and MCP) to add empty Tasks within their own Goal, verified against the active Run and recorded as `graph_op` events without consuming `maxAutoSpawns` quota.
 - Active workers can run `archive-task` and `restore-task` (CLI and MCP) within their own Goal, verified against the active Run and recorded as `graph_op` events.
