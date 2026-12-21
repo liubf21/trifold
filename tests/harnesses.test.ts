@@ -23,7 +23,7 @@ import { createRequestHandler, removeStagedAttachments } from '../server/src/api
 import { expandAttachments, planPointContext } from '../server/src/core/context-compiler.ts';
 import { getReadyPoints } from '../server/src/core/graph.ts';
 import { HarnessRunner } from '../server/src/harnesses/runner.ts';
-import { cursorWorkspaceSlug, extractNativeSessionDigest, findCodexSessionFile, findCursorSessionFile } from '../server/src/harnesses/native-sessions.ts';
+import { cursorWorkspaceSlug, extractNativeSessionDigest, findAgySessionFile, findCodexSessionFile, findCursorSessionFile } from '../server/src/harnesses/native-sessions.ts';
 import { TrifoldStore } from '../server/src/core/store.ts';
 import { TrifoldEventBus } from '../server/src/core/events.ts';
 import {
@@ -31,8 +31,9 @@ import {
   pickDefaultModelForEffort, resolveAgyBin, resolveCodexBin, resolveCursorBin, resolveDshBin, resolveEffort, runCli, withHarnessPath,
 } from '../server/src/harnesses/detect.ts';
 import {
-  decodeZstdTranscript, extractJsonFromText, extractUsageFromEvents, parseAgyNativeTranscript, parseAgyStreamLine, parseClaudeStreamLine,
-  parseCodexNativeRollout, parseCodexStreamLine, parseNativeTranscript, readCodexCumulativeUsage,
+  decodeZstdTranscript, extractJsonFromText, extractUsageFromEvents, parseAgyNativeTranscript, parseAgyStreamLine, parseClaudeNativeTranscript,
+  parseClaudeStreamLine, parseCodexNativeRollout, parseCodexStreamLine, parseNativeTranscript, readAgyTranscriptUsage, readCodexCumulativeUsage,
+  readCodexRolloutUsage,
 } from '../server/src/harnesses/parsers.ts';
 
 const now = '2026-12-14T00:00:00Z';
@@ -100,7 +101,12 @@ test('agy: nested step updates preserve whitespace, result is authoritative', ()
     event: 'result', result: { status: 'SUCCESS', usage: {
       input_tokens: 80, cache_read_input_tokens: 0, cache_creation_input_tokens: 14, cost_usd: 0.003,
     } },
-  })).usage, { inputTokens: 80, cachedInputTokens: 0, cacheWriteTokens: 14, costUsd: 0.003 });
+  })).usage, { inputTokens: 94, cachedInputTokens: 0, cacheWriteTokens: 14, costUsd: 0.003 });
+  assert.deepEqual(parseAgyStreamLine(JSON.stringify({
+    event: 'result', result: { status: 'SUCCESS', usage: {
+      input_tokens: 20, cached_input_tokens: 80, output_tokens: 10,
+    } },
+  })).usage, { inputTokens: 100, cachedInputTokens: 80, outputTokens: 10 });
   const failure = parseAgyStreamLine('{"event":"result","result":{"status":"ERROR","response":"timeout"}}');
   assert.equal(failure.events[0].kind, 'error');
   assert.equal(failure.finalMessage, undefined);
@@ -361,7 +367,7 @@ test('Codex desktop rollouts coalesce per-step usage, format exec tool titles, a
   assert.equal(usageEvents.length, 1);
   assert.equal(usageEvents[0].title, 'Turn completed');
   assert.deepEqual(extractUsageFromEvents(events), {
-    inputTokens: 3000, cachedInputTokens: 2850, cacheWriteTokens: 0, outputTokens: 130,
+    inputTokens: 3000, cachedInputTokens: 2850, cacheWriteTokens: 0, outputTokens: 130, contextTokens: 2000,
   });
 
   // Fallback: when token_count is absent, sum per-step token_usage_record.payload.usage cleanly.
@@ -371,7 +377,7 @@ test('Codex desktop rollouts coalesce per-step usage, format exec tool titles, a
     { timestamp: now, type: 'token_usage_record', payload: { usage: { input_tokens: 600, cached_input_tokens: 550, output_tokens: 30 } } },
   ]);
   assert.deepEqual(extractUsageFromEvents(parseCodexNativeRollout(stepOnly)), {
-    inputTokens: 1000, cachedInputTokens: 850, outputTokens: 50,
+    inputTokens: 1000, cachedInputTokens: 850, outputTokens: 50, contextTokens: 600,
   });
 
   // End-to-end import populates Run.usage and stores a single coalesced usage event.
@@ -379,7 +385,7 @@ test('Codex desktop rollouts coalesce per-step usage, format exec tool titles, a
     goalId, taskId, harness: 'codex', sessionId: 'desktop-sess', path: file, title: 'Desktop audit',
   });
   assert.deepEqual(imported.run.usage, {
-    inputTokens: 3000, cachedInputTokens: 2850, cacheWriteTokens: 0, outputTokens: 130,
+    inputTokens: 3000, cachedInputTokens: 2850, cacheWriteTokens: 0, outputTokens: 130, contextTokens: 2000,
   });
   const stored = readFileSync(imported.run.eventsPath, 'utf8').trim().split('\n').map(l => JSON.parse(l) as SessionEvent);
   assert.equal(stored.filter(e => e.kind === 'usage').length, 1);
@@ -821,7 +827,10 @@ send({type:'turn.completed',usage:{...${JSON.stringify(total)},cost_usd:0.12}});
     assert.equal(saved.sessionStrategy, strategy === 'resume' ? 'resume_self' : strategy + '_upstream');
     const { ttftMs, durationMs, ...counts } = saved.usage!;
     assert.ok(ttftMs !== undefined && durationMs !== undefined && durationMs >= ttftMs);
-    assert.deepEqual(counts, { inputTokens: 14632, cachedInputTokens: 14592, cacheWriteTokens: 0, outputTokens: 25, costUsd: 0.12 });
+    assert.deepEqual(counts, {
+      inputTokens: 14632, cachedInputTokens: 14592, cacheWriteTokens: 0, outputTokens: 25, costUsd: 0.12,
+      ...(strategy === 'fork' ? {} : { contextTokens: 1 }),
+    });
     assert.equal((100 * counts.cachedInputTokens / counts.inputTokens).toFixed(1), '99.7');
   });
 }
@@ -5338,4 +5347,246 @@ test('startup removes staged uploads left by the last process and keeps publishe
   for (const name of [published, 'left-over.tmp']) writeFileSync(join(dir, name), 'GIF89a');
   removeStagedAttachments(store.dataDir);
   assert.deepEqual(readdirSync(dir), [published]);
+});
+
+test('Codex contextTokens and contextWindow come from rollout last_token_usage and never leak stale values on failed resumes', async t => {
+  const { goalId, taskId, store, bus, bin, runner, completed } = fixture(t);
+  isolateHome(t, store.dataDir);
+  const dir = join(store.dataDir, '.codex/sessions/2026/02/01');
+  mkdirSync(dir, { recursive: true });
+  const rollout = join(dir, 'rollout-2026-02-01T00-00-00-ctx-sess.jsonl');
+  const writeTokenRow = (totalIn: number, lastIn: number, windowSize: number) => JSON.stringify({
+    timestamp: now, type: 'event_msg', payload: {
+      type: 'token_count',
+      info: {
+        total_token_usage: { input_tokens: totalIn, cached_input_tokens: Math.floor(totalIn * 0.8), output_tokens: 40 },
+        last_token_usage: { input_tokens: lastIn, cached_input_tokens: Math.floor(lastIn * 0.9), output_tokens: 15 },
+        model_context_window: windowSize,
+      },
+    },
+  }) + '\n';
+
+  writeFileSync(rollout, [
+    JSON.stringify({ timestamp: now, type: 'session_meta', payload: { id: 'ctx-sess', cwd: store.dataDir } }),
+    JSON.stringify({ timestamp: now, type: 'event_msg', payload: { type: 'user_message', message: 'Check context' } }),
+    writeTokenRow(120000, 46231, 258400).trim(),
+    JSON.stringify({ timestamp: now, type: 'event_msg', payload: { type: 'agent_message', message: 'Done' } }),
+  ].join('\n') + '\n');
+
+  const snap = readCodexRolloutUsage(rollout);
+  assert.deepEqual(snap, {
+    cumulative: { inputTokens: 120000, cachedInputTokens: 96000, cacheWriteTokens: 0, outputTokens: 40 },
+    contextTokens: 46231,
+    contextWindow: 258400,
+  });
+  const importedUsage = extractUsageFromEvents(parseCodexNativeRollout(rollout));
+  assert.equal(importedUsage?.contextTokens, 46231);
+  assert.equal(importedUsage?.contextWindow, 258400);
+
+  // Resume that fails before writing any new token_count must NOT copy stale contextTokens from the earlier run.
+  const { point } = store.createPoint({ goalId, taskId, title: 'Codex ctx', prompt: 'Resume' });
+  store.updatePointRuntime(point.id, { status: 'done', nativeSessionId: 'ctx-sess', nativeSessionPath: rollout });
+  writeFileSync(bin, `#!/usr/bin/env node
+console.log(JSON.stringify({type:'thread.started',thread_id:'ctx-sess'}));
+console.log(JSON.stringify({type:'turn.failed',error:{message:'network error'}}));
+process.exit(1);
+`, { mode: 0o755 });
+  const failed = await runner.startPointRun({ pointId: point.id, mode: 'resume' });
+  await completed;
+  const failedSaved = store.getRun(failed.run.id)!;
+  assert.equal(failedSaved.usage?.contextTokens, undefined);
+  assert.equal(failedSaved.usage?.contextWindow, undefined);
+
+  // Successful resume that advances the rollout updates contextTokens and contextWindow.
+  const done2 = new Promise<void>(resolve => {
+    const publish = bus.publish.bind(bus);
+    bus.publish = e => {
+      publish(e);
+      if (e.type === 'run.completed' && e.pointId === point.id) { bus.publish = publish; resolve(); }
+    };
+  });
+  writeFileSync(bin, `#!/usr/bin/env node
+require('node:fs').appendFileSync(${JSON.stringify(rollout)}, ${JSON.stringify(writeTokenRow(180000, 58100, 258400))});
+console.log(JSON.stringify({type:'thread.started',thread_id:'ctx-sess'}));
+console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'OK'}}));
+console.log(JSON.stringify({type:'turn.completed',usage:{input_tokens:180000,cached_input_tokens:144000,output_tokens:60}}));
+`, { mode: 0o755 });
+  const resumed = await runner.startPointRun({ pointId: point.id, mode: 'resume' });
+  await done2;
+  const resumedSaved = store.getRun(resumed.run.id)!;
+  assert.equal(resumedSaved.usage?.inputTokens, 60000);
+  assert.equal(resumedSaved.usage?.contextTokens, 58100);
+  assert.equal(resumedSaved.usage?.contextWindow, 258400);
+
+  // A failed fork whose child rollout copies the parent's token_count rows must NOT inherit stale parent context.
+  const child = store.createPoint({ goalId, taskId, title: 'Codex fork fail', prompt: 'Fork', dependsOn: [point.id] }).point;
+  const childRollout = join(dir, 'rollout-2026-02-01T00-01-00-ctx-fork.jsonl');
+  const done3 = new Promise<void>(resolve => {
+    const publish = bus.publish.bind(bus);
+    bus.publish = e => {
+      publish(e);
+      if (e.type === 'run.completed' && e.pointId === child.id) { bus.publish = publish; resolve(); }
+    };
+  });
+  writeFileSync(bin, `#!/usr/bin/env node
+require('node:fs').copyFileSync(${JSON.stringify(rollout)}, ${JSON.stringify(childRollout)});
+console.log(JSON.stringify({type:'thread.started',thread_id:'ctx-fork'}));
+console.log(JSON.stringify({type:'turn.failed',error:{message:'network error'}}));
+process.exit(1);
+`, { mode: 0o755 });
+  const failedFork = await runner.startPointRun({ pointId: child.id, inheritStrategy: 'fork' });
+  await done3;
+  const failedForkSaved = store.getRun(failedFork.run.id)!;
+  assert.equal(failedForkSaved.usage?.contextTokens, undefined);
+  assert.equal(failedForkSaved.usage?.contextWindow, undefined);
+});
+
+test('Claude Code tracks latest main-thread contextTokens and modelUsage contextWindow without leaking subagent or zero rows', async t => {
+  const { goalId, taskId, store, bus, bin, runner, completed } = fixture(t, 'TRIFOLD_CLAUDE_BIN');
+  store.updateSettings({ permissionMode: 'full-access' });
+  const { point } = store.createPoint({ goalId, taskId, harness: 'claude', title: 'Claude ctx', prompt: 'Check' });
+  writeFileSync(bin, `#!/usr/bin/env node
+const send = row => console.log(JSON.stringify(row));
+send({type:'system',subtype:'init',session_id:'cl-ctx',model:'model-main'});
+send({type:'assistant',message:{content:[{type:'text',text:'Step 1'}],usage:{input_tokens:100,cache_read_input_tokens:20000,cache_creation_input_tokens:5000,output_tokens:50}}});
+send({type:'assistant',parent_tool_use_id:'sub1',message:{content:[{type:'text',text:'Subagent'}],usage:{input_tokens:50,cache_read_input_tokens:99999,cache_creation_input_tokens:0,output_tokens:20}}});
+send({type:'assistant',message:{content:[{type:'text',text:'Final'}],usage:{input_tokens:200,cache_read_input_tokens:45000,cache_creation_input_tokens:1200,output_tokens:80}}});
+send({type:'assistant',message:{content:[],usage:{input_tokens:0,cache_read_input_tokens:0,cache_creation_input_tokens:0,output_tokens:0}}});
+send({type:'result',subtype:'success',is_error:false,result:'Final',
+  usage:{input_tokens:300,cache_read_input_tokens:65000,cache_creation_input_tokens:6200,output_tokens:130},
+  modelUsage:{'model-main':{contextWindow:200000},'model-helper':{contextWindow:128000}}});
+send({type:'result',subtype:'success',is_error:false,result:'Final',
+  usage:{input_tokens:10,cache_read_input_tokens:0,cache_creation_input_tokens:0,output_tokens:5},
+  model_usage_since_last_result:{'model-helper':{inputTokens:10,outputTokens:5,contextWindow:128000,costUSD:0.01}}});
+`, { mode: 0o755 });
+  const { run } = await runner.startPointRun({ pointId: point.id, harness: 'claude' });
+  await completed;
+  const saved = store.getRun(run.id)!;
+  assert.equal(saved.status, 'done', saved.error ?? '');
+  assert.equal(saved.usage?.inputTokens, 71510);
+  assert.equal(saved.usage?.contextTokens, 46400);
+  assert.equal(saved.usage?.contextWindow, 200000);
+
+  // A Claude run whose only reported window is a helper model does not attribute it to the main sessionModel.
+  const helperOnly = store.createPoint({ goalId, taskId, harness: 'claude', title: 'Claude helper only', prompt: 'Check' }).point;
+  const doneHelper = new Promise<void>(resolve => {
+    const publish = bus.publish.bind(bus);
+    bus.publish = e => {
+      publish(e);
+      if (e.type === 'run.completed' && e.pointId === helperOnly.id) { bus.publish = publish; resolve(); }
+    };
+  });
+  writeFileSync(bin, `#!/usr/bin/env node
+const send = row => console.log(JSON.stringify(row));
+send({type:'system',subtype:'init',session_id:'cl-helper',model:'model-main'});
+send({type:'result',subtype:'success',is_error:false,result:'OK',
+  usage:{input_tokens:10,output_tokens:5},
+  model_usage_since_last_result:{'model-helper':{inputTokens:10,outputTokens:5,contextWindow:128000,costUSD:0.01}}});
+`, { mode: 0o755 });
+  const helperRun = await runner.startPointRun({ pointId: helperOnly.id, harness: 'claude' });
+  await doneHelper;
+  assert.equal(store.getRun(helperRun.run.id)?.usage?.contextWindow, undefined);
+
+  // Native Claude transcript import extracts latest main-thread contextTokens and ignores sidechains/subagents.
+  const dir = mkdtempSync(join(tmpdir(), 'trifold-claude-ctx-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'claude.jsonl');
+  writeFileSync(file, [
+    JSON.stringify({ timestamp: now, type: 'user', message: { content: 'hi' } }),
+    JSON.stringify({ timestamp: now, type: 'assistant', message: { content: [{ type: 'text', text: 'a' }], usage: { input_tokens: 10, cache_read_input_tokens: 30000, cache_creation_input_tokens: 500 } } }),
+    JSON.stringify({ timestamp: now, type: 'assistant', parent_tool_use_id: 'sub', message: { content: [{ type: 'text', text: 'sub' }], usage: { input_tokens: 10, cache_read_input_tokens: 80000, cache_creation_input_tokens: 0 } } }),
+    JSON.stringify({ timestamp: now, type: 'assistant', message: { content: [{ type: 'text', text: 'b' }], usage: { input_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } } }),
+  ].join('\n'));
+  assert.deepEqual(extractUsageFromEvents(parseClaudeNativeTranscript(file)), { contextTokens: 30510 });
+});
+
+test('AGY normalizes total inputTokens, discovers antigravity-cli/brain transcripts, deducts resume baselines and reports contextTokens', async t => {
+  const { goalId, taskId, store, bus, bin, runner, completed } = fixture(t, 'TRIFOLD_AGY_BIN');
+  isolateHome(t, store.dataDir);
+  const sessionId = 'agy-cli-ctx-session';
+  const transcriptDir = join(store.dataDir, '.gemini/antigravity-cli/brain', sessionId, '.system_generated/logs');
+  mkdirSync(transcriptDir, { recursive: true });
+  const transcriptPath = join(transcriptDir, 'transcript.jsonl');
+  const dbDir = join(store.dataDir, '.gemini/antigravity-cli/conversations');
+  mkdirSync(dbDir, { recursive: true });
+  writeFileSync(join(dbDir, sessionId + '.db'), 'placeholder');
+
+  // Step 1 + Step 2 written during first run
+  const firstSteps = [
+    JSON.stringify({ created_at: now, type: 'USER_INPUT', content: 'Inspect repo' }),
+    JSON.stringify({ created_at: now, type: 'PLANNER_RESPONSE', input_tokens: 20000, cache_read_tokens: 0, output_tokens: 200, content: 'Checking' }),
+    JSON.stringify({ created_at: now, type: 'PLANNER_RESPONSE', input_tokens: 3000, cache_read_tokens: 20000, output_tokens: 150, content: 'Initial answer' }),
+  ].join('\n') + '\n';
+  writeFileSync(transcriptPath, firstSteps);
+
+  // findAgySessionFile prefers ~/.gemini/antigravity-cli/brain transcript.jsonl over metadata-only .db
+  assert.equal(findAgySessionFile(sessionId), transcriptPath);
+  assert.deepEqual(readAgyTranscriptUsage(transcriptPath), {
+    cumulative: { inputTokens: 43000, cachedInputTokens: 20000, cacheWriteTokens: 0, outputTokens: 350 },
+    contextTokens: 23000,
+  });
+  assert.deepEqual(extractUsageFromEvents(parseAgyNativeTranscript(transcriptPath)), {
+    inputTokens: 43000, cachedInputTokens: 20000, outputTokens: 350, contextTokens: 23000,
+  });
+
+  // Run 1 (fresh): AGY result reports uncached input_tokens separately from cached_input_tokens
+  const { point } = store.createPoint({ goalId, taskId, harness: 'agy', title: 'AGY ctx', prompt: 'Inspect repo' });
+  writeFileSync(bin, `#!/usr/bin/env node
+console.log(JSON.stringify({event:'init',conversation_id:${JSON.stringify(sessionId)},init:{model:'test-model'}}));
+console.log(JSON.stringify({event:'result',conversation_id:${JSON.stringify(sessionId)},result:{status:'SUCCESS',response:'Initial answer',usage:{input_tokens:23000,cached_input_tokens:20000,output_tokens:350}}}));
+`, { mode: 0o755 });
+  const run1 = await runner.startPointRun({ pointId: point.id, harness: 'agy' });
+  await completed;
+  const saved1 = store.getRun(run1.run.id)!;
+  assert.equal(saved1.status, 'done', saved1.error ?? '');
+  assert.equal(saved1.usage?.inputTokens, 43000);
+  assert.equal(saved1.usage?.cachedInputTokens, 20000);
+  assert.equal(saved1.usage?.outputTokens, 350);
+  assert.equal(saved1.usage?.contextTokens, 23000);
+
+  // Run 2 (resume_self): AGY reports session-cumulative totals; baseline is subtracted once and contextTokens reflects the new step.
+  const done2 = new Promise<void>(resolve => {
+    const publish = bus.publish.bind(bus);
+    bus.publish = e => {
+      publish(e);
+      if (e.type === 'run.completed' && e.pointId === point.id) { bus.publish = publish; resolve(); }
+    };
+  });
+  const thirdStep = JSON.stringify({
+    created_at: now, type: 'PLANNER_RESPONSE', input_tokens: 4000, cache_read_tokens: 23000, output_tokens: 100, content: 'Follow-up answer',
+  }) + '\n';
+  writeFileSync(bin, `#!/usr/bin/env node
+require('node:fs').appendFileSync(${JSON.stringify(transcriptPath)}, ${JSON.stringify(thirdStep)});
+console.log(JSON.stringify({event:'init',conversation_id:${JSON.stringify(sessionId)},init:{model:'test-model'}}));
+console.log(JSON.stringify({event:'result',conversation_id:${JSON.stringify(sessionId)},result:{status:'SUCCESS',response:'Follow-up answer',usage:{input_tokens:27000,cached_input_tokens:43000,output_tokens:450}}}));
+`, { mode: 0o755 });
+  const run2 = await runner.startPointRun({ pointId: point.id, harness: 'agy', mode: 'resume' });
+  await done2;
+  const saved2 = store.getRun(run2.run.id)!;
+  assert.equal(saved2.status, 'done', saved2.error ?? '');
+  assert.equal(saved2.usage?.inputTokens, 27000);
+  assert.equal(saved2.usage?.cachedInputTokens, 23000);
+  assert.equal(saved2.usage?.outputTokens, 100);
+  assert.equal(saved2.usage?.contextTokens, 27000);
+
+  // Ledger hitRate is now comparable for AGY (cached <= input on both runs).
+  const ledger = store.getGoalUsage(goalId);
+  assert.equal(ledger?.usage.inputTokens, 70000);
+  assert.equal(ledger?.usage.cachedInputTokens, 43000);
+  assert.equal(ledger?.usage.uncachedInputTokens, 27000);
+  assert.equal(ledger?.usage.observed.hitRate, 2);
+
+  // camelCase and Gemini-style token keys agree between readAgyTranscriptUsage and parseAgyNativeTranscript.
+  const altPath = join(transcriptDir, 'alt-transcript.jsonl');
+  writeFileSync(altPath, [
+    JSON.stringify({ created_at: now, type: 'PLANNER_RESPONSE', inputTokens: 100, outputTokens: 5, content: 'A' }),
+    JSON.stringify({ created_at: now, type: 'PLANNER_RESPONSE', promptTokenCount: 25, cachedContentTokenCount: 100, candidatesTokenCount: 8, content: 'B' }),
+  ].join('\n') + '\n');
+  assert.deepEqual(readAgyTranscriptUsage(altPath), {
+    cumulative: { inputTokens: 225, cachedInputTokens: 100, cacheWriteTokens: 0, outputTokens: 13 },
+    contextTokens: 125,
+  });
+  assert.deepEqual(extractUsageFromEvents(parseAgyNativeTranscript(altPath)), {
+    inputTokens: 225, cachedInputTokens: 100, outputTokens: 13, contextTokens: 125,
+  });
 });

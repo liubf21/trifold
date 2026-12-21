@@ -65,7 +65,7 @@ import {
   formatRelativeTime,
   getErrorMessage,
 } from '../lib/api.ts';
-import { COST_NOTE, formatCost, SESSION_STRATEGY_LABEL, UsagePanel, zeroOutput } from './UsagePanel.tsx';
+import { COST_NOTE, formatCompactTokens, formatCost, SESSION_STRATEGY_LABEL, UsagePanel, zeroOutput } from './UsagePanel.tsx';
 import { markdownPreview, MarkdownView, MessagePreview } from './MarkdownView.tsx';
 import { ConclusionContent, ReviewInputs } from './ReviewInputs.tsx';
 import { RunProgress } from './RunProgress.tsx';
@@ -1519,12 +1519,22 @@ function RunTelemetry({ run, sessionEvents }: {
   run: Run;
   sessionEvents?: SessionEvent[];
 }) {
-  const { inputTokens, outputTokens, cachedInputTokens, ttftMs, durationMs, costUsd } = run.usage ?? {};
+  const { inputTokens, outputTokens, cachedInputTokens, contextTokens, contextWindow, ttftMs, durationMs, costUsd } = run.usage ?? {};
   const comparable = cachedInputTokens != null && inputTokens != null &&
     cachedInputTokens >= 0 && cachedInputTokens <= inputTokens;
   const rate = comparable && inputTokens > 0
     ? ((cachedInputTokens / inputTokens) * 100).toFixed(1) + '%'
     : null;
+  const contextText = contextTokens !== undefined
+    ? contextWindow !== undefined && contextWindow > 0
+      ? `${formatCompactTokens(contextTokens)} / ${formatCompactTokens(contextWindow)} (${((contextTokens / contextWindow) * 100).toFixed(1)}%)`
+      : contextTokens.toLocaleString()
+    : null;
+  const contextTitle = contextTokens !== undefined
+    ? contextWindow !== undefined && contextWindow > 0
+      ? tr('{0} / {1} Token', contextTokens.toLocaleString(), contextWindow.toLocaleString())
+      : tr('{0} Token', contextTokens.toLocaleString())
+    : undefined;
   const { calls, errors } = useMemo(() => {
     let calls = 0, errors = 0;
     for (const event of sessionEvents ?? []) {
@@ -1544,6 +1554,12 @@ function RunTelemetry({ run, sessionEvents }: {
         )}
         <div><dt title={tr('首个 Token 延迟')}>TTFT</dt><dd>{formatDuration(ttftMs)}</dd></div>
         <div><dt>{tr('耗时')}</dt><dd>{formatDuration(durationMs)}</dd></div>
+        {contextText !== null && (
+          <div>
+            <dt title={tr('最近一次主线程模型请求的输入 Token（当前上下文水位）')}>{tr('上下文')}</dt>
+            <dd title={contextTitle}>{contextText}</dd>
+          </div>
+        )}
         {run.usage?.reasoningTokens !== undefined && <div><dt>{tr('推理')}</dt><dd>{run.usage.reasoningTokens.toLocaleString()}</dd></div>}
         {costUsd !== undefined && <div><dt title={tr(COST_NOTE)}>{tr('费用')}</dt><dd>{formatCost(costUsd)}</dd></div>}
       </dl>

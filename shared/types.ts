@@ -225,6 +225,10 @@ export interface RunUsage {
   cachedInputTokens?: number;
   cacheWriteTokens?: number;
   outputTokens?: number;
+  /** Input tokens sent in the latest single main-thread model request (current context size). */
+  contextTokens?: number;
+  /** Model context window limit, only when explicitly reported by the harness. */
+  contextWindow?: number;
   /** Reported separately; may already be included in outputTokens. */
   reasoningTokens?: number;
   /** 1 for a fresh launch caused by compaction, 0 for a known other cause; absent if not recorded. */

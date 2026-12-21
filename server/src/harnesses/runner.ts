@@ -31,7 +31,8 @@ import {
 import {
   addDshUsage, compactionEvent, parseCursorNativeTranscript, parseCursorStreamLine, parseDshStreamLine,
   extractJsonFromText, extractUsageFromEvents, isTransientFailure, RUN_TIMED_OUT, parseAgyNativeTranscript, parseAgyStreamLine, parseClaudeNativeTranscript,
-  parseClaudeStreamLine, parseCodexNativeRollout, parseCodexStreamLine, readCodexCumulativeUsage,
+  parseClaudeStreamLine, parseCodexNativeRollout, parseCodexStreamLine, readAgyTranscriptUsage, readCodexCumulativeUsage, readCodexRolloutUsage,
+  type CumulativeTokenCounts,
 } from './parsers.ts';
 import { readRemoteSession, RemoteSessionChangedError } from './remote-sessions.ts';
 import { sameGoalRemote, testSshWorkspace } from './ssh.ts';
@@ -385,6 +386,9 @@ function stream(args: Invocation, markFirstEvent: () => void) {
   let turnStart = 0;
   let turnEnded = false;
   let sessionId: string | undefined;
+  let sessionModel: string | undefined;
+  let lastContextTokens: number | undefined;
+  let lastContextWindow: number | undefined;
   let lastError = '';
   let seen = false;
   let unpriced = false;
@@ -468,11 +472,22 @@ function stream(args: Invocation, markFirstEvent: () => void) {
       sessionId = frame.sessionId;
       args.onSession?.(sessionId);
     }
+    if (frame.model) sessionModel = frame.model;
+    if (args.harness !== 'dsh') {
+      if (frame.contextTokens !== undefined) lastContextTokens = frame.contextTokens;
+      if (frame.usage?.contextTokens !== undefined) lastContextTokens = frame.usage.contextTokens;
+      const reportedWindow = args.harness === 'claude' && sessionModel && frame.contextWindows
+        ? frame.contextWindows[sessionModel]
+        : (sessionModel ? frame.contextWindows?.[sessionModel] : undefined) ?? frame.usage?.contextWindow;
+      if (reportedWindow !== undefined) lastContextWindow = reportedWindow;
+    }
     if (args.harness === 'dsh' && frame.usage) {
       result.usage = addDshUsage(result.usage, frame.usage);
     } else if (frame.usage && !frame.step) {
       const previous = result.usage;
       result.usage = { ...frame.usage };
+      // For Claude, lastContextWindow is authoritative so a helper-only follow-up result never replaces or leaks a window.
+      if (args.harness === 'claude' && sessionModel && frame.contextWindows) delete result.usage.contextWindow;
       // Claude Code takes another turn, with its own result row, when a background task ends.
       if (args.harness === 'claude' && previous) {
         for (const key of [...tokenKeys, 'costUsd'] as const) {
@@ -514,6 +529,13 @@ function stream(args: Invocation, markFirstEvent: () => void) {
   return { line, finish() {
     pending.forEach((_, index) => flush(index));
     const missingFinal = requiresFinal && finalMessage === undefined && seen;
+    if (args.harness !== 'dsh' && (lastContextTokens !== undefined || lastContextWindow !== undefined)) {
+      result.usage = {
+        ...result.usage,
+        ...(lastContextTokens !== undefined ? { contextTokens: lastContextTokens } : {}),
+        ...(lastContextWindow !== undefined ? { contextWindow: lastContextWindow } : {}),
+      };
+    }
     if (requiresFinal) {
       if (!finalMessage?.trim()) result.message = '';
       if (args.harness === 'dsh' && result.usage && Object.keys(result.usage).length) {
@@ -844,9 +866,14 @@ export class HarnessRunner implements HarnessRunnerLike {
     const { compiledPrompt, sessionStrategy, inheritNativeSessionId: inheritedId } = plan;
     const forkId = sessionStrategy === 'fork_upstream' ? inheritedId : null;
     const resumeId = sessionStrategy === 'fork_upstream' ? null : inheritedId;
-    // Resume writes to the same rollout, so snapshot its totals before spawning.
-    const baselinePath = harness === 'codex' && inheritedId ? nativeFile('codex', inheritedId) : null;
-    const baseline = baselinePath ? readCodexCumulativeUsage(baselinePath) : null;
+    // Resume writes to the same transcript/rollout, so snapshot cumulative totals before spawning.
+    const baselinePath = (harness === 'codex' || harness === 'agy') && inheritedId
+      ? nativeFile(harness, inheritedId) : null;
+    const baseline = baselinePath
+      ? harness === 'codex'
+        ? readCodexCumulativeUsage(baselinePath)
+        : readAgyTranscriptUsage(baselinePath)?.cumulative ?? null
+      : null;
     const persistedMode: 'fresh' | 'resume' = inheritedId ? 'resume' : 'fresh';
     const initialNativeId = sessionStrategy === 'resume_self' ? resumeId : null;
     // Any new run, by a person or by Trifold, replaces a resume that was still waiting.
@@ -950,7 +977,7 @@ export class HarnessRunner implements HarnessRunnerLike {
         }
         // The leader is gone, but a tool child in its group may not be: clean the group before `finish` releases it.
         if (active) terminate(active.child, 'SIGKILL');
-        this.finish(run, point, result, active);
+        this.finish(run, point, result, active, baseline);
       })
       .catch(error => console.error('Failed to finalize run', run.id, error));
     if (active) active.finished = finished;
@@ -959,7 +986,10 @@ export class HarnessRunner implements HarnessRunnerLike {
     return { run, point: running };
   }
 
-  private finish(run: Run, initial: Point, result: Result, active: Active | undefined) {
+  private finish(
+    run: Run, initial: Point, result: Result, active: Active | undefined,
+    baseline: CumulativeTokenCounts | null = null,
+  ) {
     const { stopping: stopped = false, shutdown = false, interrupted = false } = active ?? {};
     const { store, eventBus } = this.options;
     const { goalId, pointId, id: runId } = run;
@@ -977,6 +1007,23 @@ export class HarnessRunner implements HarnessRunnerLike {
           if (dshSessionCompacted(path, run.nativeSessionId)) this.append(run, compactionEvent(endedAt, 'dsh'));
         } catch (error) {
           console.warn('Cannot check DSH compaction for run', run.id, error);
+        }
+      }
+      if ((run.harness === 'codex' || run.harness === 'agy') && path) {
+        try {
+          const snapshot = run.harness === 'codex' ? readCodexRolloutUsage(path) : readAgyTranscriptUsage(path);
+          const grew = snapshot !== null && (!baseline || snapshot.cumulative.inputTokens > baseline.inputTokens);
+          if (snapshot && grew && (snapshot.contextTokens !== undefined || snapshot.contextWindow !== undefined)) {
+            result.usage = {
+              ...result.usage,
+              ...(result.usage?.contextTokens === undefined && snapshot.contextTokens !== undefined
+                ? { contextTokens: snapshot.contextTokens } : {}),
+              ...(result.usage?.contextWindow === undefined && snapshot.contextWindow !== undefined
+                ? { contextWindow: snapshot.contextWindow } : {}),
+            };
+          }
+        } catch (error) {
+          console.warn('Cannot read native context usage for run', run.id, error);
         }
       }
       updated = store.transaction(() => {

@@ -9,8 +9,11 @@ type Row = Record<string, unknown>;
 interface Frame {
   events: Event[];
   sessionId?: string;
+  model?: string;
   finalMessage?: string;
   usage?: RunUsage;
+  contextTokens?: number;
+  contextWindows?: Record<string, number>;
   step?: { index: number; done: boolean };
   failure?: string;
   /** Live answer text. Empty for output that is not answer text, such as thinking. */
@@ -114,6 +117,13 @@ function finiteNumber(...candidates: unknown[]): number | undefined {
   return undefined;
 }
 
+function positiveNumber(...candidates: unknown[]): number | undefined {
+  for (const value of candidates) {
+    if (typeof value === 'number' && Number.isFinite(value) && value > 0) return value;
+  }
+  return undefined;
+}
+
 function pickUsageObject(row: Row, fallback?: Row): Row {
   for (const candidate of [row.usage, row.token_usage, row.tokenUsage, fallback?.usage, fallback?.token_usage, fallback?.tokenUsage]) {
     const obj = object(candidate);
@@ -171,6 +181,16 @@ function usage(row: Row, fallback?: Row): RunUsage | undefined {
     values.completionTokens,
     values.candidates_token_count,
     values.candidatesTokenCount,
+  );
+  const contextTokens = positiveNumber(
+    values.context_tokens,
+    values.contextTokens,
+  );
+  const contextWindow = positiveNumber(
+    values.context_window,
+    values.contextWindow,
+    values.model_context_window,
+    values.modelContextWindow,
   );
   const ttftMs = finiteNumber(
     values.ttft_ms,
@@ -230,6 +250,8 @@ function usage(row: Row, fallback?: Row): RunUsage | undefined {
   if (cachedInput !== undefined) result.cachedInputTokens = cachedInput;
   if (cacheWrite !== undefined) result.cacheWriteTokens = cacheWrite;
   if (output !== undefined) result.outputTokens = output;
+  if (contextTokens !== undefined) result.contextTokens = Math.round(contextTokens);
+  if (contextWindow !== undefined) result.contextWindow = Math.round(contextWindow);
   if (ttftMs !== undefined) result.ttftMs = Math.round(ttftMs);
   if (durationMs !== undefined) result.durationMs = Math.round(durationMs);
   else if (durationSeconds !== undefined) result.durationMs = Math.round(durationSeconds * 1000);
@@ -237,9 +259,15 @@ function usage(row: Row, fallback?: Row): RunUsage | undefined {
   return Object.keys(result).length ? result : undefined;
 }
 
-type CodexTokenCounts = Required<Pick<RunUsage, 'inputTokens' | 'cachedInputTokens' | 'cacheWriteTokens' | 'outputTokens'>>;
+export type CumulativeTokenCounts = Required<Pick<RunUsage, 'inputTokens' | 'cachedInputTokens' | 'cacheWriteTokens' | 'outputTokens'>>;
 
-export function readCodexCumulativeUsage(filePath: string): CodexTokenCounts | null {
+export interface RolloutUsageSnapshot {
+  cumulative: CumulativeTokenCounts;
+  contextTokens?: number;
+  contextWindow?: number;
+}
+
+export function readCodexRolloutUsage(filePath: string): RolloutUsageSnapshot | null {
   if (filePath.endsWith('.zst')) return null;
   let fd: number;
   try {
@@ -261,13 +289,21 @@ export function readCodexCumulativeUsage(filePath: string): CodexTokenCounts | n
         const row = decode(lines[i]);
         const payload = object(row.payload);
         if (row.type !== 'event_msg' || payload.type !== 'token_count') continue;
-        const counts = usage({ usage: object(payload.info).total_token_usage });
+        const info = object(payload.info);
+        const counts = usage({ usage: info.total_token_usage });
         if (counts?.inputTokens === undefined) continue;
+        const lastCounts = usage({ usage: info.last_token_usage });
+        const contextTokens = lastCounts?.inputTokens && lastCounts.inputTokens > 0 ? lastCounts.inputTokens : undefined;
+        const contextWindow = positiveNumber(info.model_context_window);
         return {
-          inputTokens: counts.inputTokens,
-          cachedInputTokens: counts.cachedInputTokens ?? 0,
-          cacheWriteTokens: counts.cacheWriteTokens ?? 0,
-          outputTokens: counts.outputTokens ?? 0,
+          cumulative: {
+            inputTokens: counts.inputTokens,
+            cachedInputTokens: counts.cachedInputTokens ?? 0,
+            cacheWriteTokens: counts.cacheWriteTokens ?? 0,
+            outputTokens: counts.outputTokens ?? 0,
+          },
+          ...(contextTokens !== undefined ? { contextTokens } : {}),
+          ...(contextWindow !== undefined ? { contextWindow: Math.round(contextWindow) } : {}),
         };
       }
       if (!start) return null;
@@ -275,6 +311,74 @@ export function readCodexCumulativeUsage(filePath: string): CodexTokenCounts | n
   } finally {
     closeSync(fd);
   }
+}
+
+export function readCodexCumulativeUsage(filePath: string): CumulativeTokenCounts | null {
+  return readCodexRolloutUsage(filePath)?.cumulative ?? null;
+}
+
+function agyUsage(row: Row, fallback?: Row): RunUsage | undefined {
+  const counts = usage(row, fallback);
+  if (!counts) return;
+  // Antigravity reports uncached input separately from cache reads and writes.
+  if (counts.inputTokens !== undefined) {
+    counts.inputTokens += (counts.cachedInputTokens ?? 0) + (counts.cacheWriteTokens ?? 0);
+  }
+  return counts;
+}
+
+interface AgyUsageAccumulator {
+  summed?: RunUsage;
+  contextTokens?: number;
+  contextWindow?: number;
+}
+
+function accumulateAgyRow(acc: AgyUsageAccumulator, row: Row): boolean {
+  const step = agyUsage({ usage: row });
+  if (!step || (step.inputTokens === undefined && step.cachedInputTokens === undefined && step.outputTokens === undefined)) {
+    return false;
+  }
+  const prev = acc.summed;
+  acc.summed = {
+    ...(prev?.inputTokens !== undefined || step.inputTokens !== undefined
+      ? { inputTokens: (prev?.inputTokens ?? 0) + (step.inputTokens ?? 0) } : {}),
+    ...(prev?.cachedInputTokens !== undefined || step.cachedInputTokens !== undefined
+      ? { cachedInputTokens: (prev?.cachedInputTokens ?? 0) + (step.cachedInputTokens ?? 0) } : {}),
+    ...(prev?.cacheWriteTokens !== undefined || step.cacheWriteTokens !== undefined
+      ? { cacheWriteTokens: (prev?.cacheWriteTokens ?? 0) + (step.cacheWriteTokens ?? 0) } : {}),
+    ...(prev?.outputTokens !== undefined || step.outputTokens !== undefined
+      ? { outputTokens: (prev?.outputTokens ?? 0) + (step.outputTokens ?? 0) } : {}),
+  };
+  if (step.inputTokens && step.inputTokens > 0) acc.contextTokens = step.inputTokens;
+  if (step.contextWindow !== undefined) acc.contextWindow = step.contextWindow;
+  return true;
+}
+
+export function readAgyTranscriptUsage(filePath: string): RolloutUsageSnapshot | null {
+  if (!filePath.endsWith('.jsonl')) return null;
+  let textContent: string;
+  try {
+    textContent = readTranscriptText(filePath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
+  const acc: AgyUsageAccumulator = {};
+  for (const line of textContent.split('\n')) {
+    if (!line.trim()) continue;
+    accumulateAgyRow(acc, decode(line));
+  }
+  if (!acc.summed) return null;
+  return {
+    cumulative: {
+      inputTokens: acc.summed.inputTokens ?? 0,
+      cachedInputTokens: acc.summed.cachedInputTokens ?? 0,
+      cacheWriteTokens: acc.summed.cacheWriteTokens ?? 0,
+      outputTokens: acc.summed.outputTokens ?? 0,
+    },
+    ...(acc.contextTokens !== undefined ? { contextTokens: acc.contextTokens } : {}),
+    ...(acc.contextWindow !== undefined ? { contextWindow: acc.contextWindow } : {}),
+  };
 }
 
 export function parseCodexStreamLine(line: string, now = new Date().toISOString()): Frame {
@@ -357,37 +461,59 @@ export function parseAgyStreamLine(line: string, now = new Date().toISOString())
       }
       const toolInfo = object(data.tool_info);
       const name = string(data.tool_name ?? toolInfo.name ?? object(data.tool_call).name);
+      const stepUsage = agyUsage(data, row);
+      const contextTokens = stepUsage?.inputTokens && stepUsage.inputTokens > 0 ? stepUsage.inputTokens : undefined;
       if (type === 'tool') {
         const kind: Event['kind'] = done ? 'tool_result' : 'tool_call';
         const body = done ? (toolInfo.output ?? toolInfo.result ?? toolInfo.parameters) : (toolInfo.parameters ?? data.tool_call);
         const e = event(now, kind, done ? name || 'tool' : nativeToolTitle(name, body), body, done ? 'ok' : 'running');
         if (name) e.toolName = name;
-        return { sessionId, usage: usage(data, row), events: [e] };
+        return { sessionId, usage: stepUsage, ...(contextTokens !== undefined ? { contextTokens } : {}), events: [e] };
       }
       const kind = stepKinds.get(type) ?? 'system';
       const body = data.text_delta || data.text || data.tool_call || data.tool_result;
       const e = event(now, kind, name || (kind === 'message' ? 'Antigravity' : type), body, kind === 'error' ? 'error' : done ? 'ok' : 'running');
       if (name) e.toolName = name;
-      return { sessionId, step: { index: data.step_index, done }, usage: usage(data, row),
+      return { sessionId, step: { index: data.step_index, done }, usage: stepUsage,
+        ...(contextTokens !== undefined ? { contextTokens } : {}),
         events: body || kind === 'tool_call' || kind === 'tool_result' ? [e] : [] };
     }
     case 'error':
     case 'result': {
       if (row.event === 'error' || data.status === 'ERROR') {
         const failure = text(object(data.error).message ?? data.error ?? data.response ?? row.message ?? row.error) || 'Antigravity error';
-        return { sessionId, usage: usage(data, row), failure, events: [event(now, 'error', 'Antigravity error', failure, 'error')] };
+        return { sessionId, usage: agyUsage(data, row), failure, events: [event(now, 'error', 'Antigravity error', failure, 'error')] };
       }
       const finalMessage = string(data.response);
-      return { sessionId, finalMessage, usage: usage(data, row),
+      return { sessionId, finalMessage, usage: agyUsage(data, row),
         events: finalMessage ? [event(now, 'message', 'Antigravity', finalMessage, 'ok')] : [] };
     }
   }
   return { events: [] };
 }
 
-function claudeUsage(row: Row): RunUsage | undefined {
+function claudeMessageContextTokens(raw: unknown): number | undefined {
+  const step = usage({ usage: raw });
+  if (!step || step.inputTokens === undefined) return undefined;
+  const total = step.inputTokens + (step.cachedInputTokens ?? 0) + (step.cacheWriteTokens ?? 0);
+  return total > 0 ? total : undefined;
+}
+
+function claudeContextWindows(row: Row): Record<string, number> | undefined {
+  const windows: Record<string, number> = {};
+  for (const map of [object(row.modelUsage), object(row.model_usage_since_last_result)]) {
+    for (const [name, entry] of Object.entries(map)) {
+      const win = positiveNumber(object(entry).contextWindow, object(entry).context_window);
+      if (win !== undefined && windows[name] === undefined) windows[name] = Math.round(win);
+    }
+  }
+  return Object.keys(windows).length ? windows : undefined;
+}
+
+function claudeUsage(row: Row): { usage?: RunUsage; contextWindows?: Record<string, number> } {
   const counts = usage(row);
-  if (!counts) return;
+  const contextWindows = claudeContextWindows(row);
+  if (!counts) return contextWindows ? { contextWindows } : {};
   // total_cost_usd covers the whole session, including the turns before a resume or fork.
   delete counts.costUsd;
   if (row.model_usage_since_last_result) {
@@ -395,7 +521,7 @@ function claudeUsage(row: Row): RunUsage | undefined {
     for (const key of ['inputTokens', 'cachedInputTokens', 'cacheWriteTokens', 'outputTokens'] as const) delete counts[key];
     const models = Object.values(object(row.model_usage_since_last_result)).map(object);
     for (const model of models) {
-      const { ttftMs, durationMs, ...own } = usage({ usage: model, cost_usd: model.costUSD }) ?? {};
+      const { ttftMs, durationMs, contextTokens, contextWindow, ...own } = usage({ usage: model, cost_usd: model.costUSD }) ?? {};
       for (const key of Object.keys(own) as (keyof typeof own)[]) counts[key] = (counts[key] ?? 0) + own[key]!;
     }
     // A partial cost would look like the full price.
@@ -405,7 +531,11 @@ function claudeUsage(row: Row): RunUsage | undefined {
   if (counts.inputTokens !== undefined) {
     counts.inputTokens += (counts.cachedInputTokens ?? 0) + (counts.cacheWriteTokens ?? 0);
   }
-  return counts;
+  if (counts.contextWindow === undefined && contextWindows) {
+    const unique = new Set(Object.values(contextWindows));
+    if (unique.size === 1) counts.contextWindow = [...unique][0];
+  }
+  return { usage: counts, ...(contextWindows ? { contextWindows } : {}) };
 }
 
 export function parseClaudeStreamLine(line: string, now = new Date().toISOString()): Frame {
@@ -416,21 +546,32 @@ export function parseClaudeStreamLine(line: string, now = new Date().toISOString
       if (isCompactBoundary(row)) return { events: [compactionEvent(now, 'claude')] };
       // User hooks also emit system rows. Only init describes the session.
       if (row.subtype !== 'init') break;
-      return { sessionId: string(row.session_id) || undefined, events: [event(now, 'system', 'Claude Code', row.model)] };
-    case 'assistant':
+      return {
+        sessionId: string(row.session_id) || undefined,
+        model: string(row.model) || undefined,
+        events: [event(now, 'system', 'Claude Code', row.model)],
+      };
+    case 'assistant': {
       // The result row reports API errors. Do not also record them as an answer.
       if (row.is_api_error_message || !Array.isArray(blocks)) break;
-      return { events: blocks.map(object).flatMap((block): Event[] => {
-        const name = string(block.name);
-        switch (block.type) {
-          // A subagent's text is not this Point's answer.
-          case 'text': return string(block.text) && !row.parent_tool_use_id
-            ? [event(now, 'message', 'Claude Code', block.text)] : [];
-          case 'thinking': return string(block.thinking) ? [event(now, 'thinking', 'Thinking', block.thinking)] : [];
-          case 'tool_use': return [{ ...event(now, 'tool_call', nativeToolTitle(name, block.input), block.input, 'running'), toolName: name }];
-        }
-        return [];
-      }) };
+      const contextTokens = !row.parent_tool_use_id && !row.isSidechain
+        ? claudeMessageContextTokens(object(row.message).usage)
+        : undefined;
+      return {
+        ...(contextTokens !== undefined ? { contextTokens } : {}),
+        events: blocks.map(object).flatMap((block): Event[] => {
+          const name = string(block.name);
+          switch (block.type) {
+            // A subagent's text is not this Point's answer.
+            case 'text': return string(block.text) && !row.parent_tool_use_id
+              ? [event(now, 'message', 'Claude Code', block.text)] : [];
+            case 'thinking': return string(block.thinking) ? [event(now, 'thinking', 'Thinking', block.thinking)] : [];
+            case 'tool_use': return [{ ...event(now, 'tool_call', nativeToolTitle(name, block.input), block.input, 'running'), toolName: name }];
+          }
+          return [];
+        }),
+      };
+    }
     case 'stream_event': {
       const { type, delta } = object(row.event);
       if (type !== 'content_block_delta' || row.parent_tool_use_id) break;
@@ -441,13 +582,13 @@ export function parseClaudeStreamLine(line: string, now = new Date().toISOString
       return { events: blocks.map(object).filter(block => block.type === 'tool_result')
         .map(block => event(now, 'tool_result', 'Tool output', block.content, block.is_error ? 'error' : 'ok')) };
     case 'result': {
-      const counts = claudeUsage(row);
+      const { usage: counts, contextWindows } = claudeUsage(row);
       if (row.is_error) {
         const failure = string(row.result) || text(row.errors) || 'Claude Code error';
-        return { usage: counts, failure, events: [event(now, 'error', 'Claude Code error', failure, 'error')] };
+        return { usage: counts, contextWindows, failure, events: [event(now, 'error', 'Claude Code error', failure, 'error')] };
       }
       const finalMessage = string(row.result);
-      return { finalMessage, usage: counts, events: [
+      return { finalMessage, usage: counts, contextWindows, events: [
         ...(finalMessage ? [event(now, 'message', 'Claude Code', finalMessage, 'ok')] : []),
         event(now, 'usage', 'Turn completed', row.usage, 'ok'),
       ] };
@@ -519,11 +660,13 @@ function uncachedInputUsage(value: unknown): RunUsage {
 
 // An absent sample (including an entire missing step) makes that total unknown.
 export function addDshUsage(previous: RunUsage | undefined, next: RunUsage): RunUsage {
-  if (!previous) return next;
+  const contextTokens = next.inputTokens !== undefined && next.inputTokens > 0 ? next.inputTokens : undefined;
+  if (!previous) return { ...next, ...(contextTokens !== undefined ? { contextTokens } : {}) };
   const total: RunUsage = {};
   for (const key of ['inputTokens', 'cachedInputTokens', 'cacheWriteTokens', 'outputTokens'] as const) {
     if (previous[key] !== undefined && next[key] !== undefined) total[key] = previous[key] + next[key];
   }
+  if (contextTokens !== undefined) total.contextTokens = contextTokens;
   return total;
 }
 
@@ -742,15 +885,22 @@ function parseCodexText(transcript: string): SessionEvent[] {
   let totalUsage: RunUsage | undefined;
   let summedUsage: RunUsage | undefined;
   let turnUsage: RunUsage | undefined;
+  let lastContextTokens: number | undefined;
+  let contextWindow: number | undefined;
   let usageTimestamp = '';
   const events = nativeEvents('codex', transcript, (row, now) => {
     const p = object(row.payload);
     if (row.type === 'event_msg' && p.type === 'token_count') {
-      const parsed = usage({ usage: object(p.info).total_token_usage });
+      const info = object(p.info);
+      const parsed = usage({ usage: info.total_token_usage });
       if (parsed) {
         totalUsage = parsed;
         usageTimestamp = now;
       }
+      const last = usage({ usage: info.last_token_usage });
+      if (last?.inputTokens && last.inputTokens > 0) lastContextTokens = last.inputTokens;
+      const win = positiveNumber(info.model_context_window);
+      if (win !== undefined) contextWindow = Math.round(win);
     } else if (row.type === 'token_usage_record') {
       const step = usage({ usage: p.usage });
       if (step) {
@@ -764,6 +914,7 @@ function parseCodexText(transcript: string): SessionEvent[] {
           ...(summedUsage?.outputTokens !== undefined || step.outputTokens !== undefined
             ? { outputTokens: (summedUsage?.outputTokens ?? 0) + (step.outputTokens ?? 0) } : {}),
         };
+        if (step.inputTokens && step.inputTokens > 0) lastContextTokens = step.inputTokens;
         usageTimestamp = now;
       } else {
         const turn = usage({ usage: p.turn_token_usage });
@@ -785,7 +936,14 @@ function parseCodexText(transcript: string): SessionEvent[] {
     }
     return items;
   });
-  const finalUsage = totalUsage ?? summedUsage ?? turnUsage;
+  const baseUsage = totalUsage ?? summedUsage ?? turnUsage;
+  const finalUsage = baseUsage || lastContextTokens !== undefined || contextWindow !== undefined
+    ? {
+      ...baseUsage,
+      ...(lastContextTokens !== undefined ? { contextTokens: lastContextTokens } : {}),
+      ...(contextWindow !== undefined ? { contextWindow } : {}),
+    }
+    : undefined;
   if (finalUsage) {
     events.push({ ...event(usageTimestamp || new Date().toISOString(), 'usage', 'Turn completed', finalUsage, 'ok'), index: events.length });
   }
@@ -804,7 +962,10 @@ export function parseAgyNativeTranscript(filePath: string): SessionEvent[] {
 }
 
 function parseAgyText(transcript: string): SessionEvent[] {
-  return nativeEvents('agy', transcript, (row, now) => {
+  const acc: AgyUsageAccumulator = {};
+  let usageTimestamp = '';
+  const events = nativeEvents('agy', transcript, (row, now) => {
+    if (accumulateAgyRow(acc, row)) usageTimestamp = now;
     const events: Event[] = [];
     if (row.thinking) events.push(event(now, 'thinking', 'Thinking', row.thinking));
     if (row.content) {
@@ -822,6 +983,17 @@ function parseAgyText(transcript: string): SessionEvent[] {
     }
     return events;
   });
+  const finalUsage = acc.summed || acc.contextTokens !== undefined || acc.contextWindow !== undefined
+    ? {
+      ...acc.summed,
+      ...(acc.contextTokens !== undefined ? { contextTokens: acc.contextTokens } : {}),
+      ...(acc.contextWindow !== undefined ? { contextWindow: acc.contextWindow } : {}),
+    }
+    : undefined;
+  if (finalUsage) {
+    events.push({ ...event(usageTimestamp || new Date().toISOString(), 'usage', 'Antigravity', finalUsage, 'ok'), index: events.length });
+  }
+  return events;
 }
 
 /** Claude Code transcripts also hold account, request and hook records. Read only the conversation itself. */
@@ -835,9 +1007,18 @@ export function parseClaudeNativeTranscript(filePath: string): SessionEvent[] {
 }
 
 function parseClaudeText(transcript: string): SessionEvent[] {
-  return nativeEvents('claude', transcript, (row, now) => {
+  let lastContextTokens: number | undefined;
+  let usageTimestamp = '';
+  const events = nativeEvents('claude', transcript, (row, now) => {
     const message = claudeMessage(row);
     if (!message) return [];
+    if (row.type === 'assistant' && !row.parent_tool_use_id) {
+      const ctx = claudeMessageContextTokens(message.usage);
+      if (ctx !== undefined) {
+        lastContextTokens = ctx;
+        usageTimestamp = now;
+      }
+    }
     const blocks = Array.isArray(message.content) ? message.content.map(object) : [{ type: 'text', text: message.content }];
     // One message can hold several text blocks. Keep them together, because a Point takes its brief from one event.
     const texts = blocks.filter(block => block.type === 'text');
@@ -856,6 +1037,10 @@ function parseClaudeText(transcript: string): SessionEvent[] {
       return [];
     });
   });
+  if (lastContextTokens !== undefined && events.length) {
+    events.push({ ...event(usageTimestamp || new Date().toISOString(), 'usage', 'Claude Code', { contextTokens: lastContextTokens }, 'ok'), index: events.length });
+  }
+  return events;
 }
 
 export function cursorUserText(raw: string): string {

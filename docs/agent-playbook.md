@@ -123,7 +123,8 @@ Use `trifold status --goal "$goal" --json` for `usage` and `graph` for `runsByPo
 
 - `Run.sessionStrategy` records the launch, not the next preview. Legacy Runs and imports can have no strategy. `kvCacheAttempted` means intent, not a hit.
 - `hitRate` is total cached input divided by total input for comparable observations, not a mean of per-Run percentages. `null` means unknown. Check `observed` counts before comparing cost or tokens. Reasoning tokens may be included in output. `compactionFallbacks` is a subset of fresh starts.
-- Use persisted `Run.usage`. Codex resume, append and fork deduct a captured pre-launch baseline once when reported input covers it. Never subtract it again or add cumulative stream totals. Claude input includes cache reads and writes; cost uses reported per-turn data, not session totals.
+- Use persisted `Run.usage`. Codex and AGY resume/append (and Codex fork) deduct a captured pre-launch baseline once when reported input covers it. Never subtract it again or add cumulative stream totals. Claude, AGY, Cursor and DSH normalize `inputTokens` to include cache reads and writes; Claude cost uses reported per-turn data, not session totals.
+- `Run.usage.contextTokens` records the input tokens of the latest single main-thread model request when reported (Codex rollout `last_token_usage`, Claude main-thread `assistant` usage, DSH final `step_end`, AGY native transcript); `contextWindow` is recorded only when explicitly reported by the harness (never guessed from model names). Both are per-Run snapshots and are never summed into Goal, Task or Point ledgers.
 
 #### Harness limits
 
