@@ -1,10 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronUp, GripHorizontal, Loader2, Minus, Play, X } from 'lucide-react';
 import {
+  REMOTE_HARNESS_KINDS,
+  supportsRemoteHarness,
   type HarnessKind,
   type HarnessStatus,
   type Point,
   type ReasoningEffort,
+  type RemoteExecutionMode,
   type Task,
 } from '../../../shared/types.ts';
 import { confirmAction } from '../lib/confirm.ts';
@@ -39,18 +42,27 @@ export function createInitialPointDraft(opts: {
   tasks: Task[];
   defaultTaskId?: string | null;
   continueFromPoint?: Point | null;
+  remoteExecutionMode?: RemoteExecutionMode;
   focusToken: number;
 }): CreatePointDraft {
-  const { goalId, tasks, defaultTaskId, continueFromPoint = null, focusToken } = opts;
+  const { goalId, tasks, defaultTaskId, continueFromPoint = null, remoteExecutionMode, focusToken } = opts;
+  const isRemoteHarness = remoteExecutionMode === 'remote-harness';
   const preferredTaskId = continueFromPoint?.taskId ?? defaultTaskId;
+  const initialHarness = isRemoteHarness
+    ? (continueFromPoint?.harness && supportsRemoteHarness(continueFromPoint.harness)
+        ? continueFromPoint.harness
+        : REMOTE_HARNESS_KINDS[0])
+    : continueFromPoint?.harness;
   return {
     goalId,
     taskId: tasks.find((t) => t.id === preferredTaskId)?.id ?? tasks[0]?.id ?? NEW_TASK_OPTION,
     newTaskTitle: tasks.length ? '' : tr('默认任务'),
     title: '',
     prompt: '',
-    harness: continueFromPoint?.harness,
-    model: continueFromPoint?.model || 'default',
+    harness: initialHarness,
+    model: isRemoteHarness && continueFromPoint?.harness && !supportsRemoteHarness(continueFromPoint.harness)
+      ? 'default'
+      : continueFromPoint?.model || 'default',
     effort: continueFromPoint?.effort ?? null,
     dependsOn: continueFromPoint ? [continueFromPoint.id] : [],
     insertBefore: [],
@@ -77,6 +89,7 @@ interface CreatePointModalProps {
   tasks: Task[];
   points: Point[];
   harnesses: HarnessStatus[];
+  remoteExecutionMode?: RemoteExecutionMode;
   defaultHarness?: HarnessKind;
   defaultEffort?: ReasoningEffort;
   continueFromPoint?: Point | null;
@@ -116,6 +129,7 @@ export function CreatePointModal({
   tasks,
   points,
   harnesses,
+  remoteExecutionMode,
   defaultHarness,
   defaultEffort = 'high',
   continueFromPoint = null,
@@ -234,14 +248,17 @@ export function CreatePointModal({
     }
   };
 
+  const isRemoteHarness = remoteExecutionMode === 'remote-harness';
   const ready = checking || checkFailed ? [] : harnesses.filter(h => h.available);
   const resolvedTaskId = draft.taskId === NEW_TASK_OPTION
     ? NEW_TASK_OPTION
     : tasks.some((t) => t.id === draft.taskId)
       ? draft.taskId
       : (tasks[0]?.id ?? NEW_TASK_OPTION);
-  const harness = draft.harness ?? defaultHarness;
-  const model = draft.model;
+  const harness = isRemoteHarness
+    ? (draft.harness && supportsRemoteHarness(draft.harness) ? draft.harness : REMOTE_HARNESS_KINDS[0])
+    : (draft.harness ?? defaultHarness);
+  const model = isRemoteHarness && draft.harness && !supportsRemoteHarness(draft.harness) ? 'default' : draft.model;
   const effort = draft.effort;
   const linkTab = draft.linkTab;
 
@@ -275,14 +292,16 @@ export function CreatePointModal({
   const submitting = submittingMode !== null;
   const creatingNewTask = tasks.length === 0 || resolvedTaskId === NEW_TASK_OPTION;
   // Never silently redirect a continuation or a paid shortcut after a health refresh.
-  const harnessInfo = ready.find(h => h.kind === harness);
-  const availableModels = harnessInfo?.models.filter(m => m !== 'default') ?? [];
+  const harnessInfo = isRemoteHarness
+    ? harnesses.find(h => h.kind === harness) ?? { kind: REMOTE_HARNESS_KINDS[0], available: true, binaryPath: null, version: null, defaultModel: 'default', defaultEffort: 'high', efforts: ['low', 'medium', 'high', 'xhigh'], models: [] }
+    : ready.find(h => h.kind === harness);
+  const availableModels = isRemoteHarness ? [] : harnessInfo?.models.filter(m => m !== 'default') ?? [];
   const useDefault = model === 'default';
   const defaultId = harnessInfo?.defaultModel;
-  const validDefault = !defaultId || defaultId === 'default' || !availableModels.length || availableModels.includes(defaultId);
-  const validModel = useDefault ? validDefault : availableModels.includes(model);
-  const manualOnly = ready.length === 0;
-  const validSelection = Boolean(harnessInfo) && validModel;
+  const validDefault = isRemoteHarness || !defaultId || defaultId === 'default' || !availableModels.length || availableModels.includes(defaultId);
+  const validModel = useDefault ? validDefault : isRemoteHarness ? Boolean(model) : availableModels.includes(model);
+  const manualOnly = !isRemoteHarness && ready.length === 0;
+  const validSelection = isRemoteHarness ? Boolean(harness && supportsRemoteHarness(harness)) : Boolean(harnessInfo) && validModel;
   const canRunNow = validSelection && dependsOn.every((id) => pointsById.get(id)?.status === 'done');
   const images = usePastedImages([], '', [
     draft.images,
@@ -541,9 +560,13 @@ export function CreatePointModal({
               <div className="tf-field">
                 <div className="tf-settings-label-row">
                   <span>{tr('执行器与模型')}</span>
-                  <button type="button" className="tf-btn tf-btn-sm tf-btn-ghost" onClick={onOpenHarnesses}>
-                    {tr('本地执行器')}
-                  </button>
+                  {isRemoteHarness ? (
+                    <span className="tf-badge">{tr('远端执行器')}</span>
+                  ) : (
+                    <button type="button" className="tf-btn tf-btn-sm tf-btn-ghost" onClick={onOpenHarnesses}>
+                      {tr('本地执行器')}
+                    </button>
+                  )}
                 </div>
                 {manualOnly ? (
                   <div role="status" style={{ color: 'var(--color-muted)' }}>
@@ -570,7 +593,7 @@ export function CreatePointModal({
                       }}
                     >
                       {!harnessInfo && <option value="" disabled>{tr('执行器不可用，请重新选择')}</option>}
-                      {ready.map(({ kind }) => (
+                      {(isRemoteHarness ? REMOTE_HARNESS_KINDS : ready.map(h => h.kind)).map((kind) => (
                         <option key={kind} value={kind}>{getHarnessDisplayName(kind)}</option>
                       ))}
                     </select>
@@ -597,10 +620,14 @@ export function CreatePointModal({
                         {availableModels.map((m) => (
                           <option key={m} value={m}>{harnessInfo.modelLabels?.[m] ?? m}</option>
                         ))}
+                        {isRemoteHarness && !useDefault && !availableModels.includes(model) && (
+                          <option value={model}>{model}</option>
+                        )}
                       </select>
                     )}
                   </div>
                 )}
+                {isRemoteHarness && <small>{tr('在远端主机直接运行 Codex，不依赖本机安装的执行器。')}</small>}
                 {harnessInfo && (
                   <PointEffort
                     harness={harnessInfo.kind}

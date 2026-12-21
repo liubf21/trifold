@@ -38,12 +38,13 @@ import {
   LockKeyhole,
   ArrowUp,
 } from 'lucide-react';
-import { archivedTaskIds, HARNESSES, supportsSeparateEffort } from '../../../shared/types.ts';
+import { archivedTaskIds, HARNESSES, isRemoteHarnessGoal, supportsSeparateEffort, supportsRemoteHarness } from '../../../shared/types.ts';
 import type {
   CrossReadRecord,
   Edge,
   Goal,
   GoalGraphSnapshot,
+  GoalRemoteConfig,
   UsageSummary,
   HarnessKind,
   HarnessStatus,
@@ -212,6 +213,9 @@ export function PointDrawer({
   const runningId = runningRunId(point, liveRunIds);
   const gated = point.status === 'needs_human';
   const moveBlocked = live || point.status === 'running' || !!point.activeRunId;
+  const currentGoal = goals.find((g) => g.id === point.goalId);
+  const remoteHarness = isRemoteHarnessGoal(currentGoal);
+  const unsupportedRemoteHarness = remoteHarness && !supportsRemoteHarness(point.harness);
   const task = tasks.find((t) => t.id === point.taskId);
   const runs = runsByPoint[point.id] ?? [];
   const latestRun = runs[0];
@@ -446,7 +450,7 @@ export function PointDrawer({
   };
 
   const handleRun = async (mode: PointContextPlan['requestedMode']) => {
-    if (gated || actionBusy || savingPrompt || live || conflicted(prompt)) return;
+    if (gated || unsupportedRemoteHarness || actionBusy || savingPrompt || live || conflicted(prompt)) return;
     setActionBusy('run');
     try {
       await onRunPoint(point.id, { mode }, promptDirty ? () => handleSavePrompt() : undefined);
@@ -1018,6 +1022,11 @@ export function PointDrawer({
 
           <section className="tf-section">
             <span className="tf-section-title">{tr('运行设置')}</span>
+            {unsupportedRemoteHarness && (
+              <div className="tf-notice" data-tone="warning" role="status">
+                <span>{tr('远端执行模式当前仅支持 Codex，请切换执行器为 Codex 或将目标改为本机 SSH 模式。')}</span>
+              </div>
+            )}
             <div className="tf-point-config">
               <div className="tf-field">
                 <span>{tr('执行器')}</span>
@@ -1034,9 +1043,14 @@ export function PointDrawer({
                   }
                   aria-label={tr('切换执行器')}
                 >
-                  {HARNESSES.map((kind) => (
-                    <option key={kind} value={kind}>{getHarnessDisplayName(kind)}</option>
-                  ))}
+                  {HARNESSES.map((kind) => {
+                    const unsupported = remoteHarness && !supportsRemoteHarness(kind);
+                    return (
+                      <option key={kind} value={kind} disabled={unsupported && kind !== point.harness}>
+                        {getHarnessDisplayName(kind)}{unsupported ? tr('（仅本地）') : ''}
+                      </option>
+                    );
+                  })}
                 </select>
               </div>
               <div className="tf-field">
@@ -1232,6 +1246,7 @@ export function PointDrawer({
         <SessionPanel
           key={point.id}
           point={point}
+          remote={currentGoal?.remote}
           // While an answer is being sent, the run that asked is about to become an earlier turn. Read nothing until the new run is known.
           paused={deleting || actionBusy === 'answer'}
           runs={runs}
@@ -1280,10 +1295,11 @@ export function PointDrawer({
             <button
               type="button"
               className={point.status === 'done' && !promptDirty ? 'tf-btn' : 'tf-btn tf-btn-primary'}
-              disabled={live || actionBusy !== null || savingPrompt || conflicted(prompt)}
+              disabled={live || unsupportedRemoteHarness || actionBusy !== null || savingPrompt || conflicted(prompt)}
               onClick={() => void handleRun(runContextMode)}
               aria-label={actionLabel}
               title={live ? tr('请等当前运行结束后再继续执行。')
+                : unsupportedRemoteHarness ? tr('远端执行模式当前仅支持 Codex，请切换执行器为 Codex 或将目标改为本机 SSH 模式。')
                 : conflicted(prompt) ? tr('意图与要求已在别处更新，请先放弃草稿或用草稿覆盖。') : contextPlan ? diagnostic(contextPlan.strategySummary) : undefined}
             >
               {actionBusy === 'run' || savingPrompt ? (
@@ -1575,9 +1591,10 @@ function RunTelemetry({ run, sessionEvents }: {
 }
 
 function SessionPanel({
-  point, paused, runs, selectedRunId, setSelectedRunId, runningId, liveEventTick, liveStream,
+  point, remote, paused, runs, selectedRunId, setSelectedRunId, runningId, liveEventTick, liveStream,
   crossReads, pointsById, scope, onScopeChange, onNavigatePoint,
 }: Pick<PointDrawerProps, 'point' | 'liveEventTick' | 'liveStream' | 'crossReads' | 'onNavigatePoint'> & {
+  remote?: GoalRemoteConfig | null;
   paused: boolean;
   runs: Run[];
   selectedRunId: string;
@@ -1712,7 +1729,7 @@ function SessionPanel({
   }, [crossReads, point.id]);
 
   const answered = useMemo(() => new Set(runs.map(r => r.answer?.runId)), [runs]);
-  const resumeCliCmd = terminalResumeCommand(run);
+  const resumeCliCmd = terminalResumeCommand(run, remote, point);
 
   const handleCopyCmd = async () => {
     if (!resumeCliCmd) return;

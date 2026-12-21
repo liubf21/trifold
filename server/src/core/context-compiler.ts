@@ -1,4 +1,4 @@
-import { ATTACHMENT_URL } from '../../../shared/types.ts';
+import { ATTACHMENT_URL, isRemoteHarnessGoal } from '../../../shared/types.ts';
 import { statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -96,7 +96,15 @@ function autoInheritanceBlock(source: Point): string | null {
   return compacted ? `「${source.title}」的原生上下文已发生有损压缩` : null;
 }
 
-function freshToolHint(skillInstalled: boolean, upstreams: UpstreamContextItem[], harness: HarnessKind): string {
+function freshToolHint(
+  skillInstalled: boolean,
+  upstreams: UpstreamContextItem[],
+  harness: HarnessKind,
+  remoteHarness = false,
+): string {
+  if (remoteHarness) {
+    return '\nReply directly with your final findings and conclusions (Trifold extracts your final reply automatically; Trifold CLI is unavailable on the remote host).';
+  }
   const canRead = upstreams.some((item) => item.delivery === 'card_and_read');
   // AGY's sandbox blocks this machine's ports. The runner lets only these commands leave it.
   const bypass = harness === 'agy' && 'Run Trifold CLI commands with BypassSandbox, one per call.';
@@ -323,6 +331,7 @@ export function planPointContext(args: {
   } = args;
   const harness: HarnessKind = args.harness ?? point.harness;
   const requestedMode: 'auto' | 'fresh' | 'resume' = args.mode ?? 'auto';
+  const remoteHarness = isRemoteHarnessGoal(goal);
 
   const upstreamIds = new Set(
     edges.filter((e) => e.toPointId === point.id && e.fromPointId !== point.id).map((e) => e.fromPointId),
@@ -334,7 +343,10 @@ export function planPointContext(args: {
   let fallbackReason: string | null = null;
   let fallbackPointId: string | undefined;
 
-  const canReuse = (p: Point) => p.harness === harness && /^\w[\w-]*$/.test(p.nativeSessionId ?? '');
+  const canReuse = (p: Point) =>
+    p.harness === harness &&
+    /^\w[\w-]*$/.test(p.nativeSessionId ?? '') &&
+    (!remoteHarness || (p.nativeSessionPath === null && typeof p.sessionVersion === 'number' && p.sessionVersion >= 1));
   if (requestedMode === 'resume' && canReuse(point)) {
     sessionStrategy = 'resume_self';
   } else if (requestedMode === 'auto') {
@@ -425,6 +437,28 @@ export function planPointContext(args: {
         summaryPreview: summarizePoint(u),
       };
     }
+    if (remoteHarness) {
+      return {
+        pointId: u.id,
+        title: u.title,
+        taskId: u.taskId,
+        sameTask,
+        harness: u.harness,
+        status: u.status,
+        version: u.version,
+        hasNativeSession,
+        delivery: 'inline_text',
+        reason:
+          !hasNativeSession
+            ? '无当前目标可继承会话，远端执行模式直接内联摘要'
+            : u.harness !== harness
+              ? `跨执行器 (${u.harness.toUpperCase()} → ${harness.toUpperCase()})，远端执行模式直接内联摘要`
+              : requestedMode === 'fresh'
+                ? '已选洁净新建，远端执行模式直接内联摘要'
+                : `${u.id === fallbackPointId ? fallbackReason : '未继承该会话'}，远端执行模式直接内联摘要`,
+        summaryPreview: summarizePoint(u),
+      };
+    }
     return {
       pointId: u.id,
       title: u.title,
@@ -471,12 +505,17 @@ export function planPointContext(args: {
   const includeCwd = needsTrifoldContext || hasCode(GOAL_CWD_CHANGED) || remoteChanged;
   // A resumed thread may still refer to a previous host even after an answer cleared staleCodes.
   const workspaceBlock = goal.remote
-    ? [
-        `Remote SSH target: ${goal.remote.sshTarget}`,
-        `Remote working directory: ${goal.remote.remoteCwd}`,
-        `Local scratch cwd: ${goal.cwd}`,
-        `Remote execution rule: The codebase and runtime live on the remote host (no local mirror). Run file reads, edits, git, builds, and tests via non-interactive SSH: ${formatSshExample(goal.remote)}. Batch independent read-only checks into one SSH call when possible. Keep Trifold CLI calls (node "$TRIFOLD_CLI" ...) local; $TRIFOLD_SSH_TARGET and $TRIFOLD_REMOTE_CWD are exported.`,
-      ].join('\n')
+    ? remoteHarness
+      ? [
+          includeCwd && `Workspace cwd: ${goal.remote.remoteCwd}`,
+          includeCwd && `Remote execution mode: remote-harness on ${goal.remote.sshTarget} (you are running directly inside this directory on the remote host; run commands directly without ssh wrappers).`,
+        ].filter(Boolean).join('\n')
+      : [
+          `Remote SSH target: ${goal.remote.sshTarget}`,
+          `Remote working directory: ${goal.remote.remoteCwd}`,
+          `Local scratch cwd: ${goal.cwd}`,
+          `Remote execution rule: The codebase and runtime live on the remote host (no local mirror). Run file reads, edits, git, builds, and tests via non-interactive SSH: ${formatSshExample(goal.remote)}. Batch independent read-only checks into one SSH call when possible. Keep Trifold CLI calls (node "$TRIFOLD_CLI" ...) local; $TRIFOLD_SSH_TARGET and $TRIFOLD_REMOTE_CWD are exported.`,
+        ].join('\n')
     : [
         includeCwd && `Workspace cwd: ${goal.cwd}`,
         (remoteChanged || hasPriorPrefix) && 'Remote SSH target: none (local workspace)',
@@ -510,7 +549,12 @@ export function planPointContext(args: {
       (failure.status === 'interrupted'
         ? `\nRecovery: run ${failure.id} interrupted (${failure.error ?? 'process stopped'}). Check prior turns and the current workspace, then continue from where it stopped without redoing completed work.`
         : `\nRecovery: run ${failure.id} failed: ${failure.error ?? 'no error recorded'}. Diagnose the cause before retrying.`),
-    needsTrifoldContext && freshToolHint(args.skillInstalled ?? isTrifoldSkillInstalled(goal.cwd, undefined, harness), upstreams, harness),
+    needsTrifoldContext && freshToolHint(
+      remoteHarness ? false : (args.skillInstalled ?? isTrifoldSkillInstalled(goal.cwd, undefined, harness)),
+      upstreams,
+      harness,
+      remoteHarness,
+    ),
   ]
     .filter(Boolean)
     .join('\n');
@@ -526,7 +570,11 @@ export function planPointContext(args: {
     if (upstreamSyncDelta.hasSyncDelta) strategySummary += '；已注入同步增量';
   } else {
     strategySummary = fallbackReason ? `${fallbackReason}，新建洁净会话` : '新建洁净会话';
-    if (upstreams.length > 0) strategySummary += '（隔离上下文，通过上游摘要 + 按需 read-session 组织）';
+    if (upstreams.length > 0) {
+      strategySummary += remoteHarness
+        ? '（隔离上下文，直接内联上游摘要）'
+        : '（隔离上下文，通过上游摘要 + 按需 read-session 组织）';
+    }
   }
 
   return {

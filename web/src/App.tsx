@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import type { UpdateGoalInput, UpdateTaskInput } from '../../shared/interfaces.ts';
 import {
+  isRemoteHarnessGoal,
   type Goal,
   type GoalGraphSnapshot,
   type GoalRemoteConfig,
@@ -846,6 +847,7 @@ export function App() {
         tasks: activeTasks,
         defaultTaskId: nextTaskId,
         continueFromPoint: nextContinuePoint,
+        remoteExecutionMode: selectedGoal?.remote?.executionMode,
         focusToken,
       }),
     );
@@ -1332,8 +1334,12 @@ export function App() {
   if (sidebarPeek && sidebarPeek !== compactPointId) setSidebarPeek(null);
   const sidebarCollapsed = compactPointId ? sidebarPeek !== compactPointId : sidebarHidden;
   const sidebarAction = sidebarCollapsed ? tr('展开侧边栏') : tr('收起侧边栏');
-  const remoteInfo = selectedGoal?.remote ? tr('查看 SSH 会话 · {0}:{1}\n本地暂存目录：{2}',
-    selectedGoal.remote.sshTarget, selectedGoal.remote.remoteCwd, selectedGoal.cwd) : undefined;
+  const remoteInfo = selectedGoal?.remote
+    ? isRemoteHarnessGoal(selectedGoal)
+      ? tr('查看 SSH 会话 · 远端执行器 · {0}:{1}', selectedGoal.remote.sshTarget, selectedGoal.remote.remoteCwd)
+      : tr('查看 SSH 会话 · {0}:{1}\n本地暂存目录：{2}',
+          selectedGoal.remote.sshTarget, selectedGoal.remote.remoteCwd, selectedGoal.cwd)
+    : undefined;
 
   return (
     <div className="tf-shell" data-sidebar-collapsed={sidebarCollapsed}>
@@ -1444,7 +1450,9 @@ export function App() {
                     style={{ maxWidth: 280, flexShrink: 1, minWidth: 0, cursor: 'pointer' }}
                   >
                     <span className="tf-clamp-1">
-                      SSH · {selectedGoal.remote.sshTarget}:{selectedGoal.remote.remoteCwd}
+                      {isRemoteHarnessGoal(selectedGoal)
+                        ? tr('远端执行器 · {0}:{1}', selectedGoal.remote.sshTarget, selectedGoal.remote.remoteCwd)
+                        : `SSH · ${selectedGoal.remote.sshTarget}:${selectedGoal.remote.remoteCwd}`}
                     </span>
                   </button>
                 ) : selectedGoal.cwd ? (
@@ -1480,7 +1488,12 @@ export function App() {
                   <UsagePanel usage={ledger && ledger.usage} runs={goalRuns} />
                   {selectedGoal.remote && (
                     <>
-                      <PathField label={`SSH · ${selectedGoal.remote.sshTarget}`} path={selectedGoal.remote.remoteCwd} />
+                      <PathField
+                        label={isRemoteHarnessGoal(selectedGoal)
+                          ? `SSH (remote-harness) · ${selectedGoal.remote.sshTarget}`
+                          : `SSH · ${selectedGoal.remote.sshTarget}`}
+                        path={selectedGoal.remote.remoteCwd}
+                      />
                       <button type="button" className="tf-btn" popoverTarget="tf-usage-info" popoverTargetAction="hide"
                         onClick={() => setImportMode('remote')}>
                         {tr('查看 SSH 会话')}
@@ -1802,6 +1815,7 @@ export function App() {
           tasks={activeTasks}
           points={activePoints}
           harnesses={health?.harnesses ?? []}
+          remoteExecutionMode={selectedGoal?.remote?.executionMode}
           defaultHarness={health?.settings?.defaultHarness}
           defaultEffort={health?.settings?.defaultEffort ?? 'high'}
           continueFromPoint={

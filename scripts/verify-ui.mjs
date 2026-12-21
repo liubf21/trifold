@@ -1108,6 +1108,101 @@ function createPageChecks(fixture, width, height) {
     await click('[aria-label="关闭窗口"]');
   });
 
+  scenarios.set('remote harness mode', async () => {
+    await openSidebar();
+    await click(action('新建目标'));
+    const form = '.tf-goal-form';
+    const { confirm } = window;
+    window.confirm = () => true;
+    try {
+      await click(form + ' [role="tab"]', '远端 SSH');
+      await audit('remote execution mode tabs', () =>
+        !!$(form + ' [role="tablist"][aria-label="远端执行方式"]') &&
+        find(form + ' [role="tab"]', '本机执行器 + SSH')?.getAttribute('aria-selected') === 'true');
+      await click(form + ' [role="tab"]', '远端直接运行执行器');
+      await audit('remote harness tab selected', () =>
+        find(form + ' [role="tab"]', '远端直接运行执行器')?.getAttribute('aria-selected') === 'true' &&
+        !!find(form, '首版仅支持 Codex'));
+
+      setVal($(form + ' #goal-title'), 'Remote Harness Box');
+      choose(form + ' select[aria-label="SSH 目标"]', 'other');
+      setVal($(form + ' input[aria-label="远端目录"]'), '/srv/repo');
+      await click(form + ' button', '测试连接');
+      await audit('remote harness missing codex', () =>
+        !!find(form, 'Remote codex CLI not found') && !find(form, '未启用自动复用'));
+
+      choose(form + ' select[aria-label="SSH 目标"]', 'devbox');
+      await click(form + ' button', '测试连接');
+      await audit('remote harness codex ready', () =>
+        !!find(form, '已连通') && !!find(form, '远端 Codex 0.181.0 就绪') && !find(form, '未启用自动复用'));
+
+      await click(form + ' button[type="submit"]', '创建');
+      await audit('remote harness goal created', () =>
+        !$(form) && !!$(nav + ' [aria-label="远端 SSH 目标"]') &&
+        (mobile || !!find('.tf-topbar', '远端执行器 · devbox:/srv/repo')));
+
+      await closeSidebar();
+      if (!mobile) {
+        await click('.tf-topbar [popovertarget]');
+        await frame();
+        const detail = $('#tf-usage-info:popover-open');
+        check(detail?.innerText.includes('SSH (remote-harness) · devbox') && detail.innerText.includes('/srv/repo') &&
+          detail.scrollWidth <= detail.clientWidth + 1, 'Remote harness popover missing mode label or overflows');
+        await click('.tf-topbar [popovertarget]');
+      }
+
+      await click('.tf-graph-actions button', '新建点');
+      const cp = '.tf-create-dock[aria-label="新建探索点"]';
+      await audit('remote harness create point modal', () =>
+        !!find(cp, '远端执行器') && $(cp + ' #cp-harness')?.options.length === 1 &&
+        $(cp + ' #cp-harness')?.options[0].value === 'codex');
+      setVal($(cp + ' #cp-title'), 'Remote Codex Step');
+      setVal($(cp + ' #cp-prompt'), 'Verify remote execution');
+      await click(cp + ' button', '仅创建');
+      await audit('remote harness point created', () => !$(cp) && !!find('.tf-node-card', 'Remote Codex Step'));
+
+      // Verify fail-closed warning & disabled Run button when a Point uses an unsupported harness in remote-harness mode.
+      const { goals } = await (await fetch('/api/goals')).json();
+      const rhGoal = goals.find(g => g.title === 'Remote Harness Box');
+      check(rhGoal?.remote?.executionMode === 'remote-harness', 'expected persisted remote-harness executionMode');
+      const rhGraph = await (await fetch(`/api/goals/${encodeURIComponent(rhGoal.id)}/graph`)).json();
+      const rhPoint = rhGraph.points.find(p => p.title === 'Remote Codex Step');
+      const patchRes = await fetch(`/api/points/${encodeURIComponent(rhPoint.id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ harness: 'claude' }),
+      });
+      check(patchRes.status === 200, 'failed to set unsupported harness for UI fail-closed check');
+
+      await click('.tf-node-card', 'Remote Codex Step');
+      await audit('remote harness drawer unsupported warning', () =>
+        !!find('.tf-drawer', '远端执行模式当前仅支持 Codex') &&
+        Boolean($('.tf-drawer .tf-point-actions button[aria-label="运行"]')?.disabled));
+      choose('.tf-drawer select[aria-label="切换执行器"]', 'codex');
+      await audit('remote harness drawer codex enabled', () =>
+        !find('.tf-drawer', '远端执行模式当前仅支持 Codex') &&
+        !$('.tf-drawer .tf-point-actions button[aria-label="运行"]')?.disabled);
+      await closeDrawer();
+
+      // Edit Goal back to local-ssh and verify top bar updates cleanly.
+      await openSidebar();
+      await click(action('编辑目标'));
+      await audit('edit remote harness goal', () =>
+        find(form + ' [role="tab"]', '远端直接运行执行器')?.getAttribute('aria-selected') === 'true');
+      await click(form + ' [role="tab"]', '本机执行器 + SSH');
+      await click(form + ' button[type="submit"]', '保存');
+      await audit('switched back to local-ssh', () =>
+        !$(form) && (mobile || (!!find('.tf-topbar', 'SSH · devbox:/srv/repo') && !find('.tf-topbar', '远端执行器'))));
+
+      await openSidebar();
+      await click(action('删除目标'));
+      await click('.tf-sidebar section[aria-label="目标列表"] button.tf-btn-danger', '删除');
+      await audit('remote harness goal deleted', () => !$(nav + ' [aria-label="远端 SSH 目标"]') && cards() === fixture.count);
+      check(!linkWarning(), 'deleting remote harness goal reported a broken link');
+      await closeSidebar();
+    } finally { window.confirm = confirm; }
+  });
+
   const drawerShows = point => $('.tf-drawer')?.getAttribute('aria-label') === '探索点详情：' + point.title;
   async function drawer(point, name = point.title) {
     await click('.tf-node-card', point.title);
@@ -5934,6 +6029,22 @@ async function verifyViewport({ send, navigate }, home, width, height, report) {
   ].map(row => JSON.stringify(row)).join('\n'));
   const fakeSsh = join(home, 'fake-ssh');
   writeFileSync(fakeSsh, `#!/bin/sh
+if [ "$1" = "-T" ]; then
+  target=""
+  prev=""
+  for arg in "$@"; do
+    if [ "$prev" = "--" ]; then target="$arg"; break; fi
+    prev="$arg"
+  done
+  if [ "$target" = "other" ]; then
+    printf '\\000TRIFOLD_SSH_PROBE\\000/srv/repo\\000\\000\\000setsid\\000'
+  elif [ "$target" = "devbox" ]; then
+    printf '\\000TRIFOLD_SSH_PROBE\\000/srv/repo\\000/usr/local/bin/codex\\000codex-cli 0.181.0\\000setsid\\000'
+  else
+    exit 1
+  fi
+  exit 0
+fi
 if [ "$1" = "-G" ]; then
   echo "controlmaster false"
   echo "controlpersist no"

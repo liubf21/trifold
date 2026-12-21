@@ -2,8 +2,11 @@ import { confirmAction } from '../lib/confirm.ts';
 import { useEffect, useRef, useState } from 'react';
 import { FolderOpen, Loader2, X } from 'lucide-react';
 import type { UpdateGoalInput } from '../../../shared/interfaces.ts';
-import { archivedTaskIds, AUTO_SPAWNS, CONCURRENCY, isArchivedConclusion, parseAutoSpawnLimit, parseConcurrencyLimit } from '../../../shared/types.ts';
-import type { Goal, GoalRemoteConfig, SshHostEntry, SshTestResult } from '../../../shared/types.ts';
+import {
+  archivedTaskIds, AUTO_SPAWNS, CONCURRENCY, effectiveRemoteExecutionMode, isArchivedConclusion,
+  parseAutoSpawnLimit, parseConcurrencyLimit, REMOTE_EXECUTION_MODES,
+} from '../../../shared/types.ts';
+import type { Goal, GoalRemoteConfig, RemoteExecutionMode, SshHostEntry, SshTestResult } from '../../../shared/types.ts';
 import {
   fetchGoalGraph, fetchSshHosts, getErrorMessage, pickDirectory, testSshConnection,
 } from '../lib/api.ts';
@@ -14,20 +17,21 @@ const reuseConfig = `  ControlMaster auto
   ControlPath ~/.ssh/tf-%C
   ControlPersist 5m`;
 
-function SshConnectionTest({ sshTarget, remoteCwd }: GoalRemoteConfig) {
+function SshConnectionTest({ sshTarget, remoteCwd, executionMode }: GoalRemoteConfig) {
   const [testing, setTesting] = useState(false);
   const [result, setResult] = useState<SshTestResult | null>(null);
   const [copyLabel, setCopyLabel] = useState<'复制配置' | '已复制' | '请手动复制'>('复制配置');
-  const slow = result?.ok && result.latencyMs >= 1_000;
+  const isRemoteHarness = effectiveRemoteExecutionMode({ executionMode }) === 'remote-harness';
+  const slow = !isRemoteHarness && Boolean(result?.ok && result.latencyMs >= 1_000);
 
   async function testConnection() {
     setTesting(true);
     setResult(null);
     setCopyLabel('复制配置');
     try {
-      setResult(await testSshConnection({ sshTarget, remoteCwd }));
+      setResult(await testSshConnection({ sshTarget, remoteCwd, ...(isRemoteHarness ? { executionMode: 'remote-harness' } : {}) }));
     } catch (err) {
-      setResult({ ok: false, sshTarget, remoteCwd, error: getErrorMessage(err), latencyMs: 0 });
+      setResult({ ok: false, sshTarget, remoteCwd, ...(isRemoteHarness ? { executionMode: 'remote-harness' } : {}), error: getErrorMessage(err), latencyMs: 0 });
     } finally {
       setTesting(false);
     }
@@ -54,14 +58,19 @@ function SshConnectionTest({ sshTarget, remoteCwd }: GoalRemoteConfig) {
         )}
       </div>
       {result && !result.ok && <div style={{ color: 'var(--color-danger)' }}>{result.error}</div>}
-      {result?.reuse === 'available' && tr('主连接可用')}
-      {result?.reuse === 'configured' && tr('已配置复用，未确认主连接。请检查 ControlPath 目录和权限。')}
-      {result?.reuse === 'unknown' && tr('无法检测 SSH 复用配置。')}
+      {result?.ok && result.remoteHarness?.available && (
+        <div className="tf-mono" title={result.remoteHarness.binaryPath ?? undefined}>
+          {tr('远端 Codex {0} 就绪', result.remoteHarness.version ?? '')}
+        </div>
+      )}
+      {!isRemoteHarness && result?.reuse === 'available' && tr('主连接可用')}
+      {!isRemoteHarness && result?.reuse === 'configured' && tr('已配置复用，未确认主连接。请检查 ControlPath 目录和权限。')}
+      {!isRemoteHarness && result?.reuse === 'unknown' && tr('无法检测 SSH 复用配置。')}
       {slow && <div>{tr('本次较慢，建议再测一次对比耗时。')}</div>}
-      {(result?.reuse === 'disabled' || slow) && (
+      {!isRemoteHarness && (result?.reuse === 'disabled' || slow) && (
         <details style={{ marginTop: 4 }}>
           <summary style={{ cursor: 'pointer' }}>
-            {result.reuse === 'disabled' ? tr('未启用自动复用 · 查看配置') : tr('对照复用配置')}
+            {result?.reuse === 'disabled' ? tr('未启用自动复用 · 查看配置') : tr('对照复用配置')}
           </summary>
           {tr('若未启用，将以下选项放在 ~/.ssh/config 对应 Host 段开头。已启用则无需重复添加。')}
           <pre className="tf-mono" style={{ whiteSpace: 'pre-wrap', userSelect: 'text', margin: '4px 0' }}>
@@ -96,6 +105,7 @@ export function GoalModal({ goal, focusBackground, goals, autoSpawnedCount, full
     cwd: goal?.cwd ?? '',
     sshTarget: goal?.remote?.sshTarget ?? '',
     remoteCwd: goal?.remote?.remoteCwd ?? '',
+    executionMode: effectiveRemoteExecutionMode(goal?.remote) as RemoteExecutionMode,
     limit: String(goal?.maxAutoSpawns ?? ''),
     concurrency: String(goal?.maxConcurrency ?? ''),
   });
@@ -129,7 +139,13 @@ export function GoalModal({ goal, focusBackground, goals, autoSpawnedCount, full
   const title = draft.title.trim();
   const description = draft.description.trim();
   const cwd = draft.cwd.trim();
-  const remote = draft.ssh ? { sshTarget: draft.sshTarget.trim(), remoteCwd: draft.remoteCwd.trim() } : null;
+  const remote: GoalRemoteConfig | null = draft.ssh
+    ? {
+        sshTarget: draft.sshTarget.trim(),
+        remoteCwd: draft.remoteCwd.trim(),
+        ...(draft.executionMode === 'remote-harness' ? { executionMode: 'remote-harness' } : {}),
+      }
+    : null;
   const limit = parseAutoSpawnLimit(draft.limit);
   const concurrency = parseConcurrencyLimit(draft.concurrency);
   const valid = (!goal || (limit !== undefined && concurrency !== undefined)) && Boolean(title && (remote ? remote.sshTarget && remote.remoteCwd : cwd));
@@ -160,7 +176,8 @@ export function GoalModal({ goal, focusBackground, goals, autoSpawnedCount, full
     if (limit !== goal.maxAutoSpawns) patch.maxAutoSpawns = limit;
     if (concurrency !== goal.maxConcurrency) patch.maxConcurrency = concurrency;
     if (!remote && cwd !== goal.cwd) patch.cwd = cwd;
-    if (remote?.sshTarget !== goal.remote?.sshTarget || remote?.remoteCwd !== goal.remote?.remoteCwd) patch.remote = remote;
+    if (remote?.sshTarget !== goal.remote?.sshTarget || remote?.remoteCwd !== goal.remote?.remoteCwd ||
+        effectiveRemoteExecutionMode(remote) !== effectiveRemoteExecutionMode(goal.remote)) patch.remote = remote;
     if (draft.description !== goal.description && description !== goal.description) {
       // Runs may have finished since the dialog opened.
       let graph;
@@ -290,9 +307,20 @@ export function GoalModal({ goal, focusBackground, goals, autoSpawnedCount, full
                 </div>
                 <SshDirectoryField goals={goals} sshTarget={draft.sshTarget.trim()}
                   remoteCwd={draft.remoteCwd} onChange={remoteCwd => change({ remoteCwd })} />
-                <SshConnectionTest key={JSON.stringify([draft.sshTarget, draft.remoteCwd])}
-                  sshTarget={draft.sshTarget.trim()} remoteCwd={draft.remoteCwd.trim()} />
-                {!fullAccess && <small>{tr('建议在左下角「设置」开启完全权限，便于本机 CLI 访问 SSH 密钥。')}</small>}
+                <div className="tf-segmented tf-link-tabs" role="tablist" aria-label={tr('远端执行方式')}>
+                  {REMOTE_EXECUTION_MODES.map(mode => (
+                    <button key={mode} type="button" role="tab" className="tf-segmented-item"
+                      aria-selected={draft.executionMode === mode} data-active={draft.executionMode === mode}
+                      onClick={() => change({ executionMode: mode })}>
+                      {mode === 'remote-harness' ? tr('远端直接运行执行器') : tr('本机执行器 + SSH')}
+                    </button>
+                  ))}
+                </div>
+                <SshConnectionTest key={JSON.stringify([draft.sshTarget, draft.remoteCwd, draft.executionMode])}
+                  sshTarget={draft.sshTarget.trim()} remoteCwd={draft.remoteCwd.trim()} executionMode={draft.executionMode} />
+                {draft.executionMode === 'remote-harness'
+                  ? <small>{tr('直接在远端主机目录内运行 Codex（首版仅支持 Codex；暂不支持本机图片附件与远端调用 Trifold CLI）。')}</small>
+                  : !fullAccess && <small>{tr('建议在左下角「设置」开启完全权限，便于本机 CLI 访问 SSH 密钥。')}</small>}
               </>
             )}
           </div>

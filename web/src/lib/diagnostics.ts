@@ -1,4 +1,4 @@
-import type { PointConclusion, Run, SessionEventKind } from '../../../shared/types.ts';
+import { effectiveRemoteExecutionMode, supportsRemoteHarness, type GoalRemoteConfig, type Point, type PointConclusion, type Run, type SessionEventKind } from '../../../shared/types.ts';
 import { language, tr, type Message } from './i18n.ts';
 
 export const EVENT_KIND_LABEL: Record<SessionEventKind, Message> = {
@@ -21,10 +21,45 @@ export const SOURCE_LABEL: Record<PointConclusion['source'], Message> = {
   native_import: '导入',
 };
 
-export function terminalResumeCommand(run?: Run): string | null {
+function quotePosix(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+function formatRemoteCd(remoteCwd: string): string {
+  if (remoteCwd === '~') return 'cd -- ~';
+  if (remoteCwd.startsWith('~/')) return `cd -- ~/${quotePosix(remoteCwd.slice(2))}`;
+  return `cd -- ${quotePosix(remoteCwd)}`;
+}
+
+export function terminalResumeCommand(
+  run?: Run,
+  remote?: GoalRemoteConfig | null,
+  point?: Pick<Point, 'harness' | 'nativeSessionId' | 'nativeSessionPath' | 'sessionVersion' | 'conclusion'> | null,
+): string | null {
   const id = run?.nativeSessionId;
   // Imported IDs are untrusted. Only copy a single plain, non-option argument.
   if (!id || !/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(id)) return null;
+  if (remote && effectiveRemoteExecutionMode(remote) === 'remote-harness') {
+    // Fail closed unless the Point still holds this exact remote session binding in the current Goal/domain.
+    // Domain switches (host/mode/local-remote), cross-goal moves, and harness changes detach point.nativeSessionId.
+    if (run.harness !== 'codex') return null;
+    if (!point || point.nativeSessionId !== id || point.harness !== run.harness) return null;
+    if (run.nativeSessionPath || point.nativeSessionPath || run.model === 'native' ||
+        typeof point.sessionVersion !== 'number' || point.sessionVersion < 1) {
+      return null;
+    }
+    if (!/^[A-Za-z0-9][A-Za-z0-9._@:[\]/-]*$/.test(remote.sshTarget)) return null;
+    const cmd = `${formatRemoteCd(remote.remoteCwd)} && codex resume ${id}`;
+    return `ssh -t -- ${remote.sshTarget} ${quotePosix(cmd)}`;
+  }
+  // Harnesses that can run remotely (currently Codex) must prove local provenance on a local/local-ssh Goal
+  // (either a verified local transcript path, or an active current binding on this Point) so detached remote-host
+  // runs after clearing `remote`, switching modes, or moving Goals never produce misleading local resume commands.
+  if (supportsRemoteHarness(run.harness)) {
+    const provenLocal = Boolean(run.nativeSessionPath) ||
+      Boolean(point && point.nativeSessionId === id && point.harness === run.harness);
+    if (!provenLocal) return null;
+  }
   switch (run.harness) {
     case 'codex': return `codex resume ${id}`;
     case 'claude': return `claude --resume ${id}`;
@@ -110,8 +145,13 @@ function explain(text: string) {
   return label(text)
     .replace(/^「(.+)」：(.+)，以运行遥测为准$/, (_, title, reason) => `“${title}”: ${label(reason)} Check run metrics for actual usage.`)
     .replace(/^(.+)，注入摘要 \+ 按需 read-session$/, (_, reason) => `${label(reason)}. Use the summary and read-session as needed.`)
-    .replace(/^(?:(.+)，)?新建洁净会话(（隔离上下文，通过上游摘要 \+ 按需 read-session 组织）)?$/, (_, reason, inputs) =>
-      (reason ? label(reason) + '. ' : '') + 'Start a fresh session' + (inputs ? ' with summaries and on-demand reads.' : ''));
+    .replace(/^(.+)，远端执行模式直接内联摘要$/, (_, reason) => `${label(reason)}. Remote harness mode inlines the summary directly.`)
+    .replace(/^(?:(.+)，)?新建洁净会话(（隔离上下文，通过上游摘要 \+ 按需 read-session 组织）|（隔离上下文，直接内联上游摘要）)?$/, (_, reason, inputs) =>
+      (reason ? label(reason) + '. ' : '') + 'Start a fresh session' + (
+        inputs === '（隔离上下文，直接内联上游摘要）'
+          ? ' with inline upstream summaries.'
+          : inputs ? ' with summaries and on-demand reads.' : ''
+      ));
 }
 
 /** The server's own words, in the terms this interface uses. Reasons saved earlier keep the old ones. */

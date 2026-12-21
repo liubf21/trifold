@@ -196,7 +196,7 @@ function markContextChanged(store: StoreLike, points: Point[], codes: readonly S
         staleReason: mergeReason(current.staleReason, reason),
         bumpVersion: true,
       });
-    } else if (current.nativeSessionId && (['stale', 'failed', 'needs_human'].includes(current.status) ||
+    } else if (current.nativeSessionId && (['pending', 'stale', 'failed', 'needs_human'].includes(current.status) ||
         (current.status === 'done' && descriptionOnly))) {
       const nextCodes = mergeStaleCodes(current.staleCodes, codes);
       const nextReason = mergeReason(current.staleReason, reason);
