@@ -30,7 +30,7 @@ Root constitution for AI agents working in or operating Trifold. Keep this file 
 3. **Public npm registry only**: Every `"resolved"` URL in `package-lock.json` MUST start with `https://registry.npmjs.org/`.
 4. **Never mutate live `~/.trifold` in tests**: Always isolate test data dirs and use ephemeral ports.
 5. **Respect file ownership in parallel runs**: As a Point worker, edit ONLY files owned by your brief.
-6. **PR-only `main`**: Changes reach `main` via PR after CI passes and review threads resolve; never commit, push, or force-push `main`, and sign off commits (`git commit -s`). Never infer unapproved external or irreversible actions (push/PR, merge, release); a human may explicitly authorize a bounded chain at once, pausing if CI, review, or scope deviates.
+6. **PR-only `main`**: Changes reach `main` via PR after CI passes and review threads resolve; never commit, push, or force-push `main`, and sign off commits (`git commit -s`). Never infer unapproved external or irreversible actions (push/PR, merge, tag or publish); a human may explicitly authorize a bounded chain at once, pausing if CI, review, or scope deviates.
 
 ## 3. Where to Read Details (Before Acting)
 
