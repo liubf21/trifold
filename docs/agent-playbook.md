@@ -363,7 +363,7 @@ Omit `--desktop-only` for responsive changes. The full gate is `npm run build:we
 
 #### Local npm acceptance
 
-`npm run test:pack` is separate from `npm test`. It builds and installs the tarball offline, checking the CLI, UI, MCP and Skill. Inspect `npm pack --dry-run --json` against the [allowlist](../package.json). Keep [README-zh-CN.md](../README-zh-CN.md) as the real file and the dotted name as a relative symlink.
+`npm run test:pack` is separate from `npm test`. It builds and installs the tarball offline, checking the CLI, UI, MCP and Skill. Inspect `npm pack --dry-run --json` against the [allowlist](../package.json).
 
 ### 3.4 End-to-End Verification & Public-Safety Pre-Push Checklist
 

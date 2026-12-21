@@ -129,11 +129,6 @@ The [portable Skill](./skills/trifold/SKILL.md) teaches workers how to read evid
 
 If an investigation is already underway, select **Import sessions** in the sidebar to import an eligible local Antigravity, Claude Code, Codex, Cursor or DSH transcript as a Point, inspect past tool calls, and continue the work.
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/liubf21/trifold/main/docs/assets/trifold-hero-dark-en.png">
-  <img src="https://raw.githubusercontent.com/liubf21/trifold/main/docs/assets/trifold-hero-en.png" alt="The Billing v2 graph connects a webhook audit, a checkout benchmark, and a rollout decision to one migration runbook">
-</picture>
-
 ## Research Directions
 
 Trifold is both a usable local tool and an open testbed for graph-native agent orchestration. Active research tracks live in GitHub Issues:
