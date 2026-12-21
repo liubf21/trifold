@@ -5417,10 +5417,32 @@ console.log(JSON.stringify({type:'turn.completed',usage:{input_tokens:180000,cac
   assert.equal(resumedSaved.usage?.inputTokens, 60000);
   assert.equal(resumedSaved.usage?.contextTokens, 58100);
   assert.equal(resumedSaved.usage?.contextWindow, 258400);
+
+  // A failed fork whose child rollout copies the parent's token_count rows must NOT inherit stale parent context.
+  const child = store.createPoint({ goalId, taskId, title: 'Codex fork fail', prompt: 'Fork', dependsOn: [point.id] }).point;
+  const childRollout = join(dir, 'rollout-2026-02-01T00-01-00-ctx-fork.jsonl');
+  const done3 = new Promise<void>(resolve => {
+    const publish = bus.publish.bind(bus);
+    bus.publish = e => {
+      publish(e);
+      if (e.type === 'run.completed' && e.pointId === child.id) { bus.publish = publish; resolve(); }
+    };
+  });
+  writeFileSync(bin, `#!/usr/bin/env node
+require('node:fs').copyFileSync(${JSON.stringify(rollout)}, ${JSON.stringify(childRollout)});
+console.log(JSON.stringify({type:'thread.started',thread_id:'ctx-fork'}));
+console.log(JSON.stringify({type:'turn.failed',error:{message:'network error'}}));
+process.exit(1);
+`, { mode: 0o755 });
+  const failedFork = await runner.startPointRun({ pointId: child.id, inheritStrategy: 'fork' });
+  await done3;
+  const failedForkSaved = store.getRun(failedFork.run.id)!;
+  assert.equal(failedForkSaved.usage?.contextTokens, undefined);
+  assert.equal(failedForkSaved.usage?.contextWindow, undefined);
 });
 
 test('Claude Code tracks latest main-thread contextTokens and modelUsage contextWindow without leaking subagent or zero rows', async t => {
-  const { goalId, taskId, store, bin, runner, completed } = fixture(t, 'TRIFOLD_CLAUDE_BIN');
+  const { goalId, taskId, store, bus, bin, runner, completed } = fixture(t, 'TRIFOLD_CLAUDE_BIN');
   store.updateSettings({ permissionMode: 'full-access' });
   const { point } = store.createPoint({ goalId, taskId, harness: 'claude', title: 'Claude ctx', prompt: 'Check' });
   writeFileSync(bin, `#!/usr/bin/env node
@@ -5433,14 +5455,37 @@ send({type:'assistant',message:{content:[],usage:{input_tokens:0,cache_read_inpu
 send({type:'result',subtype:'success',is_error:false,result:'Final',
   usage:{input_tokens:300,cache_read_input_tokens:65000,cache_creation_input_tokens:6200,output_tokens:130},
   modelUsage:{'model-main':{contextWindow:200000},'model-helper':{contextWindow:128000}}});
+send({type:'result',subtype:'success',is_error:false,result:'Final',
+  usage:{input_tokens:10,cache_read_input_tokens:0,cache_creation_input_tokens:0,output_tokens:5},
+  model_usage_since_last_result:{'model-helper':{inputTokens:10,outputTokens:5,contextWindow:128000,costUSD:0.01}}});
 `, { mode: 0o755 });
   const { run } = await runner.startPointRun({ pointId: point.id, harness: 'claude' });
   await completed;
   const saved = store.getRun(run.id)!;
   assert.equal(saved.status, 'done', saved.error ?? '');
-  assert.equal(saved.usage?.inputTokens, 71500);
+  assert.equal(saved.usage?.inputTokens, 71510);
   assert.equal(saved.usage?.contextTokens, 46400);
   assert.equal(saved.usage?.contextWindow, 200000);
+
+  // A Claude run whose only reported window is a helper model does not attribute it to the main sessionModel.
+  const helperOnly = store.createPoint({ goalId, taskId, harness: 'claude', title: 'Claude helper only', prompt: 'Check' }).point;
+  const doneHelper = new Promise<void>(resolve => {
+    const publish = bus.publish.bind(bus);
+    bus.publish = e => {
+      publish(e);
+      if (e.type === 'run.completed' && e.pointId === helperOnly.id) { bus.publish = publish; resolve(); }
+    };
+  });
+  writeFileSync(bin, `#!/usr/bin/env node
+const send = row => console.log(JSON.stringify(row));
+send({type:'system',subtype:'init',session_id:'cl-helper',model:'model-main'});
+send({type:'result',subtype:'success',is_error:false,result:'OK',
+  usage:{input_tokens:10,output_tokens:5},
+  model_usage_since_last_result:{'model-helper':{inputTokens:10,outputTokens:5,contextWindow:128000,costUSD:0.01}}});
+`, { mode: 0o755 });
+  const helperRun = await runner.startPointRun({ pointId: helperOnly.id, harness: 'claude' });
+  await doneHelper;
+  assert.equal(store.getRun(helperRun.run.id)?.usage?.contextWindow, undefined);
 
   // Native Claude transcript import extracts latest main-thread contextTokens and ignores sidechains/subagents.
   const dir = mkdtempSync(join(tmpdir(), 'trifold-claude-ctx-'));
@@ -5530,4 +5575,18 @@ console.log(JSON.stringify({event:'result',conversation_id:${JSON.stringify(sess
   assert.equal(ledger?.usage.cachedInputTokens, 43000);
   assert.equal(ledger?.usage.uncachedInputTokens, 27000);
   assert.equal(ledger?.usage.observed.hitRate, 2);
+
+  // camelCase and Gemini-style token keys agree between readAgyTranscriptUsage and parseAgyNativeTranscript.
+  const altPath = join(transcriptDir, 'alt-transcript.jsonl');
+  writeFileSync(altPath, [
+    JSON.stringify({ created_at: now, type: 'PLANNER_RESPONSE', inputTokens: 100, outputTokens: 5, content: 'A' }),
+    JSON.stringify({ created_at: now, type: 'PLANNER_RESPONSE', promptTokenCount: 25, cachedContentTokenCount: 100, candidatesTokenCount: 8, content: 'B' }),
+  ].join('\n') + '\n');
+  assert.deepEqual(readAgyTranscriptUsage(altPath), {
+    cumulative: { inputTokens: 225, cachedInputTokens: 100, cacheWriteTokens: 0, outputTokens: 13 },
+    contextTokens: 125,
+  });
+  assert.deepEqual(extractUsageFromEvents(parseAgyNativeTranscript(altPath)), {
+    inputTokens: 225, cachedInputTokens: 100, outputTokens: 13, contextTokens: 125,
+  });
 });

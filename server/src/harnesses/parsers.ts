@@ -327,6 +327,33 @@ function agyUsage(row: Row, fallback?: Row): RunUsage | undefined {
   return counts;
 }
 
+interface AgyUsageAccumulator {
+  summed?: RunUsage;
+  contextTokens?: number;
+  contextWindow?: number;
+}
+
+function accumulateAgyRow(acc: AgyUsageAccumulator, row: Row): boolean {
+  const step = agyUsage({ usage: row });
+  if (!step || (step.inputTokens === undefined && step.cachedInputTokens === undefined && step.outputTokens === undefined)) {
+    return false;
+  }
+  const prev = acc.summed;
+  acc.summed = {
+    ...(prev?.inputTokens !== undefined || step.inputTokens !== undefined
+      ? { inputTokens: (prev?.inputTokens ?? 0) + (step.inputTokens ?? 0) } : {}),
+    ...(prev?.cachedInputTokens !== undefined || step.cachedInputTokens !== undefined
+      ? { cachedInputTokens: (prev?.cachedInputTokens ?? 0) + (step.cachedInputTokens ?? 0) } : {}),
+    ...(prev?.cacheWriteTokens !== undefined || step.cacheWriteTokens !== undefined
+      ? { cacheWriteTokens: (prev?.cacheWriteTokens ?? 0) + (step.cacheWriteTokens ?? 0) } : {}),
+    ...(prev?.outputTokens !== undefined || step.outputTokens !== undefined
+      ? { outputTokens: (prev?.outputTokens ?? 0) + (step.outputTokens ?? 0) } : {}),
+  };
+  if (step.inputTokens && step.inputTokens > 0) acc.contextTokens = step.inputTokens;
+  if (step.contextWindow !== undefined) acc.contextWindow = step.contextWindow;
+  return true;
+}
+
 export function readAgyTranscriptUsage(filePath: string): RolloutUsageSnapshot | null {
   if (!filePath.endsWith('.jsonl')) return null;
   let textContent: string;
@@ -336,28 +363,21 @@ export function readAgyTranscriptUsage(filePath: string): RolloutUsageSnapshot |
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
     throw error;
   }
-  let inputTokens = 0, cachedInputTokens = 0, cacheWriteTokens = 0, outputTokens = 0;
-  let seen = false;
-  let contextTokens: number | undefined;
-  let contextWindow: number | undefined;
+  const acc: AgyUsageAccumulator = {};
   for (const line of textContent.split('\n')) {
-    if (!line.includes('tokens') && !line.includes('token_count')) continue;
-    const row = decode(line);
-    const step = agyUsage({ usage: row });
-    if (!step || (step.inputTokens === undefined && step.cachedInputTokens === undefined && step.outputTokens === undefined)) continue;
-    seen = true;
-    inputTokens += step.inputTokens ?? 0;
-    cachedInputTokens += step.cachedInputTokens ?? 0;
-    cacheWriteTokens += step.cacheWriteTokens ?? 0;
-    outputTokens += step.outputTokens ?? 0;
-    if (step.inputTokens && step.inputTokens > 0) contextTokens = step.inputTokens;
-    if (step.contextWindow !== undefined) contextWindow = step.contextWindow;
+    if (!line.trim()) continue;
+    accumulateAgyRow(acc, decode(line));
   }
-  if (!seen) return null;
+  if (!acc.summed) return null;
   return {
-    cumulative: { inputTokens, cachedInputTokens, cacheWriteTokens, outputTokens },
-    ...(contextTokens !== undefined ? { contextTokens } : {}),
-    ...(contextWindow !== undefined ? { contextWindow } : {}),
+    cumulative: {
+      inputTokens: acc.summed.inputTokens ?? 0,
+      cachedInputTokens: acc.summed.cachedInputTokens ?? 0,
+      cacheWriteTokens: acc.summed.cacheWriteTokens ?? 0,
+      outputTokens: acc.summed.outputTokens ?? 0,
+    },
+    ...(acc.contextTokens !== undefined ? { contextTokens: acc.contextTokens } : {}),
+    ...(acc.contextWindow !== undefined ? { contextWindow: acc.contextWindow } : {}),
   };
 }
 
@@ -942,27 +962,10 @@ export function parseAgyNativeTranscript(filePath: string): SessionEvent[] {
 }
 
 function parseAgyText(transcript: string): SessionEvent[] {
-  let summed: RunUsage | undefined;
-  let lastContextTokens: number | undefined;
-  let contextWindow: number | undefined;
+  const acc: AgyUsageAccumulator = {};
   let usageTimestamp = '';
   const events = nativeEvents('agy', transcript, (row, now) => {
-    const step = agyUsage({ usage: row });
-    if (step && (step.inputTokens !== undefined || step.cachedInputTokens !== undefined || step.outputTokens !== undefined)) {
-      summed = {
-        ...(summed?.inputTokens !== undefined || step.inputTokens !== undefined
-          ? { inputTokens: (summed?.inputTokens ?? 0) + (step.inputTokens ?? 0) } : {}),
-        ...(summed?.cachedInputTokens !== undefined || step.cachedInputTokens !== undefined
-          ? { cachedInputTokens: (summed?.cachedInputTokens ?? 0) + (step.cachedInputTokens ?? 0) } : {}),
-        ...(summed?.cacheWriteTokens !== undefined || step.cacheWriteTokens !== undefined
-          ? { cacheWriteTokens: (summed?.cacheWriteTokens ?? 0) + (step.cacheWriteTokens ?? 0) } : {}),
-        ...(summed?.outputTokens !== undefined || step.outputTokens !== undefined
-          ? { outputTokens: (summed?.outputTokens ?? 0) + (step.outputTokens ?? 0) } : {}),
-      };
-      if (step.inputTokens && step.inputTokens > 0) lastContextTokens = step.inputTokens;
-      if (step.contextWindow !== undefined) contextWindow = step.contextWindow;
-      usageTimestamp = now;
-    }
+    if (accumulateAgyRow(acc, row)) usageTimestamp = now;
     const events: Event[] = [];
     if (row.thinking) events.push(event(now, 'thinking', 'Thinking', row.thinking));
     if (row.content) {
@@ -980,11 +983,11 @@ function parseAgyText(transcript: string): SessionEvent[] {
     }
     return events;
   });
-  const finalUsage = summed || lastContextTokens !== undefined || contextWindow !== undefined
+  const finalUsage = acc.summed || acc.contextTokens !== undefined || acc.contextWindow !== undefined
     ? {
-      ...summed,
-      ...(lastContextTokens !== undefined ? { contextTokens: lastContextTokens } : {}),
-      ...(contextWindow !== undefined ? { contextWindow } : {}),
+      ...acc.summed,
+      ...(acc.contextTokens !== undefined ? { contextTokens: acc.contextTokens } : {}),
+      ...(acc.contextWindow !== undefined ? { contextWindow: acc.contextWindow } : {}),
     }
     : undefined;
   if (finalUsage) {

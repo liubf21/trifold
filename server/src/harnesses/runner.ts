@@ -476,7 +476,9 @@ function stream(args: Invocation, markFirstEvent: () => void) {
     if (args.harness !== 'dsh') {
       if (frame.contextTokens !== undefined) lastContextTokens = frame.contextTokens;
       if (frame.usage?.contextTokens !== undefined) lastContextTokens = frame.usage.contextTokens;
-      const reportedWindow = frame.usage?.contextWindow ?? (sessionModel ? frame.contextWindows?.[sessionModel] : undefined);
+      const reportedWindow = args.harness === 'claude' && sessionModel && frame.contextWindows
+        ? frame.contextWindows[sessionModel]
+        : (sessionModel ? frame.contextWindows?.[sessionModel] : undefined) ?? frame.usage?.contextWindow;
       if (reportedWindow !== undefined) lastContextWindow = reportedWindow;
     }
     if (args.harness === 'dsh' && frame.usage) {
@@ -484,6 +486,8 @@ function stream(args: Invocation, markFirstEvent: () => void) {
     } else if (frame.usage && !frame.step) {
       const previous = result.usage;
       result.usage = { ...frame.usage };
+      // For Claude, lastContextWindow is authoritative so a helper-only follow-up result never replaces or leaks a window.
+      if (args.harness === 'claude' && sessionModel && frame.contextWindows) delete result.usage.contextWindow;
       // Claude Code takes another turn, with its own result row, when a background task ends.
       if (args.harness === 'claude' && previous) {
         for (const key of [...tokenKeys, 'costUsd'] as const) {
@@ -973,7 +977,7 @@ export class HarnessRunner implements HarnessRunnerLike {
         }
         // The leader is gone, but a tool child in its group may not be: clean the group before `finish` releases it.
         if (active) terminate(active.child, 'SIGKILL');
-        this.finish(run, point, result, active, baselinePath, baseline);
+        this.finish(run, point, result, active, baseline);
       })
       .catch(error => console.error('Failed to finalize run', run.id, error));
     if (active) active.finished = finished;
@@ -984,7 +988,7 @@ export class HarnessRunner implements HarnessRunnerLike {
 
   private finish(
     run: Run, initial: Point, result: Result, active: Active | undefined,
-    baselinePath: string | null = null, baseline: CumulativeTokenCounts | null = null,
+    baseline: CumulativeTokenCounts | null = null,
   ) {
     const { stopping: stopped = false, shutdown = false, interrupted = false } = active ?? {};
     const { store, eventBus } = this.options;
@@ -1008,8 +1012,7 @@ export class HarnessRunner implements HarnessRunnerLike {
       if ((run.harness === 'codex' || run.harness === 'agy') && path) {
         try {
           const snapshot = run.harness === 'codex' ? readCodexRolloutUsage(path) : readAgyTranscriptUsage(path);
-          const sameFile = baselinePath !== null && path === baselinePath;
-          const grew = snapshot !== null && (!sameFile || snapshot.cumulative.inputTokens > (baseline?.inputTokens ?? 0));
+          const grew = snapshot !== null && (!baseline || snapshot.cumulative.inputTokens > baseline.inputTokens);
           if (snapshot && grew && (snapshot.contextTokens !== undefined || snapshot.contextWindow !== undefined)) {
             result.usage = {
               ...result.usage,
