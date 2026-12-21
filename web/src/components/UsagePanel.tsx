@@ -35,7 +35,8 @@ export function useUsageLedger(snapshot: GoalGraphSnapshot | null) {
 }
 
 const compactTokens = new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 });
-const compact = (n: number) => compactTokens.format(n).replace('K', 'k');
+export const formatCompactTokens = (n: number) => compactTokens.format(n).replace('K', 'k');
+const compact = formatCompactTokens;
 const percent = (rate: number) => (rate * 100).toFixed(1) + '%';
 
 export function usageBadge(usage?: UsageSummary) {

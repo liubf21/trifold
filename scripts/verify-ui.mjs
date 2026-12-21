@@ -260,7 +260,7 @@ function seed({ store, eventBus }, home) {
     });
   }
   store.updateRun(trace.id, { status: 'done', endedAt: now,
-    usage: { inputTokens: 1234567, outputTokens: 9821, cachedInputTokens: 555555, costUsd: 1.23 } });
+    usage: { inputTokens: 1234567, outputTokens: 9821, cachedInputTokens: 555555, contextTokens: 46231, contextWindow: 258400, costUsd: 1.23 } });
   store.updatePointRuntime(session.id, {
     status: 'done', lastRunId: trace.id, nativeSessionId: trace.nativeSessionId,
     conclusion: {
@@ -2531,6 +2531,8 @@ function createPageChecks(fixture, width, height) {
     await audit('session index', () => rows() === 200 && !!find('.tf-timeline', '200 / 204'));
     check(!!find('.tf-run-telemetry span[title*="当前已加载的时间线事件"]', '报错 1 次') &&
       !find('.tf-run-telemetry span', '工具'), 'Timeline errors must be scoped and visible without tool calls');
+    const contextDd = find('.tf-run-telemetry dd[title="46,231 / 258,400 Token"]', '46.2k / 258.4k (17.9%)');
+    check(!!contextDd && !!find('.tf-run-telemetry dt', '上下文'), 'Single-request context window must appear in RunTelemetry');
     await click('.tf-timeline-tools button', '全部轨迹');
     const more = '加载全部（剩余 5 条）';
     await audit('session first page', () => rows() === 200 && !!find('.tf-timeline button', more));

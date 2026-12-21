@@ -154,8 +154,8 @@ test('DSH uses stdin, correct policy, exact resume/append, fresh on fork, and re
   assert.ok(events.some(e => e.kind === 'thinking'));
   assert.ok(events.some(e => e.toolName === 'bash' && e.title.includes('pwd')));
   assert.ok(events.some(e => e.kind === 'tool_result' && e.status === 'error'));
-  const { inputTokens, cachedInputTokens, cacheWriteTokens, outputTokens, costUsd } = first.usage!;
-  assert.deepEqual([inputTokens, cachedInputTokens, cacheWriteTokens, outputTokens, costUsd], [720, 400, 20, 100, undefined]);
+  const { inputTokens, cachedInputTokens, cacheWriteTokens, outputTokens, contextTokens, costUsd } = first.usage!;
+  assert.deepEqual([inputTokens, cachedInputTokens, cacheWriteTokens, outputTokens, contextTokens, costUsd], [720, 400, 20, 100, 300, undefined]);
   store.updateSettings({ permissionMode: 'full-access' });
   const resumed = await run(a.id, { mode: 'resume' });
   assert.equal(resumed.sessionStrategy, 'resume_self');
@@ -206,7 +206,10 @@ test('DSH never extracts intermediate text after a protocol failure or fabricate
     const expected = name === 'missing' ? 'done' : 'failed';
     assert.equal(result.status, expected, name);
     assert.equal(store.getPoint(point.id)?.status, expected);
-    if (name === 'missing') assert.equal(result.usage?.inputTokens, undefined);
+    if (name === 'missing') {
+      assert.equal(result.usage?.inputTokens, undefined);
+      assert.equal(result.usage?.contextTokens, undefined);
+    }
     if (name === 'driver') assert.match(result.error!, /bad driver/);
   }
 });
