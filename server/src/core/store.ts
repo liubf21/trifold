@@ -5,17 +5,19 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { SQLInputValue, SQLOutputValue } from 'node:sqlite';
 import type {
-  CreateGoalInput, CreatePointInput, CreateRunInput, CreateTaskInput, MovePointInput, MovePointResult, StoreLike,
+  CreateGoalInput, CreatePointInput, CreateRunInput, CreateTaskInput, MovePointInput, MovePointResult,
+  MoveTaskInput, MoveTaskResult, StoreLike,
   UpdateGoalInput, UpdatePointInput, UpdatePointRuntimeInput, UpdateRunInput, UpdateSettingsInput,
 } from '../../../shared/interfaces.ts';
 import {
-  AUTO_SPAWNS, FRESH_REASONS, HARNESSES, isAutoSpawnLimit, isHarness, isReasoningEffort, parseAutoSpawnLimit, PERMISSION_MODES, supportsSeparateEffort,
+  AUTO_SPAWNS, CONCURRENCY, FRESH_REASONS, HARNESSES, isAutoSpawnLimit, isConcurrencyLimit, isHarness, isReasoningEffort, parseAutoSpawnLimit,
+  parseConcurrencyLimit, PERMISSION_MODES, supportsSeparateEffort,
   type CrossReadRecord, type Edge, type FreshReason, type Goal, type GoalGraphSnapshot, type GoalUsageLedger, type GoalUsageSummary,
   type HarnessKind, type PermissionMode, type Point, type ReasoningEffort, type Run, type StaleCode, type Task, type TrifoldSettings, type UsageSummary,
 } from '../../../shared/types.ts';
 import { InvalidRemoteConfigError, normalizeGoalRemote } from '../harnesses/ssh.ts';
 import { hasCompactionEvent, removeRunEvents } from './events.ts';
-import { EdgeConflictError, invalidateAddedPrerequisite, propagateStale, questionId, wouldCreateCycle } from './graph.ts';
+import { EdgeConflictError, invalidateAddedPrerequisite, propagateStale, propagateStaleOutside, questionId, wouldCreateCycle } from './graph.ts';
 
 export { InvalidRemoteConfigError };
 
@@ -36,7 +38,7 @@ export class PointRunConflictError extends Error {}
 
 const id = (prefix: string) => prefix + '_' + randomBytes(4).toString('hex');
 const now = () => new Date().toISOString();
-const jsonColumns = new Set(['conclusion', 'pendingQuestion', 'usage', 'upstreamVersions', 'remote', 'staleCodes']);
+const jsonColumns = new Set(['conclusion', 'pendingQuestion', 'decisions', 'answer', 'usage', 'upstreamVersions', 'remote', 'staleCodes']);
 
 function normalizeStalePatch<T extends { staleReason?: string | null; staleCodes?: StaleCode[] }>(input: T): T {
   if (input.staleCodes !== undefined) {
@@ -51,6 +53,8 @@ const goalFlags = ['autoAdvance', 'pinned', 'archived'] as const;
 const harnessCheck = `CHECK(harness IN (${HARNESSES.map(kind => `'${kind}'`).join(',')}))`;
 const spawnLimitColumn = `maxAutoSpawns INTEGER NOT NULL DEFAULT ${AUTO_SPAWNS.default}
   CHECK(maxAutoSpawns BETWEEN ${AUTO_SPAWNS.min} AND ${AUTO_SPAWNS.max})`;
+const concurrencyColumn = `maxConcurrency INTEGER NOT NULL DEFAULT ${CONCURRENCY.default}
+  CHECK(maxConcurrency BETWEEN ${CONCURRENCY.min} AND ${CONCURRENCY.max})`;
 const permissionModeSet = new Set<string>(PERMISSION_MODES);
 
 function parseEffort(value: unknown): ReasoningEffort | null {
@@ -210,7 +214,7 @@ export class TrifoldStore implements StoreLike {
         model TEXT, status TEXT NOT NULL DEFAULT 'pending'
           CHECK(status IN ('pending','running','needs_human','done','stale','failed')),
         locked_by_human INTEGER NOT NULL DEFAULT 0, conclusion TEXT, pendingQuestion TEXT, staleReason TEXT,
-        staleCodes TEXT NOT NULL DEFAULT '[]',
+        staleCodes TEXT NOT NULL DEFAULT '[]', decisions TEXT NOT NULL DEFAULT '[]',
         version INTEGER NOT NULL DEFAULT 1, activeRunId TEXT, lastRunId TEXT, spawnedByRunId TEXT,
         nativeSessionId TEXT, nativeSessionPath TEXT, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL,
         UNIQUE(goalId, id), FOREIGN KEY(goalId, taskId) REFERENCES tasks(goalId, id) ON DELETE CASCADE
@@ -227,7 +231,7 @@ export class TrifoldStore implements StoreLike {
         mode TEXT NOT NULL CHECK(mode IN ('fresh','resume')),
         status TEXT NOT NULL DEFAULT 'running' CHECK(status IN ('running','done','failed','stopped','interrupted')),
         pid INTEGER, nativeSessionId TEXT, nativeSessionPath TEXT, eventsPath TEXT NOT NULL,
-        compiledPrompt TEXT NOT NULL, error TEXT, usage TEXT, startedAt TEXT NOT NULL, endedAt TEXT,
+        compiledPrompt TEXT NOT NULL, answer TEXT, error TEXT, usage TEXT, startedAt TEXT NOT NULL, endedAt TEXT,
         FOREIGN KEY(goalId, pointId) REFERENCES points(goalId, id) ON DELETE CASCADE
       ) STRICT;
       CREATE INDEX IF NOT EXISTS runs_by_point ON runs(pointId, startedAt);
@@ -264,6 +268,8 @@ export class TrifoldStore implements StoreLike {
         ALTER TABLE goals DROP COLUMN oldMaxAutoSpawns;
       `);
     }
+    // Goals from before the setting keep the three slots they always had.
+    if (!goalColumns.has('maxConcurrency')) this.db.exec(`ALTER TABLE goals ADD COLUMN ${concurrencyColumn}`);
     if (!goalColumns.has('remote')) this.db.exec('ALTER TABLE goals ADD COLUMN remote TEXT');
     if (goalColumns.has('version')) this.db.exec('ALTER TABLE goals DROP COLUMN version');
     // Legacy databases stored pinned as a bare 1 flag; assign distinct pin ranks preserving current order.
@@ -290,12 +296,16 @@ export class TrifoldStore implements StoreLike {
       this.db.exec("ALTER TABLE points ADD COLUMN staleCodes TEXT NOT NULL DEFAULT '[]'");
       this.backfillLegacyStaleCodes();
     }
+    if (!pointColumns.has('decisions')) {
+      this.db.exec("ALTER TABLE points ADD COLUMN decisions TEXT NOT NULL DEFAULT '[]'");
+    }
     if (pointColumns.has('sessionGoalVersion')) this.db.exec('ALTER TABLE points DROP COLUMN sessionGoalVersion');
     const runColumns = this.columns('runs');
     if (!runColumns.has('pointVersion')) {
       this.db.exec('ALTER TABLE runs ADD COLUMN pointVersion INTEGER NOT NULL DEFAULT 0');
     }
     if (runColumns.has('goalVersion')) this.db.exec('ALTER TABLE runs DROP COLUMN goalVersion');
+    if (!runColumns.has('answer')) this.db.exec('ALTER TABLE runs ADD COLUMN answer TEXT');
     if (!runColumns.has('sessionStrategy')) {
       this.db.exec('ALTER TABLE runs ADD COLUMN sessionStrategy TEXT');
     }
@@ -504,7 +514,10 @@ export class TrifoldStore implements StoreLike {
       values.push(value !== null && jsonColumns.has(name) ? JSON.stringify(value) : value as SQLInputValue);
     }
     if (table !== 'runs') {
-      fields.push('updatedAt = ?');
+      // A write never leaves a Point its time, not even the second of two in one millisecond: `baseUpdatedAt` tells
+      // the Point an edit was made on from a later one by it.
+      fields.push(table === 'points'
+        ? "updatedAt = MAX(?, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', updatedAt, '+0.001 seconds'), ''))" : 'updatedAt = ?');
       values.push(now());
     }
     if (bumpVersion) fields.push('version = version + 1');
@@ -520,6 +533,7 @@ export class TrifoldStore implements StoreLike {
     const defaultEffort = parseEffort(map.get('defaultEffort')) ?? defaultEnvEffort();
     const permissionMode = parsePermissionMode(map.get('permissionMode')) ?? defaultEnvPermissionMode();
     const maxAutoSpawns = parseAutoSpawnLimit(map.get('maxAutoSpawns')) ?? AUTO_SPAWNS.default;
+    const maxConcurrency = parseConcurrencyLimit(map.get('maxConcurrency')) ?? CONCURRENCY.default;
     const defaultModels: Partial<Record<HarnessKind, string>> = {};
     const rawModels = map.get('defaultModels');
     if (rawModels) {
@@ -531,10 +545,10 @@ export class TrifoldStore implements StoreLike {
         }
       } catch { /* Ignore corrupted setting JSON and fall back cleanly. */ }
     }
-    return { defaultHarness, defaultEffort, defaultModels, permissionMode, maxAutoSpawns };
+    return { defaultHarness, defaultEffort, defaultModels, permissionMode, maxAutoSpawns, maxConcurrency };
   }
 
-  updateSettings(input: UpdateSettingsInput & { maxAutoSpawns?: number }): TrifoldSettings {
+  updateSettings(input: UpdateSettingsInput & { maxAutoSpawns?: number; maxConcurrency?: number }): TrifoldSettings {
     return this.transaction(() => {
       const current = this.getSettings();
       const timestamp = now();
@@ -559,6 +573,10 @@ export class TrifoldStore implements StoreLike {
       if (input.maxAutoSpawns !== undefined) {
         if (!isAutoSpawnLimit(input.maxAutoSpawns)) throw new Error('Invalid maxAutoSpawns');
         upsert.run('maxAutoSpawns', String(input.maxAutoSpawns), timestamp);
+      }
+      if (input.maxConcurrency !== undefined) {
+        if (!isConcurrencyLimit(input.maxConcurrency)) throw new Error('Invalid maxConcurrency');
+        upsert.run('maxConcurrency', String(input.maxConcurrency), timestamp);
       }
       if (input.defaultModels !== undefined) {
         const next: Partial<Record<HarnessKind, string>> = { ...current.defaultModels };
@@ -609,10 +627,12 @@ export class TrifoldStore implements StoreLike {
     const goalId = id('g');
     const remote = normalizeGoalRemote(input.remote);
     const cwd = input.cwd?.trim() || (remote ? this.remoteScratch(goalId) : process.cwd());
+    const settings = this.getSettings();
     return this.one<Goal>(`
-      INSERT INTO goals (id, title, description, cwd, remote, createdAt, updatedAt, maxAutoSpawns)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`, goalId, input.title, input.description ?? '',
-      cwd, remote ? JSON.stringify(remote) : null, timestamp, timestamp, input.maxAutoSpawns ?? this.getSettings().maxAutoSpawns)!;
+      INSERT INTO goals (id, title, description, cwd, remote, createdAt, updatedAt, maxAutoSpawns, maxConcurrency)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`, goalId, input.title, input.description ?? '',
+      cwd, remote ? JSON.stringify(remote) : null, timestamp, timestamp,
+      input.maxAutoSpawns ?? settings.maxAutoSpawns, input.maxConcurrency ?? settings.maxConcurrency)!;
   }
 
   updateGoal(key: string, input: UpdateGoalInput): Goal | null {
@@ -626,7 +646,7 @@ export class TrifoldStore implements StoreLike {
     } else {
       patch.cwd = cwd || undefined;
     }
-    return this.update<Goal>('goals', key, patch, ['title', 'description', 'cwd', 'remote', 'maxAutoSpawns', ...goalFlags]);
+    return this.update<Goal>('goals', key, patch, ['title', 'description', 'cwd', 'remote', 'maxAutoSpawns', 'maxConcurrency', ...goalFlags]);
   }
 
   private deleteWithRuns(table: 'goals' | 'tasks' | 'points', key: string): boolean {
@@ -666,6 +686,95 @@ export class TrifoldStore implements StoreLike {
     return this.update<Task>('tasks', key, input, ['title', 'description', 'archived']);
   }
 
+  moveTask(taskId: string, input: MoveTaskInput): MoveTaskResult | null {
+    return this.transaction(() => {
+      const task = this.getTask(taskId);
+      if (!task) return null;
+      const sourceGoalId = task.goalId;
+      const targetGoalId = input.targetGoalId;
+      if (!this.getGoal(targetGoalId)) {
+        throw new TargetGoalNotFoundError(`Target goal not found: ${targetGoalId}`);
+      }
+      if (targetGoalId === sourceGoalId) {
+        return {
+          task, sourceGoalId, targetGoalId,
+          movedPointIds: [], preservedEdgeCount: 0, removedEdgeCount: 0, staledPointIds: [],
+        };
+      }
+
+      const movedPoints = this.all<Point>('SELECT * FROM points WHERE taskId = ? ORDER BY rowid', taskId);
+      const movedIds = new Set(movedPoints.map(p => p.id));
+      const staledPointIds = propagateStaleOutside(
+        this, sourceGoalId, movedIds, `任务「${task.title}」已移出当前目标`,
+      );
+
+      this.db.exec('PRAGMA defer_foreign_keys = ON');
+      const timestamp = now();
+      const movedTask = this.one<Task>(`
+        UPDATE tasks
+        SET goalId = ?, position = (SELECT coalesce(max(position) + 1, 0) FROM tasks WHERE goalId = ?), updatedAt = ?
+        WHERE id = ? RETURNING *`,
+        targetGoalId, targetGoalId, timestamp, taskId,
+      )!;
+
+      let preservedEdgeCount = 0;
+      let removedEdgeCount = 0;
+      if (movedPoints.length > 0) {
+        const removedEdges = this.db.prepare(`
+          DELETE FROM edges
+          WHERE goal_id = ?
+            AND ((from_point_id IN (SELECT id FROM points WHERE taskId = ?)
+                  AND to_point_id NOT IN (SELECT id FROM points WHERE taskId = ?))
+              OR (from_point_id NOT IN (SELECT id FROM points WHERE taskId = ?)
+                  AND to_point_id IN (SELECT id FROM points WHERE taskId = ?)))
+        `).run(sourceGoalId, taskId, taskId, taskId, taskId);
+        removedEdgeCount = Number(removedEdges.changes);
+
+        this.db.prepare(`
+          DELETE FROM cross_reads
+          WHERE (callerPointId IN (SELECT id FROM points WHERE taskId = ?)
+                 AND targetPointId NOT IN (SELECT id FROM points WHERE taskId = ?))
+             OR (callerPointId NOT IN (SELECT id FROM points WHERE taskId = ?)
+                 AND targetPointId IN (SELECT id FROM points WHERE taskId = ?))
+        `).run(taskId, taskId, taskId, taskId);
+
+        // Cross-goal moves detach inheritable native session pointers so the new Goal never
+        // silently inherits the old Goal's brief/cwd, while Run history stays intact for read-session.
+        this.db.prepare(`
+          UPDATE points
+          SET goalId = ?, nativeSessionId = NULL, nativeSessionPath = NULL, sessionVersion = NULL,
+              updatedAt = MAX(?, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', updatedAt, '+0.001 seconds'), ''))
+          WHERE taskId = ?
+        `).run(targetGoalId, timestamp, taskId);
+
+        const preserved = this.db.prepare(`
+          UPDATE edges
+          SET goal_id = ?
+          WHERE goal_id = ?
+            AND from_point_id IN (SELECT id FROM points WHERE taskId = ?)
+            AND to_point_id IN (SELECT id FROM points WHERE taskId = ?)
+        `).run(targetGoalId, sourceGoalId, taskId, taskId);
+        preservedEdgeCount = Number(preserved.changes);
+
+        this.db.prepare(`
+          UPDATE runs
+          SET goalId = ?
+          WHERE pointId IN (SELECT id FROM points WHERE taskId = ?)
+        `).run(targetGoalId, taskId);
+      }
+
+      return {
+        task: movedTask,
+        sourceGoalId,
+        targetGoalId,
+        movedPointIds: movedPoints.map(p => p.id),
+        preservedEdgeCount,
+        removedEdgeCount,
+        staledPointIds,
+      };
+    });
+  }
+
   deleteTask(key: string): boolean {
     return this.deleteWithRuns('tasks', key);
   }
@@ -703,10 +812,12 @@ export class TrifoldStore implements StoreLike {
       const timestamp = now();
       const harness = input.harness ?? this.getSettings().defaultHarness;
       const point = this.one<Point>(`
-        INSERT INTO points (id, goalId, taskId, title, prompt, harness, model, effort, locked_by_human, createdAt, updatedAt, spawnedByRunId)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`, id('p'), input.goalId, input.taskId,
+        INSERT INTO points (id, goalId, taskId, title, prompt, harness, model, effort, locked_by_human, createdAt, updatedAt,
+          spawnedByRunId, decisions)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`, id('p'), input.goalId, input.taskId,
         input.title, input.prompt, harness, input.model ?? null, pointEffort(harness, input.effort),
-        Number(input.lockedByHuman ?? false), timestamp, timestamp, input.spawnedByRunId ?? null)!;
+        Number(input.lockedByHuman ?? false), timestamp, timestamp, input.spawnedByRunId ?? null,
+        JSON.stringify(input.decisions ?? []))!;
       const edges: Edge[] = [];
       for (const fromPointId of input.dependsOn ?? []) {
         edges.push(this.createEdge({ goalId: point.goalId, fromPointId, toPointId: point.id }));
@@ -722,7 +833,7 @@ export class TrifoldStore implements StoreLike {
     const input = normalizeStalePatch(rawInput);
     const fields: (keyof Point)[] = [
       'title', 'prompt', 'harness', 'model', 'effort', 'lockedByHuman', 'taskId',
-      'status', 'conclusion', 'pendingQuestion', 'staleReason', 'staleCodes',
+      'status', 'conclusion', 'pendingQuestion', 'decisions', 'staleReason', 'staleCodes',
     ];
     return this.transaction(() => {
       const needsCurrent = input.harness !== undefined || input.effort !== undefined || input.taskId !== undefined;
@@ -805,6 +916,10 @@ export class TrifoldStore implements StoreLike {
     return this.all(`SELECT ${edgeFields} FROM edges WHERE goal_id = ? ORDER BY rowid`, goalId);
   }
 
+  getEdge(key: string): Edge | null {
+    return this.one(`SELECT ${edgeFields} FROM edges WHERE id = ?`, key);
+  }
+
   createEdge(input: Parameters<StoreLike['createEdge']>[0]): Edge {
     const { goalId, fromPointId, toPointId, invalidate = true } = input;
     return this.transaction(() => {
@@ -844,15 +959,16 @@ export class TrifoldStore implements StoreLike {
   createRun(input: CreateRunInput): Run {
     // Prefer versions used to compile the prompt; otherwise snapshot atomically with the insert.
     return this.one<Run>(`
-      INSERT INTO runs (id, pointId, goalId, harness, model, mode, sessionStrategy, freshReason, eventsPath, compiledPrompt,
+      INSERT INTO runs (id, pointId, goalId, harness, model, mode, sessionStrategy, freshReason, eventsPath, compiledPrompt, answer,
                         nativeSessionId, nativeSessionPath, startedAt, pointVersion, upstreamVersions)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
         coalesce(?, (SELECT version FROM points WHERE id = ?)),
         coalesce(?, (SELECT json_group_object(p.id, p.version)
           FROM edges e JOIN points p ON p.id = e.from_point_id
           WHERE e.goal_id = ? AND e.to_point_id = ?))
       ) RETURNING *`, id('r'), input.pointId, input.goalId,
       input.harness, input.model, input.mode, input.sessionStrategy ?? null, input.freshReason ?? null, input.eventsPath, input.compiledPrompt,
+      JSON.stringify(input.answer) ?? null,
       input.nativeSessionId ?? null, input.nativeSessionPath ?? null, now(),
       input.pointVersion ?? null, input.pointId,
       JSON.stringify(input.upstreamVersions) ?? null, input.goalId, input.pointId)!;

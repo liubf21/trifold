@@ -31,15 +31,20 @@ export interface TrifoldSettings {
   permissionMode: PermissionMode;
   /** Copied into new Goals unless explicitly overridden. */
   maxAutoSpawns: number;
+  /** Copied into new Goals unless explicitly overridden. */
+  maxConcurrency: number;
 }
 
-export type PointStatus =
-  | 'pending'
-  | 'running'
-  | 'needs_human'
-  | 'done'
-  | 'stale'
-  | 'failed';
+export const POINT_STATUSES = [
+  'pending',
+  'running',
+  'needs_human',
+  'done',
+  'stale',
+  'failed',
+] as const;
+
+export type PointStatus = (typeof POINT_STATUSES)[number];
 
 export const STALE_CODES = [
   'goal_description_changed',
@@ -95,6 +100,19 @@ export function parseAutoSpawnLimit(text: string | undefined): number | undefine
   return isAutoSpawnLimit(limit) ? limit : undefined;
 }
 
+/** How many Points of one Goal run at once while it auto-advances. */
+export const CONCURRENCY = { min: 1, default: 3, max: 16 } as const;
+
+export function isConcurrencyLimit(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= CONCURRENCY.min && value <= CONCURRENCY.max;
+}
+
+export function parseConcurrencyLimit(text: string | undefined): number | undefined {
+  if (!text || !/^\d+$/.test(text)) return undefined;
+  const limit = Number(text);
+  return isConcurrencyLimit(limit) ? limit : undefined;
+}
+
 export interface Goal {
   id: string;
   title: string;
@@ -103,6 +121,7 @@ export interface Goal {
   remote: GoalRemoteConfig | null;
   autoAdvance: boolean;
   maxAutoSpawns: number;
+  maxConcurrency: number;
   pinned: boolean;
   archived: boolean;
   createdAt: string;
@@ -139,6 +158,18 @@ export interface PointQuestion {
   answer?: string;
 }
 
+/** A question a person answered on a Point. Kept apart from the brief and the result, which the answer leaves as they were. */
+export interface PointDecision {
+  /** Empty when the Point was decided without a recorded question. */
+  question: string;
+  options: string[];
+  answer: string;
+  /** The Run that asked, or null when a person set the question. */
+  runId: string | null;
+  askedAt: string;
+  answeredAt: string;
+}
+
 export interface PointConclusion {
   summary: string;
   artifacts: string[];
@@ -160,6 +191,8 @@ export interface Point {
   status: PointStatus;
   conclusion: PointConclusion | null;
   pendingQuestion: PointQuestion | null;
+  /** Oldest first. */
+  decisions: PointDecision[];
   /** Derived for gates in graph snapshots, never stored. */
   questionId?: string;
   staleReason: string | null;
@@ -259,6 +292,8 @@ export interface Run {
   nativeSessionPath: string | null;
   eventsPath: string;
   compiledPrompt: string;
+  /** Only present when answering a gate launched this Run. */
+  answer?: { text: string; runId?: string | null } | null;
   error: string | null;
   usage: RunUsage | null;
   startedAt: string;
@@ -288,6 +323,8 @@ export interface SessionEvent {
   text: string;
   /** A completed, lossy native context compaction, not a request or progress update. */
   contextCompacted?: true;
+  /** Derived for previews before truncation, never written to the log. */
+  promptEcho?: true;
   truncated?: boolean;
   originalLength?: number;
   toolName?: string;
@@ -468,16 +505,45 @@ export type GraphPatchOp =
       op: 'add_edge';
       fromPointId: string;
       toPointId: string;
-    };
+    }
+  | { op: 'remove_edge'; fromPointId: string; toPointId: string }
+  /** Removes the Point with its edges and Run history. Refused for a human-locked or running Point. */
+  | { op: 'delete_point'; pointId: string }
+  /** Moves the Point to another Task of the same Goal, keeping its edges. Refused for a running Point. */
+  | { op: 'move_point'; pointId: string; taskId: string }
+  /** A new description outdates the Task's finished Points, as a manual edit does. */
+  | { op: 'update_task'; taskId: string; title?: string; description?: string }
+  | { op: 'archive_task'; taskId: string }
+  /** Removes the Task with its Points, their edges and Run history. Refused if one of them is human-locked or running. */
+  | { op: 'delete_task'; taskId: string };
+
+/** A plan not yet applied, sent back with a follow-up instruction so the planner revises it instead of starting over. */
+export interface PreviousPlan {
+  /** Every instruction behind the plan, oldest first. */
+  instructions: string[];
+  summary: string;
+  ops: GraphPatchOp[];
+}
 
 export interface PlanResult {
   summary: string;
   ops: GraphPatchOp[];
   plannerHarness: HarnessKind;
+  /** This planning call only; fields the harness did not report are absent. Not stored. */
+  usage?: RunUsage;
   applied: boolean;
+  /** Without `apply`, what applying the plan now would outdate. */
   staledPointIds: string[];
+  /** Without `apply`: Points the plan deletes, Points left with one input fewer, and Run records deleted with them. */
+  deletedPointIds?: string[];
+  inputLostPointIds?: string[];
+  deletedRunCount?: number;
   createdPointIds: string[];
   snapshot?: GoalGraphSnapshot;
+  /** Send it when applying: the server refuses if the previewed change no longer has the same effect. */
+  previewId?: string;
+  /** Why the plan cannot be applied as it is. */
+  problem?: string;
 }
 
 export type ContextDelivery = 'inherited_prefix' | 'inline_text' | 'card_and_read';
@@ -539,3 +605,8 @@ export interface TrifoldSseEvent {
   timestamp: string;
   payload?: unknown;
 }
+
+export const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+export const IMAGE_FORMATS = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp' } as const;
+export const ATTACHMENT_NAME = /^[a-f0-9]{64}\.(?:png|jpg|gif|webp)$/;
+export const ATTACHMENT_URL = /\/api\/attachments\/[a-f0-9]{64}\.(?:png|jpg|gif|webp)(?![\w.-])/g;

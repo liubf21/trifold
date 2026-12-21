@@ -1,6 +1,7 @@
+import { nextImageNumber } from './attachments.ts';
 import { tr } from './i18n.ts';
 import { useEffect, useRef, useState } from 'react';
-import type { MovePointInput, MovePointResult, UpdateGoalInput, UpdateSettingsInput, UpdateTaskInput } from '../../../shared/interfaces.ts';
+import type { MovePointInput, MovePointResult, MoveTaskInput, MoveTaskResult, RunReadyResult, UpdateGoalInput, UpdateSettingsInput, UpdateTaskInput } from '../../../shared/interfaces.ts';
 import type {
   CommitOrganizedGoalsResult,
   Edge,
@@ -17,6 +18,7 @@ import type {
   OrganizeSessionsPlan,
   PermissionMode,
   PlanResult,
+  PreviousPlan,
   Point,
   PointConclusion,
   PointContextPlan,
@@ -102,7 +104,7 @@ export function fetchHealth(opts?: { refresh?: boolean }): Promise<HealthRespons
   return requestJson<HealthResponse>(opts?.refresh ? '/api/health?refresh=true' : '/api/health');
 }
 
-export type SettingsPatch = UpdateSettingsInput & { maxAutoSpawns?: number };
+export type SettingsPatch = UpdateSettingsInput & { maxAutoSpawns?: number; maxConcurrency?: number };
 
 export function updateSettings(body: SettingsPatch): Promise<{ settings: TrifoldSettings; harnesses: HarnessStatus[] }> {
   return requestJson<{ settings: TrifoldSettings; harnesses: HarnessStatus[] }>(
@@ -221,9 +223,17 @@ export function deleteTask(taskId: string): Promise<{ ok: true }> {
   });
 }
 
+export function moveTask(taskId: string, body: MoveTaskInput): Promise<MoveTaskResult> {
+  return requestJson<MoveTaskResult>(`/api/tasks/${encodeURIComponent(taskId)}/move`, {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+}
+
 export function createPoint(
   goalId: string,
   body: {
+    images?: File[];
     taskId: string;
     title: string;
     prompt: string;
@@ -235,18 +245,16 @@ export function createPoint(
     insertBefore?: string[];
   },
 ): Promise<{ point: Point; edges: Edge[] }> {
-  return requestJson<{ point: Point; edges: Edge[] }>(
+  return submitWithImages<{ point: Point; edges: Edge[] }>(
     `/api/goals/${encodeURIComponent(goalId)}/points`,
-    {
-      method: 'POST',
-      body: JSON.stringify(body),
-    },
+    'POST', body,
   );
 }
 
 export function updatePoint(
   pointId: string,
   body: {
+    images?: File[];
     title?: string;
     prompt?: string;
     lockedByHuman?: boolean;
@@ -256,14 +264,13 @@ export function updatePoint(
     status?: PointStatus;
     conclusion?: PointConclusion | null;
     taskId?: string;
+    /** The `updatedAt` of the Point the edit was made on. The server refuses the save if the Point changed since. */
+    baseUpdatedAt?: string;
   },
 ): Promise<{ point: Point; staledPointIds: string[] }> {
-  return requestJson<{ point: Point; staledPointIds: string[] }>(
+  return submitWithImages<{ point: Point; staledPointIds: string[] }>(
     `/api/points/${encodeURIComponent(pointId)}`,
-    {
-      method: 'PATCH',
-      body: JSON.stringify(body),
-    },
+    'PATCH', body,
   );
 }
 
@@ -286,17 +293,17 @@ export function deletePoint(pointId: string): Promise<{ ok: true }> {
 export function answerPoint(
   pointId: string,
   body: {
+    images?: File[];
+    /** An answer is appended to the Point's text, so its images are numbered after the ones already there. */
+    firstImage?: number;
     answer: string;
     questionId: string;
     rerunPoint?: boolean;
   },
 ): Promise<{ point: Point; staledPointIds: string[]; run?: Run }> {
-  return requestJson<{ point: Point; staledPointIds: string[]; run?: Run }>(
+  return submitWithImages<{ point: Point; staledPointIds: string[]; run?: Run }>(
     `/api/points/${encodeURIComponent(pointId)}/answer`,
-    {
-      method: 'POST',
-      body: JSON.stringify(body),
-    },
+    'POST', body,
   );
 }
 
@@ -395,8 +402,8 @@ export function stopPoint(
 export function runReadyPoints(
   goalId: string,
   body?: { includeStale?: boolean },
-): Promise<{ startedRuns: Run[]; skippedPointIds: string[] }> {
-  return requestJson<{ startedRuns: Run[]; skippedPointIds: string[] }>(
+): Promise<RunReadyResult> {
+  return requestJson<RunReadyResult>(
     `/api/goals/${encodeURIComponent(goalId)}/run-ready`,
     {
       method: 'POST',
@@ -441,7 +448,7 @@ export function fetchPointSession(
 
 export function applyGoalPatch(
   goalId: string,
-  body: { ops: GraphPatchOp[]; reason?: string },
+  body: { ops: GraphPatchOp[]; reason?: string; previewId?: string },
 ): Promise<{
   createdTaskIds: string[];
   createdPointIds: string[];
@@ -454,15 +461,27 @@ export function applyGoalPatch(
   });
 }
 
+export function previewGoalPatch(
+  goalId: string, ops: GraphPatchOp[],
+): Promise<Pick<PlanResult, 'staledPointIds' | 'previewId' | 'deletedPointIds' | 'inputLostPointIds' | 'deletedRunCount'>> {
+  return requestJson(`/api/goals/${encodeURIComponent(goalId)}/preview-patch`, {
+    method: 'POST',
+    body: JSON.stringify({ ops }),
+  });
+}
+
 export function planGoal(
   goalId: string,
-  body: { instruction: string; harness?: HarnessKind; apply?: boolean },
+  body: { instruction: string; harness?: HarnessKind; apply?: boolean; previous?: PreviousPlan },
+  /** Aborting it also stops the planner on the server. */
+  signal?: AbortSignal,
 ): Promise<PlanResult> {
   return requestJson<PlanResult>(
     `/api/goals/${encodeURIComponent(goalId)}/plan`,
     {
       method: 'POST',
       body: JSON.stringify(body),
+      signal,
     },
   );
 }
@@ -557,10 +576,9 @@ const NAMED_SSE_EVENTS: TrifoldSseEvent['type'][] = [
   'heartbeat',
 ];
 
-export function useTrifoldEvents(
-  goalId: string | null,
-  onEvent: (event: TrifoldSseEvent) => void,
-): SseConnectionState {
+// One unfiltered stream for the whole page. A stream only delivers what happens after it is registered, so reopening
+// it for each Goal would lose whatever changed in between.
+export function useTrifoldEvents(onEvent: (event: TrifoldSseEvent) => void): SseConnectionState {
   const [state, setState] = useState<SseConnectionState>({
     connected: false,
     reconnecting: false,
@@ -573,10 +591,6 @@ export function useTrifoldEvents(
     let source: EventSource | null = null;
     let retryTimer: number | null = null;
     let backoffMs = 1000;
-
-    const url = goalId
-      ? `/api/events?goalId=${encodeURIComponent(goalId)}`
-      : '/api/events';
 
     const dispatchRaw = (rawData: string, fallbackType?: TrifoldSseEvent['type']) => {
       if (!rawData) return;
@@ -604,7 +618,7 @@ export function useTrifoldEvents(
         source = null;
       }
 
-      const es = new EventSource(url);
+      const es = new EventSource('/api/events');
       source = es;
 
       es.onopen = () => {
@@ -646,7 +660,7 @@ export function useTrifoldEvents(
         source.close();
       }
     };
-  }, [goalId]);
+  }, []);
 
   return state;
 }
@@ -691,4 +705,24 @@ export function formatDuration(ms: number | undefined): string {
   const m = Math.floor(sec / 60);
   const s = Math.round(sec % 60);
   return `${m}m ${s}s`;
+}
+
+async function submitWithImages<T>(path: string, method: string, body: { images?: File[]; firstImage?: number; answer?: string; prompt?: string }) {
+  const { images, firstImage, ...input } = body;
+  const headers = new Headers();
+  if (images?.length) {
+    const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
+    headers.set('X-Trifold-Upload', id);
+    const field = 'answer' in input ? 'answer' : 'prompt';
+    const lines = [input[field]];
+    const first = firstImage ?? nextImageNumber(input[field] ?? '');
+    for (const [index, file] of images.entries()) {
+      const { url } = await requestJson<{ url: string }>('/api/attachments', {
+        method: 'POST', headers: { 'Content-Type': file.type, 'X-Trifold-Upload': id }, body: file,
+      });
+      lines.push(`![${tr('图片 {0}', first + index)}](${url})`);
+    }
+    input[field] = lines.filter(Boolean).join('\n\n');
+  }
+  return requestJson<T>(path, { method, headers, body: JSON.stringify(input) });
 }

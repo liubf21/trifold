@@ -7,6 +7,7 @@ import type {
   GoalGraphSnapshot,
   GoalRemoteConfig,
   GraphPatchOp,
+  PreviousPlan,
   HarnessKind,
   HarnessStatus,
   NativeSessionSummary,
@@ -15,6 +16,7 @@ import type {
   PermissionMode,
   Point,
   PointConclusion,
+  PointDecision,
   PointQuestion,
   PointStatus,
   ReasoningEffort,
@@ -36,6 +38,7 @@ export interface CreateGoalInput {
   cwd?: string;
   remote?: GoalRemoteConfig | null;
   maxAutoSpawns?: number;
+  maxConcurrency?: number;
 }
 
 export interface UpdateGoalInput {
@@ -45,8 +48,20 @@ export interface UpdateGoalInput {
   remote?: GoalRemoteConfig | null;
   autoAdvance?: boolean;
   maxAutoSpawns?: number;
+  maxConcurrency?: number;
   pinned?: boolean;
   archived?: boolean;
+}
+
+export interface RunReadyResult {
+  startedRuns: Run[];
+  skippedPointIds: string[];
+  /** The limit this request ran under; null when it had none. */
+  maxConcurrency: number | null;
+  /** Points of the Goal with a live worker before this request started any. */
+  runningCount: number;
+  /** Ready Points left over that auto-advance starts by itself as slots free up. */
+  queuedCount: number;
 }
 
 export interface CreateTaskInput {
@@ -67,6 +82,7 @@ export interface CreatePointInput {
   dependsOn?: string[];
   insertBefore?: string[];
   spawnedByRunId?: string | null;
+  decisions?: PointDecision[];
 }
 
 export interface UpdatePointInput {
@@ -79,6 +95,7 @@ export interface UpdatePointInput {
   status?: PointStatus;
   conclusion?: PointConclusion | null;
   pendingQuestion?: PointQuestion | null;
+  decisions?: PointDecision[];
   staleReason?: string | null;
   staleCodes?: StaleCode[];
   taskId?: string;
@@ -94,6 +111,20 @@ export interface MovePointResult {
   point: Point;
   sourceGoalId: string;
   targetGoalId: string;
+  removedEdgeCount: number;
+  staledPointIds: string[];
+}
+
+export interface MoveTaskInput {
+  targetGoalId: string;
+}
+
+export interface MoveTaskResult {
+  task: Task;
+  sourceGoalId: string;
+  targetGoalId: string;
+  movedPointIds: string[];
+  preservedEdgeCount: number;
   removedEdgeCount: number;
   staledPointIds: string[];
 }
@@ -114,6 +145,7 @@ export interface CreateRunInput {
   freshReason?: Run['freshReason'];
   eventsPath: string;
   compiledPrompt: string;
+  answer?: Run['answer'];
   nativeSessionId?: string | null;
   nativeSessionPath?: string | null;
 }
@@ -173,6 +205,7 @@ export interface StoreLike {
   getTask(id: string): Task | null;
   createTask(input: CreateTaskInput): Task;
   updateTask(id: string, input: UpdateTaskInput): Task | null;
+  moveTask(taskId: string, input: MoveTaskInput): MoveTaskResult | null;
   deleteTask(id: string): boolean;
 
   listPoints(goalId: string): Point[];
@@ -185,6 +218,7 @@ export interface StoreLike {
   deletePoint(id: string): boolean;
 
   listEdges(goalId: string): Edge[];
+  getEdge(id: string): Edge | null;
   createEdge(input: {
     goalId: string;
     fromPointId: string;
@@ -232,15 +266,19 @@ export interface HarnessRunnerLike {
   runReadyPoints(args: {
     goalId: string;
     includeStale?: boolean;
+    /** Omitted: the Goal's own limit while it auto-advances, and no limit otherwise. */
     maxConcurrency?: number;
-  }): Promise<{ startedRuns: Run[]; skippedPointIds: string[] }>;
+  }): Promise<RunReadyResult>;
   maybeAutoAdvance(goalId: string): Promise<{ startedRuns: Run[]; pausedReason?: string }>;
   withoutAutoAdvance?<T>(goalId: string, work: () => Promise<T>): Promise<T>;
   planGraph(args: {
     goalId: string;
     instruction: string;
     harness?: HarnessKind;
-  }): Promise<{ summary: string; ops: GraphPatchOp[]; plannerHarness: HarnessKind }>;
+    previous?: PreviousPlan;
+    /** Aborting it kills the planner process. */
+    signal?: AbortSignal;
+  }): Promise<{ summary: string; ops: GraphPatchOp[]; plannerHarness: HarnessKind; usage?: RunUsage }>;
   listNativeSessions(args?: {
     harness?: 'all' | HarnessKind;
     limit?: number;

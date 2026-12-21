@@ -127,6 +127,13 @@ async function stopChild(child: ChildProcess) {
 
 export async function listen(options: WatchOptions) {
   const { reloadTimeoutMs = 10000, watch: watchFiles = true, ...serverOptions } = options;
+  // Watch before the first server starts: it announces its URL before the bind below returns, and a change made
+  // after that must not be missed. A change seen before the bind returns reloads once it has.
+  const watchers = watchFiles ? ['server/src', 'shared', 'bin'].map(directory =>
+    watch(join(import.meta.dirname, '../..', directory), { recursive: true }, (_, name) => {
+      if (name && (directory === 'bin' ? name !== 'trifold.mjs' : extname(name) !== extname(import.meta.filename))) return;
+      triggerReload('backend changed', 250);
+    }).on('error', error => console.error('[trifold] watch failed for', directory, error))) : [];
   let current = fork(import.meta.filename);
   let candidate: ChildProcess | undefined;
   let stopping = false;
@@ -135,13 +142,14 @@ export async function listen(options: WatchOptions) {
   let busy = false;
   let pendingReason = 'reload requested';
   let pendingDebounceMs = 25;
+  let fixed: Options | undefined;
 
   function triggerReload(reason: string, debounceMs: number) {
     if (stopping) return;
     revision++;
     pendingReason = reason;
     pendingDebounceMs = debounceMs;
-    if (!busy) void reload().catch(error => console.error('[trifold] reload error', error));
+    if (!busy && fixed) void reload().catch(error => console.error('[trifold] reload error', error));
   }
 
   for (const signal of ['SIGTERM', 'SIGINT'] as const) {
@@ -170,12 +178,14 @@ export async function listen(options: WatchOptions) {
   try {
     ({ url } = await request(current, { type: 'bind', options: serverOptions, generation }, reloadTimeoutMs));
   } catch (error) {
+    for (const watcher of watchers) watcher.close();
     await stopChild(current);
     throw error;
   }
   supervise(current);
   // Preserve even an OS-assigned port so SSE, MCP and external clients reconnect to the same URL.
-  const fixed = { ...serverOptions, port: Number(new URL(url!).port) || 80 };
+  fixed = { ...serverOptions, port: Number(new URL(url!).port) || 80 };
+  if (revision) void reload().catch(error => console.error('[trifold] reload error', error));
 
   async function reload() {
     busy = true;
@@ -194,7 +204,7 @@ export async function listen(options: WatchOptions) {
           }
           const { goals } = await request(current, { type: 'release' });
           const nextGeneration = generation + 1;
-          await request(candidate, { type: 'bind', options: fixed, goals, generation: nextGeneration }, reloadTimeoutMs);
+          await request(candidate, { type: 'bind', options: fixed!, goals, generation: nextGeneration }, reloadTimeoutMs);
           generation = nextGeneration;
           const previous = current;
           current = candidate;
@@ -205,7 +215,7 @@ export async function listen(options: WatchOptions) {
           if (stopping) return;
           const reloadError = error instanceof Error ? error.message : String(error);
           console.error('[trifold] reload failed; retaining previous server', error);
-          await request(current, { type: 'bind', options: fixed, generation, reloadError }, reloadTimeoutMs);
+          await request(current, { type: 'bind', options: fixed!, generation, reloadError }, reloadTimeoutMs);
         } finally {
           candidate = undefined;
         }
@@ -217,14 +227,5 @@ export async function listen(options: WatchOptions) {
     }
   }
 
-  if (watchFiles) {
-    const root = join(import.meta.dirname, '../..');
-    for (const directory of ['server/src', 'shared', 'bin']) {
-      watch(join(root, directory), { recursive: true }, (_, name) => {
-        if (name && (directory === 'bin' ? name !== 'trifold.mjs' : extname(name) !== extname(import.meta.filename))) return;
-        triggerReload('backend changed', 250);
-      }).on('error', error => console.error('[trifold] watch failed for', directory, error));
-    }
-  }
   return url;
 }

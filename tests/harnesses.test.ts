@@ -5,7 +5,7 @@ import { once } from 'node:events';
 import fs, {
   existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync,
 } from 'node:fs';
-import { createServer } from 'node:http';
+import { createServer, request as httpRequest } from 'node:http';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
@@ -16,11 +16,11 @@ import { promisify } from 'node:util';
 import { zstdCompressSync } from 'node:zlib';
 import type {
   CommitOrganizedGoalsResult, HarnessKind, HarnessStatus, NativeSessionSummary, OrganizeSessionItem, OrganizeSessionsPlan,
-  RemoteSessionSummary, SessionEvent, SessionView, ReasoningEffort,
+  PlanResult, RemoteSessionSummary, SessionEvent, SessionView, ReasoningEffort,
 } from '../shared/types.ts';
 import { HARNESSES } from '../shared/types.ts';
-import { createRequestHandler } from '../server/src/api/router.ts';
-import { planPointContext } from '../server/src/core/context-compiler.ts';
+import { createRequestHandler, removeStagedAttachments } from '../server/src/api/router.ts';
+import { expandAttachments, planPointContext } from '../server/src/core/context-compiler.ts';
 import { getReadyPoints } from '../server/src/core/graph.ts';
 import { HarnessRunner } from '../server/src/harnesses/runner.ts';
 import { cursorWorkspaceSlug, extractNativeSessionDigest, findCodexSessionFile, findCursorSessionFile } from '../server/src/harnesses/native-sessions.ts';
@@ -1392,12 +1392,14 @@ test('answer-and-resume carries a revised Goal brief to the worker that asked', 
   await completed;
   const [resumed] = store.listRunsForPoint(pointId);
   assert.equal(resumed.sessionStrategy, 'resume_self');
+  assert.deepEqual(resumed.answer, { text: 'UTC', runId: run.id });
+  assert.equal(run.answer, null);
   assert.match(resumed.compiledPrompt, /Use the revised brief/);
   assert.match(resumed.compiledPrompt, /UTC/);
 });
 
 test('answer with rerunPoint waits for the exiting asking worker before resuming', { timeout: 10000 }, async t => {
-  const { goalId, store, runner, bin, create, apiUrl } = await httpFixture(t);
+  const { goalId, store, bus, runner, bin, create, apiUrl } = await httpFixture(t);
   const pointId = create('AskLive');
   const release = join(store.dataDir, 'release-worker');
   const log = join(store.dataDir, 'runs.log');
@@ -1450,9 +1452,66 @@ fs.appendFileSync(${JSON.stringify(log)}, (resume ? 'start:2\\n' : 'start:1\\n')
   assert.equal(res.status, 200);
   while (runner.getLiveRunIds().length) await new Promise(r => setTimeout(r, 15));
   assert.equal(readFileSync(log, 'utf8'), 'start:1\nexit:1\nstart:2\nexit:2\n');
-  const [resumed] = store.listRunsForPoint(pointId);
+  const [resumed, original] = store.listRunsForPoint(pointId);
+  assert.ok(!bus.readSessionEvents(original.eventsPath).some(e => e.title === 'Stopped after ask-human'));
   assert.equal(resumed.sessionStrategy, 'resume_self');
   assert.match(resumed.compiledPrompt, /Yes/);
+});
+
+test('ask-human stops workers that stay alive and resumes only the one answered with rerunPoint', { timeout: 20000 }, async t => {
+  const { goalId, store, bus, runner, bin, create, apiUrl } = await httpFixture(t);
+  const schedule = runner.scheduleAskHumanStop.bind(runner);
+  t.mock.method(runner, 'scheduleAskHumanStop', (id: string, runId: string) => schedule(id, runId, 1000));
+  const pointId = create('AskAndHang'), unanswered = create('StillWaiting');
+  writeFileSync(bin, `#!/usr/bin/env node
+const { TRIFOLD_API_URL, TRIFOLD_POINT_ID, TRIFOLD_RUN_ID } = process.env;
+if (process.argv.includes('resume')) {
+  console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'Continued' } }));
+} else {
+  console.log(JSON.stringify({ type: 'thread.started', thread_id: 'thread-' + TRIFOLD_POINT_ID }));
+  if (TRIFOLD_POINT_ID === ${JSON.stringify(pointId)}) process.on('SIGTERM', () => {});
+  fetch(TRIFOLD_API_URL + '/api/points/' + TRIFOLD_POINT_ID + '/agent/ask-human', {
+    method: 'POST', body: JSON.stringify({ question: 'Which zone?', runId: TRIFOLD_RUN_ID }),
+  }).then(res => {
+    if (!res.ok) process.exit(1);
+    setInterval(() => {}, 1000);
+  });
+}
+`, { mode: 0o755 });
+  try {
+    await runner.startPointRun({ pointId: unanswered });
+    const { run } = await runner.startPointRun({ pointId });
+    await t.waitFor(() => {
+      for (const id of [pointId, unanswered]) assert.equal(store.getPoint(id)?.status, 'needs_human');
+    }, { timeout: 5000 });
+    const gate = store.getGoalGraphSnapshot(goalId, [])!.points.find(p => p.id === pointId)!;
+    assert.equal(gate.activeRunId, run.id);
+    assert.ok(gate.questionId);
+
+    // Allow the 1s grace and real 3s escalation, but fail a missing automatic stop well before 45s.
+    const wait = runner.waitForRunExit.bind(runner);
+    const exit = t.mock.method(runner, 'waitForRunExit', (id: string, runId: string) => wait(id, runId, 10_000));
+    const res = await fetch(apiUrl + '/api/points/' + pointId + '/answer', {
+      method: 'POST', body: JSON.stringify({ questionId: gate.questionId, answer: 'Use UTC', rerunPoint: true }),
+    });
+    assert.equal(res.status, 200, await res.text());
+    assert.deepEqual(exit.mock.calls[0]?.arguments, [pointId, run.id]);
+    await t.waitFor(() => assert.deepEqual(runner.getLiveRunIds(), []), { timeout: 3000 });
+    const [resumed, original] = store.listRunsForPoint(pointId);
+    assert.equal(original.id, run.id);
+    assert.equal(original.status, 'stopped');
+    assert.ok(bus.readSessionEvents(original.eventsPath).some(e => e.kind === 'system' && e.title === 'Stopped after ask-human'));
+    assert.equal(resumed.sessionStrategy, 'resume_self');
+    assert.equal(resumed.status, 'done');
+    assert.match(resumed.compiledPrompt, /Use UTC/);
+    assert.equal(store.getPoint(pointId)!.decisions.at(-1)?.answer, 'Use UTC');
+    assert.equal(store.getPoint(pointId)?.lockedByHuman, true);
+    assert.deepEqual(store.listRunsForPoint(unanswered).map(r => r.status), ['stopped']);
+    assert.equal(store.getPoint(unanswered)?.status, 'needs_human');
+    assert.equal(store.getPoint(unanswered)?.pendingQuestion?.question, 'Which zone?');
+  } finally {
+    await runner.shutdown();
+  }
 });
 
 test('answer with rerunPoint rejects if gate changes while waiting for exit', { timeout: 10000 }, async t => {
@@ -1876,6 +1935,454 @@ send({event:'result',result:{status:'SUCCESS',response:'Hi'}});
   assert.deepEqual(runner.getLiveRunIds(), []);
 });
 
+function writePortableNodeStub(bin: string, script: string) {
+  if (process.platform === 'win32') {
+    const rel = 'node_modules\\stub.cjs';
+    const entry = join(dirname(bin), 'node_modules', 'stub.cjs');
+    mkdirSync(dirname(entry), { recursive: true });
+    writeFileSync(entry, script);
+    writeFileSync(bin + '.cmd', npmJsShim(rel));
+    return;
+  }
+  writeFileSync(bin, '#!/usr/bin/env node\n' + script, { mode: 0o755 });
+}
+
+test('runner deduplicates multi-step concatenated AGY result without dropping distinct answers', async t => {
+  const { goalId, taskId, store, bus, bin, runner } = fixture(t, 'TRIFOLD_AGY_BIN');
+  isolateHome(t, store.dataDir);
+  const runCase = async (script: string) => {
+    writePortableNodeStub(bin, script);
+    const point = store.createPoint({ goalId, taskId, title: 'AGY multi', prompt: 'Test', harness: 'agy' }).point;
+    const done = new Promise<void>(resolve => {
+      const publish = bus.publish.bind(bus);
+      bus.publish = event => {
+        publish(event);
+        if (event.type === 'run.completed' && event.pointId === point.id) {
+          bus.publish = publish;
+          resolve();
+        }
+      };
+    });
+    const { run } = await runner.startPointRun({ pointId: point.id });
+    await done;
+    return {
+      point: store.getPoint(point.id)!,
+      run: store.getRun(run.id)!,
+      messages: bus.readSessionEvents(run.eventsPath).filter(e => e.kind === 'message').map(e => e.text),
+    };
+  };
+
+  // Multi-step turn with tool calls: AGY concatenates every assistant step into result.response.
+  const multi = await runCase(`
+const send = v => console.log(JSON.stringify(v));
+send({event:'init', conversation_id:'agy-multi', init:{}});
+send({event:'step_update',step_update:{step_index:1,state:'DONE',step_type:'agent_response',text_delta:'Progress 1\\n'}});
+send({event:'step_update',step_update:{step_index:2,state:'ACTIVE',step_type:'tool',tool_info:{name:'read_file',parameters:{path:'a.ts'}}}});
+send({event:'step_update',step_update:{step_index:2,state:'DONE',step_type:'tool',tool_info:{name:'read_file',output:'ok'}}});
+send({event:'step_update',step_update:{step_index:3,state:'DONE',step_type:'agent_response',text_delta:'Progress 2\\n'}});
+send({event:'step_update',step_update:{step_index:4,state:'ACTIVE',step_type:'tool',tool_info:{name:'run_command',parameters:{cmd:'npm test'}}}});
+send({event:'step_update',step_update:{step_index:4,state:'DONE',step_type:'tool',tool_info:{name:'run_command',output:'ok'}}});
+send({event:'step_update',step_update:{step_index:5,state:'ACTIVE',step_type:'agent_response',text_delta:'Final '}});
+send({event:'step_update',step_update:{step_index:5,state:'DONE',step_type:'agent_response',text_delta:'answer\\n'}});
+send({event:'result',result:{status:'SUCCESS',response:'Progress 1\\nProgress 2\\nFinal answer\\n',usage:{input_tokens:50,output_tokens:10}}});
+`);
+  assert.equal(multi.run.status, 'done', multi.run.error ?? '');
+  assert.deepEqual(multi.messages, ['Progress 1\n', 'Progress 2\n', 'Final answer\n']);
+  assert.equal(multi.point.conclusion?.summary, 'Final answer');
+  assert.equal(multi.run.usage?.inputTokens, 50);
+  assert.equal(multi.run.usage?.outputTokens, 10);
+
+  // Multiple response steps after the last tool call stay together as the final turn conclusion.
+  const multiPostTool = await runCase(`
+const send = v => console.log(JSON.stringify(v));
+send({event:'init', conversation_id:'agy-post-tool', init:{}});
+send({event:'step_update',step_update:{step_index:1,state:'DONE',step_type:'agent_response',text_delta:'Progress\\n'}});
+send({event:'step_update',step_update:{step_index:2,state:'DONE',step_type:'tool',tool_info:{name:'read_file',output:'ok'}}});
+send({event:'step_update',step_update:{step_index:3,state:'DONE',step_type:'agent_response',text_delta:'Part 1\\n'}});
+send({event:'step_update',step_update:{step_index:4,state:'DONE',step_type:'agent_response',text_delta:'Part 2\\n'}});
+send({event:'result',result:{status:'SUCCESS',response:'Progress\\nPart 1\\nPart 2\\n'}});
+`);
+  assert.deepEqual(multiPostTool.messages, ['Progress\n', 'Part 1\n', 'Part 2\n']);
+  assert.equal(multiPostTool.point.conclusion?.summary, 'Part 1\nPart 2');
+
+  // Separator-joined concatenation across a tool boundary keeps only the post-tool answer as conclusion.
+  const joined = await runCase(`
+const send = v => console.log(JSON.stringify(v));
+send({event:'init', conversation_id:'agy-joined', init:{}});
+send({event:'step_update',step_update:{step_index:1,state:'DONE',step_type:'agent_response',text_delta:'Draft'}});
+send({event:'step_update',step_update:{step_index:2,state:'DONE',step_type:'tool',tool_info:{name:'read_file',output:'ok'}}});
+send({event:'step_update',step_update:{step_index:3,state:'DONE',step_type:'agent_response',text_delta:'Final'}});
+send({event:'result',result:{status:'SUCCESS',response:'Draft\\n\\nFinal'}});
+`);
+  assert.deepEqual(joined.messages, ['Draft', 'Final']);
+  assert.equal(joined.point.conclusion?.summary, 'Final');
+
+  // Unflushed ACTIVE steps in the same turn (no tool boundary) preserve the combined turn answer without duplicating events.
+  const unflushed = await runCase(`
+const send = v => console.log(JSON.stringify(v));
+send({event:'init', conversation_id:'agy-unflushed', init:{}});
+send({event:'step_update',step_update:{step_index:1,state:'ACTIVE',step_type:'agent_response',text_delta:'Step 1\\n'}});
+send({event:'step_update',step_update:{step_index:2,state:'ACTIVE',step_type:'agent_response',text_delta:'Step 2\\n'}});
+send({event:'result',result:{status:'SUCCESS',response:'Step 1\\nStep 2\\n'}});
+`);
+  assert.deepEqual(unflushed.messages, ['Step 1\n', 'Step 2\n']);
+  assert.equal(unflushed.point.conclusion?.summary, 'Step 1\nStep 2');
+
+  // Trailing tool calls (and blank steps) after a multi-part answer keep the complete answer intact.
+  const trailingTool = await runCase(`
+const send = v => console.log(JSON.stringify(v));
+send({event:'init', conversation_id:'agy-trailing-tool', init:{}});
+send({event:'step_update',step_update:{step_index:1,state:'DONE',step_type:'agent_response',text_delta:'Release blocked.\\n'}});
+send({event:'step_update',step_update:{step_index:2,state:'DONE',step_type:'agent_response',text_delta:'Tests passed.\\n'}});
+send({event:'step_update',step_update:{step_index:3,state:'DONE',step_type:'tool',tool_info:{name:'run_command',output:'cleaned'}}});
+send({event:'step_update',step_update:{step_index:4,state:'DONE',step_type:'agent_response',text_delta:'   \\n'}});
+send({event:'result',result:{status:'SUCCESS',response:'Release blocked.\\nTests passed.\\n'}});
+`);
+  assert.deepEqual(trailingTool.messages, ['Release blocked.\n', 'Tests passed.\n', '   \n']);
+  assert.equal(trailingTool.point.conclusion?.summary, 'Release blocked.\nTests passed.');
+
+  // Earlier pre-tool progress is still dropped when a multi-part final answer is followed by a trailing tool.
+  const preAndTrailingTool = await runCase(`
+const send = v => console.log(JSON.stringify(v));
+send({event:'init', conversation_id:'agy-pre-trailing-tool', init:{}});
+send({event:'step_update',step_update:{step_index:1,state:'DONE',step_type:'agent_response',text_delta:'Checking...\\n'}});
+send({event:'step_update',step_update:{step_index:2,state:'DONE',step_type:'tool',tool_info:{name:'read_file',output:'ok'}}});
+send({event:'step_update',step_update:{step_index:3,state:'DONE',step_type:'agent_response',text_delta:'Release blocked.\\n'}});
+send({event:'step_update',step_update:{step_index:4,state:'DONE',step_type:'agent_response',text_delta:'Tests passed.\\n'}});
+send({event:'step_update',step_update:{step_index:5,state:'DONE',step_type:'tool',tool_info:{name:'run_command',output:'cleaned'}}});
+send({event:'result',result:{status:'SUCCESS',response:'Checking...\\nRelease blocked.\\nTests passed.\\n'}});
+`);
+  assert.deepEqual(preAndTrailingTool.messages, ['Checking...\n', 'Release blocked.\n', 'Tests passed.\n']);
+  assert.equal(preAndTrailingTool.point.conclusion?.summary, 'Release blocked.\nTests passed.');
+
+  // Interleaved AGY trailing tool starting before an earlier response step finishes flushing preserves both parts.
+  const interleavedDone = await runCase(`
+const send = v => console.log(JSON.stringify(v));
+send({event:'init', conversation_id:'agy-interleaved-done', init:{}});
+send({event:'step_update',step_update:{step_index:1,state:'DONE',step_type:'agent_response',text_delta:'Release blocked.\\n'}});
+send({event:'step_update',step_update:{step_index:2,state:'ACTIVE',step_type:'agent_response',text_delta:'Tests passed.\\n'}});
+send({event:'step_update',step_update:{step_index:3,state:'ACTIVE',step_type:'tool',tool_info:{name:'run_command',parameters:{cmd:'cleanup'}}}});
+send({event:'step_update',step_update:{step_index:2,state:'DONE',step_type:'agent_response',text_delta:''}});
+send({event:'step_update',step_update:{step_index:3,state:'DONE',step_type:'tool',tool_info:{name:'run_command',output:'ok'}}});
+send({event:'result',result:{status:'SUCCESS',response:'Release blocked.\\nTests passed.\\n'}});
+`);
+  assert.deepEqual(interleavedDone.messages, ['Release blocked.\n', 'Tests passed.\n']);
+  assert.equal(interleavedDone.point.conclusion?.summary, 'Release blocked.\nTests passed.');
+
+  // Same interleaved sequence where step 2 remains pending until flushed by the terminal result frame.
+  const interleavedPending = await runCase(`
+const send = v => console.log(JSON.stringify(v));
+send({event:'init', conversation_id:'agy-interleaved-pending', init:{}});
+send({event:'step_update',step_update:{step_index:1,state:'DONE',step_type:'agent_response',text_delta:'Release blocked.\\n'}});
+send({event:'step_update',step_update:{step_index:2,state:'ACTIVE',step_type:'agent_response',text_delta:'Tests passed.\\n'}});
+send({event:'step_update',step_update:{step_index:3,state:'ACTIVE',step_type:'tool',tool_info:{name:'run_command',parameters:{cmd:'cleanup'}}}});
+send({event:'step_update',step_update:{step_index:3,state:'DONE',step_type:'tool',tool_info:{name:'run_command',output:'ok'}}});
+send({event:'result',result:{status:'SUCCESS',response:'Release blocked.\\nTests passed.\\n'}});
+`);
+  assert.deepEqual(interleavedPending.messages, ['Release blocked.\n', 'Tests passed.\n']);
+  assert.equal(interleavedPending.point.conclusion?.summary, 'Release blocked.\nTests passed.');
+
+  // A pre-tool response can finish after the post-tool answer has already been published.
+  const lateProgress = await runCase(`
+const send = v => console.log(JSON.stringify(v));
+send({event:'init', conversation_id:'agy-late-progress', init:{}});
+send({event:'step_update',step_update:{step_index:1,state:'ACTIVE',step_type:'agent_response',text_delta:'Checking...\\n'}});
+send({event:'step_update',step_update:{step_index:2,state:'DONE',step_type:'tool',tool_info:{name:'read_file',output:'ok'}}});
+send({event:'step_update',step_update:{step_index:3,state:'DONE',step_type:'agent_response',text_delta:'Final answer\\n'}});
+send({event:'step_update',step_update:{step_index:1,state:'DONE',step_type:'agent_response',text_delta:''}});
+send({event:'result',result:{status:'SUCCESS',response:'Checking...\\nFinal answer\\n'}});
+`);
+  assert.deepEqual(lateProgress.messages, ['Final answer\n', 'Checking...\n']);
+  assert.equal(lateProgress.point.conclusion?.summary, 'Final answer');
+
+  // The final answer can also contain multiple steps that finish in reverse order.
+  const reverseCompletion = await runCase(`
+const send = v => console.log(JSON.stringify(v));
+send({event:'init', conversation_id:'agy-reverse-completion', init:{}});
+send({event:'step_update',step_update:{step_index:1,state:'DONE',step_type:'agent_response',text_delta:'Checking...\\n'}});
+send({event:'step_update',step_update:{step_index:2,state:'DONE',step_type:'tool',tool_info:{name:'read_file',output:'ok'}}});
+send({event:'step_update',step_update:{step_index:3,state:'ACTIVE',step_type:'agent_response',text_delta:'Release blocked.\\n'}});
+send({event:'step_update',step_update:{step_index:4,state:'DONE',step_type:'agent_response',text_delta:'Tests passed.\\n'}});
+send({event:'step_update',step_update:{step_index:5,state:'DONE',step_type:'tool',tool_info:{name:'run_command',output:'cleaned'}}});
+send({event:'step_update',step_update:{step_index:3,state:'DONE',step_type:'agent_response',text_delta:''}});
+send({event:'result',result:{status:'SUCCESS',response:'Checking...\\nRelease blocked.\\nTests passed.\\n'}});
+`);
+  assert.deepEqual(reverseCompletion.messages, ['Checking...\n', 'Tests passed.\n', 'Release blocked.\n']);
+  assert.equal(reverseCompletion.point.conclusion?.summary, 'Release blocked.\nTests passed.');
+
+  // Planner responses split across multiple response steps must keep the complete JSON object.
+  writePortableNodeStub(bin, `
+const send = v => console.log(JSON.stringify(v));
+send({event:'init', conversation_id:'agy-plan', init:{}});
+send({event:'step_update',step_update:{step_index:1,state:'DONE',step_type:'agent_response',text_delta:'{"summary":"ok",'}});
+send({event:'step_update',step_update:{step_index:2,state:'DONE',step_type:'agent_response',text_delta:'"ops":[]}'}});
+send({event:'result',result:{status:'SUCCESS',response:'{"summary":"ok","ops":[]}'}});
+`);
+  const { usage: splitUsage, ...splitPlan } = await runner.planGraph({ goalId, instruction: 'split json', harness: 'agy' });
+  assert.deepEqual(splitPlan, {
+    summary: 'ok', ops: [], plannerHarness: 'agy',
+  });
+  assert.equal(typeof splitUsage?.durationMs, 'number');
+
+  // Planner runs keep the full terminal response even when a read-only tool and trailing prose follow the JSON.
+  writePortableNodeStub(bin, `
+const send = v => console.log(JSON.stringify(v));
+send({event:'init', conversation_id:'agy-plan-tool', init:{}});
+send({event:'step_update',step_update:{step_index:1,state:'DONE',step_type:'agent_response',text_delta:'{"summary":"ok","ops":[]}\\n'}});
+send({event:'step_update',step_update:{step_index:2,state:'DONE',step_type:'tool',tool_info:{name:'read_file',output:'ok'}}});
+send({event:'step_update',step_update:{step_index:3,state:'DONE',step_type:'agent_response',text_delta:'The plan is ready.\\n'}});
+send({event:'result',result:{status:'SUCCESS',response:'{"summary":"ok","ops":[]}\\nThe plan is ready.\\n'}});
+`);
+  const { usage: toolUsage, ...toolPlan } = await runner.planGraph({ goalId, instruction: 'json before tool', harness: 'agy' });
+  assert.deepEqual(toolPlan, {
+    summary: 'ok', ops: [], plannerHarness: 'agy',
+  });
+  assert.equal(typeof toolUsage?.durationMs, 'number');
+
+  // The full terminal response is also needed when the tool separates JSON fragments.
+  writePortableNodeStub(bin, `
+const send = v => console.log(JSON.stringify(v));
+send({event:'init', conversation_id:'agy-plan-split-tool', init:{}});
+send({event:'step_update',step_update:{step_index:1,state:'ACTIVE',step_type:'agent_response',text_delta:'{"summary":"ok",'}});
+send({event:'step_update',step_update:{step_index:2,state:'DONE',step_type:'tool',tool_info:{name:'read_file',output:'ok'}}});
+send({event:'step_update',step_update:{step_index:3,state:'DONE',step_type:'agent_response',text_delta:'"ops":[]}'}});
+send({event:'step_update',step_update:{step_index:1,state:'DONE',step_type:'agent_response',text_delta:''}});
+send({event:'result',result:{status:'SUCCESS',response:'{"summary":"ok","ops":[]}'}});
+`);
+  const { usage: interleavedUsage, ...interleavedPlan } = await runner.planGraph({ goalId, instruction: 'json across tool', harness: 'agy' });
+  assert.deepEqual(interleavedPlan, {
+    summary: 'ok', ops: [], plannerHarness: 'agy',
+  });
+  assert.equal(typeof interleavedUsage?.durationMs, 'number');
+
+  // Distinct unstreamed text or extra trailing content in result.response is never dropped.
+  const unstreamed = await runCase(`
+const send = v => console.log(JSON.stringify(v));
+send({event:'init', conversation_id:'agy-unstreamed', init:{}});
+send({event:'step_update',step_update:{step_index:1,state:'DONE',step_type:'agent_response',text_delta:'Working\\n'}});
+send({event:'result',result:{status:'SUCCESS',response:'Unstreamed final'}});
+`);
+  assert.deepEqual(unstreamed.messages, ['Working\n', 'Unstreamed final']);
+  assert.equal(unstreamed.point.conclusion?.summary, 'Unstreamed final');
+
+  const extra = await runCase(`
+const send = v => console.log(JSON.stringify(v));
+send({event:'init', conversation_id:'agy-extra', init:{}});
+send({event:'step_update',step_update:{step_index:1,state:'DONE',step_type:'agent_response',text_delta:'Step 1\\n'}});
+send({event:'step_update',step_update:{step_index:2,state:'DONE',step_type:'agent_response',text_delta:'Step 2\\n'}});
+send({event:'result',result:{status:'SUCCESS',response:'Step 1\\nStep 2\\nExtra'}});
+`);
+  assert.deepEqual(extra.messages, ['Step 1\n', 'Step 2\n', 'Step 1\nStep 2\nExtra']);
+  assert.equal(extra.point.conclusion?.summary, 'Step 1\nStep 2\nExtra');
+});
+
+test('Claude multi-block assistant answers preserve full conclusion while deduplicating result', async t => {
+  const { goalId, taskId, store, bus, bin, runner } = fixture(t, 'TRIFOLD_CLAUDE_BIN');
+  isolateHome(t, store.dataDir);
+  store.updateSettings({ permissionMode: 'full-access' });
+  writePortableNodeStub(bin, `
+const send = row => console.log(JSON.stringify(row));
+send({type:'system',subtype:'init',session_id:'claude-multi',model:'stub'});
+send({type:'assistant',message:{content:[{type:'text',text:'Checking...'},{type:'tool_use',id:'t1',name:'Bash',input:{command:'npm test'}}]}});
+send({type:'user',message:{content:[{type:'tool_result',tool_use_id:'t1',content:'ok'}]}});
+send({type:'assistant',message:{content:[{type:'text',text:'Release blocked.'},{type:'text',text:'Tests passed.'}]}});
+send({type:'result',is_error:false,result:'Release blocked.\\nTests passed.'});
+`);
+  const point = store.createPoint({ goalId, taskId, title: 'Claude multi-block', prompt: 'Check', harness: 'claude' }).point;
+  const done = new Promise<void>(resolve => {
+    const publish = bus.publish.bind(bus);
+    bus.publish = event => {
+      publish(event);
+      if (event.type === 'run.completed' && event.pointId === point.id) {
+        bus.publish = publish;
+        resolve();
+      }
+    };
+  });
+  const { run } = await runner.startPointRun({ pointId: point.id });
+  await done;
+  const saved = store.getRun(run.id)!;
+  assert.equal(saved.status, 'done', saved.error ?? '');
+  assert.deepEqual(
+    bus.readSessionEvents(saved.eventsPath).filter(e => e.kind === 'message').map(e => e.text),
+    ['Checking...', 'Release blocked.', 'Tests passed.'],
+  );
+  assert.equal(store.getPoint(point.id)?.conclusion?.summary, 'Release blocked.\nTests passed.');
+
+  // A second Claude turn (e.g., after a background task) resets turn boundaries even without an intervening tool call.
+  writePortableNodeStub(bin, `
+const send = row => console.log(JSON.stringify(row));
+send({type:'system',subtype:'init',session_id:'claude-multi-turn',model:'stub'});
+send({type:'assistant',message:{content:[{type:'text',text:'Task started.'}]}});
+send({type:'result',is_error:false,result:'Task started.'});
+send({type:'assistant',message:{content:[{type:'text',text:'Release blocked.'},{type:'text',text:'Tests passed.'}]}});
+send({type:'result',is_error:false,result:'Release blocked.\\nTests passed.'});
+send({type:'result',is_error:false,result:'Release blocked.\\nTests passed.'});
+`);
+  const secondPoint = store.createPoint({ goalId, taskId, title: 'Claude multi-turn', prompt: 'Check', harness: 'claude' }).point;
+  const secondDone = new Promise<void>(resolve => {
+    const publish = bus.publish.bind(bus);
+    bus.publish = event => {
+      publish(event);
+      if (event.type === 'run.completed' && event.pointId === secondPoint.id) {
+        bus.publish = publish;
+        resolve();
+      }
+    };
+  });
+  const { run: secondRun } = await runner.startPointRun({ pointId: secondPoint.id });
+  await secondDone;
+  const secondSaved = store.getRun(secondRun.id)!;
+  assert.equal(secondSaved.status, 'done', secondSaved.error ?? '');
+  assert.deepEqual(
+    bus.readSessionEvents(secondSaved.eventsPath).filter(e => e.kind === 'message').map(e => e.text),
+    ['Task started.', 'Release blocked.', 'Tests passed.'],
+  );
+  assert.equal(store.getPoint(secondPoint.id)?.conclusion?.summary, 'Release blocked.\nTests passed.');
+
+  // Repeated identical non-final replies across tool calls stay intact, and raw \n\n joins with trailing newlines dedupe cleanly.
+  writePortableNodeStub(bin, `
+const send = row => console.log(JSON.stringify(row));
+send({type:'system',subtype:'init',session_id:'claude-repeat-raw-join',model:'stub'});
+send({type:'assistant',message:{content:[{type:'text',text:'Checking...'},{type:'tool_use',id:'t1',name:'Bash',input:{command:'pwd'}}]}});
+send({type:'user',message:{content:[{type:'tool_result',tool_use_id:'t1',content:'ok'}]}});
+send({type:'assistant',message:{content:[{type:'text',text:'Checking...'},{type:'tool_use',id:'t2',name:'Bash',input:{command:'ls'}}]}});
+send({type:'user',message:{content:[{type:'tool_result',tool_use_id:'t2',content:'ok'}]}});
+send({type:'assistant',message:{content:[{type:'text',text:'Release blocked.\\n'},{type:'text',text:'Tests passed.'}]}});
+send({type:'result',is_error:false,result:'Release blocked.\\n\\n\\nTests passed.'});
+`);
+  const thirdPoint = store.createPoint({ goalId, taskId, title: 'Claude repeat and raw join', prompt: 'Check', harness: 'claude' }).point;
+  const thirdDone = new Promise<void>(resolve => {
+    const publish = bus.publish.bind(bus);
+    bus.publish = event => {
+      publish(event);
+      if (event.type === 'run.completed' && event.pointId === thirdPoint.id) {
+        bus.publish = publish;
+        resolve();
+      }
+    };
+  });
+  const { run: thirdRun } = await runner.startPointRun({ pointId: thirdPoint.id });
+  await thirdDone;
+  const thirdSaved = store.getRun(thirdRun.id)!;
+  assert.equal(thirdSaved.status, 'done', thirdSaved.error ?? '');
+  assert.deepEqual(
+    bus.readSessionEvents(thirdSaved.eventsPath).filter(e => e.kind === 'message').map(e => e.text),
+    ['Checking...', 'Checking...', 'Release blocked.\n', 'Tests passed.'],
+  );
+  assert.equal(store.getPoint(thirdPoint.id)?.conclusion?.summary, 'Release blocked.\n\n\nTests passed.');
+});
+
+test('Cursor deduplicates concatenated final result while still rejecting empty final text', async t => {
+  const { bin, store, runner, bus, create } = fixture(t, 'TRIFOLD_CURSOR_BIN');
+  isolateHome(t, store.dataDir);
+  const runCase = async (finalResult: string) => {
+    writePortableNodeStub(bin, `
+const args = process.argv.slice(2);
+if (args[0] === '--help') { console.log('Cursor Agent --print --output-format stream-json --sandbox --mode --resume'); process.exit(0); }
+const emit = row => console.log(JSON.stringify({ session_id: 'chat-dedup', ...row }));
+emit({type:'system', subtype:'init'});
+emit({type:'assistant', message:{content:[{type:'text',text:'Checking\\n'}]}});
+emit({type:'tool_call', subtype:'started', tool_call:{shellToolCall:{args:{command:'pwd'}}}});
+emit({type:'tool_call', subtype:'completed', tool_call:{shellToolCall:{result:{success:{stdout:'ok'}}}}});
+emit({type:'assistant', message:{content:[{type:'text',text:'Done\\n'}]}});
+emit({type:'result', subtype:'success', is_error:false, result:${JSON.stringify(finalResult)}});
+`);
+    const pointId = create('Cursor dedup');
+    const done = new Promise<void>(resolve => {
+      const publish = bus.publish.bind(bus);
+      bus.publish = event => {
+        publish(event);
+        if (event.type === 'run.completed' && event.pointId === pointId) {
+          bus.publish = publish;
+          resolve();
+        }
+      };
+    });
+    const { run } = await runner.startPointRun({ pointId, harness: 'cursor' });
+    await done;
+    return {
+      point: store.getPoint(pointId)!,
+      run: store.getRun(run.id)!,
+      messages: bus.readSessionEvents(run.eventsPath).filter(e => e.kind === 'message').map(e => e.text),
+    };
+  };
+
+  const concat = await runCase('Checking\nDone\n');
+  assert.equal(concat.run.status, 'done', concat.run.error ?? '');
+  assert.deepEqual(concat.messages, ['Checking\n', 'Done\n']);
+  assert.equal(concat.point.conclusion?.summary, 'Done');
+
+  // Cursor multi-part answer followed by a trailing tool keeps both parts in conclusion.
+  writePortableNodeStub(bin, `
+const args = process.argv.slice(2);
+if (args[0] === '--help') { console.log('Cursor Agent --print --output-format stream-json --sandbox --mode --resume'); process.exit(0); }
+const emit = row => console.log(JSON.stringify({ session_id: 'chat-trailing', ...row }));
+emit({type:'system', subtype:'init'});
+emit({type:'assistant', message:{content:[{type:'text',text:'Release blocked.\\n'}]}});
+emit({type:'assistant', message:{content:[{type:'text',text:'Tests passed.\\n'}]}});
+emit({type:'tool_call', subtype:'started', tool_call:{shellToolCall:{args:{command:'rm -f tmp'}}}});
+emit({type:'tool_call', subtype:'completed', tool_call:{shellToolCall:{result:{success:{stdout:'ok'}}}}});
+emit({type:'result', subtype:'success', is_error:false, result:'Release blocked.\\nTests passed.\\n'});
+`);
+  const trailingPointId = create('Cursor trailing tool');
+  const trailingDone = new Promise<void>(resolve => {
+    const publish = bus.publish.bind(bus);
+    bus.publish = event => {
+      publish(event);
+      if (event.type === 'run.completed' && event.pointId === trailingPointId) {
+        bus.publish = publish;
+        resolve();
+      }
+    };
+  });
+  const { run: trailingRun } = await runner.startPointRun({ pointId: trailingPointId, harness: 'cursor' });
+  await trailingDone;
+  assert.equal(store.getRun(trailingRun.id)?.status, 'done');
+  assert.deepEqual(
+    bus.readSessionEvents(trailingRun.eventsPath).filter(e => e.kind === 'message').map(e => e.text),
+    ['Release blocked.\n', 'Tests passed.\n'],
+  );
+  assert.equal(store.getPoint(trailingPointId)?.conclusion?.summary, 'Release blocked.\nTests passed.');
+
+  const empty = await runCase('');
+  assert.equal(empty.run.status, 'failed');
+  assert.equal(empty.point.status, 'failed');
+  assert.equal(empty.point.conclusion, null);
+
+  // Repeated identical non-final Cursor replies across a tool call are not dropped and still deduplicate a concatenated result.
+  writePortableNodeStub(bin, `
+const args = process.argv.slice(2);
+if (args[0] === '--help') { console.log('Cursor Agent --print --output-format stream-json --sandbox --mode --resume'); process.exit(0); }
+const emit = row => console.log(JSON.stringify({ session_id: 'chat-repeat', ...row }));
+emit({type:'system', subtype:'init'});
+emit({type:'assistant', message:{content:[{type:'text',text:'Checking...\\n'}]}});
+emit({type:'tool_call', subtype:'started', tool_call:{shellToolCall:{args:{command:'pwd'}}}});
+emit({type:'tool_call', subtype:'completed', tool_call:{shellToolCall:{result:{success:{stdout:'ok'}}}}});
+emit({type:'assistant', message:{content:[{type:'text',text:'Checking...\\n'}]}});
+emit({type:'result', subtype:'success', is_error:false, result:'Checking...\\nChecking...\\n'});
+`);
+  const repeatPointId = create('Cursor repeat');
+  const repeatDone = new Promise<void>(resolve => {
+    const publish = bus.publish.bind(bus);
+    bus.publish = event => {
+      publish(event);
+      if (event.type === 'run.completed' && event.pointId === repeatPointId) {
+        bus.publish = publish;
+        resolve();
+      }
+    };
+  });
+  const { run: repeatRun } = await runner.startPointRun({ pointId: repeatPointId, harness: 'cursor' });
+  await repeatDone;
+  assert.equal(store.getRun(repeatRun.id)?.status, 'done');
+  assert.deepEqual(
+    bus.readSessionEvents(repeatRun.eventsPath).filter(e => e.kind === 'message').map(e => e.text),
+    ['Checking...\n', 'Checking...\n'],
+  );
+  assert.equal(store.getPoint(repeatPointId)?.conclusion?.summary, 'Checking...');
+});
+
 function nextRunCompleted(bus: TrifoldEventBus): Promise<void> {
   return new Promise<void>(resolve => {
     const prev = bus.publish.bind(bus);
@@ -2217,13 +2724,18 @@ if (args.includes('--tools')) {
 if (!prompt.includes('Point:') || args[args.indexOf('--permission-mode') + 1] !== 'bypassPermissions') process.exit(5);
 fs.writeFileSync(${JSON.stringify(projects)} + '/' + id + '.jsonl', '{}');
 send({type:'stream_event',event:{type:'content_block_delta',delta:{type:'text_delta',text:'Work'}}});
-setTimeout(() => {
+// The next stored event replaces the live text, so it waits until the test has seen the delta (10 s at most).
+const seen = ${JSON.stringify(join(projects, 'delta-seen'))}, began = Date.now();
+const wait = setInterval(() => {
+if (!fs.existsSync(seen) && Date.now() - began < 10000) return;
+clearInterval(wait);
+fs.rmSync(seen, { force: true });
 send({type:'assistant',message:{content:[{type:'text',text:'Working'}]}});
 const result = JSON.stringify(args);
 send({type:'assistant',message:{content:[{type:'text',text:result}]}});
 const spent = (n, cost) => ({m:{inputTokens:n,cacheReadInputTokens:0,cacheCreationInputTokens:0,outputTokens:1,costUSD:cost}});
 for (const since of [spent(100, 0.5), {}, spent(20, 0.25)]) send({type:'result',is_error:false,result,usage:{input_tokens:7},model_usage_since_last_result:since});
-}, 200);
+}, 20);
 `, { mode: 0o755 });
   const deltas: unknown[] = [];
   const create = (title: string, ...dependsOn: string[]) =>
@@ -2233,7 +2745,10 @@ for (const since of [spent(100, 0.5), {}, spent(20, 0.25)]) send({type:'result',
       const publish = bus.publish.bind(bus);
       bus.publish = event => {
         publish(event);
-        if (event.type === 'run.delta' && event.pointId === pointId) deltas.push(event.payload);
+        if (event.type === 'run.delta' && event.pointId === pointId) {
+          deltas.push(event.payload);
+          writeFileSync(join(projects, 'delta-seen'), '');
+        }
         if (event.type === 'run.completed' && event.pointId === pointId) resolve();
       };
     });
@@ -2398,6 +2913,54 @@ test('ready runs honor slots and stopping restores stale state', async t => {
   assert.deepEqual(runner.getLiveRunIds(), []);
 });
 
+test('run-ready starts every ready Point while auto-advance is off, unless a limit is passed', async t => {
+  const { goalId, store, bin, runner, create } = fixture(t);
+  writeFileSync(bin, '#!/usr/bin/env node\nsetInterval(() => {}, 5000);', { mode: 0o755 });
+  const points = ['A', 'B', 'C', 'D', 'E'].map(title => create(title));
+  store.updateGoal(goalId, { maxConcurrency: 2 });
+  try {
+    const one = await runner.runReadyPoints({ goalId, maxConcurrency: 1 });
+    assert.deepEqual([one.startedRuns.map(r => r.pointId), one.skippedPointIds, one.maxConcurrency, one.runningCount, one.queuedCount],
+      [[points[0]], points.slice(1), 1, 0, 0]);
+    const all = await runner.runReadyPoints({ goalId });
+    assert.deepEqual([all.startedRuns.map(r => r.pointId), all.skippedPointIds, all.maxConcurrency, all.runningCount, all.queuedCount],
+      [points.slice(1), [], null, 1, 0]);
+  } finally {
+    for (const id of points) await runner.stopPointRun(id);
+  }
+});
+
+test('run-ready and auto-advance fill the Goal run limit while auto-advance is on', async t => {
+  const { goalId, store, bin, runner, create } = fixture(t);
+  writeFileSync(bin, '#!/usr/bin/env node\nsetInterval(() => {}, 5000);', { mode: 0o755 });
+  const [a, b, c, d, stale] = ['A', 'B', 'C', 'D', 'Stale'].map(title => create(title));
+  store.updatePoint(stale, { status: 'stale', staleReason: 'changed', staleCodes: ['goal_description_changed'] });
+  store.updateGoal(goalId, { autoAdvance: true, maxConcurrency: 2 });
+  const brief = (r: Awaited<ReturnType<typeof runner.runReadyPoints>>) =>
+    [r.startedRuns.map(run => run.pointId), r.skippedPointIds, r.maxConcurrency, r.runningCount, r.queuedCount];
+  try {
+    // Room for two. The stale Point is skipped but not queued: auto-advance never starts stale work.
+    assert.deepEqual(brief(await runner.runReadyPoints({ goalId, includeStale: true })), [[a, b], [c, d, stale], 2, 0, 2]);
+    // Full: nothing starts, and the reply says why.
+    assert.deepEqual(brief(await runner.runReadyPoints({ goalId })), [[], [c, d], 2, 2, 2]);
+    const selections = t.mock.method(runner, 'selectWave');
+    assert.deepEqual((await runner.maybeAutoAdvance(goalId)).startedRuns, []);
+    assert.equal(selections.mock.callCount(), 1, 'an automatic wave must not count the queue');
+    selections.mock.restore();
+    // A higher limit frees a slot for the next automatic wave; an explicit one overrides the Goal's for one request.
+    store.updateGoal(goalId, { maxConcurrency: 3 });
+    assert.deepEqual((await runner.maybeAutoAdvance(goalId)).startedRuns.map(r => r.pointId), [c]);
+    // A failure pauses auto-advance, so what is left is no longer queued.
+    const failed = create('Failed');
+    store.updatePoint(failed, { status: 'failed' });
+    assert.deepEqual(brief(await runner.runReadyPoints({ goalId })), [[], [d], 3, 3, 0]);
+    assert.deepEqual(brief(await runner.runReadyPoints({ goalId, maxConcurrency: 4 })), [[d], [], 4, 3, 0]);
+  } finally {
+    store.updateGoal(goalId, { autoAdvance: false });
+    for (const id of [a, b, c, d]) await runner.stopPointRun(id);
+  }
+});
+
 test('failed resume preserves prior staleCodes so the next retry still refreshes context', async t => {
   const { goalId, taskId, store, bin, runner, completed } = fixture(t);
   store.updateGoal(goalId, { description: 'REVISED_AFTER_STALE' });
@@ -2448,6 +3011,28 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
   await assert.rejects(runner.planGraph({ goalId, instruction: 'legacy edge' }), /Invalid graph patch/);
   await assert.rejects(runner.planGraph({ goalId, instruction: 'legacy edit' }), /Invalid graph patch/);
   await assert.rejects(runner.planGraph({ goalId, instruction: 'invalid patch' }), /Invalid graph patch/);
+});
+
+test('a follow-up sends the previous plan and earlier instructions to the same read-only planner', async t => {
+  const { goalId, bin, runner } = fixture(t);
+  // Exits unless sandboxed like any planner. Keeps the previous ops, minus the one the follow-up rejects.
+  writeFileSync(bin, `#!/usr/bin/env node
+if (!process.argv.includes('read-only') || !process.argv.includes('--ephemeral') || process.env.TRIFOLD_POINT_ID) process.exit(1);
+const input = require('node:fs').readFileSync(0, 'utf8');
+const line = name => input.split('\\n').find(l => l.startsWith(name + ': '))?.slice(name.length + 2);
+const previous = line('Previous plan');
+const ops = previous ? JSON.parse(previous).ops.filter(op => !line('Follow-up instruction').includes(op.title)) : [{op:'create_task',title:'First'}];
+const text = JSON.stringify({summary: JSON.stringify({ earlier: line('Earlier instructions'), first: line('Instruction') ?? null }), ops});
+console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text}}));
+`, { mode: 0o755 });
+  const first = await runner.planGraph({ goalId, instruction: 'Split it' });
+  assert.deepEqual(JSON.parse(first.summary), { first: 'Split it' });
+  const ops = [{ op: 'create_task' as const, title: 'Keep' }, { op: 'create_task' as const, title: 'Drop' }];
+  const next = await runner.planGraph({
+    goalId, instruction: 'No Drop please', previous: { instructions: ['Split it', 'Add two'], summary: 'Two tasks', ops },
+  });
+  assert.deepEqual(next.ops, [ops[0]]);
+  assert.deepEqual(JSON.parse(next.summary), { earlier: '["Split it","Add two"]', first: null });
 });
 
 test('trimmed CODEX_HOME controls model discovery, native lookup, listing and SQLite metadata', async t => {
@@ -3648,7 +4233,7 @@ test('SSH waves recheck automatic dispatch and new dependencies before starting 
   const manual = runner.runReadyPoints({ goalId });
   const input = create('New input');
   store.createEdge({ goalId, fromPointId: input, toPointId: pointId });
-  assert.deepEqual(await manual, { startedRuns: [], skippedPointIds: [pointId] });
+  assert.deepEqual(await manual, { startedRuns: [], skippedPointIds: [pointId], maxConcurrency: null, runningCount: 0, queuedCount: 0 });
   assert.deepEqual(store.listRunsForGoal(goalId), []);
 });
 
@@ -4672,6 +5257,44 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
   }
 });
 
+test('dropping a plan request stops the planner; a finished plan reports only the usage it has', { timeout: 15000 }, async t => {
+  const { runner, apiUrl, goalId, bin } = await httpFixture(t);
+  const gateDir = mkdtempSync(join(tmpdir(), 'trifold-plan-cancel-'));
+  t.after(() => rmSync(gateDir, { recursive: true, force: true }));
+  const ready = join(gateDir, 'ready');
+  writeFileSync(bin, `#!/usr/bin/env node
+const fs = require('node:fs');
+if (fs.readFileSync(0, 'utf8').includes('Instruction: Hold')) { fs.writeFileSync(${JSON.stringify(ready)}, '1'); setInterval(() => {}, 1000); }
+else console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify({ summary: 'ok', ops: [] }) } }));
+`, { mode: 0o755 });
+  const waitFor = async (check: () => boolean | Promise<boolean>, label: string) => {
+    const deadline = Date.now() + 8000;
+    while (!await check()) {
+      assert.ok(Date.now() < deadline, `timed out waiting for ${label}`);
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+  };
+  const planners = async () => ((await (await fetch(apiUrl + '/api/health')).json()) as { activePlannerCount: number }).activePlannerCount;
+  const plan = (instruction: string, signal?: AbortSignal) => fetch(`${apiUrl}/api/goals/${goalId}/plan`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ instruction, harness: 'codex' }), signal,
+  });
+  try {
+    const abort = new AbortController();
+    const pending = plan('Hold', abort.signal);
+    await waitFor(() => existsSync(ready), 'planner started');
+    assert.equal(await planners(), 1);
+    abort.abort();
+    await assert.rejects(pending, /abort/i);
+    await waitFor(async () => await planners() === 0, 'planner stopped');
+
+    const done = await (await plan('Go')).json() as PlanResult;
+    assert.equal(typeof done.usage?.durationMs, 'number');
+    assert.equal(done.usage?.inputTokens, undefined, 'a count the harness did not report stays absent');
+  } finally {
+    await runner.shutdown();
+  }
+});
+
 test('GET /api/health reports live planners and SSH pre-flight launches, and local workers strip stale SSH env', { timeout: 15000 }, async t => {
   const { store, runner, apiUrl, goalId, bin, create } = await httpFixture(t);
   const gateDir = mkdtempSync(join(tmpdir(), 'trifold-health-gate-'));
@@ -4757,4 +5380,132 @@ const timer = setInterval(() => {
   } finally {
     await runner.shutdown();
   }
+});
+
+test('attachment upload checks type, size, magic and origin, deduplicates and serves only regular files', async t => {
+  const { apiUrl, store } = await httpFixture(t);
+  const dir = join(store.dataDir, 'attachments');
+  const post = (type: string, body: Buffer<ArrayBuffer>, site = 'same-origin') => fetch(apiUrl + '/api/attachments', {
+    method: 'POST', headers: { 'Content-Type': type, 'Sec-Fetch-Site': site }, body,
+  });
+  const png = Buffer.from('89504e470d0a1a0a', 'hex');
+  assert.equal((await post('image/png', png, 'same-site')).status, 403);
+  assert.equal((await post('image/svg+xml', png)).status, 415);
+  assert.equal((await post('image/png', Buffer.alloc(10 * 1024 * 1024 + 1))).status, 413);
+  for (const [type, bad] of [['png', 'notapng!'], ['gif', 'GIF88a'], ['jpeg', 'abc'], ['webp', 'RIFF1234WEB'], ['webp', 'RIFF1234FAKE']]) {
+    assert.equal((await post('image/' + type, Buffer.from(bad))).status, 415);
+  }
+  // No Content-Length and no end marker. Reject as soon as the stream exceeds the limit.
+  const stream = httpRequest(apiUrl + '/api/attachments', {
+    method: 'POST', headers: { 'Content-Type': 'image/png' }, signal: AbortSignal.timeout(5000),
+  });
+  const rejected = once(stream, 'response');
+  stream.write(png);
+  stream.write(Buffer.alloc(10 * 1024 * 1024));
+  const [response] = await rejected;
+  assert.equal(response.statusCode, 413);
+  response.resume();
+  stream.destroy();
+  const samples = [
+    ['png', 'png', Buffer.concat([png], 10 * 1024 * 1024)],
+    ['jpeg', 'jpg', Buffer.from('ffd8ff', 'hex')],
+    ['gif', 'gif', Buffer.from('GIF87a')],
+    ['gif', 'gif', Buffer.from('GIF89a')],
+    ['webp', 'webp', Buffer.from('RIFF1234WEBP')],
+  ] as const;
+  for (const [type, ext, body] of samples) {
+    const url = '/api/attachments/' + createHash('sha256').update(body).digest('hex') + '.' + ext;
+    assert.deepEqual(await (await post('image/' + type, body)).json(), { url });
+    const get = await fetch(apiUrl + url, { headers: { 'Sec-Fetch-Site': 'none' } });
+    assert.equal(get.headers.get('content-type'), 'image/' + type);
+    assert.equal(get.headers.get('cache-control'), 'no-store');
+    assert.equal(get.headers.get('cross-origin-resource-policy'), 'same-origin');
+    assert.equal(get.headers.get('x-content-type-options'), 'nosniff');
+    assert.deepEqual(Buffer.from(await get.arrayBuffer()), body);
+    assert.equal((await fetch(apiUrl + url, { headers: { 'Sec-Fetch-Site': 'cross-site' } })).status, 403);
+  }
+  await post('image/gif', Buffer.from('GIF87a'));
+  assert.equal(readdirSync(dir).length, samples.length);
+  const name = 'a'.repeat(64) + '.png';
+  assert.equal((await fetch(apiUrl + '/api/attachments/' + name + '.js')).status, 400);
+  if (process.platform !== 'win32') {
+    symlinkSync(readdirSync(dir)[0], join(dir, name));
+    assert.equal((await fetch(apiUrl + '/api/attachments/' + name)).status, 404);
+  }
+});
+
+test('attachment paths expand only in the worker prompt, including SSH goals', async t => {
+  const { store, bin, create, runner, completed } = await httpFixture(t);
+  const name = 'b'.repeat(64) + '.png';
+  const text = '![图片 1](/api/attachments/' + name + ')';
+  const dir = join(store.dataDir, 'attachments');
+  const pointId = create('Review');
+  store.updatePoint(pointId, { prompt: text });
+  const remote = expandAttachments(text, dir, true);
+  assert.ok(remote.includes(join(dir, name)) && remote.includes('not on the remote host'));
+  writeFileSync(bin, `#!/usr/bin/env node
+require('node:fs').writeFileSync(process.argv[1] + '.input', require('node:fs').readFileSync(0));
+console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'OK'}}));
+`, { mode: 0o755 });
+  await runner.startPointRun({ pointId });
+  await completed;
+  assert.ok(readFileSync(bin + '.input', 'utf8').includes(join(dir, name)));
+  assert.equal(store.getPoint(pointId)?.prompt, text);
+  const [run] = store.listRunsForPoint(pointId);
+  assert.ok(run.compiledPrompt.includes(text) && !run.compiledPrompt.includes(dir));
+});
+
+test('a rejected answer discards staged images, save-only publishes them without a run', async t => {
+  const { apiUrl, store, create } = await httpFixture(t);
+  const id = create('Review');
+  const gate = store.updatePoint(id, {
+    harness: 'cursor', status: 'needs_human', pendingQuestion: { question: 'Proceed?', options: [], askedAt: new Date().toISOString() },
+  })!;
+  const headers = { 'X-Trifold-Upload': 'a'.repeat(32) };
+  const upload = async () => {
+    const res = await fetch(apiUrl + '/api/attachments', {
+      method: 'POST', headers: { ...headers, 'Content-Type': 'image/gif' }, body: 'GIF89a',
+    });
+    assert.equal(res.status, 200);
+    return (await res.json() as { url: string }).url;
+  };
+  const url = await upload();
+  const answer = '![图片 1](' + url + ')';
+  const submit = (questionId = gate.questionId) => fetch(apiUrl + '/api/points/' + id + '/answer', {
+    method: 'POST', headers, body: JSON.stringify({ questionId, answer, rerunPoint: false }),
+  });
+  assert.equal((await submit('stale')).status, 409);
+  assert.equal((await fetch(apiUrl + url)).status, 404);
+  assert.deepEqual(readdirSync(join(store.dataDir, 'attachments')), []);
+  assert.equal(await upload(), url);
+  assert.equal((await submit()).status, 200);
+  assert.equal(await (await fetch(apiUrl + url)).text(), 'GIF89a');
+  assert.equal(store.getPoint(id)?.pendingQuestion?.answer, answer);
+  assert.deepEqual(store.listRunsForPoint(id), []);
+});
+
+test('a rejected upload leaves no temp file and drops the images already staged in its batch', async t => {
+  const { apiUrl, store } = await httpFixture(t);
+  const dir = join(store.dataDir, 'attachments');
+  const post = (type: string, body: string) => fetch(apiUrl + '/api/attachments', {
+    method: 'POST', headers: { 'X-Trifold-Upload': 'b'.repeat(32), 'Content-Type': type }, body,
+  });
+  assert.equal((await post('image/gif', 'GIF89a')).status, 200);
+  assert.equal(readdirSync(dir).length, 1);
+  assert.equal((await post('image/gif', 'GIF88a')).status, 415);
+  assert.deepEqual(readdirSync(dir), []);
+  assert.equal((await post('image/gif', 'GIF89a')).status, 200);
+  assert.equal((await post('image/svg+xml', '<svg/>')).status, 415);
+  assert.deepEqual(readdirSync(dir), []);
+});
+
+test('startup removes staged uploads left by the last process and keeps published images', t => {
+  const { store } = fixture(t);
+  removeStagedAttachments(store.dataDir);
+  const dir = join(store.dataDir, 'attachments');
+  mkdirSync(dir);
+  const published = 'a'.repeat(64) + '.gif';
+  for (const name of [published, 'left-over.tmp']) writeFileSync(join(dir, name), 'GIF89a');
+  removeStagedAttachments(store.dataDir);
+  assert.deepEqual(readdirSync(dir), [published]);
 });

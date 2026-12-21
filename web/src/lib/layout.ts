@@ -103,10 +103,10 @@ export function runningRunId(point: Point, liveRunIds: string[]): string | null 
   return point.status === 'running' && isPointLive(point, liveRunIds) ? point.activeRunId : null;
 }
 
-export function unfinishedInputs(pointId: string, edges: Edge[], points: Map<string, Point>) {
+export function directInputs(pointId: string, edges: Edge[], points: ReadonlyMap<string, Point>) {
   return edges.filter(e => e.toPointId === pointId)
     .map(e => points.get(e.fromPointId))
-    .flatMap(p => p && p.status !== 'done' ? [p.title] : []);
+    .filter(p => p !== undefined);
 }
 
 export interface StatusPresentation {

@@ -167,6 +167,21 @@ pre {
   font-variant-numeric: tabular-nums;
 }
 
+/* Small monospace facts beside a heading: a version, a duration, a time. */
+.tf-meta {
+  font-family: var(--font-mono);
+  font-size: var(--text-caption);
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+  color: var(--color-muted);
+}
+
+.tf-version {
+  padding: 1px 5px;
+  border-radius: var(--radius-tight);
+  background: var(--color-surface-soft);
+}
+
 .tf-tabular {
   font-variant-numeric: tabular-nums;
 }
@@ -246,7 +261,7 @@ pre {
   outline: none;
 }
 
-@media (width < 1080px) {
+@media (width < 780px) {
   .tf-drawer > .tf-resize {
     display: none;
   }
@@ -531,7 +546,7 @@ pre {
 
 .tf-topbar {
   container-type: inline-size;
-  height: 63px;
+  height: var(--topbar-height, 63px);
   flex-shrink: 0;
   display: flex;
   align-items: center;
@@ -570,7 +585,7 @@ pre {
 /* Opens right at the button that asked for it. Browsers without anchors put it in the corner below the header. */
 .tf-popover {
   position: fixed;
-  inset: 63px auto auto 16px;
+  inset: var(--topbar-height, 63px) auto auto 16px;
   margin: 0;
   width: min(340px, calc(100vw - 32px));
   max-height: 75dvh;
@@ -700,6 +715,10 @@ pre {
   overflow-wrap: anywhere;
 }
 
+.tf-global-more {
+  justify-self: start;
+}
+
 .tf-ledger {
   min-width: 0;
   overflow-wrap: anywhere;
@@ -785,17 +804,18 @@ pre {
 }
 
 .tf-path {
+  display: block;
   margin-top: 12px;
   padding-top: 10px;
   border-top: 1px solid var(--color-border);
   overflow-wrap: anywhere;
 }
 
-.tf-path > span {
+.tf-path > span:first-child {
   color: var(--color-muted);
 }
 
-.tf-path > div {
+.tf-path > span + span {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -983,19 +1003,38 @@ pre {
   }
 }
 
-/* Three panes from 1440px, two from 1080px, one below. The canvas holds its cards still while it resizes. */
-@media (width >= 1440px) {
+/* Dock navigation from 1200px. App decides whether to collapse it beside details. */
+@media (width >= 1200px) {
   .tf-shell[data-sidebar-collapsed="true"] .tf-sidebar {
     display: none;
   }
 }
 
-@media (width >= 1080px) {
+@media (width >= 780px) {
+  .tf-shell {
+    --topbar-height: 51px;
+  }
+
+  .tf-viewbar {
+    min-height: 50px;
+  }
+
+  .tf-viewtabs {
+    margin-block: 4px;
+  }
+
   .tf-workspace-body .tf-drawer {
     position: relative;
     flex: none;
-    width: min(var(--drawer-width, clamp(456px, 34vw, 528px)), 100% - 480px);
+    /* Split 380px view / 400px drawer at 780px, reaching the 480px view floor by 1000px. */
+    --view-min: clamp(380px, 50% - 20px, 480px);
+    width: min(var(--drawer-width, clamp(456px, 34vw, 528px)), 100% - var(--view-min));
     box-shadow: none;
+  }
+
+  /* A list of short rows: narrower than the Point panel to begin with, and its width is its own. */
+  .tf-workspace-body .tf-plan-review {
+    width: min(var(--plan-width, 380px), 100% - var(--view-min));
   }
 }
 
@@ -1404,6 +1443,33 @@ pre {
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
 }
 
+/* Text tabs: a row of labels with the current one in ink. */
+.tf-tabs {
+  display: flex;
+  gap: 22px;
+}
+
+.tf-tabs > button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  color: var(--color-muted);
+  font-size: 0.8125rem;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color 140ms ease;
+}
+
+.tf-tabs > button:hover {
+  color: var(--color-ink);
+}
+
+.tf-tabs > button[data-active="true"] {
+  color: var(--color-ink);
+  font-weight: 500;
+}
+
 /* Status Dots & Badges — Color ONLY for real semantic state */
 .tf-dot {
   width: 8px;
@@ -1425,8 +1491,19 @@ pre {
 }
 
 .tf-dot-running-live {
+  position: relative;
   background: var(--color-running);
-  box-shadow: 0 0 0 0 rgba(0, 112, 243, 0.45);
+}
+
+.tf-dot-running-live::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: rgba(0, 112, 243, 0.45);
+  opacity: 0;
+  pointer-events: none;
+  will-change: transform, opacity;
   animation: tf-live-pulse 1.8s ease-out infinite;
 }
 
@@ -1454,13 +1531,16 @@ pre {
 
 @keyframes tf-live-pulse {
   0% {
-    box-shadow: 0 0 0 0 rgba(0, 112, 243, 0.45);
+    transform: scale(1);
+    opacity: 1;
   }
   70% {
-    box-shadow: 0 0 0 6px rgba(0, 112, 243, 0);
+    transform: scale(2.5);
+    opacity: 0;
   }
   100% {
-    box-shadow: 0 0 0 0 rgba(0, 112, 243, 0);
+    transform: scale(1);
+    opacity: 0;
   }
 }
 
@@ -1588,9 +1668,23 @@ pre {
   min-height: 0;
   position: relative;
   overflow: hidden;
-  background: radial-gradient(circle, var(--color-dot) 1.1px, transparent 1.6px) var(--color-canvas);
+  background: var(--color-canvas);
   user-select: none;
   touch-action: none;
+  cursor: grab;
+}
+
+.tf-canvas-dots {
+  position: absolute;
+  left: 0;
+  top: 0;
+  z-index: 0;
+  /* Overscan past MAX_SCALE * DOT_STEP (50.4px) so modulo transform shifts never expose an edge. */
+  width: calc(100% + 64px);
+  height: calc(100% + 64px);
+  background-image: radial-gradient(circle, var(--color-dot) 1.1px, transparent 1.6px);
+  pointer-events: none;
+  will-change: transform;
 }
 
 .tf-canvas-tools {
@@ -1632,10 +1726,6 @@ pre {
 
 .tf-canvas-viewport[data-panning="true"] {
   cursor: grabbing;
-}
-
-.tf-canvas-viewport[data-panning="false"] {
-  cursor: grab;
 }
 
 .tf-lane {
@@ -1770,6 +1860,443 @@ pre {
 .tf-node-card[data-selected="true"] {
   border-color: var(--color-accent);
   box-shadow: 0 0 0 1px var(--color-accent), var(--shadow-card);
+}
+
+/* A plan drawn before it is applied. Line style and a sign tell the three apart; status colours keep their meaning. */
+.tf-node-card[data-preview]::after {
+  position: absolute;
+  top: -9px;
+  left: -9px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--color-ink);
+  color: var(--color-surface);
+  font: 600 13px/18px var(--font-mono, monospace);
+  text-align: center;
+}
+
+.tf-node-card[data-preview="new"] {
+  border: 1.5px dashed var(--color-ink);
+}
+
+.tf-node-card[data-preview="new"]::after {
+  content: "+";
+}
+
+.tf-node-card[data-preview="changed"] {
+  border: 1.5px solid var(--color-ink);
+}
+
+.tf-node-card[data-preview="changed"]::after {
+  content: "~";
+}
+
+.tf-node-card[data-preview="removed"] {
+  border: 1.5px solid var(--color-danger);
+}
+
+.tf-node-card[data-preview="removed"] > * {
+  opacity: 0.5;
+}
+
+.tf-node-card[data-preview="removed"] .tf-node-title {
+  text-decoration: line-through;
+}
+
+.tf-node-card[data-preview="removed"]::after {
+  content: "−";
+  background: var(--color-danger);
+}
+
+/* What the plan does to Points it does not touch: named in words at the top right, so colour is not the only signal. */
+.tf-node-card[data-preview-effect] {
+  outline: 2px dashed var(--color-stale);
+  outline-offset: 3px;
+}
+
+.tf-node-card[data-preview-effect="input-lost"] {
+  outline: 1.5px dotted var(--color-muted);
+}
+
+.tf-node-card[data-preview-effect]::before {
+  content: attr(data-effect-label);
+  position: absolute;
+  top: -11px;
+  right: 10px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--color-stale-soft);
+  color: var(--color-stale);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.tf-node-card[data-preview-effect="input-lost"]::before {
+  background: var(--color-surface-soft);
+  color: var(--color-body);
+}
+
+/* Above a card with badges, the label sits at the end of their row instead. */
+.tf-node-card[data-badges="true"][data-preview-effect]::before {
+  display: none;
+}
+
+.tf-preview-label {
+  flex-shrink: 0;
+  margin-left: auto;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--color-stale-soft);
+  color: var(--color-stale);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.tf-preview-label:not([data-kind="stale"]) {
+  background: var(--color-surface-soft);
+  color: var(--color-body);
+}
+
+/* A card that only moves, or goes away with its Task, keeps its border: the label says what happens. */
+.tf-node-card[data-preview-effect="note"] {
+  outline: none;
+}
+
+.tf-node-card[data-preview-effect="note"]::before {
+  background: var(--color-surface-soft);
+  color: var(--color-body);
+}
+
+/* Lanes follow the cards: a dashed border for a new Task, solid for an edited one, faded for one being archived. */
+.tf-lane[data-preview="new"] {
+  border: 1.5px dashed var(--color-ink);
+}
+
+.tf-lane[data-preview="changed"] {
+  border: 1.5px solid var(--color-ink);
+}
+
+.tf-lane[data-preview="archived"] {
+  border: 1.5px dashed var(--color-muted);
+}
+
+.tf-lane[data-preview="deleted"] {
+  border: 1.5px dashed var(--color-danger);
+}
+
+.tf-lane[data-preview="deleted"] .tf-lane-title {
+  text-decoration: line-through;
+}
+
+.tf-lane[data-preview="archived"] > :not(.tf-lane-header),
+.tf-lane[data-preview="archived"] .tf-lane-title {
+  opacity: 0.55;
+}
+
+.tf-lane-preview {
+  flex-shrink: 0;
+  padding: 0 7px;
+  border-radius: 999px;
+  background: var(--color-surface-soft);
+  color: var(--color-body);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+/* The bar under the graph while a plan waits. */
+.tf-plan-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px 10px 16px;
+  border: 1px solid var(--color-lane-border);
+  border-radius: 14px;
+  background: var(--color-surface);
+}
+
+.tf-plan-bar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.tf-plan-bar-summary {
+  display: -webkit-box;
+  min-width: 0;
+  max-width: 72ch;
+  overflow: hidden;
+  color: var(--color-body);
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+}
+
+.tf-plan-asked {
+  display: grid;
+  gap: 8px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--color-lane-border);
+}
+
+.tf-plan-asked .tf-plan-field > div {
+  display: block;
+}
+
+.tf-plan-bar-note {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--color-muted);
+  font-size: var(--text-caption);
+}
+
+.tf-plan-counts {
+  display: inline-flex;
+  gap: 10px;
+  color: var(--color-body);
+}
+
+.tf-plan-counts [data-kind="removed"] {
+  color: var(--color-danger);
+}
+
+/* The itemised plan, in the place of the Point panel. */
+.tf-plan-review {
+  overflow-y: auto;
+}
+
+.tf-plan-review-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 16px 12px 20px;
+  border-bottom: 1px solid var(--color-border);
+}
+
+.tf-plan-review-head h2 {
+  margin: 0;
+  font-size: var(--text-lead);
+  font-weight: 600;
+}
+
+.tf-plan-review-head p {
+  margin: 4px 0 0;
+  color: var(--color-body);
+}
+
+.tf-plan-rows {
+  margin: 0;
+  padding: 8px 12px 20px;
+  list-style: none;
+}
+
+.tf-plan-rows > li {
+  border-radius: 10px;
+}
+
+.tf-plan-rows > li[data-open="true"] {
+  background: var(--color-surface-soft);
+}
+
+.tf-plan-row > button:first-child {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex: 1;
+  min-width: 0;
+  padding: 9px 8px;
+  border: 0;
+  border-radius: 10px;
+  background: none;
+  color: var(--color-ink);
+  text-align: left;
+  cursor: pointer;
+}
+
+.tf-plan-row > button:first-child:hover:enabled {
+  background: var(--color-surface-hover);
+}
+
+.tf-plan-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.tf-plan-row > button:first-child:disabled {
+  cursor: default;
+}
+
+/* Taken out of the plan: kept in the list, quiet, so it can come back. */
+.tf-plan-rows > li[data-removed="true"] .tf-plan-row > button:first-child,
+.tf-plan-rows > li[data-removed="true"] .tf-plan-sign {
+  color: var(--color-muted);
+}
+
+.tf-plan-out {
+  padding: 0 12px 10px 32px;
+  color: var(--color-muted);
+  font-size: var(--text-caption);
+}
+
+.tf-plan-edit {
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid var(--color-border);
+  border-radius: 6px;
+  background: var(--color-surface);
+  color: var(--color-ink);
+  font: inherit;
+  line-height: var(--leading-prose);
+  resize: vertical;
+}
+
+.tf-plan-edit:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 1px;
+}
+
+.tf-plan-sign {
+  flex: none;
+  width: 14px;
+  font-family: var(--font-mono, monospace);
+  font-weight: 600;
+  text-align: center;
+}
+
+.tf-plan-rows > li[data-sign="−"] .tf-plan-sign {
+  color: var(--color-danger);
+}
+
+.tf-plan-kind {
+  flex: none;
+  color: var(--color-muted);
+  font-size: var(--text-caption);
+}
+
+.tf-plan-name {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-weight: 500;
+}
+
+.tf-plan-rows > li[data-sign="−"] .tf-plan-name {
+  text-decoration: line-through;
+}
+
+.tf-plan-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 2px 12px 14px 32px;
+  color: var(--color-body);
+}
+
+.tf-plan-field > span {
+  display: block;
+  margin-bottom: 2px;
+  color: var(--color-muted);
+  font-size: var(--text-caption);
+}
+
+.tf-plan-field > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  line-height: var(--leading-prose);
+}
+
+.tf-plan-field p,
+.tf-plan-note {
+  margin: 0;
+  white-space: pre-wrap;
+}
+
+.tf-plan-field del,
+.tf-plan-field ins {
+  display: block;
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: 6px;
+  white-space: pre-wrap;
+  text-decoration: none;
+}
+
+.tf-plan-field del {
+  background: var(--color-danger-soft);
+  color: var(--color-muted);
+  text-decoration: line-through;
+}
+
+.tf-plan-field ins {
+  background: var(--color-done-soft);
+}
+
+.tf-plan-effects {
+  margin: 0 12px 20px;
+  padding-top: 12px;
+  border-top: 1px solid var(--color-border);
+}
+
+.tf-plan-effects h3 {
+  margin: 0 8px 6px;
+  color: var(--color-muted);
+  font-size: var(--text-caption);
+  font-weight: 500;
+}
+
+.tf-plan-effects ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.tf-plan-effects button {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  width: 100%;
+  padding: 7px 8px;
+  border: 0;
+  border-radius: 10px;
+  background: none;
+  color: var(--color-ink);
+  text-align: left;
+  cursor: pointer;
+}
+
+.tf-plan-effects button:hover,
+.tf-plan-effects button[aria-pressed="true"] {
+  background: var(--color-surface-hover);
+}
+
+.tf-plan-effect-label {
+  flex: none;
+  color: var(--color-stale);
+  font-size: var(--text-caption);
+}
+
+.tf-plan-effects [data-kind="input-lost"] .tf-plan-effect-label {
+  color: var(--color-muted);
+}
+
+.tf-plan-refused {
+  margin: 0 8px 8px 32px;
+  color: var(--color-danger);
+  font-size: var(--text-caption);
 }
 
 .tf-node-top {
@@ -1962,7 +2489,7 @@ pre {
 .tf-drawer-header {
   flex-shrink: 0;
   border-bottom: 1px solid var(--color-border);
-  padding: 12px 16px 9px;
+  padding: 12px 16px 0;
 }
 
 .tf-drawer-task {
@@ -2016,14 +2543,52 @@ pre {
   }
 }
 
-.tf-drawer-tabs {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  margin: 8px 0 6px;
+/* While the title saves it cannot be edited: no text cursor, no pencil. */
+.tf-drawer-title:disabled {
+  cursor: default;
 }
 
-.tf-drawer-tabs .tf-segmented-item {
-  justify-content: center;
+.tf-drawer-title:disabled svg {
+  opacity: 0;
+}
+
+/* Under an edit whose saved text changed elsewhere: that text, then the choice between the two. */
+.tf-notice.tf-draft-conflict {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  margin: 0;
+}
+
+.tf-draft-conflict > :last-child {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+/* A long text, opened in full, scrolls inside so the choice below it stays on screen. */
+.tf-draft-conflict .tf-decisions-text[data-full] {
+  max-height: min(40vh, calc(16em * var(--leading-prose)));
+  overflow-y: auto;
+}
+
+.tf-drawer-header > .tf-notice.tf-draft-conflict {
+  margin: 6px 0 10px;
+}
+
+/* The current tab's line sits on the header's own. */
+.tf-drawer-tabs {
+  margin: 4px 4px -1px;
+}
+
+.tf-drawer-tabs > button {
+  min-height: 36px;
+  border-bottom: 2px solid transparent;
+}
+
+.tf-drawer-tabs > button[data-active="true"] {
+  border-bottom-color: var(--color-ink);
 }
 
 .tf-drawer-body {
@@ -2032,7 +2597,7 @@ pre {
   overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: 30px;
+  gap: 20px;
   padding: 19px 20px 36px;
 }
 
@@ -2051,7 +2616,7 @@ pre {
 }
 
 .tf-point-reason {
-  margin: -14px 0 0;
+  margin: -8px 0 0;
   color: var(--color-body);
   font-size: var(--text-body);
   overflow-wrap: anywhere;
@@ -2071,15 +2636,28 @@ pre {
 
 .tf-section + .tf-section,
 .tf-open-session + .tf-section {
-  padding-top: 28px;
+  padding-top: 18px;
   border-top: 1px solid var(--color-border);
 }
 
 .tf-section-title {
-  font-size: var(--text-lead);
-  line-height: var(--leading-lead);
-  font-weight: 500;
+  font-size: 0.8125rem;
+  line-height: var(--leading-body);
+  font-weight: 600;
   color: var(--color-ink);
+}
+
+.tf-section-title > .tf-version {
+  margin-left: 8px;
+}
+
+/* Where a result came from and when, at the right of its heading. */
+.tf-result-meta {
+  margin-left: auto;
+  margin-right: 6px;
+  font-size: var(--text-caption);
+  color: var(--color-muted);
+  white-space: nowrap;
 }
 
 .tf-section .tf-md,
@@ -2272,22 +2850,204 @@ pre {
 }
 
 .tf-inbox-card,
-.tf-inbox-view .tf-point-decision {
+.tf-point-decision {
   padding: 16px 18px;
   border-radius: var(--radius-card);
-  border: 1px solid var(--color-lane-border);
+  border: 1px solid var(--color-border-strong);
   background: var(--color-surface);
+  box-shadow: var(--shadow-card);
 }
 
 .tf-drawer .tf-point-decision {
   flex-shrink: 0;
   gap: 10px;
   margin: 12px 16px 0;
-  padding: 14px;
-  border-radius: 10px;
-  background: var(--color-warning-soft);
+  padding: 16px;
   max-height: 50%;
   overflow-y: auto;
+}
+
+/* What was just saved is a note, not something to act on. */
+.tf-drawer .tf-saved-decision {
+  gap: 4px;
+  padding: 10px 14px;
+  border: 0;
+  background: var(--color-panel);
+  box-shadow: none;
+  white-space: pre-wrap;
+  max-height: min(25%, 8rem);
+}
+
+/* What a person decided on this Point: one frame with hairlines inside, the latest whole and earlier ones a line each. */
+.tf-decisions-count {
+  margin-left: 8px;
+}
+
+.tf-decisions {
+  overflow: hidden;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-card);
+  background: var(--color-surface);
+  font-size: var(--text-body);
+  line-height: var(--leading-prose);
+  color: var(--color-ink);
+}
+
+.tf-decisions > * + * {
+  border-top: 1px solid var(--color-border);
+}
+
+.tf-decisions-item {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 14px;
+}
+
+/* Prefix, text, time. */
+.tf-decisions-row {
+  display: grid;
+  grid-template-columns: 1.25em minmax(0, 1fr) auto;
+  column-gap: 8px;
+  align-items: baseline;
+  width: 100%;
+  text-align: left;
+}
+
+/* An earlier answer opens in place: its button stays under the text, which can then be selected. */
+.tf-decisions-row > button {
+  display: grid;
+  grid-template-columns: subgrid;
+  grid-column: 1 / -1;
+  grid-row: 1;
+  align-items: baseline;
+  text-align: left;
+}
+
+.tf-decisions-row > button + .tf-decisions-body {
+  grid-column: 2;
+  grid-row: 1;
+  z-index: 1;
+}
+
+.tf-decisions-row > button > time {
+  grid-column: 3;
+}
+
+.tf-decisions-row > span:first-child,
+.tf-decisions-row > button > span:first-child,
+.tf-decisions-count,
+.tf-decisions time {
+  color: var(--color-faint);
+}
+
+button.tf-decisions-row,
+.tf-decisions-row[data-quoted] {
+  color: var(--color-muted);
+}
+
+.tf-decisions button {
+  cursor: pointer;
+}
+
+.tf-decisions button:focus-visible {
+  outline-offset: -2px;
+  border-radius: var(--radius-tight);
+}
+
+.tf-decisions-body {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  min-width: 0;
+}
+
+.tf-decisions-text {
+  max-height: calc(5em * var(--leading-prose));
+  overflow: hidden;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.tf-decisions-text[data-quoted] {
+  font-size: 0.8125rem;
+  color: var(--color-muted);
+}
+
+.tf-decisions-text[data-full] {
+  max-height: none;
+}
+
+.tf-decisions-text[data-clipped] {
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 1em * var(--leading-prose)), transparent);
+}
+
+.tf-decisions-more {
+  font-size: 0.8125rem;
+  color: var(--color-link);
+}
+
+.tf-decisions-earlier {
+  width: 100%;
+  padding: 9px 14px;
+  font-size: 0.8125rem;
+  color: var(--color-faint);
+  text-align: center;
+}
+
+.tf-decisions-earlier:hover,
+.tf-decisions-more:hover,
+button.tf-decisions-row:hover,
+.tf-decisions-row > button:hover {
+  color: var(--color-ink);
+}
+
+/* A finger gets 40px of every button here. The margin takes back what the padding adds, so the rows stay where they are.
+   Positioned, a button also lies over the text next to it, which would otherwise take the taps at its edge. */
+@media (width <= 640px) {
+  button.tf-decisions-row,
+  .tf-decisions-row > button,
+  .tf-decisions-more {
+    position: relative;
+    padding-block: 10px;
+    margin-block: -10px;
+  }
+
+  .tf-decisions-earlier {
+    min-height: 40px;
+  }
+}
+
+/* Beside the session a waiting decision is one line that leads to the details, where it is answered. */
+.tf-decision-bar {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 36px;
+  margin: 10px 16px 0;
+  padding: 6px 12px;
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-tight);
+  background: var(--color-surface);
+  font-size: var(--text-caption);
+  color: var(--color-ink);
+  text-align: left;
+  cursor: pointer;
+}
+
+.tf-decision-bar:hover {
+  background: var(--color-surface-hover);
+}
+
+.tf-decision-bar > .tf-clamp-1 {
+  flex: 1;
+  min-width: 0;
+}
+
+.tf-decision-bar > :is(.tf-decision-kicker, svg) {
+  flex: none;
+  color: var(--color-muted);
 }
 
 .tf-drawer-body > .tf-point-decision {
@@ -2304,13 +3064,72 @@ pre {
   max-height: min(420px, 50dvh);
 }
 
-.tf-drawer > .tf-point-decision .tf-textarea {
-  max-height: min(240px, 30dvh);
+/* Inputs to review: a few lines each so the question stays near; the rest is one click away. */
+.tf-conclusion-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 9.5rem;
+  overflow: hidden;
+}
+
+.tf-conclusion-preview[data-full] {
+  max-height: none;
+}
+
+.tf-conclusion-preview[data-clipped] {
+  mask-image: linear-gradient(to bottom, #000 60%, transparent);
+}
+
+/* While the full text is open, keep "Show less" in reach at the bottom of the scroll area. */
+.tf-conclusion-toggle {
+  align-self: flex-start;
+  margin-top: -6px;
+}
+
+.tf-conclusion-toggle[aria-expanded="true"] {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  border-color: var(--color-border);
+  background: var(--color-surface);
+  box-shadow: var(--shadow-card);
+}
+
+.tf-conclusion-toggle[aria-expanded="true"]:hover {
+  border-color: var(--color-border);
+}
+
+/* Says what kind of card this is, in the place the orange fill used to. */
+.tf-decision-kicker {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--text-caption);
+  font-weight: 500;
+  color: var(--color-muted);
+}
+
+.tf-decision-kicker::before {
+  content: "";
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--color-warning);
+}
+
+.tf-decision-note {
+  font-size: var(--text-caption);
+  color: var(--color-stale);
 }
 
 .tf-decision-question {
   white-space: pre-wrap;
-  line-height: var(--leading-prose);
+  font-size: 0.9375rem;
+  line-height: 1.5;
+  font-weight: 500;
+  color: var(--color-ink);
 }
 
 .tf-decision-previous {
@@ -2740,12 +3559,7 @@ pre {
 
 .tf-scope {
   flex: 1 0 100%;
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-}
-
-.tf-scope .tf-segmented-item {
-  justify-content: center;
+  gap: 16px;
 }
 
 .tf-timeline-tools .tf-btn,
@@ -2800,6 +3614,7 @@ pre {
 /* One line an event, so a long run can be scanned: number, kind, what happened, when. */
 .tf-event-row {
   width: 100%;
+  font-size: var(--text-body);
   display: grid;
   grid-template-columns: 14px 30px auto minmax(0, 1fr) auto;
   align-items: center;
@@ -2809,6 +3624,10 @@ pre {
   text-align: left;
   cursor: pointer;
   scroll-margin-top: 130px;
+}
+
+.tf-event-row::-webkit-details-marker {
+  display: none;
 }
 
 .tf-event-row > .tf-tabular,
@@ -2821,7 +3640,7 @@ pre {
   transition: transform 140ms ease;
 }
 
-.tf-event-row[aria-expanded="true"] > svg {
+.tf-event[open] > .tf-event-row > svg {
   transform: rotate(90deg);
 }
 
@@ -2830,7 +3649,7 @@ pre {
 }
 
 .tf-event-row:hover,
-.tf-event-row[aria-expanded="true"] {
+.tf-event[open] > .tf-event-row {
   background: var(--color-panel);
 }
 
@@ -2880,52 +3699,105 @@ pre.tf-raw {
   background: var(--color-canvas);
 }
 
-.tf-reply-card {
-  margin: 0 16px 10px;
-  border: 1px solid var(--color-lane-border);
-  border-radius: 12px;
-  background: var(--color-surface);
-  overflow: hidden;
+.tf-turn + .tf-turn {
+  border-top: 1px solid var(--color-border);
+  padding-top: 10px;
 }
 
-.tf-reply-card[data-role="user"] {
-  background: var(--color-panel);
+.tf-turn-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 9px;
+  width: 100%;
+  min-height: 40px;
+  font-size: var(--text-caption);
+  font-variant-numeric: tabular-nums;
+  color: var(--color-muted);
+}
+
+.tf-turn-head strong {
+  margin-right: auto;
+  font-size: var(--text-body);
+  color: var(--color-ink);
+}
+
+.tf-turn-head[aria-expanded="true"] svg { transform: rotate(90deg); }
+button.tf-turn-head { cursor: pointer; }
+button.tf-turn-head:hover strong { color: var(--color-link); }
+.tf-turn-head [data-status]::before {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-right: 5px;
+  vertical-align: 2px;
+  border-radius: 50%;
+  background: var(--color-faint);
+}
+
+.tf-turn-head [data-status="failed"]::before { background: var(--color-danger); }
+.tf-turn-head [data-status="waiting"]::before { background: var(--color-warning); }
+.tf-turn-head [data-status="running"]::before { background: var(--color-running); }
+
+.tf-turn .tf-timeline > :not(.tf-reply-card) {
+  margin-inline: 0;
+}
+
+/* The messages of a turn hang under its heading without a frame. */
+.tf-turn > :is(.tf-timeline, .tf-live-text) {
+  margin-left: 22px;
+}
+
+.tf-reply-card {
+  margin: 0 0 14px;
 }
 
 .tf-reply-header {
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 6px 10px;
-  border-bottom: 1px solid var(--color-border);
+  gap: 8px;
+  margin-bottom: 3px;
   font-size: var(--text-caption);
   color: var(--color-muted);
   white-space: nowrap;
 }
 
 .tf-reply-header strong {
-  color: var(--color-ink);
-  font-weight: 500;
   min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--color-ink);
+  font-weight: 600;
+}
+
+.tf-reply-body :is(summary, button:not(.tf-btn)) {
+  cursor: pointer;
+  font-size: var(--text-caption);
+  margin-top: 4px;
 }
 
 .tf-reply-meta {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
   margin-left: auto;
   flex-shrink: 0;
 }
 
 .tf-reply-meta .tf-btn {
-  height: 22px;
+  height: 26px;
   padding: 0 6px;
+  color: var(--color-muted);
 }
 
 .tf-reply-body {
-  padding: 10px 12px;
   color: var(--color-body);
   overflow-wrap: anywhere;
+}
+
+/* What a person said is set apart from the replies. */
+.tf-reply-card[data-role="user"] .tf-reply-body {
+  padding: 8px 12px;
+  border-radius: var(--radius-tight);
+  background: var(--color-panel);
 }
 
 .tf-reply-user-text {
@@ -2934,6 +3806,49 @@ pre.tf-raw {
   font-size: var(--text-body);
   color: var(--color-ink);
 }
+
+.tf-reply-user-text[data-clamped="true"] {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+}
+
+.tf-turn .tf-md,
+.tf-turn .tf-live-text {
+  max-inline-size: 38em;
+  font-size: var(--text-body);
+  line-height: var(--leading-prose);
+  color: var(--color-ink);
+}
+
+.tf-turn .tf-live-text::after {
+  content: "";
+  display: inline-block;
+  width: 2px;
+  height: 1em;
+  margin-left: 3px;
+  vertical-align: text-bottom;
+  background: var(--color-accent);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .tf-turn .tf-live-text::after { animation: tf-caret 1s steps(2, jump-none) infinite; }
+}
+
+@keyframes tf-caret { 50% { opacity: 0; } }
+
+.tf-turn .tf-md { gap: 0; }
+.tf-turn .tf-md > * + * { margin-top: 0.75em; }
+.tf-turn .tf-md > .tf-md-h { margin-top: 0; }
+.tf-turn .tf-md > * + .tf-md-h { margin-top: 1.35em; }
+.tf-turn .tf-md > .tf-md-h + * { margin-top: 0.4em; }
+.tf-turn .tf-md-h1 { font-size: var(--text-lead); line-height: var(--leading-lead); }
+.tf-turn .tf-md-h2 { font-size: 0.9375rem; }
+.tf-turn .tf-md-list { gap: 0.3em; padding-left: 1.3em; }
+.tf-turn .tf-md-list li::marker { color: var(--color-faint); }
+.tf-turn .tf-md-list li > .tf-md-list { margin-top: 0.3em; }
+.tf-turn .tf-md pre { white-space: pre; }
 
 .tf-reply-more {
   margin-top: 8px;
@@ -3252,7 +4167,7 @@ pre.tf-raw {
   cursor: pointer;
 }
 
-.tf-import .tf-import-group-toggle > svg {
+.tf-import .tf-import-group-toggle > :is(svg, .tf-import-pill) {
   flex-shrink: 0;
 }
 
@@ -3276,8 +4191,11 @@ pre.tf-raw {
 }
 
 .tf-import-group .tf-import-row {
-  cursor: pointer;
   padding-left: 31px;
+}
+
+.tf-import-group label.tf-import-row {
+  cursor: pointer;
 }
 
 .tf-import-group .tf-import-row:hover,
@@ -3560,7 +4478,7 @@ pre.tf-raw {
   display: none;
 }
 
-@media (width < 1440px) {
+@media (width < 1200px) {
   .tf-topbar .tf-sidebar-toggle {
     display: none;
   }
@@ -3595,7 +4513,7 @@ pre.tf-raw {
   }
 }
 
-@media (width < 1080px) {
+@media (width < 780px) {
   .tf-drawer {
     width: 100%;
   }
@@ -4194,6 +5112,133 @@ ol.tf-md-list {
   color: var(--color-link);
   text-decoration: underline;
   text-underline-offset: 2px;
+}
+
+.tf-md .tf-md-link > .tf-md-code {
+  color: inherit;
+}
+
+.tf-file-card,
+.tf-thumbnail,
+.tf-remote-file {
+  display: inline-flex;
+  max-width: 100%;
+  vertical-align: middle;
+  align-items: center;
+  gap: 8px;
+  border: 1px solid var(--color-card-border);
+  border-radius: var(--radius-card);
+  background: var(--color-surface);
+  color: var(--color-link);
+  padding: 7px 10px;
+  font-size: var(--text-caption);
+  line-height: 1.4;
+}
+
+.tf-file-card > span {
+  min-width: 0;
+  font-weight: 500;
+}
+
+.tf-file-card .tf-clamp-1 {
+  display: block;
+}
+
+.tf-file-card small {
+  font-size: inherit;
+  font-weight: 400;
+  color: var(--color-muted);
+}
+
+.tf-file-card svg {
+  flex-shrink: 0;
+}
+
+.tf-remote-file {
+  border-style: dashed;
+  color: var(--color-body);
+}
+
+.tf-remote-file .tf-path {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+
+.tf-thumbnail {
+  padding: 0;
+  overflow: hidden;
+  cursor: zoom-in;
+}
+
+.tf-thumbnail:hover,
+.tf-file-card:hover {
+  border-color: var(--color-accent);
+  background: var(--color-surface-hover);
+}
+
+.tf-thumbnail img {
+  object-fit: contain;
+}
+
+.tf-pasted-images {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.tf-pasted-images + div {
+  scroll-margin-bottom: 8px;
+}
+
+.tf-pasted-images > div {
+  min-width: 86px;
+  min-height: 80px;
+  position: relative;
+  padding: 6px 12px 0 0;
+}
+
+.tf-pasted-images .tf-icon-btn {
+  position: absolute;
+  top: 0;
+  right: 0;
+  border-radius: 50%;
+  border-color: var(--color-border);
+  background: var(--color-surface);
+}
+
+@media (max-width: 640px) {
+  .tf-pasted-images > div {
+    padding: 12px 26px 0 0;
+  }
+  .tf-pasted-images .tf-icon-btn {
+    width: 40px;
+    height: 40px;
+  }
+}
+
+.tf-image-preview {
+  margin: auto;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-card);
+  background: var(--color-surface);
+}
+
+.tf-image-preview::backdrop {
+  background: rgb(0 0 0 / 65%);
+}
+
+.tf-image-preview img {
+  width: 92vw;
+  max-height: 84dvh;
+  object-fit: contain;
+}
+
+.tf-image-preview .tf-icon-btn {
+  display: flex;
+  margin: 6px 6px 6px auto;
 }
 
 .tf-md-hr {

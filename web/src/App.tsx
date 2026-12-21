@@ -1,5 +1,6 @@
 import { isActiveHumanGate } from '../../shared/human-gate.ts';
 import { displayTasks, goalDescription, goalLabel, showEnglishStarter, starterPoint } from './lib/starter.ts';
+import { useNavigation } from './lib/navigation.ts';
 import { language, languagePreference, subscribeLanguage, tr } from './lib/i18n.ts';
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, useLayoutEffect } from 'react';
 import {
@@ -22,16 +23,20 @@ import {
   type GoalGraphSnapshot,
   type GoalRemoteConfig,
   type HarnessKind,
+  type GraphPatchOp,
   type PlanResult,
   type Point,
   type PointConclusion,
   type ReasoningEffort,
+  type SessionEvent,
   type Task,
   type TrifoldSseEvent,
 } from '../../shared/types.ts';
 import {
   answerPoint,
+  ApiError,
   applyGoalPatch,
+  previewGoalPatch,
   commitOrganizedGoals,
   createEdge,
   createGoal,
@@ -49,6 +54,7 @@ import {
   importNativeSession,
   importRemoteSession,
   movePoint,
+  moveTask,
   pickDirectory,
   planGoal,
   runPoint,
@@ -63,28 +69,29 @@ import {
   type SettingsPatch,
 } from './lib/api.ts';
 import { TaskArchive } from './components/TaskArchive.tsx';
-import { getReadyPoints } from '../../shared/ready-points.ts';
+import { getReadyPoints, stoppedByPerson } from '../../shared/ready-points.ts';
 import { confirmAction } from './lib/confirm.ts';
-import { projectTasks, getHarnessShortName, harnessStatusLabel, isPointLive, unfinishedInputs } from './lib/layout.ts';
-import type { ViewportTransform } from './lib/viewport.ts';
+import { directInputs, projectTasks, getHarnessShortName, harnessStatusLabel, isPointLive } from './lib/layout.ts';
 import { GoalModal } from './components/GoalModal.tsx';
+import { MoveTaskModal } from './components/MoveTaskModal.tsx';
 import { PathField } from './components/PathField.tsx';
 import { Sidebar, TrifoldLogo } from './components/Sidebar.tsx';
 import { shortPath } from './lib/path.ts';
-import { CommandBar, RunActions, type PlanDraft } from './components/CommandBar.tsx';
+import { CommandBar, RunActions, createPlanDrafts, runLimit } from './components/CommandBar.tsx';
 import type { AnswerPoint } from './components/DecisionForm.tsx';
-import { GraphCanvas } from './components/GraphCanvas.tsx';
+import { GraphCanvas, type SavedViewport } from './components/GraphCanvas.tsx';
 import { GlobalInbox, type DecisionScope } from './components/GlobalInbox.tsx';
 import { InboxView } from './components/InboxView.tsx';
 import { ListView } from './components/ListView.tsx';
 import { UsagePanel, useUsageLedger } from './components/UsagePanel.tsx';
 import { PointDrawer, type LiveStream } from './components/PointDrawer.tsx';
+import { RemoteFiles } from './components/PointFile.tsx';
 import { RunProgressProvider } from './components/RunProgress.tsx';
 import { ImportSessionModal, type ImportMode, type ImportSelection } from './components/ImportSessionModal.tsx';
 import { CreatePointModal } from './components/CreatePointModal.tsx';
 import { SettingsModal, type SettingsTab } from './components/SettingsModal.tsx';
-
-type ViewMode = 'graph' | 'inbox' | 'list' | 'global';
+import { keptOps, previewGraph, withTempIds, type RemovedItems } from './lib/plan-preview.ts';
+import { PlanReview } from './components/PlanReview.tsx';
 
 interface ToastItem {
   id: number;
@@ -93,6 +100,13 @@ interface ToastItem {
 }
 
 const STORAGE_THEME_KEY = 'trifold-theme';
+
+const compactDesktop = matchMedia('(1200px <= width < 1440px)');
+
+function subscribeCompactDesktop(notify: () => void) {
+  compactDesktop.addEventListener('change', notify);
+  return () => compactDesktop.removeEventListener('change', notify);
+}
 
 export function App() {
   const locale = useSyncExternalStore(subscribeLanguage, language);
@@ -132,35 +146,46 @@ export function App() {
   const healthRefreshSeqRef = useRef(0);
 
   const [goals, setGoals] = useState<Goal[]>([]);
-  const [goalsLoaded, setGoalsLoaded] = useState(false);
-  const [selectedGoalId, setSelectedGoalId] = useState<string | null>(null);
+  const [goalsStatus, setGoalsStatus] = useState<'loading' | 'ready' | 'error'>('loading');
+  const { route, navigate } = useNavigation();
+  const selectedGoal = goals.find(g => g.id === route.goal) ?? goals.find(g => !g.archived) ?? goals.at(0);
+  const selectedGoalId = selectedGoal?.id ?? null;
+  const activeView = route.view;
+  const selectedPointId = route.goal === selectedGoalId && activeView !== 'global' ? route.point : null;
   const currentGoalId = useRef(selectedGoalId);
   currentGoalId.current = selectedGoalId;
   const goalsRequestSeqRef = useRef(0);
   const goalsRefreshTimerRef = useRef<number | null>(null);
 
-  const [snapshot, setSnapshot] = useState<GoalGraphSnapshot | null>(null);
+  const [graph, setSnapshot] = useState<GoalGraphSnapshot | null>(null);
+  const snapshot = graph?.goal.id === selectedGoalId ? graph : null;
   const graphRequestSeqRef = useRef(0);
   const [loadingGraph, setLoadingGraph] = useState(false);
   const [graphError, setGraphError] = useState<string | null>(null);
 
-  const [activeView, setActiveView] = useState<ViewMode>('graph');
   const refreshInbox = useRef<((id?: string) => void) | null>(null);
-  const jumpTarget = useRef<Point | null>(null);
   // Kept here because the composer goes away while another Goal loads.
-  const planDrafts = useRef(new Map<string, PlanDraft>());
-  const viewports = useRef(new Map<string, ViewportTransform>());
-  const [selectedPointId, setSelectedPointId] = useState<string | null>(null);
-  const [drawerInitialTab, setDrawerInitialTab] = useState<
-    'overview' | 'session'
-  >('overview');
+  const [planDrafts] = useState(createPlanDrafts);
+  const viewports = useRef(new Map<string, SavedViewport>());
   const [jumpBackStack, setJumpBackStack] = useState<
     { id: string; title: string }[]
   >([]);
+  // A browser history jump leaves the drawer's own chain of linked points.
+  useEffect(() => {
+    const reset = () => setJumpBackStack(stack => stack.length ? [] : stack);
+    window.addEventListener('popstate', reset);
+    window.addEventListener('hashchange', reset);
+    return () => {
+      window.removeEventListener('popstate', reset);
+      window.removeEventListener('hashchange', reset);
+    };
+  }, []);
   const [focusedTaskId, setFocusedTaskId] = useState<string | null>(null);
 
   const [sidebarOpen, setSidebarOpen] = useState(false);
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [sidebarHidden, setSidebarHidden] = useState(false);
+  const [sidebarPeek, setSidebarPeek] = useState<string | null>(null);
+  const compact = useSyncExternalStore(subscribeCompactDesktop, () => compactDesktop.matches);
   // Closed until asked for, except where an empty Goal needs somewhere to start.
   const [goalModal, setGoalModal] = useState<{ goal?: Goal; focusBackground?: boolean } | null>(null);
   const [createPointModal, setCreatePointModal] = useState<{
@@ -170,19 +195,18 @@ export function App() {
   }>({ open: false });
   const [importMode, setImportMode] = useState<ImportMode | null>(null);
   const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(null);
+  const [movingTaskId, setMovingTaskId] = useState<string | null>(null);
 
-  // Planning can outlive a goal switch, so a preview belongs to the goal it was made for.
-  const [preview, setPreview] = useState<{ goalId: string; plan: PlanResult; instruction: string } | null>(null);
-  const previewPlan = preview?.goalId === selectedGoalId ? preview.plan : null;
-  const [planning, setPlanning] = useState(false);
-  const [applyingPreview, setApplyingPreview] = useState(false);
+  // One planner call per goal can be stopped.
+  const planAborts = useRef(new Map<string, AbortController>());
   const [runningReady, setRunningReady] = useState(false);
 
   const [liveEventTick, setLiveEventTick] = useState(0);
   const recordProgress = useRef<(event: TrifoldSseEvent) => void>(null);
-  const streamRef = useRef<{ runId: string; text: string } | null>(null);
+  type Stream = ReturnType<LiveStream['getSnapshot']>;
+  const streamRef = useRef<Stream>(null);
   const streamListeners = useRef(new Set<() => void>());
-  const setStream = useCallback((update: (prev: { runId: string; text: string } | null) => { runId: string; text: string } | null) => {
+  const setStream = useCallback((update: (prev: Stream) => Stream) => {
     const next = update(streamRef.current);
     if (next === streamRef.current) return;
     streamRef.current = next;
@@ -254,13 +278,12 @@ export function App() {
         const { goals } = await fetchGoals();
         if (seq !== goalsRequestSeqRef.current) return;
         setGoals(goals);
-        setSelectedGoalId((goals.find((g) => !g.archived) ?? goals[0])?.id ?? null);
+        setGoalsStatus('ready');
       } catch (err) {
         if (seq === goalsRequestSeqRef.current) {
+          setGoalsStatus('error');
           pushToast(tr('加载目标列表失败：{0}', getErrorMessage(err)), 'error');
         }
-      } finally {
-        setGoalsLoaded(true);
       }
     })();
   }, [handleRefreshHealth, pushToast]);
@@ -303,9 +326,6 @@ export function App() {
   );
 
   useEffect(() => {
-    const target = jumpTarget.current;
-    jumpTarget.current = null;
-    setSelectedPointId(target && target.goalId === selectedGoalId ? target.id : null);
     setJumpBackStack([]);
     setFocusedTaskId(null);
     setSnapshot(null);
@@ -334,23 +354,21 @@ export function App() {
       const { goals: nextGoals } = await fetchGoals();
       if (seq !== goalsRequestSeqRef.current) return;
       setGoals(nextGoals);
+      planDrafts.prune(nextGoals);
+      setGoalsStatus('ready');
       const current = currentGoalId.current;
-      if (!current) {
-        const next = (nextGoals.find((g) => !g.archived) ?? nextGoals[0])?.id ?? null;
-        if (next) setSelectedGoalId(next);
-      } else if (
+      if (
+        current &&
         deletingGoalIdRef.current !== current &&
         !nextGoals.some((g) => g.id === current)
       ) {
         clearScheduledRefresh();
         viewports.current.delete(current);
-        planDrafts.current.delete(current);
-        setSelectedGoalId((nextGoals.find((g) => !g.archived) ?? nextGoals[0])?.id ?? null);
       }
     } catch {
       // Ignore transient background goal-list sync errors.
     }
-  }, [clearScheduledRefresh]);
+  }, [clearScheduledRefresh, planDrafts]);
 
   const scheduleGoalsRefresh = useCallback(() => {
     if (goalsRefreshTimerRef.current !== null) return;
@@ -390,14 +408,22 @@ export function App() {
       if (ev.type === 'run.delta') {
         const { runId } = ev;
         if (runId && ev.pointId === selectedPointId && !pointDeleting) {
-          setStream(prev => ({ runId, text: (prev?.runId === runId ? prev.text : '') + String(ev.payload) }));
+          setStream(prev => prev?.runId === runId
+            ? { ...prev, text: prev.text + String(ev.payload) }
+            : { runId, text: String(ev.payload) });
         }
         return;
       }
 
       if (ev.type === 'run.event') {
         if (ev.pointId && ev.pointId === selectedPointId && !pointDeleting) {
-          setStream(prev => prev?.runId === ev.runId ? null : prev);
+          const event = ev.payload as SessionEvent | undefined;
+          // Keep the streamed block until the timeline catches up, even if the worker exits first.
+          if (event?.kind === 'message') {
+            setStream(prev => prev?.runId === ev.runId && prev?.text
+              ? { runId: prev.runId, text: '', pending: { index: event.index, text: prev.text } }
+              : prev);
+          }
           setLiveEventTick((n) => n + 1);
         }
         return;
@@ -406,7 +432,7 @@ export function App() {
       if (ev.type === 'run.completed' && ev.runId) {
         // An older graph must not resurrect the completed run during the debounce window.
         const { runId } = ev;
-        setStream(prev => prev?.runId === runId ? null : prev);
+        setStream(prev => prev?.runId === runId && !prev.pending ? null : prev);
         ++graphRequestSeqRef.current;
         setSnapshot(prev => prev?.liveRunIds.includes(runId)
           ? { ...prev, liveRunIds: prev.liveRunIds.filter(id => id !== runId) }
@@ -428,16 +454,18 @@ export function App() {
     [selectedGoalId, selectedPointId, scheduleGoalsRefresh, scheduleSilentRefresh, setStream],
   );
 
-  const sseState = useTrifoldEvents(activeView === 'global' ? null : selectedGoalId, handleSseEvent);
-  const wasReconnecting = useRef(false);
+  const sseState = useTrifoldEvents(handleSseEvent);
+  const caughtUp = useRef(sseState);
   useEffect(() => {
-    // SSE has no replay: a whole auto-advance wave or goal change can finish during a backend reload.
-    if (wasReconnecting.current && sseState.connected) {
+    // SSE has no replay, and every open is a new state object. What was read before the stream opened may have changed
+    // since: on page load, and after a backend reload, which can hide a whole auto-advance wave. Read it once more.
+    if (sseState.connected && caughtUp.current !== sseState) {
       scheduleGoalsRefresh();
       refreshInbox.current?.();
+      setLiveEventTick(n => n + 1);
       if (selectedGoalId) scheduleSilentRefresh(selectedGoalId);
     }
-    wasReconnecting.current = sseState.reconnecting;
+    caughtUp.current = sseState;
   }, [sseState, selectedGoalId, scheduleGoalsRefresh, scheduleSilentRefresh]);
 
 
@@ -455,6 +483,8 @@ export function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
       if (document.querySelector(':popover-open')) return;
+      // Escape while rewriting an item must not throw the whole plan away.
+      if (e.target instanceof Element && e.target.closest('.tf-plan-review')) return;
       if (importMode || goalModal) return; // The native dialog handles Escape and guards in-flight writes.
       if (settingsTab) {
         setSettingsTab(null);
@@ -465,17 +495,18 @@ export function App() {
         return;
       }
       if (selectedPointId) {
-        setSelectedPointId(null);
+        navigate({ point: null });
         setJumpBackStack([]);
         return;
       }
-      if (previewPlan) {
-        setPreview(null);
+      if (selectedGoalId) {
+        const draft = planDrafts.get(selectedGoalId);
+        if (draft.preview && draft.busy !== 'applying') planDrafts.dismiss(selectedGoalId);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [importMode, goalModal, settingsTab, createPointModal.open, selectedPointId, previewPlan]);
+  }, [importMode, goalModal, settingsTab, createPointModal.open, selectedPointId, selectedGoalId, planDrafts, navigate]);
 
   // Derived graph collections
   const starter = showEnglishStarter(snapshot?.goal);
@@ -497,10 +528,51 @@ export function App() {
     ? (pointsById.get(selectedPointId) ?? null)
     : null;
 
+  // Keep deep links intact until the matching graph can confirm a missing point.
+  const validPointId = snapshot && !selectedPoint ? null : selectedPointId;
+  useLayoutEffect(() => {
+    if (goalsStatus !== 'ready') return;
+    navigate({ goal: selectedGoalId, point: validPointId }, true);
+    const missingGoal = route.goal && route.goal !== selectedGoalId && route.goal !== deletingGoalIdRef.current;
+    const missingPoint = selectedPointId && !validPointId && !deletingPointIdsRef.current.has(selectedPointId);
+    if (missingGoal || missingPoint) pushToast(tr('链接指向的目标或点已不存在'), 'warning');
+  }, [goalsStatus, selectedGoalId, selectedPointId, validPointId, route, navigate, pushToast]);
+
   const { activeTasks, activePoints, archivedTasks, archivedInputs } = useMemo(
     () => projectTasks(tasks, points, edges),
     [tasks, points, edges],
   );
+  // Only the preview, not the words being typed, so App does not render on each keystroke.
+  const planPreview = useSyncExternalStore(planDrafts.subscribe,
+    () => (selectedGoalId ? planDrafts.get(selectedGoalId).preview : undefined));
+  const previewPlan = planPreview?.plan ?? null;
+  const planGraph = useMemo(
+    () => previewPlan && snapshot?.goal.id === selectedGoalId
+      ? previewGraph(snapshot.goal.id, activeTasks, activePoints, edges, previewPlan, health?.settings?.defaultHarness ?? 'codex')
+      : null,
+    [previewPlan, snapshot, selectedGoalId, activeTasks, activePoints, health?.settings?.defaultHarness],
+  );
+  const planPoints = useMemo(() => planGraph && new Map(planGraph.points.map(p => [p.id, p])), [planGraph]);
+  // Which change the panel has open and the graph keeps in view. A new plan starts with its panel closed, so the
+  // graph has the whole width; the bar or a click on a card opens it.
+  // A reload drops a plan that is not applied: the browser asks first.
+  useEffect(() => {
+    const warn = (e: BeforeUnloadEvent) => { if (planDrafts.unsaved()) e.preventDefault(); };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [planDrafts]);
+  const [planFocus, setPlanFocus] = useState<string | null>(null);
+  const [planOpen, setPlanOpen] = useState(false);
+  // Only a new plan resets the panel. Adjusting one keeps it as it is.
+  useEffect(() => { setPlanFocus(null); setPlanOpen(false); }, [planPreview?.createdAt, selectedGoalId]);
+  // Opened or closed with a button, the panel takes or returns the keyboard focus. On a narrow screen it covers the bar.
+  const movePlanFocus = useRef(false);
+  const togglePlan = (open: boolean) => { movePlanFocus.current = true; setPlanOpen(open); };
+  useEffect(() => {
+    if (!movePlanFocus.current) return;
+    movePlanFocus.current = false;
+    document.querySelector<HTMLElement>(planOpen ? '.tf-plan-review button' : '.tf-plan-bar-actions button')?.focus();
+  }, [planOpen]);
   useEffect(() => {
     if (focusedTaskId && archivedTasks.some(g => g.task.id === focusedTaskId)) setFocusedTaskId(null);
   }, [focusedTaskId, archivedTasks]);
@@ -536,21 +608,23 @@ export function App() {
     (p.status === 'running' || p.status === 'needs_human') && p.activeRunId && liveRunIds.includes(p.activeRunId)
       ? [p.activeRunId] : []);
 
-  const readyPointIds = useMemo(
+  const [readyPointIds, readyWithStaleCount, refillable] = useMemo(
     () => {
       const active = new Set(activePoints);
-      return getReadyPoints(points, edges).filter(p => active.has(p)).map(p => p.id);
+      const ready = (includeStale: boolean) => getReadyPoints(points, edges, includeStale).filter(p => active.has(p));
+      // Auto-advance leaves a Point a person stopped to that person, so it is not waiting for a slot.
+      return [ready(false).map(p => p.id), ready(true).length, ready(false).some(p => !stoppedByPerson(runsByPoint[p.id]?.[0]))] as const;
     },
-    [points, edges, activePoints],
+    [points, edges, activePoints, runsByPoint],
   );
 
   // Action Handlers
   const handleSelectPoint = (
     pointId: string,
-    tab: 'overview' | 'session' = 'overview',
+    tab?: 'overview' | 'session',
     recordBack = false,
+    view = activeView === 'global' ? 'graph' : activeView,
   ) => {
-    if (activeView === 'global') setActiveView('graph');
     if (recordBack && selectedPoint && selectedPoint.id !== pointId) {
       setJumpBackStack((prev) => [
         ...prev.slice(-6),
@@ -559,17 +633,14 @@ export function App() {
     } else if (!recordBack) {
       setJumpBackStack([]);
     }
-    setDrawerInitialTab(tab);
-    setSelectedPointId(pointId);
+    navigate({ point: pointId, view, ...(tab && { tab }) });
   };
 
   const handleJumpBack = () => {
-    setJumpBackStack((prev) => {
-      const last = prev[prev.length - 1];
-      if (!last) return prev;
-      setSelectedPointId(last.id);
-      return prev.slice(0, -1);
-    });
+    const last = jumpBackStack.at(-1);
+    if (!last) return;
+    navigate({ point: last.id });
+    setJumpBackStack(prev => prev.slice(0, -1));
   };
 
   const handleCreateGoal = async (data: {
@@ -581,8 +652,7 @@ export function App() {
     try {
       const { goal } = await createGoal(data);
       setGoals((prev) => [goal, ...prev.filter((g) => g.id !== goal.id)]);
-      setSelectedGoalId(goal.id);
-      setActiveView('graph');
+      navigate({ goal: goal.id, view: 'graph' });
       setSidebarOpen(false);
       pushToast(tr('已创建目标「{0}」', goal.title));
     } catch (err) {
@@ -605,7 +675,7 @@ export function App() {
         setGoals(ordered);
         if (data.archived) {
           const next = ordered.find((g) => !g.archived);
-          if (next) setSelectedGoalId((id) => id === goalId ? next.id : id);
+          if (next && currentGoalId.current === goalId) navigate({ goal: next.id }, true);
         }
         if (data.archived !== undefined) pushToast(goal.archived ? tr('目标已归档') : tr('已取消归档'));
         else pushToast(goal.pinned ? tr('目标已置顶') : tr('已取消置顶'));
@@ -636,22 +706,13 @@ export function App() {
     try {
       await deleteGoal(goalId);
       viewports.current.delete(goalId);
-      planDrafts.current.delete(goalId);
+      planDrafts.delete(goalId);
       if (currentGoalId.current === goalId) {
         clearScheduledRefresh();
         currentGoalId.current = null;
+        navigate({ goal: null }, true);
       }
-      if (selectedGoalId === goalId) {
-        setSelectedPointId(null);
-        setJumpBackStack([]);
-      }
-      setGoals((prev) => {
-        const next = prev.filter((g) => g.id !== goalId);
-        if (selectedGoalId === goalId) {
-          setSelectedGoalId(next[0]?.id ?? null);
-        }
-        return next;
-      });
+      setGoals(prev => prev.filter(g => g.id !== goalId));
       pushToast(tr('目标已删除'));
     } catch (err) {
       if (currentGoalId.current === goalId) void refreshGraph(goalId, { silent: true });
@@ -704,6 +765,13 @@ export function App() {
     void handleUpdateTask(taskId, { archived }).catch(() => {});
   };
 
+  const closeRemovedPoint = (ids: string[]) => {
+    if (lastSelected.current && ids.includes(lastSelected.current)) {
+      navigate({ point: null }, true);
+      setJumpBackStack([]);
+    }
+  };
+
   const handleDeleteTask = async (taskId: string) => {
     if (!selectedGoalId) return;
     const taskPointIds = points.filter((p) => p.taskId === taskId).map((p) => p.id);
@@ -713,11 +781,8 @@ export function App() {
     ++graphRequestSeqRef.current;
     try {
       await deleteTask(taskId);
+      closeRemovedPoint(taskPointIds);
       setFocusedTaskId((cur) => (cur === taskId ? null : cur));
-      if (selectedPoint?.taskId === taskId) {
-        setSelectedPointId(null);
-        setJumpBackStack([]);
-      }
       await refreshGraph(selectedGoalId, { silent: true });
       pushToast(tr('任务已删除'));
     } catch (err) {
@@ -740,6 +805,7 @@ export function App() {
     dependsOn: string[];
     insertBefore: string[];
     autoRun?: boolean;
+    images: File[];
   }) => {
     if (!selectedGoalId) return;
     try {
@@ -754,6 +820,7 @@ export function App() {
         taskId: targetTaskId,
         title: data.title,
         prompt: data.prompt,
+        images: data.images,
         lockedByHuman: true,
         harness: data.harness,
         model: data.model ?? undefined,
@@ -783,11 +850,13 @@ export function App() {
     body: {
       title?: string;
       prompt?: string;
+      images?: File[];
       lockedByHuman?: boolean;
       harness?: HarnessKind;
       model?: string | null;
       effort?: ReasoningEffort | null;
       conclusion?: PointConclusion | null;
+      baseUpdatedAt?: string;
     },
   ) => {
     if (!selectedGoalId) return;
@@ -800,8 +869,14 @@ export function App() {
           'warning',
         );
       }
+      // The saved Point itself: an overlapping refresh can leave the graph showing an older one.
+      return res.point;
     } catch (err) {
-      pushToast(tr('保存失败：{0}', getErrorMessage(err)), 'error');
+      // The Point changed after this edit began, in another tab, by a worker or by an older save: nothing was
+      // written. The page reads the newer Point, and the draft stays to be checked against it and saved again.
+      const changed = err instanceof ApiError && err.status === 409 && !!(err.detail as { point?: Point } | null)?.point;
+      if (changed) void refreshGraph(selectedGoalId, { silent: true });
+      pushToast(changed ? tr('保存失败：内容已在别处更新，核对后再保存一次') : tr('保存失败：{0}', getErrorMessage(err)), 'error');
       throw err;
     }
   };
@@ -811,12 +886,29 @@ export function App() {
       targetGoalId: goal.id,
       targetTaskId: task?.id,
     });
-    if (sourceGoalId !== targetGoalId) {
-      setSelectedPointId((id) => id === pointId ? null : id);
-      setJumpBackStack([]);
-    }
+    if (sourceGoalId !== targetGoalId) closeRemovedPoint([pointId]);
     await refreshGraph(sourceGoalId, { silent: true });
     pushToast(tr('已移入「{0}」·「{1}」', goalLabel(goal), task?.title ?? tr('主线任务')));
+  };
+
+  const handleMoveTask = async (taskId: string, targetGoal: Goal) => {
+    const task = tasks.find((t) => t.id === taskId);
+    const res = await moveTask(taskId, { targetGoalId: targetGoal.id });
+    if (res.sourceGoalId !== res.targetGoalId) {
+      closeRemovedPoint(res.movedPointIds);
+      setFocusedTaskId((cur) => (cur === taskId ? null : cur));
+    }
+    setMovingTaskId(null);
+    await refreshGraph(res.sourceGoalId, { silent: true });
+    const title = task?.title ?? res.task.title;
+    if (res.staledPointIds.length > 0) {
+      pushToast(
+        tr('已将任务「{0}」移入「{1}」，本目标 {2} 个下游探索点需要重跑', title, goalLabel(targetGoal), res.staledPointIds.length),
+        'warning',
+      );
+    } else {
+      pushToast(tr('已将任务「{0}」移入「{1}」', title, goalLabel(targetGoal)));
+    }
   };
 
   const handleDeletePoint = async (pointId: string) => {
@@ -827,10 +919,7 @@ export function App() {
     ++graphRequestSeqRef.current;
     try {
       await deletePoint(pointId);
-      setSelectedPointId((cur) => (cur === pointId ? null : cur));
-      if (selectedPointId === pointId) {
-        setJumpBackStack([]);
-      }
+      closeRemovedPoint([pointId]);
       await refreshGraph(selectedGoalId, { silent: true });
       pushToast(tr('探索点已删除'));
     } catch (err) {
@@ -842,7 +931,8 @@ export function App() {
     }
   };
 
-  const unfinishedInputTitles = (pointId: string) => unfinishedInputs(pointId, edges, pointsById);
+  const unfinishedInputTitles = (pointId: string, inputs = directInputs(pointId, edges, pointsById)) =>
+    inputs.filter(p => p.status !== 'done').map(p => p.title);
 
   const confirmRun = async (unfinished: string[]) => unfinished.length === 0 ||
     confirmAction(tr('上游尚未完成'), tr('仍要运行'),
@@ -852,13 +942,24 @@ export function App() {
     pointId: string,
     body: Parameters<AnswerPoint>[1],
     scope?: DecisionScope,
-  ) => {
+  ): ReturnType<AnswerPoint> => {
     const goal = scope?.goal ?? snapshot?.goal;
-    if (!goal || (body.rerunPoint && !await confirmRun(scope?.unfinished ?? unfinishedInputTitles(pointId)))) return false;
+    if (!goal || (body.rerunPoint && !await confirmRun(unfinishedInputTitles(pointId, scope?.inputs)))) return false;
     try {
       const res = await answerPoint(pointId, body);
+      const { run } = res;
+      // Show the answered Point and its new run now. Until the graph comes back, the run that asked would still look current.
+      setSnapshot(prev => prev?.goal.id === goal.id ? {
+        ...prev,
+        // A slow answer can come back after the graph has already moved on. The newer Point stays.
+        points: prev.points.map(p => p.id === pointId && res.point.updatedAt > p.updatedAt ? res.point : p),
+        ...(run && !prev.runsByPoint[pointId]?.some(r => r.id === run.id) && {
+          runsByPoint: { ...prev.runsByPoint, [pointId]: [run, ...prev.runsByPoint[pointId] ?? []] },
+          liveRunIds: [...prev.liveRunIds, run.id],
+        }),
+      } : prev);
       refreshInbox.current?.(goal.id);
-      await refreshGraph(goal.id, { silent: true });
+      void refreshGraph(goal.id, { silent: true });
       if (res.point.status === 'stale') {
         pushToast(tr('决定已保存，但上游内容已变更，下游不会继续。请检查后重跑此探索点。'), 'warning');
       } else if (res.staledPointIds.length > 0) {
@@ -875,7 +976,7 @@ export function App() {
           ? tr('探索点已完成。自动推进已开启，将检查就绪的探索点。')
           : tr('探索点已完成。自动推进已关闭，请手动运行就绪点。'));
       }
-      return true;
+      return res.point;
     } catch (err) {
       pushToast(tr('提交决定失败：{0}', getErrorMessage(err)), 'error');
       return false;
@@ -957,11 +1058,18 @@ export function App() {
     try {
       const res = await runReadyPoints(selectedGoalId, { includeStale });
       await refreshGraph(selectedGoalId, { silent: true });
-      if (res.startedRuns.length === 0) {
-        pushToast(tr('当前没有可立即启动的就绪探索点'));
-      } else {
-        pushToast(tr('已并行启动 {0} 个探索点', res.startedRuns.length));
-      }
+      const started = res.startedRuns.length;
+      const full = res.maxConcurrency !== null && res.runningCount >= res.maxConcurrency;
+      // Only Points auto-advance will start by itself count as queued: it skips stale ones and waits on a failure.
+      pushToast(started
+        ? res.queuedCount
+          ? tr('已启动 {0} 个，{1} 个在排队，跑完一个会自动补上', started, res.queuedCount)
+          : tr('已启动 {0} 个就绪点', started)
+        : !full ? tr('当前没有可立即启动的就绪探索点')
+        // Over the limit, one finishing frees no slot yet.
+        : res.queuedCount && res.runningCount === res.maxConcurrency
+          ? tr('已有 {0} 个在运行，达到上限 {1}。跑完一个会自动补上，可在目标设置中调整上限', res.runningCount, res.maxConcurrency!)
+          : tr('已有 {0} 个在运行，达到上限 {1}，可在目标设置中调整上限', res.runningCount, res.maxConcurrency!));
     } catch (err) {
       pushToast(tr('运行就绪点失败：{0}', getErrorMessage(err)), 'error');
     } finally {
@@ -970,39 +1078,105 @@ export function App() {
   };
 
   const handlePlan = async (instruction: string, harness: HarnessKind) => {
-    if (!selectedGoalId) return;
+    if (!selectedGoalId || planDrafts.get(selectedGoalId).busy) return;
     const goalId = selectedGoalId;
     const goalTitle = goals.find((g) => g.id === goalId)?.title;
-    setPlanning(true);
+    // With a preview on screen, the words revise that plan instead of starting a new one.
+    const { preview } = planDrafts.get(goalId);
+    const previous = preview && {
+      instructions: [...preview.earlier ?? [], preview.instruction.trim()], summary: preview.plan.summary, ops: preview.plan.ops,
+    };
+    planDrafts.update(goalId, { busy: 'planning' });
+    const abort = new AbortController();
+    planAborts.current.set(goalId, abort);
     try {
       const result = await planGoal(goalId, {
-        instruction,
+        instruction: instruction.trim(),
         harness,
         apply: false,
+        previous,
+      }, abort.signal);
+      const current = planDrafts.get(goalId);
+      if (current.busy !== 'planning') return;
+      // A revision of a preview that was dismissed meanwhile is not wanted.
+      if (preview && current.preview !== preview) return planDrafts.update(goalId, { busy: undefined });
+      // The words are now in the plan. The box is free for the next sentence, unless something else was typed.
+      const items = withTempIds(result.ops);
+      planDrafts.update(goalId, {
+        preview: { plan: { ...result, ops: items }, instruction, earlier: previous?.instructions, items, removed: {}, createdAt: Date.now() }, busy: undefined,
+        instruction: current.instruction === instruction ? '' : current.instruction,
       });
-      setPreview({ goalId, plan: result, instruction });
       if (goalId !== currentGoalId.current) {
         pushToast(tr('「{0}」的改动预览已生成，切回该目标查看', goalTitle ?? goalId));
       }
     } catch (err) {
-      pushToast(tr('规划失败：{0}', getErrorMessage(err)), 'error');
-    } finally {
-      setPlanning(false);
+      if (planDrafts.get(goalId).busy !== 'planning') return;
+      planDrafts.update(goalId, { busy: undefined });
+      if (!abort.signal.aborted) pushToast(tr('规划失败：{0}', getErrorMessage(err)), 'error');
+    }
+  };
+
+  // Taking out, restoring or editing an item checks the rest again at no model cost, for a new preview ID.
+  // The change works on the stored items, not on what was last drawn, so quick changes in a row all count.
+  type Adjust = (items: GraphPatchOp[], removed: RemovedItems) => { items: GraphPatchOp[]; removed: RemovedItems };
+  const handleAdjustPreview = async (change: Adjust) => {
+    const goalId = selectedGoalId;
+    const current = goalId ? planDrafts.get(goalId) : undefined;
+    if (!goalId || !current?.preview || current.busy) return;
+    const { items, removed } = change(current.preview.items, current.preview.removed);
+    const ops = keptOps(items, removed);
+    const next = {
+      ...current.preview, items, removed, checking: true, adjusted: true,
+      plan: { ...current.preview.plan, ops, previewId: undefined, problem: undefined },
+    };
+    planDrafts.update(goalId, { preview: next });
+    const checked = ops.length === 0
+      ? { staledPointIds: [], inputLostPointIds: [], deletedPointIds: [], deletedRunCount: 0 }
+      : await previewGoalPatch(goalId, ops).catch(error => ({
+        staledPointIds: [], inputLostPointIds: [], deletedRunCount: 0, problem: getErrorMessage(error),
+      }));
+    if (planDrafts.get(goalId).preview === next) {
+      planDrafts.update(goalId, { preview: { ...next, checking: false, plan: { ...next.plan, ...checked } } });
     }
   };
 
   // Apply the exact reviewed GraphPatchOp list atomically via the lock-sovereign server owner
-  const handleApplyPreview = async (plan: PlanResult): Promise<boolean> => {
-    if (!preview || preview.plan !== plan || preview.goalId !== currentGoalId.current || applyingPreview) return false;
-    const { goalId } = preview;
+  const handleApplyPreview = async (plan: PlanResult) => {
+    const goalId = selectedGoalId;
+    if (!goalId || goalId !== currentGoalId.current) return;
+    const { preview, busy } = planDrafts.get(goalId);
+    if (busy || preview?.plan !== plan) return;
     const seq = graphRequestSeqRef.current;
-    setApplyingPreview(true);
+    // The plan is already paid for: show what it would do to the graph as it is now, at no model cost.
+    const recheck = async () => {
+      await refreshGraph(goalId, { silent: true });
+      const checked = await previewGoalPatch(goalId, plan.ops).catch(error => {
+        // Any other failure says nothing about the plan.
+        if (!(error instanceof ApiError) || ![400, 409].includes(error.status)) throw error;
+        return { staledPointIds: [], inputLostPointIds: [], deletedRunCount: 0, previewId: undefined, problem: getErrorMessage(error) };
+      });
+      if (planDrafts.get(goalId).preview === preview) {
+        planDrafts.update(goalId, { preview: { ...preview, plan: { ...plan, problem: undefined, ...checked } } });
+      }
+    };
+    planDrafts.update(goalId, { busy: 'applying' });
     try {
+      if (plan.problem) {
+        await recheck();
+        return;
+      }
       const res = await applyGoalPatch(goalId, {
         ops: plan.ops,
         reason: plan.summary ? tr('应用规划预览: {0}', plan.summary.slice(0, 60)) : tr('应用图谱改动预览'),
+        previewId: plan.previewId,
       });
-      setPreview(current => current === preview ? null : current);
+      const current = planDrafts.get(goalId);
+      if (current.preview === preview) {
+        planDrafts.update(goalId, {
+          preview: undefined,
+          instruction: current.instruction === preview.instruction ? '' : current.instruction,
+        });
+      }
       if (goalId === currentGoalId.current && res.snapshot && seq === graphRequestSeqRef.current) {
         ++graphRequestSeqRef.current;
         setSnapshot(res.snapshot);
@@ -1015,12 +1189,13 @@ export function App() {
           : tr('已应用 {0} 项图谱改动', plan.ops.length),
         res.staledPointIds.length > 0 ? 'warning' : 'info',
       );
-      return true;
     } catch (err) {
-      pushToast(tr('应用预览失败：{0}', getErrorMessage(err)), 'error');
-      return false;
+      if (err instanceof ApiError && err.status === 409 && !plan.problem) {
+        pushToast(tr('图已变化，没有应用。请重新核对预览。'), 'warning');
+        await recheck().catch(error => pushToast(tr('应用预览失败：{0}', getErrorMessage(error)), 'error'));
+      } else pushToast(tr('应用预览失败：{0}', getErrorMessage(err)), 'error');
     } finally {
-      setApplyingPreview(false);
+      if (planDrafts.get(goalId).busy === 'applying') planDrafts.update(goalId, { busy: undefined });
     }
   };
 
@@ -1039,13 +1214,10 @@ export function App() {
       pushToast(tr('刷新目标列表失败：{0}', getErrorMessage(err)), 'warning');
     }
     setImportMode(null);
-    setActiveView('graph');
+    navigate({ goal: firstId, view: 'graph', point: null });
     if (firstId === selectedGoalId) {
       setFocusedTaskId(null);
-      setSelectedPointId(null);
       void refreshGraph(firstId);
-    } else {
-      setSelectedGoalId(firstId);
     }
     pushToast([
       created ? tr('已新建 {0} 个目标', created) : tr('已追加到「{0}」', goalLabel(first)),
@@ -1095,7 +1267,10 @@ export function App() {
     [enqueueHealth, pushToast],
   );
 
-  const selectedGoal = goals.find((g) => g.id === selectedGoalId);
+  // A peek belongs to one open panel. It never changes the browsing preference.
+  const compactPointId = compact && selectedPoint ? selectedPoint.id : null;
+  if (sidebarPeek && sidebarPeek !== compactPointId) setSidebarPeek(null);
+  const sidebarCollapsed = compactPointId ? sidebarPeek !== compactPointId : sidebarHidden;
   const sidebarAction = sidebarCollapsed ? tr('展开侧边栏') : tr('收起侧边栏');
   const remoteInfo = selectedGoal?.remote ? tr('查看 SSH 会话 · {0}:{1}\n本地暂存目录：{2}',
     selectedGoal.remote.sshTarget, selectedGoal.remote.remoteCwd, selectedGoal.cwd) : undefined;
@@ -1112,12 +1287,9 @@ export function App() {
         sseState={sseState}
         goals={goals}
         selectedGoalId={selectedGoalId}
-        onSelectGoal={(id) => {
-          if (activeView === 'global') setActiveView('graph');
-          setSelectedGoalId(id);
-        }}
+        onSelectGoal={id => navigate({ goal: id, view: activeView === 'global' ? 'graph' : activeView })}
         globalOpen={activeView === 'global'}
-        onOpenGlobal={() => { setSelectedPointId(null); setSidebarOpen(false); setActiveView('global'); }}
+        onOpenGlobal={() => { setSidebarOpen(false); navigate({ view: 'global' }); }}
         onNewGoal={() => setGoalModal({})}
         onEditGoal={(goal) => setGoalModal({ goal })}
         onUpdateGoal={handleUpdateGoal}
@@ -1131,11 +1303,15 @@ export function App() {
         onSelectPoint={(id) => { setSidebarOpen(false); handleSelectPoint(id); }}
         focusedTaskId={focusedTaskId}
         onFocusTask={(id) => {
-          if (activeView === 'global') setActiveView('graph');
+          if (activeView === 'global') navigate({ view: 'graph' });
           setFocusedTaskId(id);
         }}
         onCreateTask={handleCreateTask}
         onUpdateTask={handleUpdateTask}
+        onMoveTask={(taskId) => {
+          setSidebarOpen(false);
+          setMovingTaskId(taskId);
+        }}
         onDeleteTask={handleDeleteTask}
         onOpenCreatePoint={(taskId) =>
           setCreatePointModal({ open: true, taskId })
@@ -1161,7 +1337,10 @@ export function App() {
               aria-expanded={!sidebarCollapsed}
               aria-label={sidebarAction}
               title={sidebarAction}
-              onClick={() => setSidebarCollapsed(value => !value)}
+              onClick={() => {
+                if (compactPointId) setSidebarPeek(sidebarCollapsed ? compactPointId : null);
+                else setSidebarHidden(hidden => !hidden);
+              }}
             >
               {sidebarCollapsed ? <PanelLeftOpen size={17} /> : <PanelLeftClose size={17} />}
             </button>
@@ -1268,7 +1447,7 @@ export function App() {
 
         {/* Main Workspace Body */}
         <div className="tf-workspace-body" data-view={activeView}>
-          {!goalsLoaded ? (
+          {goalsStatus === 'loading' ? (
             <div
               style={{
                 flex: 1,
@@ -1292,13 +1471,7 @@ export function App() {
                 // Re-fit onto the jumped node instead of restoring a stale cached viewport.
                 viewports.current.delete(point.goalId);
                 setFocusedTaskId(null);
-                if (point.goalId === selectedGoalId) handleSelectPoint(point.id);
-                else {
-                  setActiveView('graph');
-                  setDrawerInitialTab('overview');
-                  jumpTarget.current = point;
-                  setSelectedGoalId(point.goalId);
-                }
+                navigate({ goal: point.goalId, view: 'graph', point: point.id });
               }} />
           ) : graphError && !snapshot ? (
             <div
@@ -1346,6 +1519,7 @@ export function App() {
               <span>{tr('加载目标图谱…')}</span>
             </div>
           ) : (
+            <RemoteFiles.Provider value={!!selectedGoal.remote}>
             <RunProgressProvider key={selectedGoalId} ref={recordProgress} snapshot={snapshot} connected={sseState.connected}>
               <div className="tf-view">
               <div className="tf-viewbar">
@@ -1356,7 +1530,7 @@ export function App() {
                     ['inbox', Inbox, '待处理'],
                   ] as const).map(([view, Icon, label]) => (
                     <button key={view} type="button" role="tab" className="tf-viewtab" data-view={view}
-                      aria-selected={activeView === view} onClick={() => setActiveView(view)}>
+                      aria-selected={activeView === view} onClick={() => navigate({ view })}>
                       <Icon size={16} aria-hidden="true" />
                       <span>{tr(label)}</span>
                       {view === 'inbox' && attentionCount > 0 && <b className="tf-tabular">{attentionCount}</b>}
@@ -1370,6 +1544,10 @@ export function App() {
                   harnesses={healthError ? [] : health?.harnesses}
                   readyPointIds={readyPointIds}
                   staleCount={staleCount}
+                  readyWithStaleCount={readyWithStaleCount}
+                  runningCount={livePointCount}
+                  paused={selectedGoal.autoAdvance && activePoints.some(p => p.status === 'failed')}
+                  refillable={refillable}
                   runningReady={runningReady}
                   onRunReady={handleRunReady}
                 >
@@ -1389,18 +1567,21 @@ export function App() {
                   goalId={snapshot.goal.id}
                   harnesses={health?.harnesses}
                   viewports={viewports}
-                  pointsById={pointsById}
+                  pointsById={planPoints ?? pointsById}
                   archivedInputs={archivedInputs}
                   onArchiveTask={handleArchiveTask}
                   runsByPoint={runsByPoint}
-                  tasks={activeTasks}
-                  points={activePoints}
-                  edges={edges}
+                  tasks={planGraph?.tasks ?? activeTasks}
+                  points={planGraph?.points ?? activePoints}
+                  edges={planGraph?.edges ?? edges}
+                  preview={planGraph}
+                  previewKey={planGraph ? planPreview?.createdAt : undefined}
                   crossReads={crossReads}
                   liveRunIds={liveRunIds}
-                  selectedPointId={selectedPointId}
+                  selectedPointId={planGraph ? planFocus : selectedPointId}
                   focusedTaskId={focusedTaskId}
-                  onSelectPoint={(id, tab) => handleSelectPoint(id, tab)}
+                  onSelectPoint={(id, tab) => planGraph ? (setPlanFocus(id), setPlanOpen(true)) : handleSelectPoint(id, tab)}
+                  onClearSelection={() => planGraph ? setPlanFocus(null) : (navigate({ point: null }), setJumpBackStack([]))}
                   onOpenCreatePoint={(taskId) =>
                     setCreatePointModal({ open: true, taskId })
                   }
@@ -1418,6 +1599,9 @@ export function App() {
                 <InboxView
                   pointsById={pointsById}
                   autoAdvance={selectedGoal.autoAdvance}
+                  runLimit={runLimit(selectedGoal)}
+                  runningCount={livePointCount}
+                  readyWithStaleCount={readyWithStaleCount}
                   tasks={activeTasks}
                   points={activePoints}
                   edges={edges}
@@ -1428,7 +1612,7 @@ export function App() {
                   onRunPoint={handleRunPoint}
                   onRunAllStale={() => handleRunReady(true)}
                   onSelectPoint={(id, tab) => handleSelectPoint(id, tab)}
-                  onReturnToGraph={() => setActiveView('graph')}
+                  onReturnToGraph={() => navigate({ view: 'graph' })}
                 />
               )}
 
@@ -1463,26 +1647,31 @@ export function App() {
                 onOpenHarnesses={() => setSettingsTab('harnesses')}
                 pointsById={pointsById}
                 edges={edges}
-                previewPlan={previewPlan}
-                previewInstruction={preview?.instruction}
-                planning={planning}
-                applyingPreview={applyingPreview}
+                reviewOpen={planOpen}
+                onToggleReview={() => togglePlan(!planOpen)}
                 onPlan={handlePlan}
+                onCancelPlan={() => selectedGoalId && planAborts.current.get(selectedGoalId)?.abort()}
                 onApplyPreview={handleApplyPreview}
-                onDismissPreview={() => setPreview(null)}
                 defaultHarness={health?.settings?.defaultHarness}
                 activePoints={activePoints}
                 onOpenInbox={activeView === 'inbox' ? undefined : () => {
                   const blocker = activePoints.find(p => p.status === 'failed');
-                  setActiveView('inbox');
-                  if (blocker) handleSelectPoint(blocker.id);
+                  if (blocker) handleSelectPoint(blocker.id, 'overview', false, 'inbox');
+                  else navigate({ view: 'inbox' });
                 }}
               />
               </div>
 
               {/* Right Point Microscope Drawer — Opens cleanly on selection */}
-              {selectedPoint && (
+              {planGraph && planPoints && previewPlan && planOpen && planPreview!.items.length > 0 && (
+                <PlanReview plan={previewPlan} instructions={[...planPreview!.earlier ?? [], planPreview!.instruction]} adjusted={!!planPreview!.adjusted} items={planPreview!.items} removed={planPreview!.removed} checking={!!planPreview!.checking}
+                  onAdjust={handleAdjustPreview} before={pointsById} after={planPoints} tasksBefore={activeTasks} tasks={planGraph.tasks} edges={edges} runsByPoint={runsByPoint}
+                  defaultHarness={health?.settings?.defaultHarness ?? 'codex'}
+                  focus={planFocus} onFocus={setPlanFocus} onClose={() => togglePlan(false)} />
+              )}
+              {!planGraph && selectedPoint && (
                 <PointDrawer
+                  key={selectedPoint.id}
                   usage={ledger && ledger.byPoint[selectedPoint.id]}
                   point={selectedPoint}
                   deleting={Boolean(
@@ -1504,7 +1693,10 @@ export function App() {
                   resuming={snapshot?.resumingPointIds?.includes(selectedPoint.id) ?? false}
                   harnesses={health?.harnesses ?? []}
                   defaultEffort={health?.settings?.defaultEffort ?? 'high'}
-                  initialTab={drawerInitialTab}
+                  tab={route.tab}
+                  setTab={tab => navigate({ tab })}
+                  timelineScope={route.scope}
+                  setTimelineScope={scope => navigate({ scope })}
                   liveEventTick={liveEventTick}
                   liveStream={liveStream}
                   jumpBackPoint={
@@ -1515,7 +1707,7 @@ export function App() {
                     handleSelectPoint(id, tab, recordBack)
                   }
                   onClose={() => {
-                    setSelectedPointId(null);
+                    navigate({ point: null });
                     setJumpBackStack([]);
                   }}
                   onUpdatePoint={handleUpdatePoint}
@@ -1537,6 +1729,7 @@ export function App() {
                 />
               )}
             </RunProgressProvider>
+            </RemoteFiles.Provider>
           )}
         </div>
       </main>
@@ -1577,6 +1770,22 @@ export function App() {
           onUpdate={handleUpdateGoal}
         />
       )}
+
+      {movingTaskId && (() => {
+        const task = tasks.find((t) => t.id === movingTaskId);
+        return task ? (
+          <MoveTaskModal
+            key={task.id}
+            task={task}
+            goals={goals}
+            points={points}
+            edges={edges}
+            liveRunIds={stoppableRunIds}
+            onClose={() => setMovingTaskId(null)}
+            onConfirm={handleMoveTask}
+          />
+        ) : null;
+      })()}
 
       {importMode && (
         <ImportSessionModal

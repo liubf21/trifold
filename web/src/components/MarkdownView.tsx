@@ -1,4 +1,4 @@
-import { memo } from 'react';
+import { memo, useMemo } from 'react';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import { fromMarkdown } from 'mdast-util-from-markdown';
 import { visit } from 'unist-util-visit';
@@ -8,6 +8,7 @@ import rehypeKatex from 'rehype-katex';
 import 'katex/dist/katex.min.css';
 import type { Point, Run } from '../../../shared/types.ts';
 import { diagnostic, failureMessage } from '../lib/diagnostics.ts';
+import { PointFile, fileUrl } from './PointFile.tsx';
 
 function normalizeProse(
   text: string,
@@ -69,7 +70,7 @@ export function normalizeMathDelimiters(text: string, displayBlocks = false): st
   return result + normalizeProse(text.slice(offset), displayBlocks, sliceStartsLine(offset), true);
 }
 
-export function markdownPreview(text: string): string {
+export function markdownPreview(text: string, preserveLinks = false): string {
   let heading = '';
   for (const [line] of text.matchAll(/[^\r\n]+/g)) {
     const content = line.trim();
@@ -87,11 +88,12 @@ export function markdownPreview(text: string): string {
       .replace(/\s+/g, ' ')
       .trim();
     if (!plain) continue;
+    const preview = preserveLinks && /https?:\/\//i.test(content) ? content : plain;
     if (/^#{1,6}\s/.test(content) && (heading || plain.length <= 16)) {
-      heading ||= plain;
+      heading ||= preview;
       continue;
     }
-    return heading ? `${heading} · ${plain}` : plain;
+    return heading ? `${heading} · ${preview}` : preview;
   }
   return heading;
 }
@@ -100,7 +102,16 @@ export function pointPreview(point: Point, latestRun?: Run): string {
   if (point.status === 'needs_human' && point.pendingQuestion?.question) return point.pendingQuestion.question;
   if (point.status === 'stale' && point.staleReason) return diagnostic(point.staleReason);
   if (point.status === 'failed') return failureMessage(latestRun).split(/[\r\n]/, 1)[0];
-  return markdownPreview(point.conclusion?.summary || point.prompt) || '—';
+  return markdownPreview(point.conclusion?.summary || point.decisions.at(-1)?.answer || point.prompt) || '—';
+}
+
+function markdownUrl(value: string) {
+  if (/^https?:\/\//i.test(value)) return value;
+  // Strip the fragment before decoding so %23 stays part of the filename.
+  const path = value.split('#', 1)[0];
+  if (path.startsWith('?')) return '';
+  if (/^file:/i.test(path)) return fileUrl(path);
+  try { return fileUrl(decodeURIComponent(path)); } catch { return fileUrl(path); }
 }
 
 const components: Components = {
@@ -133,11 +144,54 @@ const components: Components = {
   h6: ({ children }) => <h6 className="tf-md-h">{children}</h6>,
 };
 
-export const MarkdownView = memo(function MarkdownView({ text, className }: { text: string; className?: string }) {
+export const MessagePreview = memo(function MessagePreview({ text, truncated }: { text: string; truncated?: boolean }) {
+  const preview = markdownPreview(text, true);
+  if (!/https?:\/\//i.test(preview)) return preview;
+
+  // A bare URL cut off by the event preview limit is not a valid destination.
+  return (
+    <ReactMarkdown
+      components={components}
+      remarkPlugins={[remarkGfm]}
+      allowedElements={['a', 'img']}
+      allowElement={node => {
+        if (!truncated || node.tagName !== 'a' || node.position?.end.offset !== preview.length) return true;
+        const source = preview.slice(node.position.start.offset);
+        return !/^https?:\/\//i.test(source) || !text.endsWith(source);
+      }}
+      unwrapDisallowed
+    >
+      {preview}
+    </ReactMarkdown>
+  );
+});
+
+export const MarkdownView = memo(function MarkdownView({ text, className, pointId }: {
+  text: string; className?: string; pointId: string;
+}) {
+  const renderers = useMemo<Components>(() => ({
+    ...components,
+    a: ({ href, children, node }) => {
+      if (!href) return <>{children}</>;
+      // A linked image has its own preview control. Keep it outside the link.
+      if (node?.children.some(child => child.type === 'element' && child.tagName === 'img')) {
+        return <>{children} <PointFile pointId={pointId} path={href}>{href}</PointFile></>;
+      }
+      const label = node?.children[0];
+      const code = label?.type === 'element' && label.tagName === 'code' && node?.children.length === 1
+        ? label.children[0] : null;
+      return <PointFile pointId={pointId} path={href}>
+        {code?.type === 'text' ? code.value : children}
+      </PointFile>;
+    },
+    img: ({ src, alt }) => typeof src === 'string' && src
+      ? <PointFile pointId={pointId} path={src} alt={alt ?? ''} /> : <>{alt}</>,
+  }), [pointId]);
   return (
     <div className={className ? `tf-md ${className}` : 'tf-md'}>
       <ReactMarkdown
-        components={components}
+        components={renderers}
+        urlTransform={markdownUrl}
         remarkPlugins={[remarkGfm, remarkMath]}
         rehypePlugins={[[rehypeKatex, { throwOnError: false, strict: false }]]}
       >

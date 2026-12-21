@@ -6,8 +6,9 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { TrifoldEventBus } from './core/events.ts';
 import { TrifoldStore } from './core/store.ts';
+import { killProbesNow } from './harnesses/detect.ts';
 import { HarnessRunner } from './harnesses/runner.ts';
-import { createRequestHandler } from './api/router.ts';
+import { createRequestHandler, removeStagedAttachments } from './api/router.ts';
 import { ensureStarterGoal } from './api/seed.ts';
 
 const PORT = process.env.TRIFOLD_PORT || process.env.PORT || '4319';
@@ -69,6 +70,7 @@ export function startServer(options: ServerOptions = {}) {
     if (reconciled.length > 0) {
       console.log(`[trifold] reconciled ${reconciled.length} orphaned run(s) from prior crash`);
     }
+    removeStagedAttachments(store.dataDir);
     // Unattended Goals carry on by themselves: resume what the last exit cut short, then dispatch what is ready.
     if (options.recover !== false) for (const goal of store.listGoals()) if (goal.autoAdvance) void runner.maybeAutoAdvance(goal.id);
   });
@@ -99,7 +101,10 @@ function installShutdownHandlers({ server, store, runner }: { server: http.Serve
     });
   }
   // Backstop for uncaught exceptions and other exits that bypass the handlers above.
-  process.on('exit', () => runner.killAllNow());
+  process.on('exit', () => {
+    runner.killAllNow();
+    killProbesNow();
+  });
 }
 
 export async function listen(options?: ServerOptions) {

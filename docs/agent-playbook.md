@@ -50,7 +50,7 @@ trifold run-ready --goal "$goal" --json
 
 Expect exit code 3, `preview: true` and only **Audit retries** in `points`. The second Point waits for the first. See [dispatch and gates](#13-operator-execution-pattern-parallel-waves--gates) before launching. A prompt is not a sandbox; check the actual permission mode. For a remote Goal pass `--ssh "$target" --remote-cwd "$directory"` to `create-goal`. Supply an existing local directory with `--cwd` even for remote Goals. The harness still runs locally; check both paths before dispatch.
 
-**Batch alternative:** `apply` takes an array, not an envelope. The following **adds** a separate Task to `$goal` immediately. Reference a temporary ID only after declaring it in the same patch. A failed operation rolls back the whole batch.
+**Batch alternative:** `apply` takes an array, not an envelope. The following **adds** a separate Task to `$goal` immediately. Reference a temporary ID only after declaring it in the same patch. A failed operation rolls back the whole batch. Add `--preview` to see the effect without writing (exit code 3), then pass the printed ID with `--preview-id` in its place: a graph that has changed since is refused with exit code 4.
 
 ```bash
 trifold apply --goal "$goal" --file - <<'JSON'
@@ -73,13 +73,13 @@ These operations write immediately unless marked **preview**. Substitute real ID
 | Remove a dependency | `trifold unlink "$a" "$b"` | Remove A → B by Point IDs. |
 | Revise instructions | `trifold edit "$point" --prompt "$brief"` | A changed prompt locks the brief and invalidates completed work downstream. Planner patches cannot rewrite a locked title or prompt. |
 | Try an alternative | `trifold fork "$point" --title 'Alternative'` | Copies the brief and incoming edges, not outgoing edges or Run history. This is not a native session fork. |
-| Reorganize | `trifold move "$point" --task "$task"` | Same Goal preserves edges. For another Goal also pass `--goal "$other"`. Wait for worker exit first. |
+| Reorganize | `trifold move "$point" --task "$task"` / `trifold move "$task" --goal "$other"` | Moving a Point within the same Goal preserves edges; pass `--goal "$other"` for another Goal. Moving a Task to another Goal moves all its Points and preserves internal edges while dropping boundary edges. Wait for worker exit first. |
 | Create a Task | `trifold create-task --goal "$goal" --title 'PR #12' [--description '...']` | Adds an empty Task swimlane without starting a Run or consuming spawn quota. |
 | Hide or restore a Task | `trifold archive-task "$task"` / `trifold restore-task "$task"` | Archive skips planning and waves; preserves history, edges and active Runs. Unfinished archived inputs can still block consumers. |
 | Archive a Goal | `trifold edit "$goal" --archive` | Clears pinning and auto-advance, not live work. Restore with `--no-archive` before enabling automation again. |
 | Delete a Goal, Task or Point | `trifold delete "$id"` | **Preview.** Check cascade scope. With `--yes` refuses active Runs and pending launches. Cannot undo workspace edits. |
 
-Cross-Goal moves keep the Point ID and Run history but drop incident edges, cross-reads and the native binding. Check `staledPointIds` in the source and rebuild dependencies in the destination. If only the destination Goal is given, the first active Task is used or created. See [move, deletion and retention rules](http-api.md#goals-tasks-points--edges).
+Cross-Goal Point moves keep the Point ID and Run history but drop incident edges, cross-reads and the native binding; cross-Goal Task moves keep the Task, its Points, internal edges, internal cross-reads and Run history while dropping boundary edges/cross-reads and native bindings. Check `staledPointIds` in the source and rebuild any needed dependencies in the destination. For a Point move where only the destination Goal is given, the first active Task is used or created. See [move, deletion and retention rules](http-api.md#goals-tasks-points--edges).
 
 #### Choose a harness and effort
 
@@ -87,6 +87,7 @@ Cross-Goal moves keep the Point ID and Run history but drop incident edges, cros
 - `trifold settings --model "codex=$model"` sets a discovered model; `--model codex=default` clears it. `trifold edit "$point" --harness codex` switches tools, detaching the old native session and clearing model and effort overrides unless replaced. Run history remains.
 - `trifold edit "$point" --effort medium` persists a preference for manual and automatic runs. Use `--effort default` to clear it. Priority: one-run `run --effort` override, Point preference, global default. Preferences resolve to a supported level; explicit run overrides are passed through. Levels: `low`, `medium`, `high`, `xhigh`, `max`. Cursor and DSH have no separate effort switch.
 - `trifold settings --max-auto-spawns 10` sets the default for **new** Goals. `trifold edit "$goal" --max-auto-spawns 10` changes one Goal. This limits worker-created Points, not concurrent Runs.
+- `trifold settings --max-concurrency 5` sets how many Points a **new** Goal runs at once while it auto-advances (1–16, initially 3). `trifold edit "$goal" --max-concurrency 5` changes one Goal, and `create-goal` takes the same flag.
 - Change permissions in the web UI, not the CLI. Keep `workspace-write` unless the user explicitly authorizes `full-access`. Planners stay read-only. Review [harness limits](#harness-limits) before spending credits.
 
 <a id="12-context-compilation--kv-cache-reuse-get-apipointsidcontext"></a>
@@ -155,8 +156,8 @@ trifold auto "$goal" on
 ```
 
 - **One Point:** `run` targets a Point directly, not just ready work. Check inputs yourself. A human gate requires `answer` instead.
-- **One wave:** `run-ready` fills up to three slots with ready `pending` Points. Add `--include-stale` to include ready stale work. Manual waves do not observe the automatic failure pause. Check `started` in the JSON result.
-- **Persistent automation:** `auto on` can start paid work immediately and after successful completions or exits at a human gate, without a planner. It uses up to three live slots per Goal, not a lifetime budget. A setting change does not prove a launch. Graph edits alone do not trigger dispatch. `trifold auto "$goal" off` disables future starts immediately. It does not stop workers. Use `trifold stop "$point"` only when authorized to interrupt that Point. If a worker hangs after committing, the UI hides Stop on the completed Point. Check the Running list in `trifold status --goal "$goal"` and use the same stop command for the still-live worker.
+- **One wave:** `run-ready` starts ready `pending` Points. While the Goal auto-advances it fills the free slots under the Goal's run limit and auto-advance starts the rest as runs finish; with auto-advance off it starts every ready Point. `--max N` (1–16) sets the limit for this one wave in either case. Add `--include-stale` to include ready stale work, which auto-advance never starts by itself. Manual waves do not observe the automatic failure pause. Check `started` in the JSON result.
+- **Persistent automation:** `auto on` can start paid work immediately and after successful completions or exits at a human gate, without a planner. It keeps up to the Goal's run limit of Points live (3 unless changed, see [settings](#choose-a-harness-and-effort)), not a lifetime budget. A setting change does not prove a launch. Graph edits alone do not trigger dispatch. `trifold auto "$goal" off` disables future starts immediately. It does not stop workers. Use `trifold stop "$point"` only when authorized to interrupt that Point. If a worker hangs after committing, the UI hides Stop on the completed Point. Check the Running list in `trifold status --goal "$goal"` and use the same stop command for the still-live worker.
 
 Trifold does not check for other workers or unfinished Git operations in the same directory. Resolve Git operations first, and give parallel Points separate files or worktrees.
 
@@ -182,11 +183,11 @@ A Goal with `autoAdvance` on gets through temporary failures by itself. Archived
 
 1. **Create graph** with the [graph commands](#11-build-and-preview-a-graph) or over HTTP: Create Goal (`POST /api/goals`) -> Tasks (`POST /api/goals/:id/tasks`) -> Points with `lockedByHuman: true` and explicit `dependsOn` (or one atomic `POST /api/goals/:id/apply-patch`).
 2. **Pre-flight context check**: Query `GET /api/points/:id/context` on join/downstream points to verify expected `sessionStrategy` and `upstreams`.
-3. **Dispatch** with the [run commands](#13-operator-execution-pattern-parallel-waves--gates) or over HTTP: Enable automatic dispatch as above or request a single wave via `POST /api/goals/:id/run-ready` with `{ "maxConcurrency": 3, "includeStale": false }`.
+3. **Dispatch** with the [run commands](#13-operator-execution-pattern-parallel-waves--gates) or over HTTP: Enable automatic dispatch as above or request a single wave via `POST /api/goals/:id/run-ready` with `{ "includeStale": false }`; add `"maxConcurrency": 2` to limit that wave.
 4. **Monitor without busy-spinning**: Run [`trifold wait`](#monitor-and-recover) in the background. Without the CLI, subscribe to `GET /api/events?goalId=<id>` (wait for `run.completed` / `graph.changed`), or poll `GET /api/goals/:id/graph` checking `liveRunIds` and per-point `status`.
 5. **Resolve gates (`needs_human`)** with [`trifold answer`](#answer-a-human-gate) or over HTTP:
    - Decision-only gate (point exists solely to collect a human choice): `POST /api/points/:id/answer` with `{ "answer": "...", "rerunPoint": false }` -> sets `done` and checks automatic dispatch if enabled.
-   - Mid-execution worker question: the inbox and drawer prioritize **Save & run**. If further execution is authorized, choose this action or send `{ "answer": "...", "rerunPoint": true }` to the same endpoint — even while the asking process is still exiting, the server waits up to 45 seconds for it to finish, re-checks the gate, and then resumes the worker with the decision (or starts fresh if there is no native session). **Save & finish step** marks the Point done instead, or stale if its inputs changed since the worker asked. The API still defaults to `rerunPoint: false`. Neither action creates downstream Points.
+   - Mid-execution worker question: the inbox and drawer prioritize **Save & run**. If further execution is authorized, choose this action or send `{ "answer": "...", "rerunPoint": true }` to the same endpoint. You can submit while the worker is still running. Trifold gives it 30 seconds after the question to exit, then stops it automatically. **Stop** can shorten the wait without cancelling a submitted **Save & run**. After exit, the server rechecks the gate and resumes the latest session with the decision, or starts fresh if there is none. **Save & finish step** marks the Point done instead, or stale if its inputs changed since the worker asked. The API still defaults to `rerunPoint: false`. Neither action creates downstream Points.
 6. **Recover failures / stale nodes**:
    - Inspect failure logs via `GET /api/points/:id/session?level=slice&from=0&limit=60` and `runsByPoint[pointId]`.
    - Finish missing inputs before rerunning a stale Point. Use `POST /api/points/:id/run` (default `mode: "auto"`, optional `extraInstruction`) or request a wave via `POST /api/goals/:id/run-ready` with `{ "includeStale": true }`. For failure recovery, choose `resume` only with a matching session or `fresh` to start over.
@@ -221,7 +222,7 @@ trifold answer <pointId> --question-id <id> --text '...' [--rerun | --no-rerun] 
 
 Pass on only an answer the user gave. `status` and `wait` print the question ID and what happens after the answer. The ID is required, so an answer meant for an older question is refused. `--text -` reads standard input.
 
-By default, a Point that has run before runs again with the answer, and a gate without runs only records it. Answer writes immediately without a preview. Even a finish-only decision can release paid downstream work with auto-advance on. If the asking Run is still exiting when rerunning, the server waits up to 45 seconds for it to finish before starting (returning 409 on timeout without applying the answer). If the asking Run’s inputs have drifted or are unfinished, a finish-only answer with the latest ID records the decision but leaves the Point `stale`. Its dependents stay blocked. An outdated ID still returns 409. Never rerun without approval.
+By default, a Point that has run before runs again with the answer, and a gate without runs only records it. The command submits your answer without a preview. Even a finish-only decision can release paid downstream work with auto-advance on. A rerun waits for the asking worker to exit before applying the answer. If the worker is still running 30 seconds after it asks, Trifold sends a termination signal even if nobody has answered. If the server still cannot confirm exit within 45 seconds of submission, it returns 409 and the answer remains unapplied. If the asking Run’s inputs have drifted or are unfinished, a finish-only answer with the latest ID records the decision but leaves the Point `stale`. Its dependents stay blocked. An outdated ID still returns 409. Never rerun without approval.
 
 A planned gate opens when all direct inputs are done. A worker question opens immediately. A decision recorded without a worker after the upgrade reopens if the work it was based on changes. Both `status` and `wait` report worker questions and due reopened decisions even in archived Tasks. Review the previous answer and the reason before keeping or replacing it. A direct `run` cannot take over a human gate. Exit code `4` means the Point was already answered or its question changed: check `status` again instead of retrying.
 
@@ -235,7 +236,7 @@ For an authorized fix, **before finishing Review**:
 2. Spawn DeltaReview with `--depends-on "$TRIFOLD_POINT_ID,$fixId" --insert-before "$gateId"`. Limit it to the fix and its direct effects. The original Review → HumanGate edge stays in place.
 3. Check the graph, then finish Review. Fix and DeltaReview run in order. Points downstream of the gate wait for the human decision, while unrelated branches can keep running. Do not start another review loop (see [review limits](#35-review-limits)).
 
-Each spawn is atomic, not the pair. If the second hits the limit, use `ask-human` and report the existing Fix ID. Inspect the graph before resuming; do not spawn Fix twice.
+Each spawn is atomic, not the pair. If the second hits the limit, include the existing Fix ID in the `ask-human` question and end your turn. Inspect the graph before resuming; do not spawn Fix twice.
 
 ### 1.4 KV-cache comparison
 
@@ -271,7 +272,7 @@ The [compiler](../server/src/core/context-compiler.ts) checks `skills/trifold/SK
 - Only if authorized, `spawn-point` and `link` extend the graph using the current caller and Run IDs. `--depends-on` and `--insert-before` add edges atomically with the new Point, never removing old ones. Current worker-created Points count against `goal.maxAutoSpawns` even when complete. Links do not. On quota conflict ask a human and stop; on a superseded Run stop without retrying.
 - Only if authorized, `create-task [--goal "$TRIFOLD_GOAL_ID"] --title '...' [--description '...']` creates an empty Task swimlane within the current Goal using the active Run ID (no spawn quota consumed, audited via `graph_op`, does not start any Run).
 - Only if authorized, `archive-task <taskId>` and `restore-task <taskId>` hide or restore a Task within the current Goal using the active Run ID (no spawn quota consumed, audited via `graph_op`; workers cannot edit Task titles or descriptions). While `autoAdvance` is on, the server refuses (`409`) worker requests to archive an active Task containing a `failed` Point so a worker cannot lift the Goal's failure pause. Restoring an unfinished Task can still start billable work when `autoAdvance` is on, and archiving hides unstarted gates; use them only when authorized and do not restore an unfinished Task archived by a person unless explicitly asked.
-- For a blocking decision use `node "$TRIFOLD_CLI" ask-human --question "$question" --options 'A|B'` and stop. Never commit while waiting.
+- For a blocking decision use `node "$TRIFOLD_CLI" ask-human --question "$question" --options 'A|B'` and end your turn immediately on success. Do not wait for the answer, call more tools or commit.
 
 ### 2.3 Progressive L0 / L1 / L2 Session Zoom
 
@@ -364,7 +365,7 @@ Omit `--desktop-only` for responsive changes. The full gate is `npm run build:we
 
 #### Local npm acceptance
 
-`npm run test:pack` is separate from `npm test`. It builds and installs the tarball offline, checking the CLI, UI, MCP and Skill. Inspect `npm pack --dry-run --json` against the [allowlist](../package.json). Keep [README-zh-CN.md](../README-zh-CN.md) as the real file and the dotted name as a relative symlink.
+`npm run test:pack` is separate from `npm test`. It builds and installs the tarball offline, checking the CLI, UI, MCP and Skill. Inspect `npm pack --dry-run --json` against the [allowlist](../package.json).
 
 ### 3.4 End-to-End Verification & Public-Safety Pre-Push Checklist
 

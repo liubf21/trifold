@@ -1,19 +1,22 @@
-import { ArrowRight, RefreshCw } from 'lucide-react';
+import { ArrowRight, ChevronDown, ChevronUp, RefreshCw } from 'lucide-react';
 import { useEffect, useMemo, useState, type RefObject } from 'react';
 import type { Goal, GoalGraphSnapshot, Point } from '../../../shared/types.ts';
 import { fetchGoalGraph, formatRelativeTime, getErrorMessage } from '../lib/api.ts';
 import { failureMessage } from '../lib/diagnostics.ts';
-import { isRecentDone, selectGlobalInboxPoints, sortGlobalInboxSections } from '../lib/global-inbox.ts';
+import {
+  isRecentDone, RECENT_DONE_PREVIEW_LIMIT, selectGlobalInboxPoints, sortGlobalInboxSections,
+} from '../lib/global-inbox.ts';
 import { language, tr } from '../lib/i18n.ts';
-import { computeStaleBlastRadius, getStatusPresentation, isPointLive, unfinishedInputs } from '../lib/layout.ts';
+import { computeStaleBlastRadius, directInputs, getStatusPresentation, isPointLive } from '../lib/layout.ts';
 import { displayTasks, goalLabel, showEnglishStarter, starterPoint } from '../lib/starter.ts';
 import type { AnswerPoint } from './DecisionForm.tsx';
+import { RemoteFiles } from './PointFile.tsx';
 import { NeedsHumanCard } from './InboxView.tsx';
 import { markdownPreview } from './MarkdownView.tsx';
 
 export interface DecisionScope {
   goal: Goal;
-  unfinished: string[];
+  inputs: Point[];
   downstreamCount: number;
 }
 
@@ -33,7 +36,7 @@ function projectInbox({ goal, points, tasks, edges, runsByPoint, liveRunIds }: G
           ? markdownPreview(point.conclusion?.summary || point.conclusion?.highlights.at(-1) || '') || null
           : null,
       decision: point.status === 'needs_human' ? {
-        goal, unfinished: unfinishedInputs(point.id, edges, byId),
+        goal, inputs: directInputs(point.id, edges, byId),
         downstreamCount: computeStaleBlastRadius(point.id, edges).size,
       } : null,
     }));
@@ -47,11 +50,12 @@ export function GlobalInbox({ goals, current, refreshRef, onOpen, onAnswer }: {
   current: GoalGraphSnapshot | null;
   refreshRef: RefObject<Refresh | null>;
   onOpen: (point: Point) => void;
-  onAnswer: (scope: DecisionScope, ...args: Parameters<AnswerPoint>) => Promise<boolean>;
+  onAnswer: (scope: DecisionScope, ...args: Parameters<AnswerPoint>) => ReturnType<AnswerPoint>;
 }) {
   const active = goals.filter(g => !g.archived);
   const ids = active.map(g => g.id).filter(id => id !== current?.goal.id).sort().join(',');
   const [groups, setGroups] = useState(new Map<string, Group>());
+  const [expandedGoals, setExpandedGoals] = useState(() => new Set<string>());
   const [now, setNow] = useState(() => Date.now());
   const locale = language();
   const selected = useMemo(() => current && projectInbox(current), [current, locale]);
@@ -102,6 +106,13 @@ export function GlobalInbox({ goals, current, refreshRef, onOpen, onAnswer }: {
     };
   }, [ids, locale, refreshRef]);
 
+  const toggleGoal = (goalId: string) => setExpandedGoals(prev => {
+    const next = new Set(prev);
+    if (next.has(goalId)) next.delete(goalId);
+    else next.add(goalId);
+    return next;
+  });
+
   const prune = (rows: Group | null | undefined): Group | null | undefined =>
     Array.isArray(rows) ? rows.filter(r => r.point.status !== 'done' || isRecentDone(r.doneAt, now)) : rows;
 
@@ -127,39 +138,62 @@ export function GlobalInbox({ goals, current, refreshRef, onOpen, onAnswer }: {
         </div>}
         {loading && <span role="status">{tr('正在汇总目标…')}</span>}
         {!loading && !nonempty.length && <p>{tr('没有运行中、待拍板、失败或最近 1 小时完成的探索点。')}</p>}
-        {nonempty.map(({ goal, rows }) => (
-          <section key={goal.id} aria-label={goalLabel(goal)}>
-            <h3>{goalLabel(goal)}</h3>
-            {'error' in rows ? (
-              <div role="alert">{rows.error}{' '}
-                <button className="tf-btn tf-btn-sm" onClick={() => refreshRef.current?.(goal.id)}>
-                  <RefreshCw size={13} />{tr('重试')}
-                </button>
-              </div>
-            ) : rows.map(({ point, task, live, doneAt, detail, decision }) => {
-              const status = getStatusPresentation(point.status, live);
-              if (decision) return <NeedsHumanCard key={point.id} point={point} taskTitle={task}
-                downstreamCount={decision.downstreamCount} autoAdvance={goal.autoAdvance} onOpenDetail={() => onOpen(point)}
-                onAnswer={(id, body) => onAnswer(decision, id, body)} />;
-              return (
-                <button className="tf-global-row" data-status={point.status} key={point.id} onClick={() => onOpen(point)}>
-                  <span className={`tf-badge ${status.badgeClass}`}>
-                    <span className={`tf-dot ${status.dotClass}`} />{status.label}
-                  </span>
-                  <span className="tf-global-row-body">
-                    <span className="tf-global-row-head">
-                      <b>{point.title}</b>
-                      {task && <small>{task}</small>}
-                      {doneAt && <small className="tf-tabular">{formatRelativeTime(doneAt)}</small>}
-                    </span>
-                    {detail && <span className="tf-clamp-2">{detail}</span>}
-                  </span>
-                  <ArrowRight size={15} />
-                </button>
-              );
-            })}
-          </section>
-        ))}
+        {nonempty.map(({ goal, rows }) => {
+          const isError = 'error' in rows;
+          const totalDone = isError ? 0 : rows.reduce((n, r) => n + (r.point.status === 'done' ? 1 : 0), 0);
+          const expanded = expandedGoals.has(goal.id);
+          const overflow = totalDone - RECENT_DONE_PREVIEW_LIMIT;
+          let shownDone = 0;
+          const visible = isError ? [] : rows.filter(
+            r => r.point.status !== 'done' || expanded || ++shownDone <= RECENT_DONE_PREVIEW_LIMIT,
+          );
+          return (
+            <section key={goal.id} aria-label={goalLabel(goal)}>
+              <h3>{goalLabel(goal)}</h3>
+              {isError ? (
+                <div role="alert">{rows.error}{' '}
+                  <button className="tf-btn tf-btn-sm" onClick={() => refreshRef.current?.(goal.id)}>
+                    <RefreshCw size={13} />{tr('重试')}
+                  </button>
+                </div>
+              ) : <>
+                {visible.map(({ point, task, live, doneAt, detail, decision }) => {
+                  const status = getStatusPresentation(point.status, live);
+                  if (decision) return <RemoteFiles.Provider key={point.id} value={!!decision.goal.remote}>
+                    <NeedsHumanCard point={point} taskTitle={task}
+                      downstreamCount={decision.downstreamCount} autoAdvance={goal.autoAdvance}
+                      inputs={decision.inputs} onOpenDetail={onOpen}
+                      onAnswer={(id, body) => onAnswer(decision, id, body)} />
+                  </RemoteFiles.Provider>;
+                  return (
+                    <button className="tf-global-row" data-status={point.status} key={point.id} onClick={() => onOpen(point)}>
+                      <span className={`tf-badge ${status.badgeClass}`}>
+                        <span className={`tf-dot ${status.dotClass}`} />{status.label}
+                      </span>
+                      <span className="tf-global-row-body">
+                        <span className="tf-global-row-head">
+                          <b>{point.title}</b>
+                          {task && <small>{task}</small>}
+                          {doneAt && <small className="tf-tabular">{formatRelativeTime(doneAt)}</small>}
+                        </span>
+                        {detail && <span className="tf-clamp-2">{detail}</span>}
+                      </span>
+                      <ArrowRight size={15} />
+                    </button>
+                  );
+                })}
+                {overflow > 0 && (
+                  <button type="button" className="tf-btn tf-btn-ghost tf-btn-sm tf-global-more"
+                    aria-expanded={expanded} onClick={() => toggleGoal(goal.id)}>
+                    {expanded
+                      ? <><ChevronUp size={14} />{tr('收起')}</>
+                      : <><ChevronDown size={14} />{tr('展开其余 {0} 条', overflow)}</>}
+                  </button>
+                )}
+              </>}
+            </section>
+          );
+        })}
       </div>
     </div>
   );

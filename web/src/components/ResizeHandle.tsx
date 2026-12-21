@@ -4,7 +4,7 @@ import { tr } from '../lib/i18n.ts';
 /** Drag the inner edge of a side panel. Arrow keys work too, and a double click goes back to the standard width. */
 export function ResizeHandle({ name, edge, min, max, label }: {
   /** Sets `--<name>-width`, which trifold.css reads. */
-  name: 'sidebar' | 'drawer';
+  name: 'sidebar' | 'drawer' | 'plan';
   edge: 'left' | 'right';
   min: number;
   max: number;

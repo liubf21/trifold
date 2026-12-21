@@ -120,6 +120,7 @@ function fixture(t: TestContext, delays = [40, 80]) {
   const runs = (pointId: string) => store.listRunsForPoint(pointId);
   const status = (pointId: string) => store.getPoint(pointId)!.status;
   // Runs right after the runner finished the Point's run and scheduled what follows, before any timer can fire.
+  // A microtask, not setImmediate: a resume whose wait is already over is a timer that can fire before the check phase.
   const afterRun = (pointId: string, act: () => unknown) => {
     const publish = bus.publish.bind(bus);
     let done = false;
@@ -127,7 +128,7 @@ function fixture(t: TestContext, delays = [40, 80]) {
       publish(event);
       if (!done && event.type === 'run.completed' && event.pointId === pointId) {
         done = true;
-        setImmediate(act);
+        queueMicrotask(act);
       }
     };
   };
@@ -1095,11 +1096,13 @@ test('the real server dispatches unattended Goals when it starts, and schedules 
     });
   });
   const servers: ReturnType<typeof spawn>[] = [];
+  // Every harness is the stub: a real CLI probed with this HOME outlives the server and writes into the directory being removed.
   const launch = () => {
     const child = spawn(process.execPath, ['--experimental-strip-types', 'server/src/index.ts'], {
       cwd: root, stdio: ['ignore', 'pipe', 'pipe'],
       env: { ...process.env, HOME: dir, CODEX_HOME: '', TRIFOLD_DATA_DIR: dir, TRIFOLD_HOST: '127.0.0.1', TRIFOLD_PORT: String(port),
-        TRIFOLD_CODEX_BIN: stub, TRIFOLD_AGY_BIN: stub, TRIFOLD_CLAUDE_BIN: stub, TRIFOLD_DSH_BIN: stub, STUB_DIR: dir,
+        TRIFOLD_CODEX_BIN: stub, TRIFOLD_AGY_BIN: stub, TRIFOLD_CLAUDE_BIN: stub, TRIFOLD_DSH_BIN: stub,
+        TRIFOLD_CURSOR_BIN: stub, STUB_DIR: dir,
         TRIFOLD_RUN_TIMEOUT_MS: '' },
     });
     servers.push(child);

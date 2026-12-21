@@ -8,6 +8,7 @@ import {
   ChevronDown,
   ChevronRight,
   FolderClosed,
+  FolderInput,
   Globe,
   Import,
   Languages,
@@ -71,6 +72,7 @@ interface SidebarProps {
   onFocusTask: (taskId: string | null) => void;
   onCreateTask: (data: { title: string; description?: string }) => Promise<void>;
   onUpdateTask: (taskId: string, data: { title?: string; description?: string }) => Promise<void>;
+  onMoveTask: (taskId: string) => void;
   onDeleteTask: (taskId: string) => Promise<void>;
   onOpenCreatePoint: (taskId?: string) => void;
   onOpenImportSession: () => void;
@@ -155,6 +157,7 @@ export function Sidebar({
   onFocusTask,
   onCreateTask,
   onUpdateTask,
+  onMoveTask,
   onDeleteTask,
   onOpenCreatePoint,
   onOpenImportSession,
@@ -535,7 +538,22 @@ export function Sidebar({
                             value={editTaskDesc}
                             onChange={(e) => setEditTaskDesc(e.target.value)}
                           />
-                          <div style={{ display: 'flex', gap: 6, justifyContent: 'flex-end' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
+                            <button
+                              type="button"
+                              className="tf-btn tf-btn-sm tf-btn-ghost"
+                              style={{ marginRight: 'auto', padding: '0 6px', color: 'var(--color-muted)' }}
+                              aria-label={tr('移动任务「{0}」', t.title)}
+                              title={tr('移动任务到其他目标')}
+                              disabled={savingTask}
+                              onClick={() => {
+                                setEditingTaskId(null);
+                                onMoveTask(t.id);
+                              }}
+                            >
+                              <FolderInput size={13} />
+                              <span>{tr('移动')}</span>
+                            </button>
                             <button
                               type="button"
                               className="tf-btn tf-btn-sm tf-btn-ghost"

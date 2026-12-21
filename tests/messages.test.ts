@@ -8,13 +8,14 @@ test('run-ready-with-stale labels and tooltip describe full dispatch scope', () 
   assert.equal(dict['运行就绪点（含过期点 {0}）'], 'Run ready (incl. {0} stale)');
   assert.equal(dict['运行就绪点（含过期点）'], 'Run ready (incl. stale)');
 
-  const tooltipKey = '运行所有就绪的待执行点（含曾人工停止的点）和就绪的过期点，最多同时运行 3 个，可能消耗额度';
-  const tooltipEn = dict[tooltipKey];
-  assert.ok(tooltipEn, 'missing English translation for run-ready-with-stale tooltip');
-  assert.match(tooltipEn, /pending/i);
-  assert.match(tooltipEn, /stopped manually/i);
-  assert.match(tooltipEn, /stale/i);
-  assert.match(tooltipEn, /3/);
+  // The limit is the Goal's, so no tooltip names a fixed number.
+  for (const key of ['运行全部 {0} 个就绪的待执行点和过期点，可能消耗额度', '运行所有就绪的待执行点和就绪的过期点，最多同时运行 {0} 个，可能消耗额度']) {
+    const tooltipEn = dict[key];
+    assert.ok(tooltipEn, 'missing English translation for run-ready-with-stale tooltip');
+    assert.match(tooltipEn, /pending/i);
+    assert.match(tooltipEn, /stale/i);
+  }
+  assert.deepEqual(Object.keys(dict).filter(key => /同时运行 3 个/.test(key)), []);
 
   assert.equal('重跑过期点 ({0})' in dict, false);
   assert.equal('重跑所有就绪的过期点' in dict, false);
@@ -35,8 +36,8 @@ test('decision save-only label avoids promising no downstream auto-advance', () 
 test('decision waiting-for-exit labels exist in English dictionary', () => {
   assert.equal(dict['等待退出并继续…'], 'Waiting for exit…');
   assert.equal(
-    dict['当前运行正在收尾，提交后将在其退出后继续执行。'],
-    'Current run is finishing; submitting will continue once it exits.',
+    dict['提问的进程仍在运行，系统会自动停止它。若已提交「确认并继续执行」，可点击「停止」缩短等待。'],
+    'The worker that asked is still running. Trifold will stop it automatically. If you’ve submitted Save & run, click Stop to shorten the wait.',
   );
 });
 
@@ -53,6 +54,25 @@ test('fresh session reason labels exist in English dictionary', () => {
     '执行器不支持分叉',
     '无本节点会话',
     '原因未记录',
+  ]) {
+    assert.ok(dict[key], `missing English translation for ${key}`);
+  }
+});
+
+test('move task labels exist in English dictionary', () => {
+  for (const key of [
+    '移动任务',
+    '移动任务「{0}」',
+    '移动任务到其他目标',
+    '包含 {0} 个探索点。',
+    '包含 {0} 个探索点，将保留 {1} 条任务内依赖连线。',
+    '暂无其他可移入的活跃目标，请先新建目标。',
+    '该任务中仍有运行中的探索点，请先停止后再移动。',
+    '跨目标移动将断开本目标内的 {0} 条跨任务依赖连线。',
+    '跨目标移动将断开本目标内的 {0} 条跨任务依赖连线，并使下游节点需要重跑。',
+    '移动后将保留完整运行历史，后续运行会在新目标下开启新会话。',
+    '已将任务「{0}」移入「{1}」',
+    '已将任务「{0}」移入「{1}」，本目标 {2} 个下游探索点需要重跑',
   ]) {
     assert.ok(dict[key], `missing English translation for ${key}`);
   }

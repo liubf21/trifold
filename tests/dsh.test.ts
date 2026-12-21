@@ -211,6 +211,69 @@ test('DSH never extracts intermediate text after a protocol failure or fabricate
   }
 });
 
+test('DSH deduplicates multi-block final text, keeps repeated non-final replies, and preserves lossless final over truncated text', async t => {
+  const { bin, store, bus, run, create } = fixture(t);
+  const runStub = async (body: string) => {
+    writeFileSync(bin, `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args[0] === '--version') { console.log('0.3.0-rc.2'); process.exit(0); }
+const emit = row => console.log(JSON.stringify(row));
+const sessionId = 'session-' + process.env.TRIFOLD_RUN_ID;
+emit({type:'session', sessionId, cwd: process.cwd()});
+${body}
+`, { mode: 0o755 });
+    const point = create();
+    const saved = await run(point.id);
+    return {
+      point: store.getPoint(point.id)!,
+      run: saved,
+      messages: bus.readSessionEvents(saved.eventsPath).filter(e => e.kind === 'message').map(e => e.text),
+    };
+  };
+
+  // Multi-block assistant/message joined directly in final (including with a trailing tool).
+  const multiBlock = await runStub(`
+emit({type:'text', text:'Progress'});
+emit({type:'tool_call', callId:'1', tool:'bash', input:{command:'pwd'}});
+emit({type:'tool_result', callId:'1', status:'completed', result:'ok'});
+emit({type:'text', text:'Part 1\\n'});
+emit({type:'text', text:'Part 2'});
+emit({type:'tool_call', callId:'2', tool:'bash', input:{command:'true'}});
+emit({type:'tool_result', callId:'2', status:'completed', result:'ok'});
+emit({type:'final', sessionId, reason:{kind:'completed'}, text:'Part 1\\nPart 2'});
+`);
+  assert.equal(multiBlock.run.status, 'done', multiBlock.run.error ?? '');
+  assert.deepEqual(multiBlock.messages, ['Progress', 'Part 1\n', 'Part 2']);
+  assert.equal(multiBlock.point.conclusion?.summary, 'Part 1\nPart 2');
+
+  // Repeated identical non-final text across a tool call is preserved while final is still deduplicated.
+  const repeat = await runStub(`
+emit({type:'text', text:'Checking.'});
+emit({type:'tool_call', callId:'1', tool:'bash', input:{command:'pwd'}});
+emit({type:'tool_result', callId:'1', status:'completed', result:'ok'});
+emit({type:'text', text:'Checking.'});
+emit({type:'final', sessionId, reason:{kind:'completed'}, text:'Checking.'});
+`);
+  assert.equal(repeat.run.status, 'done', repeat.run.error ?? '');
+  assert.deepEqual(repeat.messages, ['Checking.', 'Checking.']);
+  assert.equal(repeat.point.conclusion?.summary, 'Checking.');
+
+  // Over-8-KiB DSH text event is truncated on the wire while final carries the lossless answer.
+  const truncatedThenLossless = await runStub(`
+emit({type:'text', text:'Full report prefix...', truncated:true});
+emit({type:'final', sessionId, reason:{kind:'completed'}, text:'Full report prefix... and complete lossless tail.'});
+`);
+  assert.equal(truncatedThenLossless.run.status, 'done', truncatedThenLossless.run.error ?? '');
+  assert.deepEqual(truncatedThenLossless.messages, [
+    'Full report prefix...',
+    'Full report prefix... and complete lossless tail.',
+  ]);
+  assert.equal(
+    truncatedThenLossless.point.conclusion?.summary,
+    'Full report prefix... and complete lossless tail.',
+  );
+});
+
 const compact = [
   { type: 'compaction/summary', data: { compactionId: 'x', summary: 'PRIVATE' } },
   { type: 'compaction/end', data: { compactionId: 'x' } },

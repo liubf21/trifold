@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { isActiveHumanGate } from '../../../shared/human-gate.ts';
 import type { StoreLike, UpdatePointRuntimeInput } from '../../../shared/interfaces.ts';
-import { archivedTaskIds, isArchivedConclusion, isHarness, isReasoningEffort } from '../../../shared/types.ts';
+import { archivedTaskIds, HARNESSES, isArchivedConclusion, isHarness, isReasoningEffort, REASONING_EFFORTS } from '../../../shared/types.ts';
 import type { Edge, Goal, GraphPatchOp, Point, PointConclusion, Run, StaleCode } from '../../../shared/types.ts';
 
 export { getReadyPoints } from '../../../shared/ready-points.ts';
@@ -102,6 +102,37 @@ export function propagateStale(store: StoreLike, sourcePointId: string, reason: 
     const edges = store.listEdges(source.goalId);
     const ids = getDownstreamPointIds(edges, sourcePointId);
     return markStale(store, ids.map(id => requirePoint(store, id)), reason);
+  });
+}
+
+/** Marks completed descendants outside `sourceIds` stale (and reopens human-only decisions) before boundary edges are removed. */
+export function propagateStaleOutside(
+  store: StoreLike,
+  goalId: string,
+  sourceIds: ReadonlySet<string>,
+  reason: string,
+): string[] {
+  if (sourceIds.size === 0) return [];
+  return atomic(store, () => {
+    const edges = store.listEdges(goalId);
+    const children = new Map<string, string[]>();
+    for (const { fromPointId, toPointId } of edges) {
+      const list = children.get(fromPointId);
+      if (list) list.push(toPointId);
+      else children.set(fromPointId, [toPointId]);
+    }
+    const seen = new Set(sourceIds);
+    const queue = [...sourceIds];
+    const external: string[] = [];
+    for (let i = 0; i < queue.length; i++) {
+      for (const child of children.get(queue[i]) ?? []) {
+        if (seen.has(child)) continue;
+        seen.add(child);
+        queue.push(child);
+        external.push(child);
+      }
+    }
+    return markStale(store, external.map(id => requirePoint(store, id)), reason);
   });
 }
 
@@ -282,7 +313,7 @@ export function forkPoint(
     const harness = overrides.harness ?? source.harness;
     const dependsOn = store.listEdges(goalId).filter(e => e.toPointId === sourcePointId).map(e => e.fromPointId);
     return store.createPoint({
-      goalId, taskId, dependsOn, lockedByHuman: source.lockedByHuman,
+      goalId, taskId, dependsOn, lockedByHuman: source.lockedByHuman, decisions: source.decisions,
       title: overrides.title ?? `${source.title} (alternative)`,
       prompt: overrides.prompt ?? source.prompt, harness,
       model: overrides.model === undefined && harness === source.harness ? source.model : overrides.model,
@@ -297,43 +328,139 @@ export const graphPatchFields: Record<GraphPatchOp['op'], { required: string[]; 
   create_point: { required: ['taskId', 'title', 'prompt'], optional: ['tempId', 'harness', 'model', 'effort', 'dependsOn'] },
   update_point: { required: ['pointId'], optional: ['title', 'prompt', 'harness', 'model', 'effort'] },
   add_edge: { required: ['fromPointId', 'toPointId'], optional: [] },
+  remove_edge: { required: ['fromPointId', 'toPointId'], optional: [] },
+  delete_point: { required: ['pointId'], optional: [] },
+  move_point: { required: ['pointId', 'taskId'], optional: [] },
+  update_task: { required: ['taskId'], optional: ['title', 'description'] },
+  archive_task: { required: ['taskId'], optional: [] },
+  delete_task: { required: ['taskId'], optional: [] },
 };
 
-export function isGraphPatchOp(value: unknown): value is GraphPatchOp {
+/** Operations a plan never applies without review. */
+export const REVIEWED_OPS: readonly GraphPatchOp['op'][] = ['remove_edge', 'delete_point', 'archive_task', 'delete_task'];
+
+function opProblem(value: unknown): string | null {
   if (!value || typeof value !== 'object' || !('op' in value) || typeof value.op !== 'string' ||
-      !Object.hasOwn(graphPatchFields, value.op)) return false;
+      !Object.hasOwn(graphPatchFields, value.op)) return `op must be one of ${Object.keys(graphPatchFields).join(', ')}`;
   const { required, optional } = graphPatchFields[value.op as GraphPatchOp['op']];
-  if (!required.every(key => Object.hasOwn(value, key))) return false;
-  return Object.entries(value).every(([key, field]) => {
-    if (key === 'op') return true;
-    if (!required.includes(key) && !optional.includes(key)) return false;
+  const missing = required.filter(key => !Object.hasOwn(value, key));
+  if (missing.length) return `${value.op} needs ${missing.join(', ')}`;
+  for (const [key, field] of Object.entries(value)) {
+    if (key === 'op') continue;
+    if (!required.includes(key) && !optional.includes(key)) return `${value.op} has no field ${key}`;
     if (key === 'dependsOn') {
-      return Array.isArray(field) && field.every(v => typeof v === 'string' && v.trim());
-    }
-    if (key === 'effort') return field === null || isReasoningEffort(field);
-    if (typeof field !== 'string') return false;
-    if (key === 'harness') return isHarness(field);
-    return Boolean(field.trim()) || key === 'description';
-  });
+      if (!Array.isArray(field) || !field.every(v => typeof v === 'string' && v.trim())) return 'dependsOn must be an array of IDs';
+    } else if (key === 'effort') {
+      if (field !== null && !isReasoningEffort(field)) return `effort must be one of ${REASONING_EFFORTS.join(', ')}, or null`;
+    } else if (key === 'harness') {
+      if (!isHarness(field)) return `harness must be one of ${HARNESSES.join(', ')}`;
+    } else if (typeof field !== 'string' || (!field.trim() && key !== 'description')) return `${key} must be a non-empty string`;
+  }
+  return null;
 }
 
-export function applyGraphPatch(store: TransactionalStore, goalId: string, ops: GraphPatchOp[], reason = 'Graph updated'): {
-  createdTaskIds: string[]; createdPointIds: string[]; staledPointIds: string[];
+/** Names the first malformed operation, or returns null. */
+export function graphPatchProblem(ops: unknown): string | null {
+  if (!Array.isArray(ops)) return 'ops must be an array';
+  for (const [i, op] of ops.entries()) {
+    const problem = opProblem(op);
+    if (problem) return `operation ${i + 1}: ${problem}`;
+  }
+  return null;
+}
+
+export class PreviewChangedError extends Error {}
+/** The patch refers to something that is not in this Goal. */
+export class InvalidPatchError extends Error {}
+const PREVIEW_CHANGED = 'The graph changed after this preview. Preview the change again before applying it';
+class Rollback extends Error {}
+
+type PatchEffect = { staledPointIds: string[]; inputLostPointIds: string[]; deletedRunCount: number };
+
+function previewId(ops: GraphPatchOp[], basis: unknown[], e: PatchEffect): string {
+  const effect = [[...e.staledPointIds].sort(), [...e.inputLostPointIds].sort(), e.deletedRunCount];
+  return 'v_' + createHash('sha256').update(JSON.stringify([ops, basis, ...effect])).digest('base64url');
+}
+
+/** What the effect of a patch depends on, besides the finished Points it would outdate. */
+function patchBasis(store: StoreLike, goalId: string, ops: GraphPatchOp[]): unknown[] {
+  const ids = new Set(ops.flatMap(op => op.op === 'create_point' ? [op.taskId, ...op.dependsOn ?? []]
+    : op.op === 'update_task' || op.op === 'archive_task' || op.op === 'delete_task' ? [op.taskId]
+    : op.op === 'update_point' || op.op === 'delete_point' ? [op.pointId] : op.op === 'move_point' ? [op.pointId, op.taskId]
+    : op.op === 'add_edge' || op.op === 'remove_edge' ? [op.fromPointId, op.toPointId] : []));
+  // Changing a Point while it runs outdates that run, which is not finished and so not in the stale list. A running Point cannot be deleted.
+  const changed = new Set(ops.map(op => op.op === 'update_point' || op.op === 'delete_point' || op.op === 'move_point' ? op.pointId
+    : op.op === 'add_edge' ? op.toPointId : op.op === 'update_task' && op.description !== undefined ? op.taskId : null));
+  const doomed = new Set(ops.flatMap(op => op.op === 'delete_task' ? [op.taskId] : []));
+  const named = [...ids].sort().map(id => {
+    const point = store.getPoint(id);
+    // A decision is part of what a Point says, like its brief: a plan made before a new answer must be previewed again.
+    if (point) return [id, point.taskId, point.title, point.prompt, point.decisions, point.harness, point.model, point.effort,
+      point.lockedByHuman, changed.has(id) && (point.activeRunId ?? point.status === 'running')];
+    const task = store.getTask(id);
+    // A new description also outdates runs still going in the Task, which are not in the stale list.
+    return [id, task?.title, task?.description, task?.archived,
+      changed.has(id) && store.listPoints(goalId).some(p => p.taskId === id && (p.activeRunId || p.status === 'running')),
+      // Deleting a Task takes whatever is in it at that moment: a Point added since the preview must not go unseen.
+      doomed.has(id) && store.listPoints(goalId).filter(p => p.taskId === id).map(p => [p.id, p.title, p.lockedByHuman])];
+  });
+  const usesDefault = ops.some(op => op.op === 'create_point' && !op.harness);
+  return [goalId, named, usesDefault && store.getSettings().defaultHarness];
+}
+
+/** Applies the patch and rolls it back, so the preview follows exactly the rules of the real change. */
+export function previewGraphPatch(store: TransactionalStore, goalId: string, ops: GraphPatchOp[]): PatchEffect & {
+  deletedPointIds: string[]; previewId: string;
 } {
+  let preview: ReturnType<typeof previewGraphPatch> | undefined;
+  try {
+    store.transaction(() => {
+      const basis = patchBasis(store, goalId, ops);
+      const { staledPointIds, deletedPointIds, inputLostPointIds, deletedRunCount } = applyGraphPatch(store, goalId, ops);
+      const effect = { staledPointIds, inputLostPointIds, deletedRunCount };
+      preview = { ...effect, deletedPointIds, previewId: previewId(ops, basis, effect) };
+      throw new Rollback();
+    });
+  } catch (error) {
+    if (!(error instanceof Rollback)) throw error;
+  }
+  return preview!;
+}
+
+export function applyGraphPatch(
+  store: TransactionalStore, goalId: string, ops: GraphPatchOp[], reason = 'Graph updated', expectedPreviewId?: string,
+): PatchEffect & { createdTaskIds: string[]; createdPointIds: string[]; deletedPointIds: string[] } {
   return store.transaction(() => {
+    const basis = expectedPreviewId === undefined ? [] : patchBasis(store, goalId, ops);
     if (!store.getGoal(goalId)) throw new Error(`Goal not found: ${goalId}`);
     const createdTaskIds: string[] = [];
     const createdPointIds: string[] = [];
+    const deletedPointIds: string[] = [];
+    // Points left with one input fewer, and the Run records deleted with their Points.
+    const inputLost = new Set<string>();
+    let deletedRunCount = 0;
     const staled = new Set<string>();
     const tempIds = new Map<string, string>();
     const resolve = (id: string) => tempIds.get(id) ?? id;
     function register(tempId: string | undefined, id: string) {
       if (!tempId) return;
-      if (tempIds.has(tempId)) throw new Error(`Duplicate tempId: ${tempId}`);
+      if (tempIds.has(tempId)) throw new InvalidPatchError(`Duplicate tempId: ${tempId}`);
       tempIds.set(tempId, id);
     }
 
-    for (const op of ops) {
+    // The rules of DELETE /api/points/:pointId, except that a plan never deletes a locked or running Point.
+    const deletePoint = (point: Point) => {
+      if (point.lockedByHuman) throw new EdgeConflictError(`"${point.title}" is locked by a person and cannot be deleted by a plan`);
+      if (point.activeRunId || point.status === 'running') {
+        throw new EdgeConflictError(`"${point.title}" is running. Stop it before deleting`);
+      }
+      for (const e of store.listEdges(goalId)) if (e.fromPointId === point.id) inputLost.add(e.toPointId);
+      deletedRunCount += store.listRunsForPoint(point.id).length;
+      store.deletePoint(point.id);
+      deletedPointIds.push(point.id);
+      staled.delete(point.id);
+    };
+    const applyOp = (op: GraphPatchOp) => {
       switch (op.op) {
         case 'create_task': {
           const task = store.createTask({ goalId, title: op.title, description: op.description });
@@ -359,8 +486,8 @@ export function applyGraphPatch(store: TransactionalStore, goalId: string, ops: 
           break;
         }
         case 'update_point': {
-          const point = requirePoint(store, resolve(op.pointId));
-          if (point.goalId !== goalId) throw new Error('Point does not belong to this goal');
+          const point = store.getPoint(resolve(op.pointId));
+          if (point?.goalId !== goalId) throw new InvalidPatchError(`Point not found in this goal: ${op.pointId}`);
           const title = point.lockedByHuman ? undefined : op.title;
           const prompt = point.lockedByHuman ? undefined : op.prompt;
           const changed = (prompt !== undefined && prompt !== point.prompt) ||
@@ -379,10 +506,80 @@ export function applyGraphPatch(store: TransactionalStore, goalId: string, ops: 
           }
           break;
         }
+        // Both follow the person's own DELETE routes: nothing downstream is marked stale.
+        case 'remove_edge': {
+          const from = resolve(op.fromPointId), to = resolve(op.toPointId);
+          const edge = store.listEdges(goalId).find(e => e.fromPointId === from && e.toPointId === to);
+          if (!edge) throw new InvalidPatchError('Edge not found');
+          store.deleteEdge(edge.id);
+          inputLost.add(to);
+          break;
+        }
+        case 'delete_point': {
+          const point = store.getPoint(resolve(op.pointId));
+          if (point?.goalId !== goalId) throw new InvalidPatchError(`Point not found in this goal: ${op.pointId}`);
+          deletePoint(point);
+          break;
+        }
+        // Same rules as a same-Goal POST /api/points/:pointId/move: edges stay and nothing is marked stale.
+        case 'move_point': {
+          const point = store.getPoint(resolve(op.pointId));
+          if (point?.goalId !== goalId) throw new InvalidPatchError(`Point not found in this goal: ${op.pointId}`);
+          const taskId = resolve(op.taskId);
+          if (store.getTask(taskId)?.goalId !== goalId) throw new InvalidPatchError(`Task not found in this goal: ${op.taskId}`);
+          if (point.activeRunId || point.status === 'running') throw new EdgeConflictError(`"${point.title}" is running. Stop it before moving`);
+          store.updatePoint(point.id, { taskId });
+          break;
+        }
+        // Both follow PATCH /api/tasks/:taskId.
+        case 'update_task': {
+          const task = store.getTask(resolve(op.taskId));
+          if (task?.goalId !== goalId) throw new InvalidPatchError(`Task not found in this goal: ${op.taskId}`);
+          const description = op.description?.trim();
+          store.updateTask(task.id, { title: op.title?.trim(), description });
+          if (description !== undefined && description !== task.description) {
+            for (const id of propagateTaskStale(store, goalId, task.id)) staled.add(id);
+          }
+          break;
+        }
+        case 'archive_task': {
+          const task = store.getTask(resolve(op.taskId));
+          if (task?.goalId !== goalId) throw new InvalidPatchError(`Task not found in this goal: ${op.taskId}`);
+          store.updateTask(task.id, { archived: true });
+          break;
+        }
+        // Every Point in the Task goes as delete_point would take it, then the Task itself.
+        case 'delete_task': {
+          const task = store.getTask(resolve(op.taskId));
+          if (task?.goalId !== goalId) throw new InvalidPatchError(`Task not found in this goal: ${op.taskId}`);
+          for (const point of store.listPoints(goalId)) if (point.taskId === task.id) deletePoint(point);
+          store.deleteTask(task.id);
+          break;
+        }
         default:
           throw new Error('Unsupported graph operation');
       }
+    };
+    for (const [i, op] of ops.entries()) {
+      try {
+        applyOp(op);
+      } catch (error) {
+        if (!(error instanceof Error)) throw error;
+        // Change only the message: the router maps the class to a status.
+        error.message = `Operation ${i + 1} (${op.op}): ${error.message}`;
+        // The preview of these operations succeeded, so the graph is what changed.
+        if (expectedPreviewId !== undefined) throw new PreviewChangedError(`${PREVIEW_CHANGED}. ${error.message}`);
+        throw error;
+      }
     }
-    return { createdTaskIds, createdPointIds, staledPointIds: [...staled] };
+    const effect = {
+      staledPointIds: [...staled],
+      inputLostPointIds: [...inputLost].filter(id => !deletedPointIds.includes(id)),
+      deletedRunCount,
+    };
+    if (expectedPreviewId !== undefined && expectedPreviewId !== previewId(ops, basis, effect)) {
+      throw new PreviewChangedError(PREVIEW_CHANGED);
+    }
+    return { createdTaskIds, createdPointIds, deletedPointIds, ...effect };
   });
 }

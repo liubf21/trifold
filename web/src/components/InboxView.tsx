@@ -1,8 +1,10 @@
+import { ReviewInputs } from './ReviewInputs.tsx';
 import { HarnessIcon } from './HarnessIcon.tsx';
 import { isActiveHumanGate } from '../../../shared/human-gate.ts';
 import { decisionKey, DecisionForm, type AnswerPoint } from './DecisionForm.tsx';
 import { diagnostic, failureMessage } from '../lib/diagnostics.ts';
 import { tr } from '../lib/i18n.ts';
+import { RunLimitFull, runWithStaleTitle } from './CommandBar.tsx';
 import { useMemo, useState } from 'react';
 import {
   AlertCircle,
@@ -18,12 +20,17 @@ import type { Edge, Point, Run, Task } from '../../../shared/types.ts';
 import { formatRelativeTime } from '../lib/api.ts';
 import {
   computeStaleBlastRadius,
+  directInputs,
   getHarnessShortName,
 } from '../lib/layout.ts';
 
 interface InboxViewProps {
   pointsById: ReadonlyMap<string, Point>;
   autoAdvance?: boolean;
+  /** Null while the Goal has no limit, as `runLimit` gives it. */
+  runLimit: number | null;
+  runningCount: number;
+  readyWithStaleCount: number;
   tasks: Task[];
   points: Point[];
   edges: Edge[];
@@ -40,6 +47,9 @@ interface InboxViewProps {
 export function InboxView({
   pointsById,
   autoAdvance,
+  runLimit,
+  runningCount,
+  readyWithStaleCount,
   tasks,
   points,
   edges,
@@ -53,6 +63,7 @@ export function InboxView({
   onReturnToGraph,
 }: InboxViewProps) {
   const taskMap = useMemo(() => new Map(tasks.map((t) => [t.id, t])), [tasks]);
+  const runFull = runLimit !== null && runningCount >= runLimit;
 
   const needsHumanPoints = useMemo(
     () => points.filter((p) => isActiveHumanGate(p, pointsById, edges)),
@@ -151,12 +162,13 @@ export function InboxView({
                 <NeedsHumanCard
                   key={point.id}
                   point={point}
+                  inputs={directInputs(point.id, edges, pointsById)}
                   taskTitle={taskMap.get(point.taskId)?.title}
                   downstreamCount={computeStaleBlastRadius(point.id, edges).size}
                   autoAdvance={autoAdvance}
                   open={point.id === selectedPointId}
                   onAnswer={onAnswerPoint}
-                  onOpenDetail={() => onSelectPoint(point.id, 'overview')}
+                  onOpenDetail={target => onSelectPoint(target.id, 'overview')}
                 />
               ))}
             </div>
@@ -190,8 +202,8 @@ export function InboxView({
                 <button
                   type="button"
                   className="tf-btn tf-btn-sm"
-                  disabled={rerunningAllStale}
-                  title={tr('运行所有就绪的待执行点（含曾人工停止的点）和就绪的过期点，最多同时运行 3 个，可能消耗额度')}
+                  disabled={rerunningAllStale || runFull}
+                  title={runWithStaleTitle(runLimit, runningCount, readyWithStaleCount)}
                   onClick={async () => {
                     setRerunningAllStale(true);
                     try {
@@ -207,6 +219,7 @@ export function InboxView({
                     <RefreshCw size={13} />
                   )}
                   <span>{tr('运行就绪点（含过期点）')}</span>
+                  {runFull && <RunLimitFull limit={runLimit} running={runningCount} />}
                 </button>
               )}
             </div>
@@ -453,6 +466,7 @@ export function InboxView({
 
 export function NeedsHumanCard({
   point,
+  inputs,
   taskTitle,
   downstreamCount,
   autoAdvance,
@@ -461,13 +475,14 @@ export function NeedsHumanCard({
   onOpenDetail,
 }: {
   point: Point;
+  inputs: Point[];
   taskTitle?: string;
   downstreamCount: number;
   autoAdvance?: boolean;
   /** Its panel is open, and that is where the question is answered. */
   open?: boolean;
   onAnswer: AnswerPoint;
-  onOpenDetail: () => void;
+  onOpenDetail: (target: Point) => void;
 }) {
   const heading = (
       <div
@@ -500,7 +515,7 @@ export function NeedsHumanCard({
         <button
           type="button"
           className="tf-btn tf-btn-sm"
-          onClick={onOpenDetail}
+          onClick={() => onOpenDetail(point)}
         >
           {tr('查看详情')}
         </button>
@@ -510,8 +525,9 @@ export function NeedsHumanCard({
   if (open) {
     return (
       <div className="tf-point-decision">
+        <div className="tf-decision-kicker">{tr('待拍板')}</div>
         {heading}
-        <div>{point.pendingQuestion?.question || tr('请输入你的决定。')}</div>
+        <div className="tf-decision-question">{point.pendingQuestion?.question || tr('请输入你的决定。')}</div>
         <span className="tf-status" style={{ color: 'var(--color-accent)' }}>{tr('已在详情面板中打开，请在面板中回答')}<ArrowRight size={14} /></span>
       </div>
     );
@@ -525,6 +541,7 @@ export function NeedsHumanCard({
       onAnswer={onAnswer}
     >
       {heading}
+      <ReviewInputs inputs={inputs} onOpen={onOpenDetail} collapsible />
     </DecisionForm>
   );
 }

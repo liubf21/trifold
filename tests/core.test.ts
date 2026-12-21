@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
-import { once } from 'node:events';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { EventEmitter, once } from 'node:events';
+import fs, { appendFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer, ServerResponse, IncomingMessage } from 'node:http';
 import { Socket } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -9,12 +9,13 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
+import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { Worker } from 'node:worker_threads';
 import { isActiveHumanGate } from '../shared/human-gate.ts';
 import { HARNESSES } from '../shared/types.ts';
 import type {
-  GoalRemoteConfig, NativeSessionSummary, Point, PointConclusion, Run, SessionEvent, SshTestResult,
+  GoalRemoteConfig, NativeSessionSummary, Point, PointConclusion, PointDecision, Run, SessionEvent, SshTestResult,
 } from '../shared/types.ts';
 import { createRequestHandler, PickerUnavailableError, type PickDirectoryResult } from '../server/src/api/router.ts';
 import { ensureStarterGoal } from '../server/src/api/seed.ts';
@@ -22,15 +23,16 @@ import { HarnessRunner } from '../server/src/harnesses/runner.ts';
 import { listSshHosts } from '../server/src/harnesses/ssh.ts';
 import { InvalidEdgeEndpointError, TrifoldStore } from '../server/src/core/store.ts';
 import {
-  applyGraphPatch, EdgeConflictError, forkPoint, getDownstreamPointIds, getReadyPoints, GOAL_DESCRIPTION_CHANGED,
-  isGraphPatchOp, propagateGoalStale, propagateStale, wouldCreateCycle,
+  applyGraphPatch, EdgeConflictError, previewGraphPatch, forkPoint, getDownstreamPointIds, getReadyPoints, GOAL_DESCRIPTION_CHANGED,
+  graphPatchProblem, propagateGoalStale, propagateStale, wouldCreateCycle,
 } from '../server/src/core/graph.ts';
 import { compilePointPrompt, isTrifoldSkillInstalled, planPointContext } from '../server/src/core/context-compiler.ts';
 import { TrifoldEventBus } from '../server/src/core/events.ts';
 import { buildDeterministicOrganizePlan, validateOrganizePlan } from '../server/src/core/session-organizer.ts';
 import { computeGraphLayout, projectTasks } from '../web/src/lib/layout.ts';
+import { dropItem, keptOps, restoreItem, withTempIds } from '../web/src/lib/plan-preview.ts';
 import {
-  isRecentDone, RECENT_DONE_LIMIT_PER_GOAL, RECENT_DONE_WINDOW_MS, selectGlobalInboxPoints, sortGlobalInboxSections,
+  isRecentDone, RECENT_DONE_PREVIEW_LIMIT, RECENT_DONE_WINDOW_MS, selectGlobalInboxPoints, sortGlobalInboxSections,
 } from '../web/src/lib/global-inbox.ts';
 
 const conclusion: PointConclusion = {
@@ -386,6 +388,31 @@ test('planner skips locked title and prompt without invalidating work or blockin
   assert.equal(store.getPoint(a.id)?.title, a.title);
 });
 
+test('a plan removes edges and Points, but never a locked or running Point', t => {
+  const { store, goalId, point } = fixture(t);
+  const a = point('A'), b = point('B', a), c = point('C', b);
+  const patch = applyGraphPatch(store, goalId, [
+    { op: 'remove_edge', fromPointId: a.id, toPointId: b.id },
+    { op: 'delete_point', pointId: c.id },
+  ]);
+  assert.deepEqual(patch.deletedPointIds, [c.id]);
+  assert.equal(store.getPoint(c.id), null);
+  assert.deepEqual(store.listEdges(goalId), []);
+
+  assert.throws(() => applyGraphPatch(store, goalId, [{ op: 'remove_edge', fromPointId: a.id, toPointId: b.id }]), /Edge not found/);
+  store.updatePoint(a.id, { lockedByHuman: true });
+  store.updatePoint(b.id, { status: 'running' });
+  // The edit before the refused delete is rolled back with it.
+  for (const [target, reason] of [[a, /locked by a person/], [b, /is running/]] as const) {
+    assert.throws(() => applyGraphPatch(store, goalId, [
+      { op: 'update_point', pointId: b.id, title: 'Lost' }, { op: 'delete_point', pointId: target.id },
+    ]), reason);
+  }
+  assert.equal(store.getPoint(b.id)?.title, 'B');
+  assert.ok(store.getPoint(a.id));
+  assert.match(graphPatchProblem([{ op: 'delete_point', pointId: a.id, force: 'yes' }]) ?? '', /no field force/);
+});
+
 test('startup recovery persists interruptions, preserves finished runs and is idempotent', t => {
   const { store, point, run } = fixture(t);
   const a = point('A'), b = point('B');
@@ -681,7 +708,10 @@ test('Markdown math delimiters preserve code and prices; previews are one clean 
         displayBlocks === undefined ? helpers[name](text) : helpers[name](text, displayBlocks),
       );
       const html = renderToStaticMarkup(createElement(helpers.MarkdownView, { text: ssrInput }));
-      process.stdout.write(JSON.stringify({ values, html }));
+      const { RemoteFiles } = await vite.ssrLoadModule('/src/components/PointFile.tsx');
+      const remote = renderToStaticMarkup(createElement(RemoteFiles.Provider, { value: true },
+        createElement(helpers.MarkdownView, { pointId: 'remote', text: '![Plot](plot.png) [Results](result.csv)' })));
+      process.stdout.write(JSON.stringify({ values, html, remote }));
     } finally {
       await vite.close();
     }
@@ -693,7 +723,9 @@ test('Markdown math delimiters preserve code and prices; previews are one clean 
     }),
     encoding: 'utf8',
   });
-  const parsed = JSON.parse(output) as { values: string[]; html: string };
+  const parsed = JSON.parse(output) as { values: string[]; html: string; remote: string };
+  assert.match(parsed.remote, /tf-remote-file/);
+  assert.doesNotMatch(parsed.remote, /<img|\/api\/points/);
   assert.deepEqual(parsed.values, cases.map(([, , expected]) => expected));
   assert.ok(!parsed.html.includes('katex-error'), parsed.html);
   assert.ok(parsed.html.includes('Next paragraph'), parsed.html);
@@ -707,6 +739,16 @@ test('Markdown math delimiters preserve code and prices; previews are one clean 
 function event(kind: SessionEvent['kind'], text: string): Omit<SessionEvent, 'index'> {
   return { kind, text, title: kind, timestamp: new Date().toISOString() };
 }
+
+test('session previews distinguish a prompt echo from a message with the same prefix and length', t => {
+  const { point, run } = fixture(t);
+  const p = point('A'), r = run(p);
+  const bus = new TrifoldEventBus();
+  bus.appendSessionEvent(r.eventsPath, event('user', r.compiledPrompt));
+  bus.appendSessionEvent(r.eventsPath, event('user', r.compiledPrompt.slice(0, -1) + '!'));
+  const view = bus.buildSessionView({ point: p, run: r, crossReads: [], level: 'slice', previewChars: 3 });
+  assert.deepEqual(view.events.map(e => e.promptEcho), [true, undefined]);
+});
 
 test('views keep cards small, index only signals, slice full matches and recover torn JSONL', t => {
   const { point, run } = fixture(t);
@@ -1451,6 +1493,51 @@ test('settings CLI reads and updates the global spawn limit', async t => {
   assert.equal(store.getSettings().maxAutoSpawns, 0);
 });
 
+test('maxConcurrency migrates to 3, follows the settings default and rejects invalid values without partial writes', async t => {
+  const { goal, store, request, runner, handle } = apiFixture(t);
+  t.mock.method(runner, 'detectHarnesses', async () => []);
+  assert.deepEqual([goal.maxConcurrency, store.getSettings().maxConcurrency], [3, 3]);
+  const path = 'goals/' + goal.id;
+  for (const maxConcurrency of [0, 17, 1.5, '4', true, null, [], {}]) {
+    await request('POST', 'goals', { title: 'Invalid', maxConcurrency }, 400);
+    await request('PATCH', path, { title: 'Invalid', maxConcurrency }, 400);
+    await request('PATCH', 'settings', { defaultHarness: 'agy', maxConcurrency }, 400);
+    await request('POST', path + '/run-ready', { maxConcurrency }, 400);
+  }
+  assert.deepEqual([store.listGoals(), store.getSettings().defaultHarness], [[goal], 'codex']);
+  assert.throws(() => store.updateSettings({ maxConcurrency: 17 }), /maxConcurrency/);
+  assert.throws(() => store.updateGoal(goal.id, { maxConcurrency: 17 }), /CHECK/);
+
+  assert.equal((await request('PATCH', path, { maxConcurrency: 16 })).goal.maxConcurrency, 16);
+  assert.equal((await request('PATCH', 'settings', { maxConcurrency: 5 })).settings.maxConcurrency, 5);
+  const inherited = (await request('POST', 'goals', { title: 'Inherits' }, 201)).goal;
+  const explicit = (await request('POST', 'goals', { title: 'Explicit', maxConcurrency: 1 }, 201)).goal;
+  assert.deepEqual([inherited.maxConcurrency, explicit.maxConcurrency, store.getGoal(goal.id)?.maxConcurrency], [5, 1, 16]);
+
+  const apiUrl = await serveApi(t, handle);
+  const cli = async (...args: string[]) => JSON.parse((await promisify(execFile)(
+    process.execPath, ['bin/trifold.mjs', 'settings', '--json', ...args], { env: { TRIFOLD_API_URL: apiUrl } })).stdout).settings;
+  assert.equal((await cli('--max-concurrency', '7')).maxConcurrency, 7);
+  for (const invalid of ['', '0', '1.5', '17']) await assert.rejects(cli('--max-concurrency', invalid), /from 1 to 16/);
+  assert.equal(store.getSettings().maxConcurrency, 7);
+  store.close();
+
+  // A database from before the setting: its Goals keep the three slots they always had.
+  const db = new DatabaseSync(join(store.dataDir, 'trifold.sqlite'));
+  try {
+    db.exec('ALTER TABLE goals DROP COLUMN maxConcurrency');
+  } finally {
+    db.close();
+  }
+  const migrated = new TrifoldStore(store.dataDir);
+  try {
+    assert.deepEqual(migrated.listGoals().map(g => g.maxConcurrency), [3, 3, 3]);
+    assert.equal(migrated.createGoal({ title: 'New' }).maxConcurrency, 7);
+  } finally {
+    migrated.close();
+  }
+});
+
 test('point creation rejects malformed insertBefore lists before creating a default task', async t => {
   const { store, goalId, task, request } = apiFixture(t);
   store.deleteTask(task.id);
@@ -1768,6 +1855,232 @@ test('Point move rejects invalid destinations and running or still-active Points
   assert.deepEqual(store.getPoint(p.id), committed);
 });
 
+test('cross-goal Task move preserves internal DAG and cross-reads, removes boundary links, stales external descendants and detaches sessions', async t => {
+  const { store, goalId, task: otherTask, run, request, eventBus } = apiFixture(t);
+  const movedTask = store.createTask({ goalId, title: 'Feature lane', description: 'LANE_RULES' });
+  const extIn = store.createPoint({ goalId, taskId: otherTask.id, title: 'External input', prompt: 'in' }).point;
+  const p1 = store.createPoint({ goalId, taskId: movedTask.id, title: 'Step 1', prompt: 'one', dependsOn: [extIn.id] }).point;
+  const extMid = store.createPoint({ goalId, taskId: otherTask.id, title: 'External bridge', prompt: 'mid', dependsOn: [p1.id] }).point;
+  const p2 = store.createPoint({ goalId, taskId: movedTask.id, title: 'Step 2', prompt: 'two', dependsOn: [p1.id, extMid.id] }).point;
+  const p3 = store.createPoint({ goalId, taskId: movedTask.id, title: 'Step 3', prompt: 'three', dependsOn: [p2.id] }).point;
+  const extOut = store.createPoint({ goalId, taskId: otherTask.id, title: 'External consumer', prompt: 'out', dependsOn: [p2.id] }).point;
+  const extGate = store.createPoint({ goalId, taskId: otherTask.id, title: 'External gate', prompt: 'decide', dependsOn: [extOut.id] }).point;
+
+  const r1 = run(p1);
+  store.updateRun(r1.id, { status: 'done', nativeSessionId: 'sess-p1' });
+  store.updatePoint(p1.id, { lockedByHuman: true });
+  store.updatePointRuntime(p1.id, {
+    status: 'done', conclusion, lastRunId: r1.id, nativeSessionId: 'sess-p1', sessionVersion: p1.version,
+  });
+  const r2 = run(p2);
+  store.updateRun(r2.id, { status: 'done', nativeSessionId: 'sess-p2' });
+  store.updatePointRuntime(p2.id, {
+    status: 'done', conclusion, lastRunId: r2.id, nativeSessionId: 'sess-p2', sessionVersion: p2.version,
+  });
+  store.updatePointRuntime(extIn.id, { status: 'done', conclusion });
+  store.updatePointRuntime(extMid.id, { status: 'done', conclusion });
+  store.updatePointRuntime(extOut.id, { status: 'done', conclusion });
+  const ts = new Date().toISOString();
+  store.updatePointRuntime(extGate.id, {
+    status: 'done',
+    conclusion: { summary: 'Ship', artifacts: [], highlights: [], source: 'human_edit', updatedAt: ts },
+    pendingQuestion: { question: 'Ship?', options: ['Ship', 'Hold'], askedAt: ts, answeredAt: ts, answer: 'Ship' },
+  });
+
+  // Internal cross-read (p2 -> p1) should survive; boundary cross-reads (p1 -> extIn, extOut -> p2) should drop.
+  store.recordCrossRead({ callerPointId: p2.id, targetPointId: p1.id, level: 'card' });
+  store.recordCrossRead({ callerPointId: p1.id, targetPointId: extIn.id, level: 'card' });
+  store.recordCrossRead({ callerPointId: extOut.id, targetPointId: p2.id, level: 'card' });
+  store.recordCrossRead({ callerPointId: extGate.id, targetPointId: extOut.id, level: 'card' });
+
+  const targetGoal = store.createGoal({ title: 'Target Project', description: 'TARGET_RULES', cwd: '/workspace/target' });
+  const existingTargetTask = store.createTask({ goalId: targetGoal.id, title: 'Existing lane' });
+
+  const published: string[] = [];
+  const origPublish = eventBus.publish.bind(eventBus);
+  eventBus.publish = ev => {
+    if (ev.type === 'graph.changed' && ev.goalId) published.push(ev.goalId);
+    return origPublish(ev);
+  };
+
+  const result = await request('POST', `tasks/${movedTask.id}/move`, { targetGoalId: targetGoal.id });
+  assert.equal(result.sourceGoalId, goalId);
+  assert.equal(result.targetGoalId, targetGoal.id);
+  assert.equal(result.task.id, movedTask.id);
+  assert.equal(result.task.goalId, targetGoal.id);
+  assert.equal(result.task.position, existingTargetTask.position + 1);
+  assert.deepEqual(result.movedPointIds, [p1.id, p2.id, p3.id]);
+  assert.equal(result.preservedEdgeCount, 2);
+  assert.equal(result.removedEdgeCount, 4);
+  assert.deepEqual(new Set(result.staledPointIds), new Set([extMid.id, extOut.id, extGate.id]));
+  assert.deepEqual(published, [goalId, targetGoal.id]);
+
+  // Source Goal keeps only external Points, external edges, and external cross-reads; external descendants are stale/reopened.
+  const source = store.getGoalGraphSnapshot(goalId, [])!;
+  assert.ok(!source.tasks.some(entry => entry.id === movedTask.id));
+  assert.deepEqual(source.points.map(p => p.id), [extIn.id, extMid.id, extOut.id, extGate.id]);
+  assert.deepEqual(source.edges.map(e => [e.fromPointId, e.toPointId]), [[extOut.id, extGate.id]]);
+  assert.deepEqual(source.crossReads.map(r => [r.callerPointId, r.targetPointId]), [[extGate.id, extOut.id]]);
+  assert.equal(store.getPoint(extIn.id)?.status, 'done');
+  assert.equal(store.getPoint(extMid.id)?.status, 'stale');
+  assert.equal(store.getPoint(extMid.id)?.staleReason, `任务「${movedTask.title}」已移出当前目标`);
+  assert.equal(store.getPoint(extOut.id)?.status, 'stale');
+  assert.equal(store.getPoint(extGate.id)?.status, 'needs_human');
+  assert.equal(store.listRunsForGoal(goalId).length, 0);
+
+  // Target Goal receives the Task, all its Points (statuses preserved, sessions detached), internal edges, internal cross-reads, and Runs.
+  const target = store.getGoalGraphSnapshot(targetGoal.id, [])!;
+  assert.deepEqual(target.tasks.map(entry => entry.id), [existingTargetTask.id, movedTask.id]);
+  assert.deepEqual(target.points.map(p => p.id), [p1.id, p2.id, p3.id]);
+  assert.deepEqual(target.edges.map(e => [e.fromPointId, e.toPointId]), [[p1.id, p2.id], [p2.id, p3.id]]);
+  assert.deepEqual(target.crossReads.map(r => [r.callerPointId, r.targetPointId]), [[p2.id, p1.id]]);
+  for (const id of [p1.id, p2.id]) {
+    const movedPoint = store.getPoint(id)!;
+    assert.equal(movedPoint.status, 'done');
+    assert.equal(movedPoint.goalId, targetGoal.id);
+    assert.equal(movedPoint.nativeSessionId, null);
+    assert.equal(movedPoint.nativeSessionPath, null);
+    assert.equal(movedPoint.sessionVersion, null);
+  }
+  assert.equal(store.getPoint(p1.id)?.lockedByHuman, true);
+  assert.equal(store.getPoint(p1.id)?.lastRunId, r1.id);
+  assert.equal(store.getPoint(p3.id)?.status, 'pending');
+  assert.deepEqual(target.runsByPoint[p1.id].map(r => [r.id, r.goalId]), [[r1.id, targetGoal.id]]);
+  assert.deepEqual(target.runsByPoint[p2.id].map(r => [r.id, r.goalId]), [[r2.id, targetGoal.id]]);
+
+  // Pending downstream Point in target Goal compiles fresh with target Goal context and card_and_read for moved upstream.
+  const plan = await request('GET', `points/${p3.id}/context?mode=auto`);
+  assert.equal(plan.sessionStrategy, 'fresh');
+  assert.equal(plan.inheritFromPointId, null);
+  assert.equal(plan.upstreams[0].delivery, 'card_and_read');
+  assert.ok(plan.compiledPrompt.includes('TARGET_RULES'));
+  assert.ok(plan.compiledPrompt.includes('LANE_RULES'));
+  assert.ok(plan.compiledPrompt.includes('Workspace cwd: /workspace/target'));
+
+  const db = new DatabaseSync(join(store.dataDir, 'trifold.sqlite'));
+  try {
+    assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
+  } finally {
+    db.close();
+  }
+});
+
+test('Task move handles empty tasks, archived tasks, same-goal no-op, rollback and validation/conflict errors', async t => {
+  const { store, goalId, task, point, run, request, runner } = apiFixture(t);
+  const targetGoalId = store.createGoal({ title: 'Destination' }).id;
+
+  // Empty archived task moves cleanly and retains archived state.
+  const emptyArchived = store.createTask({ goalId, title: 'Archived empty' });
+  store.updateTask(emptyArchived.id, { archived: true });
+  const movedEmpty = await request('POST', `tasks/${emptyArchived.id}/move`, { targetGoalId });
+  assert.equal(movedEmpty.task.goalId, targetGoalId);
+  assert.equal(movedEmpty.task.archived, true);
+  assert.deepEqual(movedEmpty.movedPointIds, []);
+  assert.equal(movedEmpty.preservedEdgeCount, 0);
+  assert.equal(movedEmpty.removedEdgeCount, 0);
+  assert.deepEqual(movedEmpty.staledPointIds, []);
+
+  // Same-goal move is a no-op that preserves native session bindings.
+  const p = point('Stay');
+  const r = run(p);
+  store.updatePointRuntime(p.id, { status: 'done', conclusion, lastRunId: r.id, nativeSessionId: 'keep-me', sessionVersion: p.version });
+  const noop = await request('POST', `tasks/${task.id}/move`, { targetGoalId: goalId });
+  assert.deepEqual(noop.movedPointIds, []);
+  assert.equal(store.getPoint(p.id)?.nativeSessionId, 'keep-me');
+
+  // Validation and 404 checks.
+  for (const body of [{}, { targetGoalId: '' }, { targetGoalId: '   ' }, { targetGoalId: 123 }]) {
+    await request('POST', `tasks/${task.id}/move`, body, 400);
+  }
+  await request('POST', `tasks/${task.id}/move`, { targetGoalId: 'g_missing' }, 404);
+  await request('POST', 'tasks/t_missing/move', { targetGoalId }, 404);
+
+  // Active run conflicts refuse the move without mutating anything.
+  const running = store.updatePoint(p.id, { status: 'running' })!;
+  await request('POST', `tasks/${task.id}/move`, { targetGoalId }, 409);
+  assert.equal(store.getTask(task.id)?.goalId, goalId);
+  assert.deepEqual(store.getPoint(p.id), running);
+
+  const committedWithActiveRun = store.updatePointRuntime(p.id, { status: 'done', activeRunId: r.id })!;
+  await request('POST', `tasks/${task.id}/move`, { targetGoalId }, 409);
+  assert.equal(store.getTask(task.id)?.goalId, goalId);
+  assert.deepEqual(store.getPoint(p.id), committedWithActiveRun);
+
+  // Clear active run, then verify pending launch (isLaunching) refuses both Task and Point moves.
+  const idle = store.updatePointRuntime(p.id, { activeRunId: null })!;
+  const launchMock = t.mock.method(runner, 'isLaunching', (pointId: string) => pointId === p.id);
+  try {
+    await request('POST', `tasks/${task.id}/move`, { targetGoalId }, 409);
+    assert.equal(store.getTask(task.id)?.goalId, goalId);
+    assert.deepEqual(store.getPoint(p.id), idle);
+    await request('POST', `points/${p.id}/move`, { targetGoalId }, 409);
+    assert.deepEqual(store.getPoint(p.id), idle);
+  } finally {
+    launchMock.mock.restore();
+  }
+
+  // Verify atomic rollback if updating runs fails.
+  const sourceBefore = store.getGoalGraphSnapshot(goalId, [])!;
+  const targetBefore = store.getGoalGraphSnapshot(targetGoalId, [])!;
+  const db = new DatabaseSync(join(store.dataDir, 'trifold.sqlite'));
+  try {
+    db.exec(`CREATE TRIGGER reject_task_move BEFORE UPDATE OF goalId ON runs
+      BEGIN SELECT RAISE(ABORT, 'Task run update rejected'); END`);
+    assert.throws(() => store.moveTask(task.id, { targetGoalId }), /Task run update rejected/);
+    assert.deepEqual(store.getGoalGraphSnapshot(goalId, [])!, sourceBefore);
+    assert.deepEqual(store.getGoalGraphSnapshot(targetGoalId, [])!, targetBefore);
+    db.exec('DROP TRIGGER reject_task_move');
+  } finally {
+    db.close();
+  }
+});
+
+test('Task PATCH notifies destination Goal and Task DELETE refuses with 409 when racing a cross-goal move', async t => {
+  const { store, goalId, task, request, runner, eventBus, handle } = apiFixture(t);
+  const targetGoalId = store.createGoal({ title: 'Moved Destination' }).id;
+  const published: string[] = [];
+  const origPublish = eventBus.publish.bind(eventBus);
+  eventBus.publish = ev => {
+    if (ev.type === 'graph.changed' && ev.goalId) published.push(ev.goalId);
+    return origPublish(ev);
+  };
+
+  // PATCH reads `existing` before awaiting the body; moving the Task before the body ends must publish to the new Goal.
+  const patchReq = new IncomingMessage(new Socket());
+  patchReq.method = 'PATCH';
+  patchReq.url = `/api/tasks/${task.id}`;
+  const patchRes = new ServerResponse(patchReq);
+  const patchEnd = t.mock.method(patchRes, 'end', () => patchRes);
+  const pendingPatch = handle(patchReq, patchRes);
+  store.moveTask(task.id, { targetGoalId });
+  patchReq.push(Buffer.from(JSON.stringify({ title: 'Renamed after move' })));
+  patchReq.push(null);
+  await pendingPatch;
+  assert.equal(patchRes.statusCode, 200);
+  const patchJson = JSON.parse(String(patchEnd.mock.calls[0].arguments[0]));
+  assert.equal(patchJson.task.goalId, targetGoalId);
+  assert.equal(patchJson.task.title, 'Renamed after move');
+  assert.deepEqual(published, [targetGoalId]);
+
+  // DELETE awaits stopForCascade; if the Task moves to another Goal during that await, refuse with 409 without deleting it.
+  published.length = 0;
+  const secondTask = store.createTask({ goalId, title: 'Racing delete lane' });
+  store.createPoint({ goalId, taskId: secondTask.id, title: 'Step', prompt: 'work' });
+  const stopMock = t.mock.method(runner, 'stopPointRun', async () => {
+    if (store.getTask(secondTask.id)?.goalId === goalId) {
+      store.moveTask(secondTask.id, { targetGoalId });
+    }
+    return null;
+  });
+  try {
+    await request('DELETE', `tasks/${secondTask.id}`, {}, 409);
+    assert.equal(store.getTask(secondTask.id)?.goalId, targetGoalId);
+    assert.deepEqual(published, []);
+  } finally {
+    stopMock.mock.restore();
+  }
+});
+
 test('session HTTP budget stops between events; exact index expands hidden events and preserves index zero', async t => {
   const { point, run, eventBus, request } = apiFixture(t);
   const p = point('A'), r = run(p);
@@ -1864,6 +2177,317 @@ for (const via of ['PATCH', 'apply-patch']) {
   });
 }
 
+test('a patch preview changes nothing, predicts the result and binds the apply to what was seen', async t => {
+  const { store, goalId, task, point, request, eventBus } = apiFixture(t);
+  const a = point('A'), b = point('B', a), gate = point('Gate', b), other = point('Other');
+  const finish = (p: Point) => store.updatePoint(p.id, { status: 'done', conclusion });
+  for (const p of [a, b, gate]) finish(p);
+  store.updatePoint(gate.id, { pendingQuestion: { question: 'Ship?', options: [], askedAt: a.createdAt, answeredAt: a.createdAt, answer: 'Yes' } });
+  const path = `goals/${goalId}/`, graph = () => store.getGoalGraphSnapshot(goalId, []);
+  const ops = [
+    { op: 'create_task', tempId: 't', title: 'New' }, { op: 'create_point', taskId: 't', title: 'N', prompt: 'N', dependsOn: [a.id] },
+    { op: 'update_point', pointId: a.id, prompt: 'Changed' },
+  ];
+  const before = graph(), publish = t.mock.method(eventBus, 'publish');
+  const preview = await request('POST', path + 'preview-patch', { ops });
+  assert.deepEqual(preview.staledPointIds.toSorted(), [a.id, b.id, gate.id].toSorted());
+  assert.deepEqual(graph(), before);
+  assert.equal(publish.mock.callCount(), 0);
+
+  // Anything that changes what the person approved refuses the whole patch.
+  const refused = async (change: () => unknown, undo: () => unknown) => {
+    change();
+    const changed = graph();
+    assert.match((await request('POST', path + 'apply-patch', { ops, previewId: preview.previewId }, 409)).error, /changed after this preview/);
+    assert.deepEqual(graph(), changed);
+    undo();
+  };
+  await refused(() => store.updatePoint(a.id, { title: 'Renamed' }), () => store.updatePoint(a.id, { title: 'A' }));
+  await refused(() => store.updatePoint(a.id, { harness: 'claude' }), () => store.updatePoint(a.id, { harness: a.harness }));
+  await refused(() => store.updatePoint(a.id, { lockedByHuman: true }), () => store.updatePoint(a.id, { lockedByHuman: false }));
+  await refused(() => store.updatePoint(b.id, { status: 'stale' }), () => finish(b));
+  await refused(() => store.updateSettings({ defaultHarness: 'claude' }), () => store.updateSettings({ defaultHarness: 'codex' }));
+  const elsewhere = store.createGoal({ title: 'Other', cwd: store.dataDir }), create = [{ op: 'create_task', title: 'Release' }];
+  const here = await request('POST', path + 'preview-patch', { ops: create });
+  await request('POST', `goals/${elsewhere.id}/apply-patch`, { ops: create, previewId: here.previewId }, 409);
+  // A run that started after the preview would be outdated without being in the stale list.
+  for (const started of [[{ op: 'update_point', pointId: other.id, prompt: 'X' }], [{ op: 'add_edge', fromPointId: a.id, toPointId: other.id }]]) {
+    const { previewId } = await request('POST', path + 'preview-patch', { ops: started });
+    store.updatePoint(other.id, { status: 'running' });
+    await request('POST', path + 'apply-patch', { ops: started, previewId }, 409);
+    store.updatePoint(other.id, { status: 'pending' });
+  }
+  store.updatePointRuntime(other.id, { activeRunId: 'r_1' });
+  const rewrite = [{ op: 'update_point', pointId: other.id, prompt: 'X' }], during = await request('POST', path + 'preview-patch', { ops: rewrite });
+  store.updatePointRuntime(other.id, { activeRunId: 'r_2' });
+  await request('POST', path + 'apply-patch', { ops: rewrite, previewId: during.previewId }, 409);
+  store.updatePointRuntime(other.id, { activeRunId: null });
+  const missing = [{ op: 'update_point', pointId: other.id, title: 'X' }];
+  const { previewId } = await request('POST', path + 'preview-patch', { ops: missing });
+  await request('POST', path + 'apply-patch', { ops, previewId }, 409);
+  store.deletePoint(other.id);
+  assert.match((await request('POST', path + 'apply-patch', { ops: missing, previewId }, 409)).error, /changed after this preview.*Operation 1/);
+  await request('POST', path + 'preview-patch', { ops: missing }, 400);
+
+  // Work elsewhere in the Goal does not get in the way.
+  point('Unrelated');
+  const applied = await request('POST', path + 'apply-patch', { ops, previewId: preview.previewId });
+  assert.deepEqual(applied.staledPointIds.toSorted(), preview.staledPointIds.toSorted());
+  assert.deepEqual([a, b, gate].map(p => store.getPoint(p.id)?.status), ['stale', 'stale', 'needs_human']);
+  assert.equal(publish.mock.callCount(), 1);
+
+  for (const [bad, status, message] of [
+    [[{ op: 'add_edge', fromPointId: a.id, toPointId: a.id }], 409, /^Operation 1 \(add_edge\): .*cycle/],
+    [[ops[0], { op: 'add_edge', fromPointId: a.id, toPointId: b.id }], 409, /^Operation 2 \(add_edge\): Duplicate/],
+    [[ops[0], { op: 'create_point', taskId: task.id, title: 'N' }], 400, /operation 2: create_point needs prompt/],
+    [[{ op: 'update_point', pointId: a.id, why: 'x' }], 400, /operation 1: update_point has no field why/],
+    [[{ op: 'delete_goal' }], 400, /operation 1: op must be one of/], ['x', 400, /ops must be an array/],
+  ] as [unknown, number, RegExp][]) {
+    for (const route of ['preview-patch', 'apply-patch']) assert.match((await request('POST', path + route, { ops: bad }, status)).error, message);
+  }
+});
+
+test('a plan comes back with its effect, or with the reason it cannot be applied', async t => {
+  const { store, goalId, point, request, runner } = apiFixture(t);
+  const a = point('A'), b = point('B', a);
+  for (const p of [a, b]) store.updatePoint(p.id, { status: 'done', conclusion });
+  let ops: Parameters<typeof applyGraphPatch>[2] = [{ op: 'update_point', pointId: a.id, prompt: 'Changed' }];
+  t.mock.method(runner, 'planGraph', async () => ({ summary: 'Plan', ops, plannerHarness: 'codex' as const }));
+  const path = `goals/${goalId}/`, plan = () => request('POST', path + 'plan', { instruction: 'x' });
+  const good = await plan();
+  assert.deepEqual([good.applied, good.staledPointIds.toSorted(), good.problem], [false, [a.id, b.id].toSorted(), undefined]);
+  assert.equal(store.getPoint(a.id)?.status, 'done');
+  await request('POST', path + 'apply-patch', { ops, previewId: good.previewId });
+  ops = [{ op: 'add_edge', fromPointId: b.id, toPointId: a.id }];
+  const bad = await plan();
+  assert.deepEqual([bad.ops, bad.staledPointIds, bad.previewId], [ops, [], undefined]);
+  assert.match(bad.problem, /^Operation 1 \(add_edge\): .*cycle/);
+});
+
+test('a plan with one item taken out still applies, and taking out a new item takes out what uses it', t => {
+  const { store, goalId, task, point } = fixture(t);
+  const a = point('A'), b = point('B');
+  const ops = withTempIds([
+    { op: 'create_task', title: 'Checks' },
+    { op: 'create_point', taskId: '~1', title: 'Draft', prompt: 'Write it', dependsOn: [a.id] },
+    { op: 'create_point', taskId: task.id, title: 'Review', prompt: 'Read it', dependsOn: ['~2'] },
+    { op: 'add_edge', fromPointId: '~2', toPointId: b.id },
+    { op: 'update_point', pointId: a.id, prompt: 'Sharper' },
+    { op: 'create_point', taskId: task.id, title: 'Notes', prompt: 'Note it' },
+    { op: 'add_edge', fromPointId: a.id, toPointId: b.id },
+    { op: 'update_point', pointId: b.id, title: 'B2' },
+  ]);
+  assert.deepEqual(ops.map(op => 'tempId' in op && op.tempId), ['~1', '~2', '~3', false, false, '~6', false, false]);
+
+  // Without the new Point, the step after it and the edge from it go too, or they would fail or start early.
+  const withoutDraft = dropItem(ops, {}, 1);
+  assert.deepEqual(withoutDraft, { 1: null, 2: 1, 3: 1 });
+  assert.deepEqual(dropItem(ops, {}, 0), { 0: null, 1: 0, 2: 1, 3: 1 });
+  // Bringing back a step brings back what it needs, and what went only because of that.
+  assert.deepEqual(restoreItem(ops, withoutDraft, 2), {});
+  assert.deepEqual(restoreItem(ops, { ...withoutDraft, 6: null }, 1), { 6: null });
+
+  // Seven of eight apply at once; an edited brief is what is written, and nothing gets locked.
+  const kept = keptOps(ops, dropItem(ops, {}, 5)).map(op => op.op === 'create_point' && op.tempId === '~2' ? { ...op, prompt: 'Edited' } : op);
+  assert.equal(kept.length, 7);
+  const preview = previewGraphPatch(store, goalId, kept);
+  const applied = applyGraphPatch(store, goalId, kept, 'Plan', preview.previewId);
+  const draft = store.getPoint(applied.createdPointIds[0]);
+  assert.deepEqual([draft?.title, draft?.prompt, draft?.lockedByHuman], ['Draft', 'Edited', false]);
+  assert.equal(store.getPoint(a.id)?.lockedByHuman, false);
+  assert.equal(applied.createdPointIds.length, 2);
+});
+
+test('a follow-up plan passes a valid previous plan to the planner and refuses a broken one', async t => {
+  const { goalId, request, runner } = apiFixture(t);
+  const planner = t.mock.method(runner, 'planGraph', async () => ({ summary: 'Plan', ops: [], plannerHarness: 'codex' as const }));
+  const path = `goals/${goalId}/plan`;
+  const previous = { instructions: ['Split it'], summary: 'One task', ops: [{ op: 'create_task', title: 'T' }] };
+  await request('POST', path, { instruction: ' Rename it ', previous });
+  const { signal, ...sent } = planner.mock.calls[0].arguments[0]!;
+  assert.ok(signal instanceof AbortSignal);
+  assert.deepEqual(sent, { goalId, instruction: 'Rename it', harness: undefined, previous });
+  for (const [bad, message] of [
+    [null, /previous needs/], [{ ...previous, instructions: 'Split it' }, /previous needs/], [{ ...previous, summary: 1 }, /previous needs/],
+    [{ ...previous, ops: [{ op: 'create_task' }] }, /Invalid previous plan: operation 1: create_task needs title/],
+  ] as [unknown, RegExp][]) {
+    assert.match((await request('POST', path, { instruction: 'x', previous: bad }, 400)).error, message);
+  }
+  assert.equal(planner.mock.callCount(), 1);
+});
+
+test('a removal preview writes nothing, names lost inputs and run records, and is never applied unseen', async t => {
+  const { store, goalId, point, run, request, runner, eventBus } = apiFixture(t);
+  const a = point('A'), b = point('B', a), c = point('C', b), idle = point('Idle');
+  for (const p of [a, b, c]) store.updatePoint(p.id, { status: 'done', conclusion });
+  run(a); run(a);
+  const ops: Parameters<typeof applyGraphPatch>[2] = [
+    { op: 'delete_point', pointId: a.id }, { op: 'remove_edge', fromPointId: b.id, toPointId: c.id },
+  ];
+  const path = `goals/${goalId}/`, graph = () => store.getGoalGraphSnapshot(goalId, []);
+  const before = graph(), publish = t.mock.method(eventBus, 'publish');
+  const preview = await request('POST', path + 'preview-patch', { ops });
+  assert.deepEqual([preview.deletedPointIds, preview.inputLostPointIds.toSorted(), preview.deletedRunCount, preview.staledPointIds],
+    [[a.id], [b.id, c.id].toSorted(), 2, []]);
+  assert.deepEqual(graph(), before);
+  assert.equal(store.listRunsForPoint(a.id).length, 2);
+  assert.equal(publish.mock.callCount(), 0);
+
+  // Asked to apply, a plan that removes anything only comes back as a preview.
+  t.mock.method(runner, 'planGraph', async () => ({ summary: 'Plan', ops, plannerHarness: 'codex' as const }));
+  const planned = await request('POST', path + 'plan', { instruction: 'x', apply: true });
+  assert.deepEqual([planned.applied, planned.deletedRunCount, planned.inputLostPointIds.length, planned.previewId],
+    [false, 2, 2, preview.previewId]);
+  assert.deepEqual(graph(), before);
+
+  // A run recorded after the preview would be deleted unseen.
+  run(a);
+  await request('POST', path + 'apply-patch', { ops, previewId: preview.previewId }, 409);
+  const launching = t.mock.method(runner, 'isLaunching', (id: string) => id === idle.id);
+  await request('POST', path + 'preview-patch', { ops: [{ op: 'delete_point', pointId: idle.id }] }, 409);
+  launching.mock.restore();
+
+  const fresh = await request('POST', path + 'preview-patch', { ops });
+  const applied = await request('POST', path + 'apply-patch', { ops, previewId: fresh.previewId });
+  assert.deepEqual([applied.deletedPointIds, applied.deletedRunCount, fresh.deletedRunCount], [[a.id], 3, 3]);
+  assert.equal(store.getPoint(a.id), null);
+  assert.deepEqual([b, c].map(p => store.getPoint(p.id)?.status), ['done', 'done']);
+  assert.deepEqual(store.listEdges(goalId), []);
+});
+
+test('a plan moves Points within the Goal, into a new Task too, keeping edges and finished work', async t => {
+  const { store, goalId, task, point, request } = apiFixture(t);
+  const a = point('A'), b = point('B', a), busy = point('Busy');
+  for (const p of [a, b]) store.updatePoint(p.id, { status: 'done', conclusion });
+  store.updatePoint(busy.id, { status: 'running' });
+  const path = `goals/${goalId}/`, graph = () => store.getGoalGraphSnapshot(goalId, []);
+  const split = [{ op: 'create_task', tempId: 't', title: 'Verification' }, { op: 'move_point', pointId: b.id, taskId: 't' }];
+  const before = graph(), preview = await request('POST', path + 'preview-patch', { ops: split });
+  assert.deepEqual([preview.staledPointIds, preview.inputLostPointIds], [[], []]);
+  assert.deepEqual(graph(), before);
+
+  // A move is refused, with everything before it, when the Point runs or the Task is elsewhere.
+  const elsewhere = store.createTask({ goalId: store.createGoal({ title: 'Other', cwd: store.dataDir }).id, title: 'Far' });
+  for (const [move, status, message] of [
+    [{ op: 'move_point', pointId: busy.id, taskId: 't' }, 409, /Operation 2 \(move_point\): "Busy" is running/],
+    [{ op: 'move_point', pointId: a.id, taskId: elsewhere.id }, 400, /Operation 2 \(move_point\): Task not found in this goal/],
+  ] as const) {
+    assert.match((await request('POST', path + 'apply-patch', { ops: [split[0], move] }, status)).error, message);
+  }
+  assert.deepEqual(graph(), before);
+  // Moving a Point that started running after the preview is refused too.
+  const { previewId } = await request('POST', path + 'preview-patch', { ops: [{ op: 'move_point', pointId: a.id, taskId: task.id }] });
+  store.updatePoint(a.id, { status: 'running' });
+  await request('POST', path + 'apply-patch', { ops: [{ op: 'move_point', pointId: a.id, taskId: task.id }], previewId }, 409);
+  store.updatePoint(a.id, { status: 'done' });
+
+  const applied = await request('POST', path + 'apply-patch', { ops: split, previewId: preview.previewId });
+  const moved = store.getPoint(b.id)!;
+  assert.equal(moved.taskId, applied.createdTaskIds[0]);
+  assert.deepEqual([moved.status, store.listEdges(goalId).map(e => [e.fromPointId, e.toPointId])], ['done', [[a.id, b.id]]]);
+});
+
+test('a plan edits and archives Tasks with the rules of a manual edit', async t => {
+  const { store, goalId, task, point, request, runner } = apiFixture(t);
+  const a = point('A'), b = point('B', a), idle = point('Idle');
+  const other = store.createTask({ goalId, title: 'Report' });
+  const c = store.createPoint({ goalId, taskId: other.id, title: 'C', prompt: 'C', dependsOn: [b.id] }).point;
+  for (const p of [a, b, c]) store.updatePoint(p.id, { status: 'done', conclusion });
+  const path = `goals/${goalId}/`, graph = () => store.getGoalGraphSnapshot(goalId, []);
+
+  // A title alone outdates nothing; a description outdates the Task's finished Points and what builds on them.
+  const rename = [{ op: 'update_task', taskId: task.id, title: ' Renamed ' }];
+  assert.deepEqual((await request('POST', path + 'preview-patch', { ops: rename })).staledPointIds, []);
+  const describe = [{ op: 'update_task', taskId: task.id, description: 'Only public data' }];
+  const before = graph(), preview = await request('POST', path + 'preview-patch', { ops: describe });
+  assert.deepEqual(preview.staledPointIds.toSorted(), [a.id, b.id, c.id].toSorted());
+  assert.deepEqual(graph(), before);
+  // A run that starts in the Task after the preview would be outdated unseen.
+  store.updatePointRuntime(idle.id, { activeRunId: 'r_1' });
+  await request('POST', path + 'apply-patch', { ops: describe, previewId: preview.previewId }, 409);
+  store.updatePointRuntime(idle.id, { activeRunId: null });
+  const applied = await request('POST', path + 'apply-patch', { ops: [...rename, ...describe] });
+  assert.deepEqual(applied.staledPointIds.toSorted(), preview.staledPointIds.toSorted());
+  assert.deepEqual([store.getTask(task.id)?.title, store.getTask(task.id)?.description], ['Renamed', 'Only public data']);
+  assert.equal(store.getPoint(a.id)?.status, 'stale');
+
+  // Archiving is never applied unseen, and keeps the Task's Points.
+  const archive = [{ op: 'archive_task', taskId: other.id }];
+  t.mock.method(runner, 'planGraph', async () => ({ summary: 'Plan', ops: archive, plannerHarness: 'codex' as const }));
+  const planned = await request('POST', path + 'plan', { instruction: 'x', apply: true });
+  assert.deepEqual([planned.applied, planned.problem, store.getTask(other.id)?.archived], [false, undefined, false]);
+  await request('POST', path + 'apply-patch', { ops: archive, previewId: planned.previewId });
+  assert.equal(store.getTask(other.id)?.archived, true);
+  assert.ok(store.getPoint(c.id));
+
+  const elsewhere = store.createTask({ goalId: store.createGoal({ title: 'Other', cwd: store.dataDir }).id, title: 'X' });
+  assert.match((await request('POST', path + 'preview-patch', { ops: [{ op: 'archive_task', taskId: elsewhere.id }] }, 400)).error,
+    /Task not found in this goal/);
+  for (const [bad, message] of [[{ op: 'update_task', taskId: task.id, title: ' ' }, /title must be a non-empty string/],
+    [{ op: 'archive_task', taskId: task.id, archived: false }, /archive_task has no field archived/]] as const) {
+    assert.match((await request('POST', path + 'apply-patch', { ops: [bad] }, 400)).error, message);
+  }
+});
+
+test('a plan deletes a Task with its Points under the rules of a deleted Point, and never unseen', async t => {
+  const { store, goalId, task, point, run, request, runner } = apiFixture(t);
+  const a = point('A'), extra = point('Extra');
+  const other = store.createTask({ goalId, title: 'Report' }), kept = store.createTask({ goalId, title: 'Kept' });
+  const inOther = (title: string, ...dependsOn: string[]) => store.createPoint({ goalId, taskId: other.id, title, prompt: title, dependsOn }).point;
+  const c = inOther('C', a.id), d = inOther('D', c.id), e = point('E', d);
+  for (const p of [a, c, d, e]) store.updatePoint(p.id, { status: 'done', conclusion });
+  run(c); run(c); run(d);
+  const path = `goals/${goalId}/`, graph = () => store.getGoalGraphSnapshot(goalId, []);
+  const ops = [{ op: 'delete_task', taskId: other.id }];
+
+  // The preview names every Point that goes, the Points left short of an input and the Run records, and writes nothing.
+  const before = graph(), preview = await request('POST', path + 'preview-patch', { ops });
+  assert.deepEqual([preview.deletedPointIds.toSorted(), preview.inputLostPointIds, preview.deletedRunCount, preview.staledPointIds],
+    [[c.id, d.id].toSorted(), [e.id], 3, []]);
+  assert.deepEqual(graph(), before);
+
+  // Asked to apply, the plan only comes back as a preview.
+  t.mock.method(runner, 'planGraph', async () => ({ summary: 'Plan', ops, plannerHarness: 'codex' as const }));
+  const planned = await request('POST', path + 'plan', { instruction: 'x', apply: true });
+  assert.deepEqual([planned.applied, planned.previewId, store.getTask(other.id)?.title], [false, preview.previewId, 'Report']);
+
+  // One locked, running or launching Point refuses the whole patch.
+  store.updatePoint(c.id, { lockedByHuman: true });
+  assert.match((await request('POST', path + 'preview-patch', { ops }, 409)).error, /Operation 1 \(delete_task\): "C" is locked by a person/);
+  store.updatePoint(c.id, { lockedByHuman: false });
+  store.updatePoint(d.id, { status: 'running' });
+  assert.match((await request('POST', path + 'apply-patch', { ops }, 409)).error, /still live or launching/);
+  store.updatePoint(d.id, { status: 'done' });
+  const launching = t.mock.method(runner, 'isLaunching', (id: string) => id === d.id);
+  await request('POST', path + 'preview-patch', { ops }, 409);
+  launching.mock.restore();
+  assert.deepEqual([graph()?.tasks.length, graph()?.points.length, store.listRunsForPoint(c.id).length],
+    [before?.tasks.length, before?.points.length, 2]);
+
+  // A Point added to the Task after the preview would be deleted unseen.
+  const late = inOther('Late');
+  await request('POST', path + 'apply-patch', { ops, previewId: preview.previewId }, 409);
+  assert.ok(store.getPoint(late.id));
+
+  const elsewhere = store.createTask({ goalId: store.createGoal({ title: 'Other', cwd: store.dataDir }).id, title: 'X' });
+  assert.match((await request('POST', path + 'preview-patch', { ops: [{ op: 'delete_task', taskId: elsewhere.id }] }, 400)).error,
+    /Task not found in this goal/);
+  assert.match((await request('POST', path + 'apply-patch', { ops: [{ op: 'delete_task', taskId: other.id, force: true }] }, 400)).error,
+    /delete_task has no field force/);
+
+  // A Point moved in by the same patch goes too. Archiving is still its own operation and deletes nothing.
+  const all = [{ op: 'move_point', pointId: extra.id, taskId: other.id }, ...ops, { op: 'archive_task', taskId: kept.id },
+    { op: 'create_task', tempId: 't', title: 'Temp' }, { op: 'delete_task', taskId: 't' }];
+  const fresh = await request('POST', path + 'preview-patch', { ops: all });
+  const applied = await request('POST', path + 'apply-patch', { ops: all, previewId: fresh.previewId });
+  assert.deepEqual([applied.deletedPointIds.toSorted(), applied.deletedRunCount, applied.inputLostPointIds],
+    [[c.id, d.id, late.id, extra.id].toSorted(), 3, [e.id]]);
+  assert.deepEqual([other.id, c.id, d.id, late.id, extra.id].map(id => store.getTask(id) ?? store.getPoint(id)), [null, null, null, null, null]);
+  assert.deepEqual([store.listRunsForPoint(c.id).length, store.getPoint(e.id)?.status, store.getTask(kept.id)?.archived], [0, 'done', true]);
+  assert.deepEqual(store.listTasks(goalId).map(t => t.title).toSorted(), [task.title, 'Kept'].toSorted());
+  assert.deepEqual(store.listEdges(goalId), []);
+});
+
 test('session kinds filter composes with pagination, search, and rejects invalid values', async t => {
   const { point, run, eventBus, request } = apiFixture(t);
   const p = point('Dialogue'), r = run(p);
@@ -1938,6 +2562,150 @@ test('same-task inheritance and resume send the human decision without replaying
   const fresh = await request('GET', 'points/' + b.id + '/context?mode=fresh');
   assert.equal(fresh.kvCacheAttempted, false);
   assert.doesNotMatch(fresh.compiledPrompt, /\[SYNC DELTA/);
+});
+
+test('an answer is kept as a decision record and reaches workers once, in full', async t => {
+  const { store, goalId, point, request } = apiFixture(t);
+  const gate = point('Gate'), next = point('Next', gate);
+  const path = 'points/' + gate.id;
+  const count = (text: string, part: string) => text.split(part).length - 1;
+  // Longer than any card or preview limit, so a cut would show.
+  const question = 'The sample is ready.\n' + 'More context. '.repeat(300) + '\nShip it?';
+  const answer = 'Yes, with changes:\n' + '1. Slow down the second half. '.repeat(120) + '\nKeep the theme.';
+  store.updatePoint(next.id, { status: 'done', conclusion });
+  await request('PATCH', path, { status: 'needs_human', pendingQuestion: { question, options: ['Yes', 'No'] } });
+  const before = store.getPoint(gate.id)!;
+
+  const first = await request('POST', path + '/answer', { answer: 'No' });
+  assert.deepEqual(first.staledPointIds, [next.id], 'later work is outdated as before');
+  assert.deepEqual([first.point.prompt, first.point.conclusion.summary, first.point.version, first.point.status],
+    [before.prompt, '', before.version + 1, 'done']);
+  assert.deepEqual(first.point.decisions.map((d: PointDecision) => d.answer), ['No']);
+
+  await request('PATCH', path, { prompt: 'Study Gate again' });
+  assert.equal(store.getPoint(gate.id)?.status, 'needs_human', 'a Point nobody ran asks its question again');
+  const { point: decided } = await request('POST', path + '/answer', { answer });
+  assert.equal(decided.prompt, 'Study Gate again');
+  assert.equal(decided.decisions.length, 1, 'answering the same question again replaces the record');
+  const [record] = decided.decisions;
+  assert.deepEqual([record.question, record.options, record.answer, record.runId], [question, ['Yes', 'No'], answer, null]);
+  assert.ok(record.askedAt <= record.answeredAt);
+  const graph = await request('GET', `goals/${goalId}/graph`);
+  assert.deepEqual(graph.points.find((p: Point) => p.id === gate.id).decisions, decided.decisions);
+
+  const fresh = (await request('GET', path + '/context?mode=fresh')).compiledPrompt;
+  assert.deepEqual([count(fresh, question), count(fresh, answer), count(fresh, '拍板决定：No')], [1, 1, 0]);
+  assert.ok(fresh.indexOf('Study Gate again') < fresh.indexOf(question), 'decisions follow the brief');
+
+  // Only the decision exists: no worker ever wrote a result for this Point.
+  const downstream = (await request('GET', `points/${next.id}/context?mode=fresh`)).compiledPrompt;
+  assert.ok(downstream.includes(answer.replace(/\s+/g, ' ')), 'later work still reads the whole decision');
+
+  store.updatePointRuntime(gate.id, { nativeSessionId: 'thread', sessionVersion: before.version });
+  const resume = await request('GET', path + '/context?mode=resume');
+  assert.equal(resume.sessionStrategy, 'resume_self');
+  assert.match(resume.compiledPrompt, /\[SYNC DELTA/);
+  assert.deepEqual([count(resume.compiledPrompt, question), count(resume.compiledPrompt, answer)], [1, 1]);
+  assert.doesNotMatch(resume.compiledPrompt, /拍板决定：No/, 'the replaced decision does not come back as a highlight');
+  assert.equal(store.getPoint(gate.id)!.conclusion!.highlights.length, 2, 'stored highlights are untouched');
+
+  const fork = await request('POST', path + '/fork', {}, 201);
+  assert.deepEqual(fork.point.decisions, decided.decisions);
+  assert.deepEqual(store.getPoint(next.id)?.decisions, [], 'other Points have none');
+});
+
+test('a Point decided before decisions were records keeps working', async t => {
+  const { store, point, request } = apiFixture(t);
+  const old = point('Old gate');
+  const path = 'points/' + old.id;
+  const line = 'Ship? → 拍板决定：Yes';
+  store.updatePoint(old.id, {
+    prompt: 'Study Old gate\n\n' + line, status: 'needs_human',
+    conclusion: { ...conclusion, summary: line, highlights: [line], source: 'human_edit' },
+    pendingQuestion: { question: 'Ship?', options: [], askedAt: '2026-01-01T00:00:00.000Z', answeredAt: '2026-01-02T00:00:00.000Z', answer: 'Yes' },
+  });
+  assert.deepEqual(store.getPoint(old.id)?.decisions, []);
+  const fresh = (await request('GET', path + '/context?mode=fresh')).compiledPrompt;
+  assert.ok(fresh.includes(line) && !fresh.includes('Decisions a person made'));
+
+  const { point: decided } = await request('POST', path + '/answer', { answer: 'No' });
+  assert.deepEqual([decided.prompt, decided.conclusion.summary], ['Study Old gate\n\n' + line, line], 'old text stays as it was saved');
+  assert.deepEqual(decided.decisions.map((d: PointDecision) => d.answer), ['No']);
+  const next = (await request('GET', path + '/context?mode=fresh')).compiledPrompt;
+  assert.ok(next.indexOf(line) < next.indexOf('overrides an earlier answer') && next.indexOf('overrides') < next.indexOf('拍板决定：No'),
+    'the record after the brief says which answer stands');
+});
+
+test('answering again never edits what a person wrote in the brief or the result', async t => {
+  const { point, request } = apiFixture(t);
+  const gate = point('Gate');
+  const path = 'points/' + gate.id;
+  // The text ends like a decision an old version would have added, but a person wrote it.
+  const prompt = 'Example: OK? → 拍板决定：Yes';
+  const summary = 'As agreed. OK? → 拍板决定：Yes';
+  await request('PATCH', path, { prompt, conclusion: { ...conclusion, summary } });
+  await request('PATCH', path, { status: 'needs_human', pendingQuestion: { question: 'OK?', options: [] } });
+  await request('POST', path + '/answer', { answer: 'Yes' });
+  await request('PATCH', path, { status: 'needs_human' });
+  const { point: decided } = await request('POST', path + '/answer', { answer: 'No' });
+  assert.deepEqual([decided.prompt, decided.conclusion.summary], [prompt, summary]);
+  assert.deepEqual(decided.decisions.map((d: PointDecision) => d.answer), ['No'], 'only the record is replaced');
+});
+
+test('later work reads the latest answer to every question, once, and a plan made before a new answer is refused', async t => {
+  const { store, goalId, task, point, request } = apiFixture(t);
+  const gate = point('Gate'), next = point('Next', gate);
+  const path = 'points/' + gate.id;
+  const count = (text: string, part: string) => text.split(part).length - 1;
+  const ask = (question: string) => request('PATCH', path, { status: 'needs_human', pendingQuestion: { question, options: [] } });
+  const answer = (text: string) => request('POST', path + '/answer', { answer: text });
+  const card = async () => (await request('GET', `points/${next.id}/context?mode=fresh`)).compiledPrompt.split('Upstream L0').at(-1);
+  const own = async () => (await request('GET', path + '/context?mode=fresh')).compiledPrompt;
+  await ask('Where?'); await answer('Europe only');
+  await ask('When?'); await answer('Monday');
+  assert.deepEqual([count(await card(), 'Where? → 拍板决定：Europe only'), count(await card(), 'When? → 拍板决定：Monday')], [1, 1],
+    'an earlier answer to another question is not lost');
+
+  // A plan that builds on the decision is previewed, then the decision changes while the brief does not.
+  const ops = [{ op: 'create_point', taskId: task.id, title: 'Publish', prompt: 'Publish it', dependsOn: [gate.id] }];
+  const { previewId } = await request('POST', `goals/${goalId}/preview-patch`, { ops });
+  // The result is edited, so the question no longer holds its last answer, and the Point asks again.
+  await request('PATCH', path, { conclusion: { ...store.getPoint(gate.id)!.conclusion, summary: 'A summary' } });
+  await request('PATCH', path, { status: 'needs_human' });
+  const { point: decided } = await answer('Tuesday');
+  assert.deepEqual(decided.decisions.map((d: PointDecision) => d.answer), ['Europe only', 'Tuesday'],
+    'one question keeps one answer after the result was edited');
+  assert.match((await request('POST', `goals/${goalId}/apply-patch`, { ops, previewId }, 409)).error, /changed after this preview/);
+  assert.equal(store.listPoints(goalId).length, 2);
+
+  // Asked a third time by another route: both records stay as history, only the latest is read.
+  store.updatePoint(gate.id, { decisions: [...decided.decisions, { ...decided.decisions[1], answer: 'Friday' }] });
+  for (const text of [await card(), await own()]) {
+    assert.deepEqual([count(text, 'Europe only'), count(text, 'Friday'), count(text, 'Tuesday'), count(text, 'Monday')], [1, 1, 0, 0]);
+  }
+});
+
+test('later work reads decisions from their records, whatever the result says and whoever wrote it last', async t => {
+  const { store, point, request } = apiFixture(t);
+  const card = async (p: Point) => (await request('GET', `points/${p.id}/context?mode=fresh`)).compiledPrompt.split('Upstream L0').at(-1);
+
+  // An old version wrote the first answer into the result. The new answer is a prefix of it.
+  const old = point('Old gate'), afterOld = point('After old', old);
+  const line = 'Limit? → 拍板决定：100';
+  store.updatePoint(old.id, {
+    status: 'needs_human', conclusion: { ...conclusion, summary: line, highlights: [line], source: 'human_edit' },
+    pendingQuestion: { question: 'Limit?', options: [], askedAt: '2026-01-01T00:00:00.000Z', answeredAt: '2026-01-02T00:00:00.000Z', answer: '100' },
+  });
+  await request('POST', `points/${old.id}/answer`, { answer: '10' });
+  assert.match(await card(afterOld), /\[1\] Limit\? → 拍板决定：10(?!0)/, 'the new answer is passed on although the old text contains it');
+
+  // A person answers, then the worker writes its result.
+  const gate = point('Gate'), afterGate = point('After gate', gate);
+  await request('PATCH', `points/${gate.id}`, { status: 'needs_human', pendingQuestion: { question: 'Where?', options: [] } });
+  await request('POST', `points/${gate.id}/answer`, { answer: 'Europe only' });
+  store.updatePointRuntime(gate.id, { status: 'done', conclusion: { ...conclusion, summary: 'Delivery complete', source: 'stream_extract' } });
+  const text = await card(afterGate);
+  assert.ok(text.includes('Delivery complete') && text.includes('[1] Where? → 拍板决定：Europe only'), 'a worker result does not hide the decision');
 });
 
 for (const harness of HARNESSES) {
@@ -2115,8 +2883,9 @@ test('API locks prompt edits and decisions, supports explicit unlock and stales 
   assert.deepEqual(store.getPoint(a.id), gate);
   const { point: answered } = await request('POST', path + '/answer', { answer: 'UTC', questionId: store.getGoalGraphSnapshot(gate.goalId, [])!.points.find(p => p.id === gate.id)!.questionId });
   assert.equal(answered.lockedByHuman, true);
-  assert.match(answered.prompt, /^Revised[\s\S]*Which zone\?[\s\S]*UTC/);
-  assert.match(answered.conclusion.summary, /Validated the data[\s\S]*UTC/);
+  assert.deepEqual([answered.prompt, answered.conclusion.summary], ['Revised', conclusion.summary],
+    'an answer leaves the brief and the result as written');
+  assert.deepEqual(answered.decisions.map((d: PointDecision) => [d.question, d.answer, d.runId]), [['Which zone?', 'UTC', askRun.id]]);
   assert.deepEqual(answered.conclusion.artifacts, conclusion.artifacts);
   assert.equal(answered.pendingQuestion, null);
   const ops = [{ op: 'update_point', pointId: a.id, title: 'AI', prompt: 'AI' }];
@@ -2126,15 +2895,15 @@ test('API locks prompt edits and decisions, supports explicit unlock and stales 
   assert.deepEqual((await request('PATCH', goalPath, { description: 'No network' })).staledPointIds, []);
   assert.deepEqual((await request('PATCH', goalPath, { description: '' })).staledPointIds, [a.id]);
   await request('PATCH', path, { lockedByHuman: false });
-  const startMock = t.mock.method(runner, 'startPointRun', async (_args: Parameters<HarnessRunner['startPointRun']>[0], applyAnswer: () => Point) =>
-    ({ point: applyAnswer(), run: null }));
+  const startMock = t.mock.method(runner, 'startPointRun', async (...[_, applyAnswer]: Parameters<HarnessRunner['startPointRun']>) =>
+    ({ point: applyAnswer!().point, run: null }));
   await request('POST', path + '/answer', { answer: 'No weekends', rerunPoint: true }, 409);
   assert.equal(startMock.mock.calls.length, 0, 'a settled Point does not start');
   store.updatePoint(a.id, { status: 'needs_human' });
   const rerun = await request('POST', path + '/answer', { answer: 'No weekends', rerunPoint: true });
   assert.equal(rerun.point.lockedByHuman, true);
-  assert.match(rerun.point.prompt, /UTC[\s\S]*No weekends/);
-  assert.match(rerun.point.conclusion.summary, /UTC[\s\S]*No weekends/);
+  assert.deepEqual([rerun.point.prompt, rerun.point.conclusion.summary], ['Revised', conclusion.summary]);
+  assert.deepEqual(rerun.point.decisions.map((d: PointDecision) => d.answer), ['UTC', 'No weekends']);
   assert.equal(startMock.mock.calls.length, 1);
   assert.equal(startMock.mock.calls[0]?.arguments[0]?.extraInstruction, undefined);
   store.updatePoint(a.id, { status: 'needs_human' });
@@ -2220,10 +2989,9 @@ test('a decision is asked again after earlier work changes, and is never left to
 
   const { point: decided } = await request('POST', path + '/answer', { answer: 'No', questionId: latest });
   assert.deepEqual([decided.status, decided.staleReason, ready()], ['done', null, [publish.id]]);
-  for (const text of [decided.prompt, decided.conclusion.summary]) {
-    assert.match(text, /Ship\? → .*No$/);
-    assert.doesNotMatch(text, /Yes/, 'later steps must not read two opposite decisions');
-  }
+  assert.deepEqual(decided.decisions.map((d: PointDecision) => [d.question, d.answer]), [['Ship?', 'No']],
+    'later steps must not read two opposite decisions');
+  assert.deepEqual([decided.prompt, decided.conclusion.summary], ['Study Gate', '']);
   assert.equal(decided.conclusion.highlights.length, 2, 'the earlier decision stays in the record');
 
   await request('PATCH', path, { prompt: 'Check the licence too' });
@@ -2330,7 +3098,7 @@ test('an answer cannot release later work after the inputs of the question chang
   const outdated = await answer(latest);
   assert.equal(outdated.status, 'stale');
   assert.match(outdated.staleReason, /「A」版本已变更/);
-  assert.match(outdated.conclusion.summary, /Ship\? → .*Yes/, 'the decision is kept');
+  assert.equal(outdated.decisions.at(-1).answer, 'Yes', 'the decision is kept');
   assert.deepEqual(ready(), []);
 
   assert.equal((await answer(await ask())).status, 'done', 'a question about the current inputs completes the step');
@@ -3131,8 +3899,8 @@ test('a Point keeps its own effort through the API, patches, forks and migration
   assert.equal(forkPoint(store, point.id).point.effort, 'low');
   applyGraphPatch(store, goalId, [{ op: 'update_point', pointId: point.id, effort: 'max' }]);
   assert.deepEqual([store.getPoint(point.id)?.effort, store.getPoint(point.id)?.version], ['max', point.version]);
-  assert.equal(isGraphPatchOp({ op: 'update_point', pointId: point.id, effort: null }), true);
-  assert.equal(isGraphPatchOp({ op: 'update_point', pointId: point.id, effort: 'huge' }), false);
+  assert.equal(graphPatchProblem([{ op: 'update_point', pointId: point.id, effort: null }]), null);
+  assert.match(graphPatchProblem([{ op: 'update_point', pointId: point.id, effort: 'huge' }])!, /operation 1: effort must be one of low, /);
   assert.equal((await request('PATCH', `points/${point.id}`, { effort: null })).point.effort, null);
 
   const dir = mkdtempSync(join(tmpdir(), 'trifold-effort-'));
@@ -3215,6 +3983,460 @@ test('trifold reload CLI rejects unsupervised servers with exit 4 and validates 
     promisify(execFile)(process.execPath, ['bin/trifold.mjs', 'reload', '--timeout', '5'], { env }),
     (err: { code?: number; stderr?: string }) => err.code === 2 && /--timeout requires --wait/.test(err.stderr ?? ''),
   );
+});
+
+test('PATCH point repairs legacy questions without invalidating downstream work', async t => {
+  const { store, point, request } = apiFixture(t);
+  const a = point('Source'), b = point('Downstream', a);
+  const pendingQuestion = { question: 'Ship?' };
+  store.updatePoint(b.id, { status: 'done', conclusion });
+  // Before validation the API stored these minimal requests without filling in missing fields.
+  for (const legacy of [pendingQuestion, { ...pendingQuestion, options: [] }, { ...pendingQuestion, options: null }]) {
+    store.updatePoint(a.id, { pendingQuestion: legacy as Point['pendingQuestion'] });
+    const repaired = await request('PATCH', 'points/' + a.id, { pendingQuestion });
+    assert.deepEqual(repaired.point.pendingQuestion.options, []);
+    assert.equal(typeof repaired.point.pendingQuestion.askedAt, 'string');
+    assert.equal(repaired.point.version, a.version);
+    assert.deepEqual(repaired.staledPointIds, []);
+    assert.equal(store.getPoint(b.id)?.status, 'done');
+
+    const repeated = await request('PATCH', 'points/' + a.id, { pendingQuestion });
+    assert.deepEqual(repeated.point.pendingQuestion, repaired.point.pendingQuestion);
+  }
+});
+
+test('PATCH point repairs malformed legacy conclusions and invalidates descendants only once', async t => {
+  const { store, point, request } = apiFixture(t);
+  const a = point('Source'), b = point('Downstream', a);
+  for (const legacy of [
+    { ...conclusion, artifacts: undefined },
+    { ...conclusion, highlights: null },
+    { ...conclusion, highlights: 'OK' },
+    { ...conclusion, updatedAt: undefined },
+    { ...conclusion, updatedAt: 123 },
+  ]) {
+    const { updatedAt, ...minimal } = conclusion;
+    const before = store.updatePoint(a.id, { status: 'done', conclusion: legacy as unknown as PointConclusion })!;
+    store.updatePoint(b.id, { status: 'done', conclusion });
+    const repaired = await request('PATCH', 'points/' + a.id, { conclusion: minimal });
+    assert.equal(typeof repaired.point.conclusion.updatedAt, 'string');
+    assert.deepEqual(store.getPoint(a.id)?.conclusion, { ...minimal, updatedAt: repaired.point.conclusion.updatedAt });
+    assert.equal(repaired.point.version, before.version + 1);
+    assert.deepEqual(repaired.staledPointIds, [b.id]);
+    assert.equal(store.getPoint(b.id)?.status, 'stale');
+
+    store.updatePoint(b.id, { status: 'done', conclusion });
+    const repeated = await request('PATCH', 'points/' + a.id, { conclusion: minimal });
+    assert.deepEqual(repeated.point.conclusion, repaired.point.conclusion);
+    assert.equal(repeated.point.version, repaired.point.version);
+    assert.deepEqual(repeated.staledPointIds, []);
+    assert.equal(store.getPoint(b.id)?.status, 'done');
+  }
+});
+
+test('PATCH point honors stale code replacement and clearing during prompt invalidation', async t => {
+  const { store, goalId, point, request } = apiFixture(t);
+  const a = point('Source'), b = point('Downstream', a);
+  store.updatePoint(a.id, { status: 'done', conclusion, staleCodes: ['goal_cwd_changed'] });
+  store.updatePoint(b.id, { status: 'done', conclusion, staleCodes: ['task_description_changed'] });
+  const replaced = await request('PATCH', 'points/' + a.id, {
+    prompt: 'Revised', staleCodes: ['goal_description_changed', 'goal_description_changed'],
+  });
+  assert.equal(replaced.point.status, 'stale');
+  assert.deepEqual(replaced.point.staleCodes, ['goal_description_changed']);
+  assert.deepEqual(replaced.staledPointIds, [b.id]);
+  assert.deepEqual(store.getPoint(b.id)?.staleCodes, ['task_description_changed']);
+
+  store.updatePoint(a.id, { status: 'done' });
+  const cleared = await request('PATCH', 'points/' + a.id, { prompt: 'Revised again', staleReason: null });
+  assert.equal(cleared.point.status, 'stale');
+  assert.deepEqual(cleared.point.staleCodes, []);
+  assert.deepEqual(cleared.staledPointIds, []);
+
+  // Moving a completed Point with a native session also records the changed Task context.
+  const task = store.createTask({ goalId, title: 'Second Task' });
+  store.updatePointRuntime(a.id, { status: 'done', nativeSessionId: 'self', sessionVersion: cleared.point.version });
+  const moved = await request('PATCH', 'points/' + a.id, {
+    prompt: 'Revised after moving', taskId: task.id, staleCodes: ['goal_remote_changed'],
+  });
+  assert.equal(moved.point.taskId, task.id);
+  assert.equal(moved.point.nativeSessionId, 'self');
+  assert.deepEqual(moved.point.staleCodes, ['goal_remote_changed', 'task_description_changed']);
+});
+
+test('PATCH point validates inputs without partial writes and commits update + stale propagation atomically', async t => {
+  const { store, goalId, point, request } = apiFixture(t);
+  const a = point('Source'), b = point('Downstream', a);
+  store.updatePoint(a.id, { status: 'done', conclusion });
+  store.updatePoint(b.id, { status: 'done', conclusion });
+  const beforeA = store.getPoint(a.id)!;
+  const beforeB = store.getPoint(b.id)!;
+
+  const otherGoal = store.createGoal({ title: 'Other Goal', cwd: store.dataDir });
+  const otherTask = store.createTask({ goalId: otherGoal.id, title: 'Other Task' });
+  const sameGoalTask = store.createTask({ goalId, title: 'Second Task' });
+
+  for (const invalid of [
+    [],
+    { title: '   ' },
+    { title: 123 },
+    { prompt: 123 },
+    { lockedByHuman: 'yes' },
+    { harness: 'unknown' },
+    { model: 42 },
+    { status: 'bogus' },
+    { staleReason: 1 },
+    { staleCodes: 'goal_description_changed' },
+    { staleCodes: ['bogus'] },
+    { prompt: 'Do not save', staleCodes: ['bogus'] },
+    { taskId: '   ' },
+    { taskId: 'missing-task' },
+    { taskId: otherTask.id },
+    { conclusion: 'not-an-object' },
+    { conclusion: [] },
+    { conclusion: {} },
+    { conclusion: { summary: 123, artifacts: [], highlights: [] } },
+    { conclusion: { summary: 's', artifacts: [], highlights: [1] } },
+    { conclusion: { summary: 's', artifacts: [1], highlights: [] } },
+    { conclusion: { summary: 's', artifacts: [] } },
+    { conclusion: { summary: 's', highlights: [] } },
+    { conclusion: { summary: 's', artifacts: [], highlights: [], updatedAt: 123 } },
+    { conclusion: { summary: 's', artifacts: [], highlights: [], source: 'bogus' } },
+    { pendingQuestion: 'not-an-object' },
+    { pendingQuestion: [] },
+    { pendingQuestion: {} },
+    { pendingQuestion: { question: 123 } },
+    { pendingQuestion: { question: 'Choose?', options: 'yes' } },
+    { pendingQuestion: { question: 'Choose?', options: [1] } },
+    { pendingQuestion: { question: 'Choose?', askedAt: 123 } },
+  ]) {
+    await request('PATCH', 'points/' + a.id, invalid as object, 400);
+  }
+  assert.deepEqual(store.getPoint(a.id), beforeA);
+  assert.deepEqual(store.getPoint(b.id), beforeB);
+
+  // Minimal valid conclusion and pendingQuestion normalize optional fields for downstream readers.
+  const normalizedQuestion = await request('PATCH', 'points/' + b.id, {
+    pendingQuestion: { question: 'Proceed?' },
+  });
+  assert.equal(normalizedQuestion.point.pendingQuestion.question, 'Proceed?');
+  assert.deepEqual(normalizedQuestion.point.pendingQuestion.options, []);
+  assert.equal(typeof normalizedQuestion.point.pendingQuestion.askedAt, 'string');
+  const repeatedQuestion = await request('PATCH', 'points/' + b.id, {
+    pendingQuestion: { question: 'Proceed?' },
+  });
+  assert.equal(repeatedQuestion.point.pendingQuestion.askedAt, normalizedQuestion.point.pendingQuestion.askedAt);
+  await request('PATCH', 'points/' + b.id, { pendingQuestion: null });
+
+  const minimalConclusion = { summary: 'Revised summary', artifacts: ['out.txt'], highlights: ['Key result'] };
+  const normalizedConclusion = await request('PATCH', 'points/' + a.id, { conclusion: minimalConclusion });
+  assert.equal(normalizedConclusion.point.conclusion.summary, 'Revised summary');
+  assert.deepEqual(normalizedConclusion.point.conclusion.artifacts, ['out.txt']);
+  assert.deepEqual(normalizedConclusion.point.conclusion.highlights, ['Key result']);
+  assert.equal(normalizedConclusion.point.conclusion.source, 'human_edit');
+  assert.equal(typeof normalizedConclusion.point.conclusion.updatedAt, 'string');
+  const ctx = await request('GET', 'points/' + b.id + '/context');
+  assert.match(ctx.compiledPrompt, /Key result/);
+
+  // Repeating the same minimal conclusion without updatedAt must not bump version or stale descendants.
+  store.updatePoint(b.id, { status: 'done', conclusion });
+  await new Promise(resolve => setTimeout(resolve, 2));
+  const repeatedConclusion = await request('PATCH', 'points/' + a.id, { conclusion: minimalConclusion });
+  assert.equal(repeatedConclusion.point.version, normalizedConclusion.point.version);
+  assert.equal(repeatedConclusion.point.conclusion.updatedAt, normalizedConclusion.point.conclusion.updatedAt);
+  assert.deepEqual(repeatedConclusion.staledPointIds, []);
+  assert.equal(store.getPoint(b.id)?.status, 'done');
+
+  // Reordered JSON keys in an existing stored conclusion still compare equal (and do not mask prompt self-invalidation).
+  const reordered = {
+    source: 'human_edit' as const,
+    updatedAt: normalizedConclusion.point.conclusion.updatedAt,
+    highlights: ['Key result'],
+    artifacts: ['out.txt'],
+    summary: 'Revised summary',
+  };
+  store.updatePoint(a.id, { status: 'done', conclusion: reordered });
+  const beforeReordered = store.getPoint(a.id)!;
+  const sameReordered = await request('PATCH', 'points/' + a.id, { conclusion: reordered });
+  assert.equal(sameReordered.point.version, beforeReordered.version);
+  assert.deepEqual(sameReordered.staledPointIds, []);
+  const promptWithUnchangedConclusion = await request('PATCH', 'points/' + a.id, {
+    prompt: 'Updated prompt with unchanged conclusion',
+    conclusion: reordered,
+  });
+  assert.equal(promptWithUnchangedConclusion.point.status, 'stale');
+  assert.deepEqual(promptWithUnchangedConclusion.staledPointIds, [b.id]);
+
+  // Reset versions/status before testing rename and rollback.
+  store.updatePoint(a.id, { status: 'done', conclusion });
+  store.updatePoint(b.id, { status: 'done', conclusion });
+  const beforeRenameA = store.getPoint(a.id)!;
+
+  // Title-only rename trims whitespace, ignores client-supplied bumpVersion, preserves staleCodes, and allows same-goal task moves.
+  const renamed = await request('PATCH', 'points/' + a.id, {
+    title: '  Renamed Source  ',
+    taskId: sameGoalTask.id,
+    staleCodes: ['goal_description_changed'],
+    bumpVersion: true,
+  });
+  assert.equal(renamed.point.title, 'Renamed Source');
+  assert.equal(renamed.point.taskId, sameGoalTask.id);
+  assert.deepEqual(renamed.point.staleCodes, ['goal_description_changed']);
+  assert.equal(renamed.point.version, beforeRenameA.version);
+  assert.deepEqual(renamed.staledPointIds, []);
+
+  // A failure during downstream stale propagation rolls back the point update in the same transaction.
+  const snapshotA = store.getPoint(a.id)!;
+  const snapshotB = store.getPoint(b.id)!;
+  const originalUpdatePoint = store.updatePoint.bind(store);
+  let calls = 0;
+  t.mock.method(store, 'updatePoint', (id: string, input: Parameters<TrifoldStore['updatePoint']>[1]) => {
+    if (++calls === 2) throw new Error('Simulated propagation failure');
+    return originalUpdatePoint(id, input);
+  });
+  await request('PATCH', 'points/' + a.id, { prompt: 'Broken mid-transaction' }, 500);
+  assert.deepEqual(store.getPoint(a.id), snapshotA);
+  assert.deepEqual(store.getPoint(b.id), snapshotB);
+});
+
+test('PATCH point with baseUpdatedAt refuses an edit made on an older Point and writes nothing', async t => {
+  const { store, point, request, handle, eventBus } = apiFixture(t);
+  const api = await serveApi(t, handle);
+  const a = point('Source'), b = point('Downstream', a);
+  store.updatePoint(b.id, { status: 'done', conclusion });
+  const patch = async (body: object) => {
+    const res = await fetch(api + '/api/points/' + a.id, { method: 'PATCH', body: JSON.stringify(body) });
+    return { status: res.status, json: await res.json() as { point: Point; error?: string } };
+  };
+  const publish = t.mock.method(eventBus, 'publish');
+
+  // Two edits made on the same Point and sent together: one is saved, the other is refused and handed the saved one.
+  // A title, a brief and a result are each told apart, though a title does not bump `version`.
+  for (const edit of [
+    (text: string) => ({ title: text }),
+    (text: string) => ({ prompt: text }),
+    (text: string) => ({ conclusion: { summary: text, artifacts: [], highlights: [] } }),
+  ]) {
+    const baseUpdatedAt = store.getPoint(a.id)!.updatedAt;
+    publish.mock.resetCalls();
+    const answers = await Promise.all(['First', 'Second'].map(text => patch({ ...edit(text), baseUpdatedAt })));
+    const saved = answers.filter(answer => answer.status === 200);
+    const refused = answers.filter(answer => answer.status === 409);
+    assert.deepEqual([saved.length, refused.length], [1, 1], JSON.stringify(answers));
+    assert.deepEqual(store.getPoint(a.id), saved[0].json.point);
+    assert.deepEqual(refused[0].json.point, saved[0].json.point);
+    assert.match(refused[0].json.error!, /baseUpdatedAt/);
+    assert.notEqual(saved[0].json.point.updatedAt, baseUpdatedAt);
+    assert.equal(publish.mock.callCount(), 1, 'a refused edit changes nothing to announce');
+
+    // The older edit answered late is refused however often it is sent; made again on the saved Point, it is saved.
+    await request('PATCH', 'points/' + a.id, { ...edit('Late'), baseUpdatedAt }, 409);
+    assert.deepEqual(store.getPoint(a.id), saved[0].json.point);
+    await request('PATCH', 'points/' + a.id, { ...edit('Late'), baseUpdatedAt: saved[0].json.point.updatedAt });
+  }
+  assert.equal(store.getPoint(a.id)!.title, 'Late');
+  assert.equal(store.getPoint(a.id)!.prompt, 'Late');
+  assert.equal(store.getPoint(a.id)!.conclusion?.summary, 'Late');
+
+  // A refused brief does not mark the Points built on it stale.
+  store.updatePoint(b.id, { status: 'done', conclusion });
+  const refused = await request('PATCH', 'points/' + a.id, { prompt: 'Refused', baseUpdatedAt: 'not the saved time' }, 409);
+  assert.equal(refused.staledPointIds, undefined);
+  assert.equal(store.getPoint(b.id)!.status, 'done');
+
+  // Any other change to the Point counts, here its lock: the edit was made on a Point that is no longer the saved one.
+  const before = store.getPoint(a.id)!;
+  await request('PATCH', 'points/' + a.id, { lockedByHuman: !before.lockedByHuman });
+  await request('PATCH', 'points/' + a.id, { title: 'On the old lock', baseUpdatedAt: before.updatedAt }, 409);
+
+  // Without the field nothing is compared, as before: the CLI and older pages save over whatever is there.
+  await request('PATCH', 'points/' + a.id, { baseUpdatedAt: 5, title: 'Not a time' }, 400);
+  const plain = await request('PATCH', 'points/' + a.id, { title: 'No base' });
+  assert.equal(plain.point.title, 'No base');
+
+  // Two writes in the same millisecond still get two times, or the second could pass for the first.
+  const times = new Set(Array.from({ length: 50 }, (_, index) => store.updatePoint(a.id, { title: 'T' + index })!.updatedAt));
+  assert.equal(times.size, 50);
+});
+
+test('DELETE edge scopes graph.changed SSE notifications to the deleted edge goal', async t => {
+  const { store, goalId, point, request, eventBus } = apiFixture(t);
+  const a = point('A'), b = point('B', a);
+  const [edge] = store.listEdges(goalId);
+  const otherGoal = store.createGoal({ title: 'Other Goal', cwd: store.dataDir });
+
+  const makeSubscriber = (subscribedGoalId: string) => {
+    const frames: string[] = [];
+    const res = new ServerResponse(new IncomingMessage(new Socket()));
+    t.mock.method(res, 'write', (chunk: string) => { frames.push(chunk); return true; });
+    const unsub = eventBus.subscribe(subscribedGoalId, res);
+    t.after(unsub);
+    return frames;
+  };
+  const targetFrames = makeSubscriber(goalId);
+  const otherFrames = makeSubscriber(otherGoal.id);
+
+  await request('DELETE', 'edges/' + edge.id);
+  assert.equal(store.listEdges(goalId).length, 0);
+  assert.equal(targetFrames.length, 1);
+  const payload = JSON.parse(targetFrames[0].replace(/^data:\s*/, ''));
+  assert.equal(payload.type, 'graph.changed');
+  assert.equal(payload.goalId, goalId);
+  assert.equal(otherFrames.length, 0);
+
+  await request('DELETE', 'edges/' + edge.id, {}, 404);
+  assert.equal(targetFrames.length, 1);
+});
+
+test('Point files stay inside the local Goal and only stream bounded regular files', async t => {
+  const { goalId, goal, store, point, handle } = apiFixture(t);
+  const cwd = join(goal.cwd, 'project');
+  mkdirSync(cwd);
+  store.updateGoal(goalId, { cwd });
+  const base = await serveApi(t, handle) + '/api/points/' + point('Files').id + '/file?path=';
+  const get = (path: string, headers?: Record<string, string>) => fetch(base + encodeURIComponent(path), { headers });
+  const source = join(cwd, 'report 1.js');
+  writeFileSync(source, 'report');
+  for (const name of ['report 1.js', source, fs.realpathSync(source), pathToFileURL(source).href + '#L10']) {
+    const response = await get(name);
+    assert.equal(await response.text(), 'report');
+    assert.match(response.headers.get('content-type')!, /^text\/plain/);
+    assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(response.headers.get('cross-origin-resource-policy'), 'same-origin');
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+  }
+  writeFileSync(join(cwd, 'aA.txt'), 'wrong file');
+  for (const name of ['100%.png', 'a%41.txt', 'notes#1.txt']) {
+    writeFileSync(join(cwd, name), name);
+    assert.equal(await (await get(name)).text(), name);
+  }
+  for (const site of ['cross-site', 'same-site']) {
+    assert.equal((await get(source, { 'Sec-Fetch-Site': site })).status, 403);
+  }
+  for (const name of ['', '\0', 'file://[']) assert.equal((await get(name)).status, 400);
+  writeFileSync(join(goal.cwd, 'private'), 'private');
+  for (const name of ['../private', '../missing', join(goal.cwd, 'project-other', 'private'), 'missing']) {
+    const response = await get(name);
+    assert.equal(response.status, 403);
+    assert.deepEqual(await response.json(), { error: 'Outside workspace' });
+  }
+  assert.equal((await fetch(base + '%2e%2e%2fprivate')).status, 403);
+  mkdirSync(join(cwd, 'folder'));
+  assert.equal((await get('folder')).status, 403);
+  symlinkSync(goal.cwd, join(cwd, 'outside'), 'junction');
+  assert.equal((await get('outside/private')).status, 403);
+  assert.equal((await get('outside/missing')).status, 403);
+  const alias = join(goal.cwd, 'alias');
+  symlinkSync(cwd, alias, 'junction');
+  store.updateGoal(goalId, { cwd: alias });
+  assert.equal(await (await get(source)).text(), 'report');
+  if (process.platform !== 'win32') {
+    symlinkSync('../private', join(cwd, 'escape'));
+    assert.equal((await get('escape')).status, 403);
+    execFileSync('mkfifo', [join(cwd, 'pipe')]);
+    assert.equal((await get('pipe')).status, 403);
+  }
+  writeFileSync(join(cwd, 'large'), '');
+  fs.truncateSync(join(cwd, 'large'), 25 * 1024 * 1024 + 1);
+  assert.equal((await get('large')).status, 413);
+  for (const ext of ['svg', 'html', 'pdf', 'bin']) {
+    writeFileSync(join(cwd, 'out.' + ext), 'sample');
+    const result = await get('out.' + ext);
+    assert.equal(result.status, 200);
+    if (ext === 'pdf') {
+      assert.equal(result.headers.get('content-type'), 'application/pdf');
+      assert.equal(result.headers.has('content-security-policy'), false);
+    } else if (ext === 'svg') {
+      assert.equal(result.headers.get('content-type'), 'image/svg+xml');
+      assert.match(result.headers.get('content-security-policy')!, /sandbox/);
+    } else assert.match(result.headers.get('content-disposition')!, /^attachment/);
+  }
+  store.updateGoal(goalId, { remote: { sshTarget: 'host', remoteCwd: '/work' } });
+  assert.equal((await get(source)).status, 409);
+});
+
+test('static file serving enforces root containment, serves .ttf fonts, and handles read errors', async t => {
+  const { store } = fixture(t);
+  const root = mkdtempSync(join(tmpdir(), 'trifold-static-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const staticDir = join(root, 'web');
+  const siblingDir = join(root, 'web-secret');
+  mkdirSync(join(staticDir, 'assets'), { recursive: true });
+  mkdirSync(siblingDir, { recursive: true });
+  writeFileSync(join(staticDir, 'index.html'), '<!doctype html><title>Trifold</title>');
+  writeFileSync(join(staticDir, 'assets', 'font.ttf'), Buffer.from('TTFDATA'));
+  writeFileSync(join(siblingDir, 'secret.txt'), 'TOP_SECRET');
+  let hasSymlink = false;
+  try {
+    symlinkSync(join(siblingDir, 'secret.txt'), join(staticDir, 'assets', 'escape.txt'));
+    hasSymlink = true;
+  } catch { /* Unprivileged Windows accounts may disallow symlink creation. */ }
+
+  const eventBus = new TrifoldEventBus();
+  const runner = new HarnessRunner({ store, eventBus, cliPath: 'trifold', apiUrl: 'http://127.0.0.1:0' });
+  const server = createServer(createRequestHandler({ store, eventBus, runner, staticDir }));
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
+  const port = (server.address() as { port: number }).port;
+  const base = `http://127.0.0.1:${port}`;
+
+  const home = await fetch(base + '/');
+  assert.equal(home.status, 200);
+  assert.match(home.headers.get('content-type') ?? '', /^text\/html/);
+  assert.match(await home.text(), /Trifold/);
+
+  const font = await fetch(base + '/assets/font.ttf');
+  assert.equal(font.status, 200);
+  assert.equal(font.headers.get('content-type'), 'font/ttf');
+  assert.equal(await font.text(), 'TTFDATA');
+
+  const spa = await fetch(base + '/goals/g_12345678');
+  assert.equal(spa.status, 200);
+  assert.match(await spa.text(), /Trifold/);
+
+  const traversal = await fetch(base + '/..%2fweb-secret/secret.txt');
+  assert.equal(traversal.status, 403);
+  assert.doesNotMatch(await traversal.text(), /TOP_SECRET/);
+
+  const badEncoding = await fetch(base + '/%E0%A4%A');
+  assert.equal(badEncoding.status, 400);
+  await badEncoding.text();
+
+  const nulPath = await fetch(base + '/%00index.html');
+  assert.equal(nulPath.status, 400);
+  await nulPath.text();
+
+  if (hasSymlink) {
+    const escaped = await fetch(base + '/assets/escape.txt');
+    assert.equal(escaped.status, 403);
+    assert.doesNotMatch(await escaped.text(), /TOP_SECRET/);
+  }
+
+  // Filesystem stat errors return a controlled response instead of crashing the server.
+  const originalStatSync = fs.statSync;
+  const statMock = t.mock.method(fs, 'statSync', ((target: fs.PathLike, options?: fs.StatSyncOptions) => {
+    if (String(target).endsWith('too-long-segment')) {
+      throw Object.assign(new Error('ENAMETOOLONG'), { code: 'ENAMETOOLONG' });
+    }
+    return originalStatSync(target, options as never);
+  }) as unknown as typeof fs.statSync);
+  const tooLong = await fetch(base + '/assets/too-long-segment');
+  assert.equal(tooLong.status, 400);
+  assert.deepEqual(await tooLong.json(), { error: 'Invalid path' });
+  statMock.mock.restore();
+  const afterStatErr = await fetch(base + '/');
+  assert.equal(afterStatErr.status, 200);
+  assert.match(await afterStatErr.text(), /Trifold/);
+
+  // Stream read errors before headers return 500 JSON instead of crashing the server.
+  t.mock.method(fs, 'createReadStream', () => {
+    const broken = Object.assign(new EventEmitter(), { destroy() {} });
+    process.nextTick(() => broken.emit('error', Object.assign(new Error('EACCES'), { code: 'EACCES' })));
+    return broken as unknown as ReturnType<typeof fs.createReadStream>;
+  });
+  const readErr = await fetch(base + '/assets/font.ttf');
+  assert.equal(readErr.status, 500);
+  assert.deepEqual(await readErr.json(), { error: 'Failed to read static file' });
 });
 
 test('selectGlobalInboxPoints keeps recent unarchived completion frontiers and orders Option B sections', t => {
@@ -3310,7 +4532,7 @@ test('selectGlobalInboxPoints keeps recent unarchived completion frontiers and o
 
   const snapshot = store.getGoalGraphSnapshot(goal.id, [])!;
   assert.equal(RECENT_DONE_WINDOW_MS, 60 * 60 * 1000);
-  assert.equal(RECENT_DONE_LIMIT_PER_GOAL, 3);
+  assert.equal(RECENT_DONE_PREVIEW_LIMIT, 3);
   const selected = selectGlobalInboxPoints(snapshot, now, RECENT_DONE_WINDOW_MS);
   assert.deepEqual(
     selected.map(entry => `${entry.point.status}:${entry.point.title}`),
@@ -3321,30 +4543,9 @@ test('selectGlobalInboxPoints keeps recent unarchived completion frontiers and o
       'done:Before future gate',
       'done:Rerun native import',
       'done:Rerun source',
-    ],
-  );
-  const uncapped = selectGlobalInboxPoints(snapshot, now, RECENT_DONE_WINDOW_MS, Number.POSITIVE_INFINITY);
-  assert.deepEqual(
-    uncapped.map(entry => `${entry.point.status}:${entry.point.title}`),
-    [
-      'needs_human:Due gate',
-      'failed:Failed child',
-      'running:Running child',
-      'done:Before future gate',
-      'done:Rerun native import',
-      'done:Rerun source',
       'done:Active before archived',
       'done:Step 2',
       'done:Sibling done',
-    ],
-  );
-  const zeroDone = selectGlobalInboxPoints(snapshot, now, RECENT_DONE_WINDOW_MS, 0);
-  assert.deepEqual(
-    zeroDone.map(entry => `${entry.point.status}:${entry.point.title}`),
-    [
-      'needs_human:Due gate',
-      'failed:Failed child',
-      'running:Running child',
     ],
   );
 

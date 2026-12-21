@@ -290,7 +290,7 @@ test('answer passes on one decision for the question that was read', async t => 
   assert.equal(code, 0);
   const result = JSON.parse(stdout);
   assert.deepEqual([result.point.status, result.runId], ['done', null], 'a gate without runs only records the decision');
-  assert.match(store.getPoint(gate)!.conclusion!.summary, /Which one\? → .*A, but "quoted"$/);
+  assert.equal(store.getPoint(gate)!.decisions.at(-1)?.answer, 'A, but "quoted"');
   const again = await cli(answer(old));
   assert.deepEqual([again.code, /already have been answered/.test(again.stderr)], [4, true]);
 });
@@ -403,7 +403,7 @@ console.log(JSON.stringify({ type: 'item.completed', item: { id: '1', type: 'age
   for (const args of [['run', a, '--effort', 'huge'], ['run', a, '--mode', 'x'], ['run'], ['run-ready'],
     ['run', a, '--mode', 'resume'], ['run', a, '--harness', 'dsh', '--effort', 'low'],
     ['run', a, '--harness', 'cursor', '--effort', 'low'],
-    ['run-ready', '--goal', goalId, '--max', '0'], ['auto', goalId], ['stop']]) {
+    ['run-ready', '--goal', goalId, '--max', '0'], ['run-ready', '--goal', goalId, '--max', '17'], ['auto', goalId], ['stop']]) {
     assert.equal((await cli(args)).code, 2, args.join(' '));
   }
   assert.equal((await json('run', a, '--mode', 'resume', '--yes')).code, 2, 'the same checks apply with --yes');
@@ -415,6 +415,16 @@ console.log(JSON.stringify({ type: 'item.completed', item: { id: '1', type: 'age
 
   const full = await json('run-ready', '--goal', store.createGoal({ title: 'Empty', cwd: dir }).id);
   assert.deepEqual([full.code, full.points], [3, []], 'an empty preview is still a preview');
+  // Five ready Points against a limit of 2: the limit holds only while the Goal auto-advances, or when --max sets one.
+  const wide = store.createGoal({ title: 'Wide', cwd: dir, maxConcurrency: 2 });
+  const lane = store.createTask({ goalId: wide.id, title: 'Task' }).id;
+  for (let i = 0; i < 5; i++) store.createPoint({ goalId: wide.id, taskId: lane, title: 'P' + i, prompt: 'P' });
+  const previewed = async (...args: string[]) => (await json('run-ready', '--goal', wide.id, ...args)).points.length;
+  assert.deepEqual([await previewed(), await previewed('--max', '4')], [5, 4]);
+  store.updateGoal(wide.id, { autoAdvance: true });
+  assert.deepEqual([await previewed(), await previewed('--max', '4'), (await json('auto', wide.id, 'on')).points.length], [2, 4, 2]);
+  assert.match((await cli(['auto', wide.id, 'on'])).stdout, /fill up to 2 slots/);
+  store.updateGoal(wide.id, { autoAdvance: false });
   store.updateGoal(goalId, { archived: true });
   assert.equal((await json('auto', goalId, 'on')).code, 1);
   store.updateGoal(goalId, { archived: false });
@@ -438,15 +448,25 @@ test('graph commands build and change a Goal without starting anything', async t
     assert.equal(code, 0, stderr);
     return JSON.parse(stdout);
   };
-  const { goal } = await json(['create-goal', '--title', 'Import', '--cwd', dir, '--description', '-'], 'Brief');
-  assert.deepEqual([store.getGoal(goal.id)?.cwd, store.getGoal(goal.id)?.description], [dir, 'Brief']);
+  const { goal } = await json(['create-goal', '--title', 'Import', '--cwd', dir, '--description', '-', '--max-concurrency', '5'], 'Brief');
+  assert.deepEqual([store.getGoal(goal.id)?.cwd, store.getGoal(goal.id)?.description, store.getGoal(goal.id)?.maxConcurrency], [dir, 'Brief', 5]);
   const ops = [
     { op: 'create_task', tempId: 't', title: 'Work' },
     { op: 'create_point', tempId: 'plan', taskId: 't', title: 'Plan', prompt: 'Plan it', harness: 'claude', model: 'm1' },
     { op: 'create_point', tempId: 'gate', taskId: 't', title: 'Gate', prompt: 'Choose', dependsOn: ['plan'] },
     { op: 'create_point', taskId: 't', title: 'Build', prompt: 'Build it', dependsOn: ['plan', 'gate'] },
   ];
-  const applied = await json(['apply', '--goal', goal.id, '--file', '-'], JSON.stringify(ops));
+  const input = JSON.stringify(ops), file = ['apply', '--goal', goal.id, '--file', '-'];
+  const shown = await cli([...file, '--preview'], {}, input);
+  assert.equal(shown.code, 3);
+  assert.match(shown.stdout, /\+ Point Build in \S+, after Plan, Gate/);
+  assert.equal(store.listPoints(goal.id).length, 0);
+  const preview = JSON.parse((await cli([...file, '--preview', '--json'], {}, input)).stdout);
+  assert.deepEqual([preview.preview, preview.operations, preview.stale], [true, ops.length, []]);
+  assert.equal((await cli([...file, '--preview', '--preview-id', 'x'], {}, input)).code, 2);
+  assert.equal((await cli([...file, '--preview-id', 'v_other'], {}, input)).code, 4);
+  assert.equal(store.listPoints(goal.id).length, 0);
+  const applied = await json([...file, '--preview-id', preview.previewId], input);
   const [plan, gate, build] = applied.points.map((p: { id: string }) => p.id);
 
   await json(['edit', gate, '--gate', '--question', 'Which one?', '--options', 'A| B']);
@@ -465,10 +485,29 @@ test('graph commands build and change a Goal without starting anything', async t
   assert.deepEqual((await json(['edit', applied.tasks[0].id, '--description', 'Changed'])).staledPointIds, [plan]);
   const moved = await json(['move', build, '--goal', store.createGoal({ title: 'Other', cwd: dir }).id]);
   assert.equal(moved.removedEdgeCount, 1);
+
+  // Move an entire Task (preserving internal edges) to another Goal via CLI.
+  const laneGoal = store.createGoal({ title: 'Lane Target', cwd: dir });
+  const laneTask = store.createTask({ goalId: goal.id, title: 'Portable Lane' });
+  const step1 = store.createPoint({ goalId: goal.id, taskId: laneTask.id, title: 'Step 1', prompt: 'one' }).point;
+  const step2 = store.createPoint({ goalId: goal.id, taskId: laneTask.id, title: 'Step 2', prompt: 'two', dependsOn: [step1.id] }).point;
+  const movedTaskRes = await json(['move', laneTask.id, '--goal', laneGoal.id]);
+  assert.equal(movedTaskRes.task.id, laneTask.id);
+  assert.equal(movedTaskRes.task.goalId, laneGoal.id);
+  assert.deepEqual(movedTaskRes.movedPointIds, [step1.id, step2.id]);
+  assert.equal(movedTaskRes.preservedEdgeCount, 1);
+  assert.equal(movedTaskRes.removedEdgeCount, 0);
+  assert.equal(store.getTask(laneTask.id)?.goalId, laneGoal.id);
+  assert.equal(store.listEdges(laneGoal.id).length, 1);
+  // Also verify non-JSON output for moving a Task back.
+  const moveBack = await cli(['move', laneTask.id, '--goal', goal.id]);
+  assert.equal(moveBack.code, 0, moveBack.stderr);
+  assert.match(moveBack.stdout, /Moved Task Portable Lane/);
+  assert.match(moveBack.stdout, /Preserved 1 internal dependencies/);
   await json(['edit', goal.id, '--archive']);
   assert.equal(store.getGoal(goal.id)?.archived, true);
-  await json(['edit', goal.id, '--no-archive', '--max-auto-spawns', '0']);
-  assert.deepEqual([store.getGoal(goal.id)?.archived, store.getGoal(goal.id)?.maxAutoSpawns], [false, 0]);
+  await json(['edit', goal.id, '--no-archive', '--max-auto-spawns', '0', '--max-concurrency', '16']);
+  assert.deepEqual([store.getGoal(goal.id)?.archived, store.getGoal(goal.id)?.maxAutoSpawns, store.getGoal(goal.id)?.maxConcurrency], [false, 0, 16]);
   assert.equal(store.listRunsForGoal(goal.id).length, 0);
 
   const before = store.getGoalGraphSnapshot(goal.id, []);
@@ -482,9 +521,14 @@ test('graph commands build and change a Goal without starting anything', async t
     [['edit', plan, '--question', 'x'], 2, /needs --gate/],
     [['edit', plan, '--gate', '--question', ' '], 2, /needs --gate/],
     [['edit', goal.id, '--max-auto-spawns', '201'], 2, /from 0 to 200/],
+    [['edit', goal.id, '--max-concurrency', '0'], 2, /from 1 to 16/],
+    [['create-goal', '--title', 'X', '--cwd', dir, '--max-concurrency', '17'], 2, /from 1 to 16/],
     [['edit', plan, '--gate', '--question', 'x'], 4, /while it is done/],
     [['edit', 'x_1', '--title', 'x'], 2, /g_\.\.\./],
     [['move', plan], 2, /Usage/],
+    [['move', applied.tasks[0].id], 2, /Usage/],
+    [['move', applied.tasks[0].id, '--goal', goal.id, '--task', applied.tasks[0].id], 2, /Usage/],
+    [['move', goal.id, '--goal', goal.id], 2, /Usage/],
     [['unlink', plan, build], 1, /does not depend/],
   ] as [string[], number, RegExp][]) {
     const result = await cli(args);
@@ -514,7 +558,7 @@ test('delete shows what would be lost and settings changes the defaults', async 
 
   const { permissionMode } = store.getSettings();
   assert.deepEqual((await json('settings', '--effort', 'low', '--model', 'codex=m1', '--model', 'claude=m=2')).settings,
-    { defaultHarness: 'codex', maxAutoSpawns: 20, defaultEffort: 'low', defaultModels: { codex: 'm1', claude: 'm=2' }, permissionMode });
+    { defaultHarness: 'codex', maxAutoSpawns: 20, maxConcurrency: 3, defaultEffort: 'low', defaultModels: { codex: 'm1', claude: 'm=2' }, permissionMode });
   await json('settings', '--model', 'codex=default');
   assert.deepEqual((await json('settings')).settings.defaultModels, { claude: 'm=2' });
   for (const args of [['--effort', 'x'], ['--model', 'm1'], ['--model', 'x=m1'], ['--model', 'dsh=m1']]) {

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { hold, inReach, nearest, reveal, shows, zoomAt } from '../web/src/lib/viewport.ts';
+import { hold, inReach, nearest, reveal, revealWithInput, shows, zoomAt } from '../web/src/lib/viewport.ts';
 
 const pane = { width: 800, height: 600 };
 const card = { x: 700, y: 100, width: 276, height: 124 };
@@ -53,4 +53,18 @@ test('shows counts a card that touches the edge, and not one that crosses it', (
   const view = { x: -700, y: -100, scale: 1 };
   assert.equal(shows(view, card, pane), true);
   assert.equal(shows({ ...view, x: -701 }, card, pane), false);
+});
+
+test('opening details reveals the closest fitting input without zooming or sacrificing the selection', () => {
+  const view = { x: -100, y: 0, scale: 1 };
+  const selected = { ...card, x: 380, width: 250 };
+  const input = { ...selected, x: 4 };
+  const far = { ...input, y: 980 };
+  const laptop = { width: 730, height: 600 };
+  const both = revealWithInput(view, selected, laptop, [far, { ...input, x: -20 }, input]);
+  assert.deepEqual(both, { x: 12, y: 0, scale: 1 });
+  assert.equal(revealWithInput(both, selected, laptop, [input]), both);
+  assert.equal(revealWithInput(view, selected, laptop, [far]), view);
+  const narrow = { ...laptop, width: 510 };
+  assert.deepEqual(revealWithInput(view, selected, narrow, [input]), reveal(view, selected, narrow));
 });

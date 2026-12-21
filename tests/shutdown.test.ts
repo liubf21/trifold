@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -19,12 +19,17 @@ const root = join(import.meta.dirname, '..');
 //   orphan-child leader exits on SIGTERM; the child ignores it and holds no pipe
 //   own-group    like the real CLIs: the child has its own process group and the leader stops it on SIGTERM
 //   finishes     leader completes normally right away; the child ignores SIGTERM and holds no pipe
+//   probe-hangs  the startup `--version` probe never answers and leaves an empty file named probe.<pid>
 // Each worker writes its own <pointId>.leader.pid / .child.pid.
 const stubSource = `#!/usr/bin/env node
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
-if (process.argv[2] !== 'exec') process.exit(0);
 const dir = process.env.STUB_DIR, mode = process.env.STUB_MODE;
+if (mode === 'probe-hangs' && process.argv[2] === '--version') {
+  fs.writeFileSync(dir + '/probe.' + process.pid, '');
+  return setInterval(() => {}, 1000);
+}
+if (process.argv[2] !== 'exec') process.exit(0);
 const childIgnores = mode !== 'graceful';
 const child = spawn(process.execPath, ['-e',
   'process.on("SIGTERM", () => { if (!' + childIgnores + ') process.exit(0); }); setInterval(() => {}, 1000);'],
@@ -91,7 +96,8 @@ async function realServer(t: TestContext, mode: string, entry: string[], points 
   const server = first.child, exited = first.done, log = first.text;
   const pidFile = (pointId: string, name: string) => join(dir, `${pointId}.${name}.pid`);
   const pids = (pointId: string) => ['leader', 'child'].map(name => Number(readFileSync(pidFile(pointId, name), 'utf8')));
-  const started = (pointId: string) => existsSync(pidFile(pointId, 'leader')) && existsSync(pidFile(pointId, 'child'));
+  // Not just that the files exist: one read between its creation and its write is empty, and PID 0 never exits.
+  const started = (pointId: string) => ['leader', 'child'].every(name => existsSync(pidFile(pointId, name)) && readFileSync(pidFile(pointId, name), 'utf8'));
   const spare: ChildProcess[] = [];
   t.after(() => {
     server.kill('SIGKILL');
@@ -301,4 +307,16 @@ setInterval(() => {
   assert.equal(store.getPoint(remote)!.status, 'pending');
   assert.equal(existsSync(join(dir, `${remote}.leader.pid`)), false, 'no worker may start');
   assert.equal(store.listRunsForPoint(local)[0].status, 'stopped');
+});
+
+test('a harness probe that never answers does not outlive the server', { timeout: 30000 }, async t => {
+  const s = await realServer(t, 'probe-hangs', ['server/src/index.ts']);
+  let pids: number[] = [];
+  t.after(() => { for (const pid of pids) try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } });
+  const probes = () => readdirSync(s.dir).filter(name => name.startsWith('probe.')).map(name => Number(name.slice(6)));
+  await until(() => (pids = probes()).length > 0, 'a startup probe\n' + s.log());
+  assert.ok(pids.every(alive));
+  s.server.kill('SIGTERM');
+  assert.equal((await s.exited).code, 0, s.log());
+  for (const pid of pids) await gone(pid);
 });

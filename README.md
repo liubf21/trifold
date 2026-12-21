@@ -1,5 +1,7 @@
 **English** | [简体中文](./README-zh-CN.md)
 
+![Trifold — Your agents, one graph.](https://raw.githubusercontent.com/liubf21/trifold/main/docs/assets/trifold-banner-light.webp)
+
 # Trifold
 
 > **A bootloader for silicon life.**
@@ -7,15 +9,35 @@
 [![MIT License](https://img.shields.io/badge/license-MIT-171717.svg)](./LICENSE)
 [![CI](https://github.com/liubf21/trifold/actions/workflows/ci.yml/badge.svg)](https://github.com/liubf21/trifold/actions/workflows/ci.yml)
 
-**Chat was built for humans taking turns. For AI agents tackling complex work, that single thread is the biggest bottleneck.**
+Trifold connects local sessions from Claude Code, Codex and other coding agents in one task graph. Each agent can check the original tool output behind an upstream result. Change a decision and Trifold flags the work that depends on it. [Watch the demo](https://www.youtube.com/watch?v=TyLbg0RUDTc).
 
-Trifold connects local sessions from Claude Code, Codex and other AI tools in a single task graph.
 
-In the demo below, Codex audits webhooks while Antigravity load-tests checkout. When Codex writes the migration runbook, it can read Antigravity’s session directly. You can trace `p99 = 318 ms` in the runbook back to the raw test output, too.
+![Trifold connects Claude Code, Codex and Antigravity in one dependency graph: parallel runs, card trajectories with upstream raw output, human decisions, selective reruns and automatic follow-up tasks](https://raw.githubusercontent.com/liubf21/trifold/main/docs/assets/trifold-demo-en.gif)
 
-![Billing v2 demo: inspect a migration runbook, follow a cross-session read to the checkout benchmark, then revise the webhook audit](https://raw.githubusercontent.com/liubf21/trifold/main/docs/assets/trifold-demo-en.gif)
+[![Watch full demo on YouTube](https://raw.githubusercontent.com/liubf21/trifold/main/docs/assets/trifold-watch-en.svg)](https://www.youtube.com/watch?v=TyLbg0RUDTc)
 
-*Billing v2 · Sample data* — Add one question to the webhook audit: “Could a retry 24 hours later charge the customer twice?” Trifold marks the audit and runbook as stale. **No need to rerun the checkout benchmark.**
+## How we used Trifold to fix Trifold
+
+Panning a graph of 94 cards felt sluggish. **We asked two agents on that very graph to find out why.**
+
+Codex timed the `pointermove` handler in isolation: just **0.1 ms at p95**. Antigravity traced the live page in Chrome, then used Trifold’s `read-session` to check the Codex experiment. The delay came from repeatedly redrawing the canvas, not from handling the pointer events.
+
+The maintainer approved a [two-file fix](https://github.com/liubf21/trifold/commit/81b67c2db021670c0c5eb03be0e70ce33a2d210f). [PR #94](https://github.com/liubf21/trifold/pull/94) changed how the graph renders without rewriting the layout algorithm.
+
+<details>
+<summary>Follow the evidence: what happened when we turned off the grid?</summary>
+
+Antigravity simulated a 50-step drag in Chrome at 12.8% zoom. These timings cover the whole drag. They come from the investigation, not a benchmark of the merged fix.
+
+| Experiment | Elapsed time |
+| --- | ---: |
+| Original canvas | 4,036 ms |
+| Hide the dot grid | 4,063 ms |
+| Keep the grid hidden and give the graph its own compositor layer | 1,251 ms |
+
+Hiding the grid alone didn’t help. The fix **kept the grid** and [moved it on a separate layer](https://github.com/liubf21/trifold/blob/81b67c2db021670c0c5eb03be0e70ce33a2d210f/web/src/styles/trifold.css#L1611-L1622). A reviewer then asked whether zooming in would blur the text. [See the screenshot comparison results](https://github.com/liubf21/trifold/pull/94#discussion_r4976293298).
+
+</details>
 
 ## Quick Start
 
@@ -31,7 +53,7 @@ Your browser opens [the local app](http://127.0.0.1:4319). Keep the terminal run
 
 If you have no goals at startup, Trifold creates **Starter · Add a to-do feature**. Click **Make a choice**, pick a feature and click **Save decision**. **Run ready (2)** means you can now design the user flow and write test cases in parallel. No AI tool or model call is needed to get this far.
 
-The interface follows your browser language. Click the language icon beside **Trifold** to switch between English and 简体中文.
+The interface follows your browser language. Use the language picker at the bottom of the sidebar (or in **Settings**) to switch between English and 简体中文. Open **Overview** in the sidebar to watch running, awaiting-review, failed, and recently completed (last hour) Points across all unarchived Goals.
 
 [**Illustrated guide: finish the example, start your own project and troubleshoot setup**](./docs/getting-started.md) · [Run a checkout](./CONTRIBUTING.md#run-a-local-checkout)
 
@@ -56,7 +78,7 @@ trifold wait --goal "$goal" --timeout 300
 - `npx trifold doctor` checks local prerequisites without starting a server or testing login. Add `--json` for agents.
 - `npx trifold install-skill` writes the optional Skill to `~/.agents/skills/trifold/SKILL.md`, replacing any previous copy. Use `--dir <directory>` to choose the folder containing `SKILL.md`.
 - `npx trifold --no-open --host 127.0.0.1 --port 0 --data-dir ./demo-data` skips the browser, picks a free port and prints the URL. The default data directory is `~/.trifold`. Keep the server on loopback; don't expose it to the public internet.
-- Developing Trifold? `npm start -- --watch` (or `trifold serve --watch`) waits for workers and planners to finish before [reloading the backend](docs/agent-playbook.md#33-safe-rebuild--restart-after-code-edits). Use only with trusted code. Deferred auto-advance can start paid work.
+- Developing Trifold? Start with `trifold serve --supervised` for explicit graceful reloads (`trifold reload --yes`, no file watching), or `npm start -- --watch` (`trifold serve --watch`) to [reload the backend](docs/agent-playbook.md#33-safe-rebuild--restart-after-code-edits) after workers and planners finish. Use only with trusted code. Deferred auto-advance can start paid work.
 
 For regular use, `npm install -g trifold` gives you `trifold`, `trifold doctor` and `trifold install-skill`. The explicit `trifold serve` command stays headless.
 
@@ -97,20 +119,15 @@ Suppose you switch from “Complete multiple tasks” to “Due date reminders�
 
 ### Auto-advance and the portable Skill
 
-[Auto-advance](./docs/agent-playbook.md#13-operator-execution-pattern-parallel-waves--gates) is **off by default**. Enabling it or restarting the server while it is on can start paid work. Eligible workers can [resume automatically](./docs/agent-playbook.md#unattended-recovery) up to twice after temporary failures or interruptions. Archived Tasks and manually stopped Points do not restart automatically. It fills up to three slots per Goal with ready `pending` Points, without a planner call. A failure in an unarchived Task pauses new automatic starts across the Goal; a human gate blocks only its downstream steps while unrelated branches continue. Running agents continue.
+[Auto-advance](./docs/agent-playbook.md#13-operator-execution-pattern-parallel-waves--gates) is **off by default**. Enabling it or restarting the server while it is on can start paid work. Eligible workers can [resume automatically](./docs/agent-playbook.md#unattended-recovery) up to twice after temporary failures or interruptions. Archived Tasks and manually stopped Points do not restart automatically. It keeps up to three ready `pending` Points of a Goal running at once, without a planner call; change the number, 1 to 16, in Goal settings. A failure in an unarchived Task pauses new automatic starts across the Goal; a human gate blocks only its downstream steps while unrelated branches continue. Running agents continue.
 
-`trifold archive-task "$task"` removes a Task from planning and ready waves without stopping live work or losing history. Dependencies still count. Use `trifold restore-task "$task"` to bring it back. Set a Point's preferred effort with `trifold edit "$point" --effort medium`; `--effort default` clears it. Cursor and DSH have no separate effort setting.
+Create, hide or restore Tasks with `trifold create-task`, `trifold archive-task "$task"` and `trifold restore-task "$task"` (active workers can also use these within their own Goal when authorized). Archiving removes a Task from planning and ready waves without stopping live work or losing history; dependencies still count. Set a Point's preferred effort with `trifold edit "$point" --effort medium`; `--effort default` clears it. Cursor and DSH have no separate effort setting.
 
 The [portable Skill](./skills/trifold/SKILL.md) teaches workers how to read evidence, ask a human and report results. See [per-harness paths](./docs/agent-playbook.md#21-worker-skill-and-injected-environment-variables).
 
 ### Native Session Import
 
 If an investigation is already underway, select **Import sessions** in the sidebar to import an eligible local Antigravity, Claude Code, Codex, Cursor or DSH transcript as a Point, inspect past tool calls, and continue the work.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/liubf21/trifold/main/docs/assets/trifold-hero-dark-en.png">
-  <img src="https://raw.githubusercontent.com/liubf21/trifold/main/docs/assets/trifold-hero-en.png" alt="The Billing v2 graph connects a webhook audit, a checkout benchmark, and a rollout decision to one migration runbook">
-</picture>
 
 ## Research Directions
 
