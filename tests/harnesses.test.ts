@@ -2682,6 +2682,45 @@ console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', respo
   assert.ok(savedOk.usage?.ttftMs !== undefined && savedOk.usage.durationMs !== undefined);
 });
 
+test('transient AGY ACP probe error degrades once without poisoning the per-binary cache', async t => {
+  const { apiUrl, goalId, taskId, store, bin } = await httpFixture(t);
+  setEnv(t, 'TRIFOLD_AGY_BIN', bin);
+  const stateFile = bin + '.state';
+  writeFileSync(bin, `#!/usr/bin/env node
+const fs = require('node:fs');
+const readline = require('node:readline');
+if (process.argv[2] !== 'acp') process.exit(0);
+if (fs.readFileSync(${JSON.stringify(stateFile)}, 'utf8').trim() === 'fail') process.exit(1);
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', line => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { fork: {} } } } }));
+  }
+});
+`, { mode: 0o755 });
+
+  const root = store.createPoint({ goalId, taskId, title: 'Root', prompt: 'Seed', harness: 'agy' }).point;
+  store.updatePointRuntime(root.id, {
+    status: 'done', nativeSessionId: 'source-transient', sessionVersion: root.version,
+    conclusion: { summary: 'Done', artifacts: [], highlights: [], updatedAt: new Date().toISOString(), source: 'stream_extract' },
+  });
+  const left = store.createPoint({ goalId, taskId, title: 'Left', prompt: 'A', harness: 'agy', dependsOn: [root.id] }).point;
+  store.createPoint({ goalId, taskId, title: 'Right', prompt: 'B', harness: 'agy', dependsOn: [root.id] });
+
+  writeFileSync(stateFile, 'fail');
+  const first = await (await fetch(`${apiUrl}/api/points/${left.id}/context`)).json() as { sessionStrategy: string; freshReason: string };
+  assert.equal(first.sessionStrategy, 'fresh');
+  assert.equal(first.freshReason, 'fork_unsupported');
+
+  // Same binary (unchanged mtime/size): once the transient failure clears, the next probe succeeds and caches true.
+  writeFileSync(stateFile, 'ok');
+  const second = await (await fetch(`${apiUrl}/api/points/${left.id}/context`)).json() as { sessionStrategy: string; freshReason: string | null };
+  assert.equal(second.sessionStrategy, 'fork_upstream');
+  assert.equal(second.freshReason, null);
+});
+
 function setPlatform(t: TestContext, value: NodeJS.Platform) {
   const original = Object.getOwnPropertyDescriptor(process, 'platform')!;
   Object.defineProperty(process, 'platform', { ...original, value });

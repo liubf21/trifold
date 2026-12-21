@@ -3,6 +3,7 @@ import type { ChildProcess } from 'node:child_process';
 import { accessSync, constants, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import pkg from '../../../package.json' with { type: 'json' };
 import type { HarnessDetectionOptions } from '../../../shared/interfaces.ts';
 import { HARNESSES, REASONING_EFFORTS, supportsSeparateEffort } from '../../../shared/types.ts';
 import type { HarnessKind, HarnessStatus, ReasoningEffort, TrifoldSettings } from '../../../shared/types.ts';
@@ -794,6 +795,8 @@ const inflightProbes = new Map<HarnessKind, { key: string; promise: Promise<RawH
 const agyForkCache = new Map<string, boolean>();
 const agyForkInflight = new Map<string, Promise<boolean>>();
 
+export const ACP_CLIENT_INFO = { name: 'trifold', version: pkg.version } as const;
+
 export function hasAgyAcpForkCapability(msg: Record<string, unknown>): boolean {
   if (typeof msg.method === 'string' || msg.error) return false;
   const result = msg.result as {
@@ -804,16 +807,17 @@ export function hasAgyAcpForkCapability(msg: Record<string, unknown>): boolean {
   return typeof sessionCaps?.fork === 'object' && sessionCaps.fork !== null;
 }
 
-export function parseAgyAcpForkSupport(output: string): boolean {
+export function parseAgyAcpForkSupport(output: string): boolean | null {
   for (const line of output.split('\n')) {
     const trimmed = line.trim();
     if (!trimmed) continue;
     let msg: Record<string, unknown>;
     try { msg = JSON.parse(trimmed) as Record<string, unknown>; } catch { continue; }
     if (typeof msg.method === 'string' || msg.id !== 1) continue;
+    if (msg.error) return null;
     return hasAgyAcpForkCapability(msg);
   }
-  return false;
+  return null;
 }
 
 export function cachedAgyAcpForkSupport(): boolean | null {
@@ -836,15 +840,22 @@ export async function checkAgyAcpFork(): Promise<boolean | null> {
       jsonrpc: '2.0',
       id: 1,
       method: 'initialize',
-      params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'trifold', version: '0.12.0' } },
+      params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: ACP_CLIENT_INFO },
     }) + '\n',
   })
-    .then(parseAgyAcpForkSupport, () => false)
-    .then((supported) => {
-      if (agyForkCache.size >= 16) agyForkCache.clear();
-      agyForkCache.set(key, supported);
-      return supported;
-    })
+    .then(
+      (out) => {
+        const parsed = parseAgyAcpForkSupport(out);
+        if (parsed !== null) {
+          if (agyForkCache.size >= 16) agyForkCache.clear();
+          agyForkCache.set(key, parsed);
+          return parsed;
+        }
+        return false;
+      },
+      // Do not cache probe errors/timeouts so a transient failure cannot stick across later launches.
+      () => false,
+    )
     .finally(() => {
       if (agyForkInflight.get(key) === promise) agyForkInflight.delete(key);
     });

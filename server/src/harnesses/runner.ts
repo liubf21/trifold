@@ -21,7 +21,7 @@ import {
 import { buildDeterministicOrganizePlan, buildOrganizePrompt, validateOrganizePlan } from '../core/session-organizer.ts';
 import { ensureActiveTask, TargetGoalNotFoundError } from '../core/store.ts';
 import {
-  agyModelEffort, cachedAgyAcpForkSupport, checkAgyAcpFork, claudeSandboxError, cursorCliError, cursorSandboxError,
+  ACP_CLIENT_INFO, agyModelEffort, cachedAgyAcpForkSupport, checkAgyAcpFork, claudeSandboxError, cursorCliError, cursorSandboxError,
   detectHarnesses, dshVersionError, harnessCommand, hasAgyAcpForkCapability, resolveEffort, resolveHarnessBin,
   terminateProcess, withHarnessPath,
 } from './detect.ts';
@@ -223,7 +223,7 @@ async function forkAgySession(
         jsonrpc: '2.0',
         id: 1,
         method: 'initialize',
-        params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'trifold', version: '0.12.0' } },
+        params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: ACP_CLIENT_INFO },
       });
     });
   } finally {
@@ -916,10 +916,11 @@ export class HarnessRunner implements HarnessRunnerLike {
     if (!point) throw new Error('Point not found');
     const selectedHarness = args.harness ?? point.harness;
     const targetPointId = point.id;
+    let agyForkSupported = selectedHarness === 'agy' ? cachedAgyAcpForkSupport() : null;
     if (selectedHarness === 'agy' && (args.mode ?? 'auto') === 'auto' &&
-        (args.inheritStrategy ?? 'auto') === 'auto' && cachedAgyAcpForkSupport() === null &&
+        (args.inheritStrategy ?? 'auto') === 'auto' && agyForkSupported === null &&
         store.listEdges(point.goalId).some(e => e.toPointId === targetPointId)) {
-      await checkAgyAcpFork();
+      agyForkSupported = await checkAgyAcpFork();
       this.checkDispatch();
       point = store.getPoint(args.pointId);
       if (!point) throw new Error('Point not found');
@@ -935,12 +936,13 @@ export class HarnessRunner implements HarnessRunnerLike {
     if (goal.remote && !(await this.preflight(goal.remote, [point])).length) {
       throw new WorkerConflictError('SSH launch cancelled');
     }
-    return this.launchPointRun(args, point, goal, applyAnswer, autoResumeOf);
+    return this.launchPointRun(args, point, goal, applyAnswer, autoResumeOf, agyForkSupported);
   }
 
   // No await between validating the checked workspace and claiming the Point.
   private launchPointRun(
     args: Args<'startPointRun'>, selected: Point, checked: Goal, applyAnswer?: ApplyAnswer, autoResumeOf?: Run,
+    agyForkSupported: boolean | null = null,
   ) {
     const { store, eventBus, apiUrl, cliPath } = this.options;
     const { pointId, mode = 'auto', inheritFromPointId, inheritStrategy, extraInstruction } = args;
@@ -971,7 +973,7 @@ export class HarnessRunner implements HarnessRunnerLike {
     const compilePlan = (target: Point) => planPointContext({
       goal, task, point: target, allPoints: store.listPoints(goalId), edges: store.listEdges(goalId),
       previousRuns: store.listRunsForPoint(pointId), apiUrl, cliPath, harness, mode, inheritFromPointId, inheritStrategy, extraInstruction,
-      agyForkSupported: harness === 'agy' ? cachedAgyAcpForkSupport() : null,
+      agyForkSupported: harness === 'agy' ? (agyForkSupported ?? cachedAgyAcpForkSupport()) : null,
       autoResumeOf,
     });
     const preview = compilePlan(current);
@@ -1499,9 +1501,10 @@ export class HarnessRunner implements HarnessRunnerLike {
       };
     };
     let eligible = wave.candidates;
-    if (cachedAgyAcpForkSupport() === null &&
+    let agyForkSupported = cachedAgyAcpForkSupport();
+    if (agyForkSupported === null &&
         eligible.some(p => p.harness === 'agy' && wave.edges.some(e => e.toPointId === p.id))) {
-      await checkAgyAcpFork();
+      agyForkSupported = await checkAgyAcpFork();
       if (this.shutdownPromise) return report([]);
       wave = select();
       if (wave.pausedReason) return report([]);
@@ -1518,7 +1521,7 @@ export class HarnessRunner implements HarnessRunnerLike {
     const startedRuns: Run[] = [];
     for (const point of eligible) {
       try {
-        startedRuns.push(this.launchPointRun({ pointId: point.id }, point, goal).run);
+        startedRuns.push(this.launchPointRun({ pointId: point.id }, point, goal, undefined, undefined, agyForkSupported).run);
       } catch (error) {
         if (!automatic) throw error;
         console.error('Auto-advance failed to start point', point.id, error);
