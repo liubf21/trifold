@@ -88,7 +88,12 @@ import { PointDrawer, type LiveStream } from './components/PointDrawer.tsx';
 import { RemoteFiles } from './components/PointFile.tsx';
 import { RunProgressProvider } from './components/RunProgress.tsx';
 import { ImportSessionModal, type ImportMode, type ImportSelection } from './components/ImportSessionModal.tsx';
-import { CreatePointModal } from './components/CreatePointModal.tsx';
+import {
+  CreatePointModal,
+  createInitialPointDraft,
+  hasUnsavedCreateDraft,
+  type CreatePointDraft,
+} from './components/CreatePointModal.tsx';
 import { SettingsModal, type SettingsTab } from './components/SettingsModal.tsx';
 import { keptOps, previewGraph, withTempIds, type RemovedItems } from './lib/plan-preview.ts';
 import { PlanReview } from './components/PlanReview.tsx';
@@ -188,11 +193,9 @@ export function App() {
   const compact = useSyncExternalStore(subscribeCompactDesktop, () => compactDesktop.matches);
   // Closed until asked for, except where an empty Goal needs somewhere to start.
   const [goalModal, setGoalModal] = useState<{ goal?: Goal; focusBackground?: boolean } | null>(null);
-  const [createPointModal, setCreatePointModal] = useState<{
-    open: boolean;
-    taskId?: string | null;
-    continueFromPointId?: string | null;
-  }>({ open: false });
+  const createFocusSeqRef = useRef(0);
+  const createConfirmingRef = useRef(false);
+  const [createPointDraft, setCreatePointDraft] = useState<CreatePointDraft | null>(null);
   const [importMode, setImportMode] = useState<ImportMode | null>(null);
   const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(null);
   const [movingTaskId, setMovingTaskId] = useState<string | null>(null);
@@ -328,6 +331,7 @@ export function App() {
   useEffect(() => {
     setJumpBackStack([]);
     setFocusedTaskId(null);
+    setCreatePointDraft(null);
     setSnapshot(null);
     setGraphError(null);
     if (selectedGoalId) void refreshGraph(selectedGoalId);
@@ -483,15 +487,11 @@ export function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
       if (document.querySelector(':popover-open')) return;
-      // Escape while rewriting an item must not throw the whole plan away.
-      if (e.target instanceof Element && e.target.closest('.tf-plan-review')) return;
+      // Escape while rewriting an item or composing a Point must not close the drawer or plan underneath.
+      if (e.target instanceof Element && e.target.closest('.tf-plan-review, .tf-create-dock')) return;
       if (importMode || goalModal) return; // The native dialog handles Escape and guards in-flight writes.
       if (settingsTab) {
         setSettingsTab(null);
-        return;
-      }
-      if (createPointModal.open) {
-        setCreatePointModal({ open: false });
         return;
       }
       if (selectedPointId) {
@@ -506,7 +506,7 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [importMode, goalModal, settingsTab, createPointModal.open, selectedPointId, selectedGoalId, planDrafts, navigate]);
+  }, [importMode, goalModal, settingsTab, selectedPointId, selectedGoalId, planDrafts, navigate]);
 
   // Derived graph collections
   const starter = showEnglishStarter(snapshot?.goal);
@@ -794,6 +794,63 @@ export function App() {
     }
   };
 
+  const activeCreateDraft =
+    createPointDraft && createPointDraft.goalId === selectedGoalId ? createPointDraft : null;
+
+  const openCreatePoint = async (
+    opts: { taskId?: string | null; continueFromPointId?: string | null } = {},
+  ) => {
+    const goalId = selectedGoalId;
+    if (!goalId || createConfirmingRef.current) return;
+    if (activeView === 'global') navigate({ view: 'graph' });
+    const nextContinueId = opts.continueFromPointId ?? null;
+    const nextContinuePoint = nextContinueId
+      ? (points.find((p) => p.id === nextContinueId) ?? null)
+      : null;
+    const nextTaskId = opts.taskId ?? nextContinuePoint?.taskId ?? null;
+    const current = createPointDraft && createPointDraft.goalId === goalId ? createPointDraft : null;
+
+    if (current) {
+      const sameTarget =
+        current.continueFromPointId === nextContinueId &&
+        (nextContinueId !== null || nextTaskId === null || current.taskId === nextTaskId);
+      if (sameTarget) {
+        const focusToken = ++createFocusSeqRef.current;
+        setCreatePointDraft((prev) =>
+          prev && prev.goalId === goalId ? { ...prev, minimized: false, focusToken } : prev,
+        );
+        return;
+      }
+      if (hasUnsavedCreateDraft(current)) {
+        createConfirmingRef.current = true;
+        try {
+          const ok = await confirmAction(
+            tr('替换当前未保存草稿？'),
+            tr('替换草稿'),
+            nextContinuePoint
+              ? tr('当前窗口有未保存内容，切换到续接「{0}」会清空现有草稿。', nextContinuePoint.title)
+              : tr('当前窗口有未保存内容，打开新的创建表单会清空现有草稿。'),
+          );
+          if (!ok) return;
+        } finally {
+          createConfirmingRef.current = false;
+        }
+        if (currentGoalId.current !== goalId) return;
+      }
+    }
+
+    const focusToken = ++createFocusSeqRef.current;
+    setCreatePointDraft(
+      createInitialPointDraft({
+        goalId,
+        tasks: activeTasks,
+        defaultTaskId: nextTaskId,
+        continueFromPoint: nextContinuePoint,
+        focusToken,
+      }),
+    );
+  };
+
   const handleCreatePoint = async (data: {
     taskId?: string;
     newTaskTitle?: string;
@@ -807,16 +864,17 @@ export function App() {
     autoRun?: boolean;
     images: File[];
   }) => {
-    if (!selectedGoalId) return;
+    const goalId = selectedGoalId;
+    if (!goalId) return;
     try {
       let targetTaskId = data.taskId;
       if (!targetTaskId) {
-        const { task } = await createTask(selectedGoalId, {
+        const { task } = await createTask(goalId, {
           title: data.newTaskTitle || tr('默认任务'),
         });
         targetTaskId = task.id;
       }
-      const res = await createPoint(selectedGoalId, {
+      const res = await createPoint(goalId, {
         taskId: targetTaskId,
         title: data.title,
         prompt: data.prompt,
@@ -837,8 +895,10 @@ export function App() {
           pushToast(tr('探索点已创建，但启动运行失败：{0}', getErrorMessage(runErr)), 'error');
         }
       }
-      await refreshGraph(selectedGoalId, { silent: true });
-      handleSelectPoint(res.point.id, started ? 'session' : 'overview');
+      await refreshGraph(goalId, { silent: true });
+      if (currentGoalId.current === goalId) {
+        handleSelectPoint(res.point.id, started ? 'session' : 'overview');
+      }
     } catch (err) {
       pushToast(tr('创建探索点失败：{0}', getErrorMessage(err)), 'error');
       throw err;
@@ -1313,9 +1373,10 @@ export function App() {
           setMovingTaskId(taskId);
         }}
         onDeleteTask={handleDeleteTask}
-        onOpenCreatePoint={(taskId) =>
-          setCreatePointModal({ open: true, taskId })
-        }
+        onOpenCreatePoint={(taskId) => {
+          setSidebarOpen(false);
+          void openCreatePoint({ taskId });
+        }}
         onOpenImportSession={() => {
           setSidebarOpen(false);
           setImportMode('organize');
@@ -1553,7 +1614,7 @@ export function App() {
                 >
                   <button type="button" className="tf-btn tf-btn-primary"
                     disabled={snapshot?.goal.id !== selectedGoalId}
-                    onClick={() => setCreatePointModal({ open: true, taskId: focusedTaskId })}>
+                    onClick={() => void openCreatePoint({ taskId: focusedTaskId })}>
                     <Plus size={16} />
                     <span>{tr('新建点')}</span>
                   </button>
@@ -1582,12 +1643,9 @@ export function App() {
                   focusedTaskId={focusedTaskId}
                   onSelectPoint={(id, tab) => planGraph ? (setPlanFocus(id), setPlanOpen(true)) : handleSelectPoint(id, tab)}
                   onClearSelection={() => planGraph ? setPlanFocus(null) : (navigate({ point: null }), setJumpBackStack([]))}
-                  onOpenCreatePoint={(taskId) =>
-                    setCreatePointModal({ open: true, taskId })
-                  }
+                  onOpenCreatePoint={(taskId) => void openCreatePoint({ taskId })}
                   onContinuePoint={(point) =>
-                    setCreatePointModal({
-                      open: true,
+                    void openCreatePoint({
                       taskId: point.taskId,
                       continueFromPointId: point.id,
                     })
@@ -1717,8 +1775,7 @@ export function App() {
                   onRunPoint={handleRunPoint}
                   onStopPoint={handleStopPoint}
                   onContinuePoint={(point) =>
-                    setCreatePointModal({
-                      open: true,
+                    void openCreatePoint({
                       taskId: point.taskId,
                       continueFromPointId: point.id,
                     })
@@ -1734,28 +1791,36 @@ export function App() {
         </div>
       </main>
 
-      {/* Modals */}
-      {createPointModal.open && (
-        <div inert={settingsTab !== null}>
-          <CreatePointModal
-            checking={refreshingHealth}
-            checkFailed={Boolean(healthError)}
-            onOpenHarnesses={() => setSettingsTab('harnesses')}
-            tasks={activeTasks}
-            points={activePoints}
-            harnesses={health?.harnesses ?? []}
-            defaultHarness={health?.settings?.defaultHarness}
-            defaultEffort={health?.settings?.defaultEffort ?? 'high'}
-            defaultTaskId={createPointModal.taskId}
-            continueFromPoint={
-              createPointModal.continueFromPointId
-                ? points.find((p) => p.id === createPointModal.continueFromPointId) ?? null
-                : null
-            }
-            onClose={() => setCreatePointModal({ open: false })}
-            onCreate={handleCreatePoint}
-          />
-        </div>
+      {/* Modals & Floating Composer */}
+      {activeCreateDraft && activeView !== 'global' && (
+        <CreatePointModal
+          draft={activeCreateDraft}
+          inert={settingsTab !== null}
+          checking={refreshingHealth}
+          checkFailed={Boolean(healthError)}
+          onOpenHarnesses={() => setSettingsTab('harnesses')}
+          tasks={activeTasks}
+          points={activePoints}
+          harnesses={health?.harnesses ?? []}
+          defaultHarness={health?.settings?.defaultHarness}
+          defaultEffort={health?.settings?.defaultEffort ?? 'high'}
+          continueFromPoint={
+            activeCreateDraft.continueFromPointId
+              ? points.find((p) => p.id === activeCreateDraft.continueFromPointId) ?? null
+              : null
+          }
+          onUpdateDraft={(updater) =>
+            setCreatePointDraft((prev) => (prev && prev.goalId === selectedGoalId ? updater(prev) : prev))
+          }
+          onToggleMinimize={(minimized) => {
+            const focusToken = minimized ? activeCreateDraft.focusToken : ++createFocusSeqRef.current;
+            setCreatePointDraft((prev) =>
+              prev && prev.goalId === selectedGoalId ? { ...prev, minimized, focusToken } : prev,
+            );
+          }}
+          onClose={() => setCreatePointDraft(null)}
+          onCreate={handleCreatePoint}
+        />
       )}
 
       {goalModal && (
