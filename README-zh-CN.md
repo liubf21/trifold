@@ -129,11 +129,6 @@ Trifold 的设计建立在下面四个判断上：
 
 如果排查或开发已经进行到一半，可点击侧栏的 **导入原生 Session**，把 Antigravity、Claude Code、Codex、Cursor 或 DSH 的可用历史会话整理为目标，回看记录或接着做。
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/liubf21/trifold/main/docs/assets/trifold-hero-dark.png">
-  <img src="https://raw.githubusercontent.com/liubf21/trifold/main/docs/assets/trifold-hero.png" alt="Billing v2 任务图：Webhook 审查、结账压测和灰度决策共同支撑一份迁移手册">
-</picture>
-
 ## 研究方向
 
 Trifold 既是可直接使用的本地工具，也是验证“图式 Agent 范式”的开放实验场。核心研究议题同步在 GitHub Issues 中公开讨论：
