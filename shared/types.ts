@@ -61,9 +61,35 @@ export function isStaleCode(value: unknown): value is StaleCode {
 
 export type RunStatus = 'running' | 'done' | 'failed' | 'stopped' | 'interrupted';
 
+export const REMOTE_EXECUTION_MODES = ['local-ssh', 'remote-harness'] as const;
+export type RemoteExecutionMode = (typeof REMOTE_EXECUTION_MODES)[number];
+
+export function isRemoteExecutionMode(value: unknown): value is RemoteExecutionMode {
+  return (REMOTE_EXECUTION_MODES as readonly unknown[]).includes(value);
+}
+
+/** Harnesses supported directly on a remote host in `remote-harness` mode. */
+export const REMOTE_HARNESS_KINDS = ['codex'] as const;
+
+export function supportsRemoteHarness(harness: HarnessKind): boolean {
+  return (REMOTE_HARNESS_KINDS as readonly HarnessKind[]).includes(harness);
+}
+
 export interface GoalRemoteConfig {
   sshTarget: string;
   remoteCwd: string;
+  /** Defaults to `'local-ssh'` when omitted. */
+  executionMode?: RemoteExecutionMode;
+}
+
+export function effectiveRemoteExecutionMode(
+  remote: Pick<GoalRemoteConfig, 'executionMode'> | null | undefined,
+): RemoteExecutionMode {
+  return remote?.executionMode ?? 'local-ssh';
+}
+
+export function isRemoteHarnessGoal(goal: Pick<Goal, 'remote'> | null | undefined): boolean {
+  return Boolean(goal?.remote && effectiveRemoteExecutionMode(goal.remote) === 'remote-harness');
 }
 
 export interface SshHostEntry {
@@ -78,14 +104,25 @@ export interface SshDirectoryListing {
   truncated: boolean;
 }
 
+export interface RemoteHarnessProbe {
+  harness: HarnessKind;
+  supported: boolean;
+  available: boolean;
+  binaryPath?: string | null;
+  version?: string | null;
+  error?: string;
+}
+
 export interface SshTestResult {
   ok: boolean;
   sshTarget: string;
   remoteCwd: string;
+  executionMode?: RemoteExecutionMode;
   resolvedRemoteCwd?: string;
   error?: string;
   latencyMs: number;
   reuse?: 'available' | 'configured' | 'disabled' | 'unknown';
+  remoteHarness?: RemoteHarnessProbe;
 }
 
 export const AUTO_SPAWNS = { min: 0, default: 20, max: 200 } as const;

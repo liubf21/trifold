@@ -23,7 +23,7 @@ if (isMain && !node.ok) {
 }
 // Node refuses to strip TypeScript inside node_modules. A checkout uses source even after packing.
 const ext = existsSync(new URL('../shared/types.ts', import.meta.url)) ? 'ts' : 'js';
-const { HARNESSES, REASONING_EFFORTS } = await import(`../shared/types.${ext}`);
+const { HARNESSES, isRemoteExecutionMode, REASONING_EFFORTS, REMOTE_EXECUTION_MODES } = await import(`../shared/types.${ext}`);
 const { id, request } = await import(`../server/src/cli/client.${ext}`);
 const { version } = createRequire(import.meta.url)('../package.json');
 
@@ -33,7 +33,7 @@ const usage = `Usage: trifold [--host <host>] [--port <port>] [--data-dir <dir>]
   --supervised  Run under a reload supervisor for explicit graceful reload (\`trifold reload --yes\` or SIGHUP)
   --watch       Also watch backend files and reload after workers and planners finish
   --help | --version
-  doctor [--json] [--ssh <target> [--remote-cwd <dir>]]  Check local setup; SSH is opt-in
+  doctor [--json] [--ssh <target> [--remote-cwd <dir>] [--remote-mode local-ssh|remote-harness]]  Check local setup; SSH is opt-in
   reload [--yes] [--wait [--timeout <seconds>]] [--json]  Drain active work and reload a supervised server
   status [--goal <id>] [--json]  Show what is running and what needs you
   wait --goal <id> [--after <cursor>] [--timeout <seconds>] [--json]
@@ -46,12 +46,13 @@ const usage = `Usage: trifold [--host <host>] [--port <port>] [--data-dir <dir>]
   auto <goalId> on|off [--yes]  Start every later Point automatically, or stop doing so
   stop <pointId>  Stop a live run
        run, run-ready and auto on use quota. Without --yes they only show what would start.
-  create-goal --title '...' --cwd <dir> [--ssh <target> --remote-cwd <dir>] [--description '...'] [--max-auto-spawns N]
-              [--max-concurrency N]
+  create-goal --title '...' [--cwd <dir>] [--ssh <target> --remote-cwd <dir> [--remote-mode local-ssh|remote-harness]]
+              [--description '...'] [--max-auto-spawns N] [--max-concurrency N]
   apply --goal <id> --file <ops.json | -> [--preview | --preview-id <id>]  Change the graph in one step
        --preview only shows the effect. --preview-id applies it, unless the graph has changed since.
   edit <goalId> [--title] [--description] [--max-auto-spawns N] [--max-concurrency N] [--archive | --no-archive]
-                [--pin | --no-pin] [--cwd <dir>]
+                [--pin | --no-pin] [--cwd <dir>] [--ssh <target>] [--remote-cwd <dir>]
+                [--remote-mode local-ssh|remote-harness] [--clear-remote]
   archive-task <taskId> | restore-task <taskId>
   edit <taskId> [--title] [--description]
   edit <pointId> [--title] [--prompt] [--harness] [--model] [--effort <level|default>] [--lock | --no-lock]
@@ -242,14 +243,21 @@ function checkMcp() {
 }
 
 function formatDoctor({ ok, node, harnesses, mcp, ssh }) {
+  const sshLine = !ssh
+    ? 'SSH reuse: not checked. Use --ssh <target> to test a trusted host.'
+    : ssh.executionMode === 'remote-harness'
+      ? ssh.ok
+        ? `SSH (remote-harness): ${ssh.latencyMs} ms; remote ${ssh.remoteHarness?.harness ?? 'codex'} ${ssh.remoteHarness?.version ?? '-'} (${ssh.remoteHarness?.binaryPath ?? '-'})`
+        : `SSH (remote-harness) failed: ${ssh.error || 'Check BatchMode authentication, remote directory, and remote codex CLI.'}`
+      : ssh.ok
+        ? `SSH: ${ssh.latencyMs} ms; reuse: ${ssh.reuse}`
+        : 'SSH failed. Check BatchMode authentication and the remote directory.';
   const lines = [
     `Node ${node.version} | workspace-write prerequisites: ${ok ? 'passed' : 'not met'} (not a test run)`,
     ...harnesses.map(h => `${h.kind} ${h.version ?? '-'}: sandbox ${h.sandbox}; Skill ${h.skillInstalled ? 'found' : 'missing'}` +
       (h.detail ? '. ' + h.detail : '')),
     mcp.ok ? `MCP stdio: ${mcp.toolCount} tools (client registration not checked)` : 'MCP stdio failed. Check trifold mcp.',
-    !ssh ? 'SSH reuse: not checked. Use --ssh <target> to test a trusted host.'
-      : ssh.ok ? `SSH: ${ssh.latencyMs} ms; reuse: ${ssh.reuse}`
-      : 'SSH failed. Check BatchMode authentication and the remote directory.',
+    sshLine,
   ];
   if (harnesses.some(h => !h.skillInstalled)) {
     lines.push('Optional: trifold install-skill (Claude Code: add --dir .claude/skills/trifold).');
@@ -258,18 +266,42 @@ function formatDoctor({ ok, node, harnesses, mcp, ssh }) {
 }
 
 async function doctor(argv) {
-  const { values } = parseArgs({ args: argv, options: { json: { type: 'boolean' }, ssh: string, 'remote-cwd': string } });
-  const { ssh: sshTarget, 'remote-cwd': remoteCwd = '~' } = values;
+  const { values } = parseArgs({
+    args: argv,
+    options: { json: { type: 'boolean' }, ssh: string, 'remote-cwd': string, 'remote-mode': string },
+  });
+  const { ssh: sshTarget, 'remote-cwd': remoteCwd = '~', 'remote-mode': remoteMode } = values;
+  if (remoteMode !== undefined) {
+    if (sshTarget === undefined) throw new Error('--remote-mode requires --ssh');
+    if (!isRemoteExecutionMode(remoteMode)) {
+      throw new Error(`--remote-mode must be one of: ${REMOTE_EXECUTION_MODES.join(', ')}`);
+    }
+  }
   let ssh = null;
+  const isRemoteHarness = remoteMode === 'remote-harness';
   if (sshTarget !== undefined) {
     const { testSshWorkspace } = await import(`../server/src/harnesses/ssh.${ext}`);
-    const { ok, latencyMs, reuse } = await testSshWorkspace({ sshTarget, remoteCwd }, { diagnoseReuse: true });
-    ssh = { ok, latencyMs, reuse };
+    const check = await testSshWorkspace(
+      { sshTarget, remoteCwd, ...(isRemoteHarness ? { executionMode: 'remote-harness' } : {}) },
+      { diagnoseReuse: !isRemoteHarness },
+    );
+    ssh = isRemoteHarness
+      ? {
+          ok: check.ok,
+          executionMode: check.executionMode ?? 'remote-harness',
+          latencyMs: check.latencyMs,
+          ...(check.resolvedRemoteCwd && { resolvedRemoteCwd: check.resolvedRemoteCwd }),
+          ...(check.remoteHarness && { remoteHarness: check.remoteHarness }),
+          ...(check.error && { error: check.error }),
+        }
+      : { ok: check.ok, latencyMs: check.latencyMs, reuse: check.reuse };
   } else if (values['remote-cwd'] !== undefined) {
     throw new Error('--remote-cwd requires --ssh');
   }
-  const harnesses = await Promise.all(HARNESSES.map(kind => checkHarness(kind, ssh !== null)));
-  const ok = (!ssh || ssh.ok) && harnesses.some(h => h.sandbox === 'eligible');
+  const harnesses = await Promise.all(HARNESSES.map(kind => checkHarness(kind, ssh !== null && !isRemoteHarness)));
+  const ok = isRemoteHarness
+    ? Boolean(ssh?.ok)
+    : (!ssh || ssh.ok) && harnesses.some(h => h.sandbox === 'eligible');
   const report = { ok, node, harnesses, mcp: checkMcp(), ssh };
   console.log(values.json ? JSON.stringify(report, null, 2) : formatDoctor(report));
   if (!ok) process.exitCode = 1;

@@ -79,3 +79,17 @@ test('floating create point dock labels exist in English dictionary', () => {
     assert.ok(dict[key], `missing English translation for ${key}`);
   }
 });
+
+test('remote-harness UI labels exist in English dictionary', () => {
+  for (const key of [
+    '远端执行方式',
+    '本机执行器 + SSH',
+    '远端直接运行执行器',
+    '远端 Codex {0} 就绪',
+    '远端执行器 · {0}:{1}',
+    '远端执行模式当前仅支持 Codex，请切换执行器为 Codex 或将目标改为本机 SSH 模式。',
+    '在远端主机直接运行 Codex，不依赖本机安装的执行器。',
+  ]) {
+    assert.ok(dict[key], `missing English translation for: ${key}`);
+  }
+});

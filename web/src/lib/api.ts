@@ -139,7 +139,7 @@ export function fetchSshDirectories(body: GoalRemoteConfig): Promise<SshDirector
   });
 }
 
-export function testSshConnection(body: GoalRemoteConfig): Promise<SshTestResult> {
+export function testSshConnection(body: GoalRemoteConfig & { harness?: HarnessKind }): Promise<SshTestResult> {
   return requestJson<SshTestResult>('/api/system/test-ssh', {
     method: 'POST',
     body: JSON.stringify(body),

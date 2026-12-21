@@ -214,6 +214,7 @@ export interface StoreLike {
   updatePoint(id: string, input: UpdatePointInput): Point | null;
   movePoint(pointId: string, input: MovePointInput): MovePointResult | null;
   updatePointRuntime?(id: string, input: UpdatePointRuntimeInput): Point | null;
+  detachGoalNativeSessions?(goalId: string): number;
   deletePoint(id: string): boolean;
 
   listEdges(goalId: string): Edge[];

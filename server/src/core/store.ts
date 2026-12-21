@@ -892,6 +892,20 @@ export class TrifoldStore implements StoreLike {
     ], patch.bumpVersion);
   }
 
+  /** Detach inheritable native session pointers across a Goal while preserving lastRunId and Run history. */
+  detachGoalNativeSessions(goalId: string): number {
+    return this.transaction(() => {
+      const timestamp = now();
+      const result = this.db.prepare(`
+        UPDATE points
+        SET nativeSessionId = NULL, nativeSessionPath = NULL, sessionVersion = NULL,
+            updatedAt = MAX(?, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', updatedAt, '+0.001 seconds'), ''))
+        WHERE goalId = ? AND (nativeSessionId IS NOT NULL OR nativeSessionPath IS NOT NULL OR sessionVersion IS NOT NULL)
+      `).run(timestamp, goalId);
+      return Number(result.changes);
+    });
+  }
+
   deletePoint(key: string): boolean {
     return this.deleteWithRuns('points', key);
   }

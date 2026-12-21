@@ -2,14 +2,17 @@ import { readFileSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
-import { archivedTaskIds, AUTO_SPAWNS, CONCURRENCY, HARNESSES, parseAutoSpawnLimit, parseConcurrencyLimit, REASONING_EFFORTS } from '../../../shared/types.ts';
+import {
+  AUTO_SPAWNS, CONCURRENCY, effectiveRemoteExecutionMode, HARNESSES, isRemoteHarnessGoal,
+  parseAutoSpawnLimit, parseConcurrencyLimit, REASONING_EFFORTS, REMOTE_EXECUTION_MODES, supportsRemoteHarness,
+} from '../../../shared/types.ts';
 import type {
   Edge, Goal, GoalGraphSnapshot, GraphPatchOp, GoalUsageSummary, HarnessKind, Point, PointContextPlan, Run, Task, TrifoldSettings,
 } from '../../../shared/types.ts';
 import { assessGoal, isCursor } from '../core/attention.ts';
 import type { GoalAttention } from '../core/attention.ts';
-import { stoppedByPerson } from '../../../shared/ready-points.ts';
-import { getDownstreamPointIds, getReadyPoints } from '../core/graph.ts';
+import { remoteHarnessCandidateError } from '../../../shared/ready-points.ts';
+import { getDownstreamPointIds } from '../core/graph.ts';
 import { apiBase, CliError, connect, EXIT, id, request } from './client.ts';
 
 const string = { type: 'string' } as const;
@@ -28,7 +31,9 @@ function formatGoal(view: GoalAttention) {
   return [
     `${goal.title} (${goal.id}): ${reason ?? phase}, ${progress.done}/${progress.total} done, ` +
       `auto-advance ${goal.autoAdvance ? 'on' : 'off'}`,
-    `Workspace: ${goal.cwd}`,
+    isRemoteHarnessGoal(goal)
+      ? `Workspace: ${goal.remote!.sshTarget}:${goal.remote!.remoteCwd} (remote-harness)`
+      : `Workspace: ${goal.cwd}`,
     ...list('Settled since the cursor', view.resolved, p => ` [${p.status}]` + detail(p.outcome)),
     ...list('Needs a decision', view.needsHuman, p => detail(p.question) +
       p.options.map(o => '\n    - ' + o).join('') +
@@ -221,8 +226,13 @@ function refuseOverride(harness: HarnessKind, model?: string | null, effort?: st
 }
 
 /** What the server will use for this launch. See launchPointRun. */
-async function launchPlan({ remote }: Goal, points: Point[], override: { harness?: HarnessKind; model?: string; effort?: string } = {}) {
-  const { settings } = await request<{ settings: TrifoldSettings }>('settings');
+async function launchPlan(
+  { remote }: Goal,
+  points: Point[],
+  override: { harness?: HarnessKind; model?: string; effort?: string } = {},
+  preloadedSettings?: TrifoldSettings,
+) {
+  const settings = preloadedSettings ?? (await request<{ settings: TrifoldSettings }>('settings')).settings;
   return {
     permissionMode: settings.permissionMode,
     ...(remote && { remote }),
@@ -248,7 +258,10 @@ function showPreview(json: boolean | undefined, data: object, lines: string[], n
 
 /** A remote Goal also has a local folder, which is not where the work happens. */
 const workspace = ({ remote }: Plan, { goal }: GoalGraphSnapshot) => remote
-  ? `remote workspace ${remote.remoteCwd} on ${remote.sshTarget} over SSH (local folder ${goal.cwd})` : `workspace ${goal.cwd}`;
+  ? effectiveRemoteExecutionMode(remote) === 'remote-harness'
+    ? `remote workspace ${remote.remoteCwd} on ${remote.sshTarget} (remote-harness)`
+    : `remote workspace ${remote.remoteCwd} on ${remote.sshTarget} over SSH (local folder ${goal.cwd})`
+  : `workspace ${goal.cwd}`;
 
 const launchLines = (plan: Plan, graph: GoalGraphSnapshot, explicitEffort = false) => [
   ...plan.points.map(p => `  ${p.id} ${p.title} [${p.harness}, model ${p.model}${p.effort ? `, effort ${p.effort}` : ''}]`),
@@ -281,12 +294,29 @@ async function run(argv: string[]) {
     throw new CliError('This Point is waiting for a decision. Use `trifold answer`.', EXIT.conflict);
   }
   if (point.activeRunId || point.status === 'running') throw new CliError('This Point is already running.', EXIT.conflict);
+  const { settings } = await request<{ settings: TrifoldSettings }>('settings');
+  const effectiveHarness = harness ?? point.harness;
+  if (isRemoteHarnessGoal(graph.goal) && !supportsRemoteHarness(effectiveHarness)) {
+    throw new CliError(
+      `Remote harness mode currently supports only Codex (got "${effectiveHarness}"). Pass --harness codex or change the Goal to local-ssh.`,
+      EXIT.usage,
+    );
+  }
   const query = new URLSearchParams({ mode, ...(harness && { harness }) });
-  const { sessionStrategy } = await request<PointContextPlan>(`points/${id(pointId)}/context?${query}`);
+  const contextPlan = await request<PointContextPlan>(`points/${id(pointId)}/context?${query}`);
+  const { sessionStrategy } = contextPlan;
   if (mode === 'resume' && sessionStrategy !== 'resume_self') {
     throw new CliError('There is no session to resume with this harness. Use --mode auto or fresh.', EXIT.usage);
   }
-  const plan = await launchPlan(graph.goal, [point], { harness, model, effort });
+  if (isRemoteHarnessGoal(graph.goal)) {
+    const task = graph.tasks.find(t => t.id === point.taskId) ?? null;
+    const remoteErr = remoteHarnessCandidateError(graph.goal, point, {
+      harness: effectiveHarness, model, extraInstruction,
+      allPoints: graph.points, edges: graph.edges, task, settings, plan: contextPlan,
+    });
+    if (remoteErr) throw new CliError(remoteErr, EXIT.usage);
+  }
+  const plan = await launchPlan(graph.goal, [point], { harness, model, effort }, settings);
   if (values.yes) {
     const { run } = await request<{ run: Run }>(
       `points/${id(pointId)}/run`, { mode, harness, model, effort, extraInstruction }, undefined, LAUNCH,
@@ -303,18 +333,24 @@ async function run(argv: string[]) {
   ]);
 }
 
-/** The Points one wave would start, as in runReadyPoints. */
-function nextWave(
-  graph: GoalGraphSnapshot, includeStale = false,
-  max = graph.goal.autoAdvance ? graph.goal.maxConcurrency : Infinity, automatic = false,
-): Point[] {
-  const live = new Set(graph.liveRunIds);
-  const busy = new Set(graph.points.filter(p => graph.runsByPoint[p.id]?.some(r => live.has(r.id))).map(p => p.id));
-  const archived = archivedTaskIds(graph.tasks);
-  return getReadyPoints(graph.points, graph.edges, includeStale)
-    .filter(p => !archived.has(p.taskId) && !(automatic && stoppedByPerson(graph.runsByPoint[p.id]?.[0])))
-    .filter(p => !graph.edges.some(e => e.toPointId === p.id && busy.has(e.fromPointId)))
-    .slice(0, Math.max(0, max - busy.size));
+interface ReadyWavePreview {
+  points: Point[];
+  pausedReason: string | null;
+  validationError: string | null;
+}
+
+/** Query the server's exact wave selection and pre-dispatch validation so previews match actual launches. */
+async function previewReadyWave(
+  goalPath: string,
+  opts: { includeStale?: boolean; maxConcurrency?: number; automatic?: boolean; assumeAutoAdvance?: boolean } = {},
+): Promise<ReadyWavePreview> {
+  const query = new URLSearchParams({
+    ...(opts.includeStale && { includeStale: 'true' }),
+    ...(opts.maxConcurrency !== undefined && { maxConcurrency: String(opts.maxConcurrency) }),
+    ...(opts.automatic && { automatic: 'true' }),
+    ...(opts.assumeAutoAdvance && { assumeAutoAdvance: 'true' }),
+  });
+  return request<ReadyWavePreview>(`${goalPath}/ready-wave${query.size ? `?${query}` : ''}`);
 }
 
 async function runReady(argv: string[]) {
@@ -332,12 +368,15 @@ async function runReady(argv: string[]) {
     return printStarted(values.json, startedRuns);
   }
   const graph = await request<GoalGraphSnapshot>(`${path}/graph`);
-  const wave = nextWave(graph, includeStale, max);
+  const { settings } = await request<{ settings: TrifoldSettings }>('settings');
+  const preview = await previewReadyWave(path, { includeStale, maxConcurrency: max });
+  if (preview.validationError) throw new CliError(preview.validationError, EXIT.usage);
+  const wave = preview.points;
   if (!wave.length) {
     process.exitCode = EXIT.preview;
     return values.json ? printJson({ preview: true, points: [] }) : console.log('No Point is ready, or all slots are in use.');
   }
-  const plan = await launchPlan(graph.goal, wave);
+  const plan = await launchPlan(graph.goal, wave, {}, settings);
   showPreview(values.json, plan, ['Would start:', ...launchLines(plan, graph)]);
 }
 
@@ -354,7 +393,9 @@ async function auto(argv: string[]) {
     if (graph.goal.archived) throw new CliError('This Goal is archived. Restore it first.', EXIT.error);
     const view = assessGoal(graph);
     const blocked = view.failed.length > 0 || view.resuming.length > 0;
-    const plan = await launchPlan(graph.goal, blocked ? [] : nextWave(graph, false, graph.goal.maxConcurrency, true));
+    const { settings } = await request<{ settings: TrifoldSettings }>('settings');
+    const wave = blocked ? [] : (await previewReadyWave(path, { automatic: true, assumeAutoAdvance: true })).points;
+    const plan = await launchPlan(graph.goal, wave, {}, settings);
     return showPreview(values.json, { ...plan, blocked }, [
       blocked ? 'A failure pauses new waves, but an eligible worker can resume automatically.'
         : plan.points.length ? 'Would start now:' : 'Nothing is ready to start now.',
@@ -399,28 +440,46 @@ function concurrencyLimit(flag: string, value: string | undefined): number | und
 
 async function createGoal(argv: string[]) {
   const { values } = parseArgs({
-    args: argv, options: { title: string, cwd: string, ssh: string, 'remote-cwd': string, description: string, 'max-auto-spawns': string,
-      'max-concurrency': string, json: boolean },
+    args: argv, options: {
+      title: string, cwd: string, ssh: string, 'remote-cwd': string, 'remote-mode': string,
+      description: string, 'max-auto-spawns': string, 'max-concurrency': string, json: boolean,
+    },
   });
-  // The server would fall back to its own folder, which is rarely the intended workspace.
-  if (!values.title?.trim() || !values.cwd?.trim()) {
-    throw new CliError("Usage: trifold create-goal --title '...' --cwd <dir> [--description '...'] [--max-auto-spawns N] [--max-concurrency N]", EXIT.usage);
+  const remoteMode = oneOf('remote-mode', values['remote-mode'], REMOTE_EXECUTION_MODES);
+  if (remoteMode && !values.ssh) {
+    throw new CliError('--remote-mode requires --ssh and --remote-cwd.', EXIT.usage);
   }
   if (Boolean(values.ssh) !== Boolean(values['remote-cwd'])) {
     throw new CliError('Pass --ssh and --remote-cwd together.', EXIT.usage);
   }
-  const cwd = resolve(values.cwd);
-  if (!statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) {
+  // The server would fall back to its own folder, which is rarely the intended workspace.
+  if (!values.title?.trim() || (!values.ssh && !values.cwd?.trim())) {
+    throw new CliError(
+      "Usage: trifold create-goal --title '...' [--cwd <dir>] [--ssh <target> --remote-cwd <dir> [--remote-mode local-ssh|remote-harness]] [--description '...'] [--max-auto-spawns N] [--max-concurrency N]",
+      EXIT.usage,
+    );
+  }
+  const cwd = values.cwd?.trim() ? resolve(values.cwd) : undefined;
+  if (cwd && !statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) {
     throw new CliError(`--cwd is not a directory: ${cwd}`, EXIT.usage);
   }
+  const remote = values.ssh
+    ? {
+        sshTarget: values.ssh,
+        remoteCwd: values['remote-cwd']!,
+        ...(remoteMode === 'remote-harness' ? { executionMode: 'remote-harness' as const } : {}),
+      }
+    : undefined;
   const { goal } = await request<{ goal: Goal }>('goals', {
-    remote: values.ssh ? { sshTarget: values.ssh, remoteCwd: values['remote-cwd'] } : undefined,
+    remote,
     title: values.title, cwd, description: values.description && readText(values.description),
     maxAutoSpawns: spawnLimit(values['max-auto-spawns']),
     maxConcurrency: concurrencyLimit('max-concurrency', values['max-concurrency']),
   });
-  if (values.json) return printJson({ goal: { id: goal.id, title: goal.title, cwd: goal.cwd } });
-  console.log(`Created ${goal.title} (${goal.id}) in ${goal.cwd}.`);
+  if (values.json) {
+    return printJson({ goal: { id: goal.id, title: goal.title, cwd: goal.cwd, ...(goal.remote && { remote: goal.remote }) } });
+  }
+  console.log(`Created ${goal.title} (${goal.id}) in ${goal.remote ? `${goal.remote.sshTarget}:${goal.remote.remoteCwd}` : goal.cwd}.`);
 }
 
 /** One line per operation, with the titles of existing Points and of those created earlier in the list. */
@@ -499,7 +558,7 @@ async function apply(argv: string[]) {
 }
 
 const EDITS = {
-  goal: ['title', 'description', 'max-auto-spawns', 'max-concurrency', 'archive', 'pin', 'cwd'],
+  goal: ['title', 'description', 'max-auto-spawns', 'max-concurrency', 'archive', 'pin', 'cwd', 'ssh', 'remote-cwd', 'remote-mode', 'clear-remote'],
   task: ['title', 'description'],
   point: ['title', 'prompt', 'harness', 'model', 'effort', 'lock', 'gate', 'question', 'options'],
 };
@@ -515,8 +574,9 @@ async function edit(argv: string[]) {
   const { values, positionals } = parseArgs({
     args: argv, allowPositionals: true, allowNegative: true,
     options: {
-      title: string, description: string, prompt: string, 'max-auto-spawns': string, 'max-concurrency': string, archive: boolean, pin: boolean, cwd: string, effort: string,
-      harness: string, model: string, lock: boolean, gate: boolean, question: string, options: string, json: boolean,
+      title: string, description: string, prompt: string, 'max-auto-spawns': string, 'max-concurrency': string, archive: boolean, pin: boolean, cwd: string,
+      ssh: string, 'remote-cwd': string, 'remote-mode': string, 'clear-remote': boolean,
+      effort: string, harness: string, model: string, lock: boolean, gate: boolean, question: string, options: string, json: boolean,
     },
   });
   if (positionals.length !== 1) throw new CliError('Usage: trifold edit <goalId | taskId | pointId> [options]', EXIT.usage);
@@ -531,6 +591,12 @@ async function edit(argv: string[]) {
   }
   if (given.includes('title') && !values.title!.trim()) throw new CliError('--title cannot be empty.', EXIT.usage);
   if (values.cwd !== undefined && !values.cwd.trim()) throw new CliError('--cwd cannot be empty.', EXIT.usage);
+  if (values['clear-remote'] === false) throw new CliError('Use --ssh and --remote-cwd instead of --no-clear-remote.', EXIT.usage);
+  const remoteMode = oneOf('remote-mode', values['remote-mode'], REMOTE_EXECUTION_MODES);
+  const hasRemoteFlags = values.ssh !== undefined || values['remote-cwd'] !== undefined || remoteMode !== undefined;
+  if (values['clear-remote'] && hasRemoteFlags) {
+    throw new CliError('Cannot combine --clear-remote with --ssh, --remote-cwd, or --remote-mode.', EXIT.usage);
+  }
   const body: Record<string, unknown> = {
     title: values.title?.trim(),
     description: values.description && readText(values.description),
@@ -544,6 +610,24 @@ async function edit(argv: string[]) {
     // `default` follows the setting for the harness.
     model: values.model === 'default' ? null : values.model,
   };
+  if (values['clear-remote']) {
+    body.remote = null;
+  } else if (hasRemoteFlags) {
+    const { goals } = await request<{ goals: Goal[] }>('goals');
+    const existing = goals.find(g => g.id === target);
+    if (!existing) throw new CliError(`Not found: ${target}`, EXIT.error);
+    const sshTarget = (values.ssh ?? existing.remote?.sshTarget)?.trim();
+    const remoteCwd = (values['remote-cwd'] ?? existing.remote?.remoteCwd)?.trim();
+    const executionMode = remoteMode ?? existing.remote?.executionMode;
+    if (!sshTarget || !remoteCwd) {
+      throw new CliError('Pass --ssh and --remote-cwd when configuring a remote Goal.', EXIT.usage);
+    }
+    body.remote = {
+      sshTarget,
+      remoteCwd,
+      ...(executionMode === 'remote-harness' ? { executionMode: 'remote-harness' } : {}),
+    };
+  }
   const question = values.question && readText(values.question).trim();
   if (values.gate === false || !values.gate !== !question || (values.options && !values.gate)) {
     throw new CliError("A gate needs --gate --question '...' [--options 'A|B'].", EXIT.usage);

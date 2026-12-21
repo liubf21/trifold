@@ -1,16 +1,22 @@
 import { spawn } from 'node:child_process';
-import type { ChildProcess } from 'node:child_process';
-import { closeSync, mkdirSync, mkdtempSync, openSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { blockedPointIds, SHUT_DOWN, stoppedByPerson } from '../../../shared/ready-points.ts';
+import type { ChildProcess, ChildProcessWithoutNullStreams } from 'node:child_process';
+import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import {
+  blockedPointIds, collectRemoteInputTexts, findRemoteAttachmentError, remoteHarnessCandidateError,
+  SHUT_DOWN, SHUT_DOWN_REMOTE_UNCONFIRMED, stoppedByPerson, unsupportedRemoteHarnessMessage,
+} from '../../../shared/ready-points.ts';
 import { tmpdir, uptime } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { isDeepStrictEqual } from 'node:util';
-import type { EventBusLike, HarnessRunnerLike, UpdatePointRuntimeInput } from '../../../shared/interfaces.ts';
-import { archivedTaskIds, HARNESSES, HARNESS_NAMES, isHarness, REASONING_EFFORTS } from '../../../shared/types.ts';
+import type { EventBusLike, HarnessRunnerLike, InheritStrategy, UpdatePointRuntimeInput } from '../../../shared/interfaces.ts';
+import {
+  archivedTaskIds, effectiveRemoteExecutionMode, HARNESSES, HARNESS_NAMES, isHarness, isRemoteHarnessGoal,
+  REASONING_EFFORTS, supportsRemoteHarness,
+} from '../../../shared/types.ts';
 import type {
-  CommitOrganizedGoalsResult, Goal, GoalRemoteConfig, GraphPatchOp, HarnessKind, NativeSessionSummary, OrganizeSessionItem,
-  Point, ReasoningEffort, Run, RunUsage, SessionEvent, TrifoldSettings,
+  CommitOrganizedGoalsResult, Edge, Goal, GoalRemoteConfig, GraphPatchOp, HarnessKind, NativeSessionSummary, OrganizeSessionItem,
+  Point, PointContextPlan, ReasoningEffort, Run, RunUsage, SessionEvent, Task, TrifoldSettings,
 } from '../../../shared/types.ts';
 import { autoResumeCount, expandAttachments, planPointContext } from '../core/context-compiler.ts';
 import { newEventsPath, removeRunEvents } from '../core/events.ts';
@@ -35,10 +41,14 @@ import {
   type CumulativeTokenCounts,
 } from './parsers.ts';
 import { readRemoteSession, RemoteSessionChangedError } from './remote-sessions.ts';
-import { sameGoalRemote, testSshWorkspace } from './ssh.ts';
+import {
+  buildRemoteCodexInvocation, isRemoteStartMarker, parseRemoteControlLine, remoteExecutionDomainChanged, sameGoalRemote, signalRemoteProcess,
+  testSshWorkspace, type RemoteCodexBaseline, type RemoteProcessHandle,
+} from './ssh.ts';
 
 export class SshPrecheckError extends Error {}
 export class WorkerConflictError extends Error {}
+export class RemoteHarnessError extends Error {}
 
 type Event = Omit<SessionEvent, 'index'>;
 type RunnerOptions = {
@@ -58,6 +68,9 @@ type PreparedSession = Pick<OrganizeSessionItem, 'sessionId' | 'harness' | 'titl
 };
 type Active = {
   child: ChildProcess; goalId: string; pointId: string; runId: string; harness: HarnessKind; sessionId?: string;
+  remote?: GoalRemoteConfig | null;
+  remoteProc?: RemoteProcessHandle;
+  remoteExitConfirmed?: boolean;
   stopping: boolean; finished: Promise<void>;
   /** Stopped by the server exiting, not by a person. */
   shutdown?: boolean;
@@ -65,13 +78,19 @@ type Active = {
   interrupted?: boolean;
 };
 type ResumeTimer = { timer: NodeJS.Timeout; runId: string };
-type Result = { message: string; usage?: RunUsage; error?: string; stderr?: string };
+type Result = {
+  message: string; usage?: RunUsage; error?: string; stderr?: string;
+  remoteExitConfirmed?: boolean; remoteProcessStarted?: boolean;
+};
 type Invocation = {
   harness: HarnessKind; model: string; effort: ReasoningEffort; explicitEffort?: boolean;
   cwd: string; prompt: string; resumeId?: string; forkId?: string;
+  remoteHarness?: GoalRemoteConfig;
   env?: NodeJS.ProcessEnv; planning?: { timeoutMs: number }; timeoutMs?: number;
   stopped?: () => boolean;
   onSpawn?: (child: ChildProcess) => void;
+  onRemoteProc?: (proc: RemoteProcessHandle) => void;
+  onRemoteBaseline?: (baseline: RemoteCodexBaseline) => void;
   onSession?: (id: string) => void;
   onEvent?: (event: Event) => void;
   onDelta?: (text: string) => void;
@@ -581,78 +600,230 @@ export function workerExited(run: Pick<Run, 'pid' | 'startedAt'>): boolean {
   }
 }
 
+function remoteCodexArgs(args: Invocation, plain: boolean): { codexArgsBeforeStdin: string[]; includePwdCwd: boolean } {
+  const { model, effort, resumeId, forkId, settings } = args;
+  const fullAccess = settings.permissionMode === 'full-access';
+  const useModel = Boolean(model && model !== 'default');
+  if (useModel && /^-|[\0\r\n]/.test(model)) {
+    throw new RemoteHarnessError('Invalid model name for remote harness');
+  }
+  const modelArgs = useModel ? ['-m', model] : [];
+  const effortArgs = ['-c', `model_reasoning_effort="${effort}"`];
+  const approval = fullAccess
+    ? ['--dangerously-bypass-approvals-and-sandbox', ...effortArgs]
+    : [
+      '-c', 'approval_policy="never"',
+      '-c', 'sandbox_mode="workspace-write"',
+      '-c', 'sandbox_workspace_write.network_access=true',
+      '-c', 'sandbox_workspace_write.writable_roots=[]',
+      ...effortArgs,
+    ];
+  if (forkId) return { codexArgsBeforeStdin: ['exec', 'fork', ...modelArgs, ...approval, '--skip-git-repo-check', ...(plain ? [] : ['--json']), forkId], includePwdCwd: false };
+  if (resumeId) return { codexArgsBeforeStdin: ['exec', 'resume', ...modelArgs, ...approval, '--skip-git-repo-check', ...(plain ? [] : ['--json']), resumeId], includePwdCwd: false };
+  return {
+    codexArgsBeforeStdin: ['exec', ...modelArgs, ...approval, ...(fullAccess ? [] : ['--sandbox', 'workspace-write']), '--skip-git-repo-check', '--json'],
+    includePwdCwd: true,
+  };
+}
+
+function readRemoteExitConfirmation(run: Pick<Run, 'eventsPath'>): boolean | null {
+  let raw: string;
+  try {
+    raw = readFileSync(run.eventsPath, 'utf8');
+  } catch {
+    return null;
+  }
+  const lines = raw.split('\n');
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i].trim();
+    if (!line || !line.includes('"remoteExitConfirmed"')) continue;
+    try {
+      const event = JSON.parse(line) as { kind?: unknown; raw?: unknown };
+      if ((event.kind === 'error' || event.kind === 'system') &&
+          event.raw && typeof event.raw === 'object' &&
+          typeof (event.raw as { remoteExitConfirmed?: unknown }).remoteExitConfirmed === 'boolean') {
+        return (event.raw as { remoteExitConfirmed: boolean }).remoteExitConfirmed;
+      }
+    } catch { /* Ignore torn lines and stay fail-closed. */ }
+  }
+  return null;
+}
+
+function remoteRunExitConfirmed(run: Pick<Run, 'eventsPath'>): boolean {
+  return readRemoteExitConfirmation(run) === true;
+}
+
+function remoteRunHasUnconfirmedExit(run: Pick<Run, 'status' | 'error' | 'eventsPath'> | undefined): boolean {
+  if (!run) return false;
+  if (run.error === SHUT_DOWN_REMOTE_UNCONFIRMED) return true;
+  if (run.status === 'interrupted') return !remoteRunExitConfirmed(run);
+  if (run.status === 'stopped' && run.error === SHUT_DOWN) return !remoteRunExitConfirmed(run);
+  if (run.status === 'stopped' || run.status === 'failed') return readRemoteExitConfirmation(run) === false;
+  return false;
+}
+
+function assertRemoteHarnessSupported(goal: Pick<Goal, 'remote'>, harness: HarnessKind): void {
+  if (isRemoteHarnessGoal(goal) && !supportsRemoteHarness(harness)) {
+    throw new RemoteHarnessError(unsupportedRemoteHarnessMessage(harness));
+  }
+}
+
+function assertNoRemoteAttachments(texts: Iterable<string | null | undefined>): void {
+  const err = findRemoteAttachmentError(texts);
+  if (err) throw new RemoteHarnessError(err);
+}
+
 async function execute(
   args: Invocation,
   retry: { start?: number; plain?: boolean; noEphemeral?: boolean } = {},
 ): Promise<Result> {
-  const { harness, cwd, prompt, planning } = args;
+  const { harness, cwd, prompt, planning, remoteHarness } = args;
   const plain = Boolean(retry.plain);
   const noEphemeral = Boolean(retry.noEphemeral);
-  if (!statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) {
-    throw new Error(`Working directory does not exist: ${cwd}`);
-  }
-  const limited = !planning && args.settings.permissionMode !== 'full-access';
-  const limitClaude = limited && harness === 'claude';
-  const platformError = limitClaude && claudeSandboxError();
-  if (platformError) {
-    throw new Error(platformError + ' To run it without write limits, choose full access in Settings (permissionMode: full-access).');
-  }
-  const bin = resolveHarnessBin(harness);
-  if (!bin) throw new Error(`${harness} executable not found`);
-  const env: NodeJS.ProcessEnv = withHarnessPath({ ...process.env, ...args.env }, bin);
-  if (planning) {
-    for (const key of Object.keys(env)) if (key.startsWith('TRIFOLD_')) delete env[key];
-  } else if (!args.env?.TRIFOLD_SSH_TARGET) {
-    delete env.TRIFOLD_SSH_TARGET;
-    delete env.TRIFOLD_REMOTE_CWD;
-  }
-  if (limited && (harness === 'claude' || harness === 'agy' || harness === 'cursor') && args.env?.TRIFOLD_SSH_TARGET) {
-    const label = harness === 'agy' ? 'AGY' : HARNESS_NAMES[harness];
-    throw new Error(`${label}'s sandbox blocks SSH, so a limited worker cannot reach the remote workspace and this run was not started. ` +
-      'Use another harness, or choose full access in Settings (permissionMode: full-access).');
-  }
-  if (harness === 'cursor') {
-    if (args.explicitEffort) throw new Error('Cursor does not support a separate effort override');
-    const error = cursorCliError(await cliProbe(bin, args, env, ['--help'])) ??
-      (limited || planning ? cursorSandboxError(cwd) : undefined);
-    if (error) throw new Error(error);
-  }
-  if (harness === 'dsh') {
-    if (args.model !== 'default' || args.explicitEffort) throw new Error('DSH model and effort are configured by the headless profile');
-    const error = dshVersionError(await cliProbe(bin, args, env, ['--version']));
-    if (error) throw new Error(error);
-  }
-  if (limitClaude) {
-    const grants = await claudeWriteGrants(bin, args, env);
-    if (grants.length) {
-      throw new Error(`Your Claude Code settings allow writes outside the workspace (${grants.join(', ')}), so this run was not started. ` +
-        'Remove them, or choose full access in Settings (permissionMode: full-access) to run without write limits.');
-    }
-  }
+  const useRemoteHarness = Boolean(remoteHarness && !planning);
   const start = retry.start ?? performance.now();
-  const child = harness === 'dsh' ? spawnDsh(bin, args, env)
-    : spawnHarness(bin, command(args, plain, noEphemeral), { cwd, env });
+  let child: ChildProcessWithoutNullStreams;
+  let remoteToken: string | undefined;
+  let remoteProc: RemoteProcessHandle | undefined;
+
+  if (useRemoteHarness) {
+    if (!supportsRemoteHarness(harness)) {
+      throw new RemoteHarnessError(unsupportedRemoteHarnessMessage(harness));
+    }
+    const { codexArgsBeforeStdin, includePwdCwd } = remoteCodexArgs(args, plain);
+    const inv = buildRemoteCodexInvocation({
+      remote: remoteHarness!,
+      codexArgsBeforeStdin,
+      includePwdCwd,
+      baselineSessionId: args.forkId ?? args.resumeId ?? null,
+    });
+    remoteToken = inv.token;
+    child = spawn(inv.bin, inv.args, { cwd: process.cwd(), env: inv.env, detached: processGroups });
+  } else {
+    if (!statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) {
+      throw new Error(`Working directory does not exist: ${cwd}`);
+    }
+    const limited = !planning && args.settings.permissionMode !== 'full-access';
+    const limitClaude = limited && harness === 'claude';
+    const platformError = limitClaude && claudeSandboxError();
+    if (platformError) {
+      throw new Error(platformError + ' To run it without write limits, choose full access in Settings (permissionMode: full-access).');
+    }
+    const bin = resolveHarnessBin(harness);
+    if (!bin) throw new Error(`${harness} executable not found`);
+    const env: NodeJS.ProcessEnv = withHarnessPath({ ...process.env, ...args.env }, bin);
+    if (planning) {
+      for (const key of Object.keys(env)) if (key.startsWith('TRIFOLD_')) delete env[key];
+    } else if (!args.env?.TRIFOLD_SSH_TARGET) {
+      delete env.TRIFOLD_SSH_TARGET;
+      delete env.TRIFOLD_REMOTE_CWD;
+    }
+    if (limited && (harness === 'claude' || harness === 'agy' || harness === 'cursor') && args.env?.TRIFOLD_SSH_TARGET) {
+      const label = harness === 'agy' ? 'AGY' : HARNESS_NAMES[harness];
+      throw new Error(`${label}'s sandbox blocks SSH, so a limited worker cannot reach the remote workspace and this run was not started. ` +
+        'Use another harness, or choose full access in Settings (permissionMode: full-access).');
+    }
+    if (harness === 'cursor') {
+      if (args.explicitEffort) throw new Error('Cursor does not support a separate effort override');
+      const error = cursorCliError(await cliProbe(bin, args, env, ['--help'])) ??
+        (limited || planning ? cursorSandboxError(cwd) : undefined);
+      if (error) throw new Error(error);
+    }
+    if (harness === 'dsh') {
+      if (args.model !== 'default' || args.explicitEffort) throw new Error('DSH model and effort are configured by the headless profile');
+      const error = dshVersionError(await cliProbe(bin, args, env, ['--version']));
+      if (error) throw new Error(error);
+    }
+    if (limitClaude) {
+      const grants = await claudeWriteGrants(bin, args, env);
+      if (grants.length) {
+        throw new Error(`Your Claude Code settings allow writes outside the workspace (${grants.join(', ')}), so this run was not started. ` +
+          'Remove them, or choose full access in Settings (permissionMode: full-access) to run without write limits.');
+      }
+    }
+    child = harness === 'dsh' ? spawnDsh(bin, args, env)
+      : spawnHarness(bin, command(args, plain, noEphemeral), { cwd, env });
+  }
+
   let stderr = '', output = '', failure = '';
+  let remoteStarted = false;
+  let remoteExitConfirmed = false;
+  let childClosed = false;
   const limit = planning?.timeoutMs ?? args.timeoutMs;
   let killTimer: NodeJS.Timeout | undefined;
   const timeout = limit ? setTimeout(() => {
     failure = planning ? 'Planner timed out' : RUN_TIMED_OUT;
     if (planning) return terminate(child, 'SIGKILL');
     // A worker gets the same grace as a stop, so it can flush the session a resume continues.
-    terminate(child, 'SIGTERM');
-    killTimer = setTimeout(() => terminate(child, 'SIGKILL'), 3000);
+    if (useRemoteHarness && remoteProc && remoteHarness) {
+      void signalRemoteProcess(remoteHarness, remoteProc, 'TERM').then(ok => {
+        if (ok) remoteExitConfirmed = true;
+      });
+    } else {
+      terminate(child, 'SIGTERM');
+    }
+    killTimer = setTimeout(() => {
+      void (async () => {
+        if (childClosed) return;
+        if (useRemoteHarness && remoteProc && remoteHarness) {
+          const confirmed = await signalRemoteProcess(remoteHarness, remoteProc, 'KILL');
+          if (confirmed) remoteExitConfirmed = true;
+        }
+        if (!childClosed) terminate(child, 'SIGKILL');
+      })();
+    }, 3000);
   }, limit) : undefined;
-  child.once('close', () => { clearTimeout(timeout); clearTimeout(killTimer); });
+  child.once('close', () => { childClosed = true; clearTimeout(timeout); clearTimeout(killTimer); });
   let ttftMs: number | undefined;
   const markFirstEvent = () => { ttftMs ??= Math.round(performance.now() - start); };
   const parser = stream(args, markFirstEvent);
   const closed = new Promise<number | null>(resolve => child.once('close', resolve));
   child.on('error', error => { failure = error.message; });
   child.stdin.on('error', (error: NodeJS.ErrnoException) => { if (error.code !== 'EPIPE') failure = error.message; });
-  child.stderr.setEncoding('utf8').on('data', chunk => { stderr = (stderr + chunk).slice(-8192); });
+  if (remoteToken) {
+    let stderrBuf = '';
+    const token = remoteToken;
+    const handleStderrLine = (rawLine: string) => {
+      const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+      const ctrl = parseRemoteControlLine(line, token);
+      if (ctrl !== null) {
+        if (ctrl.proc) {
+          remoteProc = ctrl.proc;
+          args.onRemoteProc?.(ctrl.proc);
+          if (args.stopped?.() && remoteHarness) {
+            void signalRemoteProcess(remoteHarness, ctrl.proc, 'TERM').then(ok => {
+              if (ok) remoteExitConfirmed = true;
+            });
+          }
+        }
+        if (ctrl.baseline) args.onRemoteBaseline?.(ctrl.baseline);
+        if (ctrl.exitCode !== undefined) remoteExitConfirmed = true;
+        return;
+      }
+      stderr = (stderr + rawLine + '\n').slice(-8192);
+    };
+    child.stderr.setEncoding('utf8').on('data', chunk => {
+      const parts = (stderrBuf + chunk).split('\n');
+      stderrBuf = parts.pop()!;
+      for (const part of parts) handleStderrLine(part);
+    });
+    child.stderr.once('end', () => {
+      if (stderrBuf) {
+        handleStderrLine(stderrBuf);
+        stderrBuf = '';
+      }
+    });
+  } else {
+    child.stderr.setEncoding('utf8').on('data', chunk => { stderr = (stderr + chunk).slice(-8192); });
+  }
   const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
   lines.on('line', line => {
     if (failure) return;
+    if (remoteToken && !remoteStarted) {
+      const clean = line.endsWith('\r') ? line.slice(0, -1) : line;
+      if (isRemoteStartMarker(clean, remoteToken)) remoteStarted = true;
+      return;
+    }
     try {
       if (plain) {
         if (line.trim()) markFirstEvent();
@@ -701,6 +872,10 @@ async function execute(
   }
   if (!result.message && lastError) result.error ||= lastError;
   result.stderr = stderr.trim();
+  if (useRemoteHarness) {
+    result.remoteExitConfirmed = remoteExitConfirmed;
+    result.remoteProcessStarted = Boolean(remoteProc || remoteStarted);
+  }
   result.usage = { ...result.usage, durationMs: Math.round(performance.now() - start) };
   if (ttftMs !== undefined) result.usage.ttftMs = ttftMs;
   return result;
@@ -772,20 +947,68 @@ export class HarnessRunner implements HarnessRunnerLike {
     eventBus.publish({ type: 'run.event', goalId: run.goalId, pointId: run.pointId, runId: run.id, payload });
   }
 
-  private async preflight(remote: GoalRemoteConfig, candidates: Point[]) {
+  private async preflight(remote: GoalRemoteConfig, candidates: Point[], harness?: HarnessKind) {
     const pending = candidates.filter(p => !this.checking.has(p.id));
     if (!pending.length) return [];
     for (const p of pending) this.checking.set(p.id, p);
     // Stop removes the reservation; an immediate retry owns a different Point snapshot.
     const owns = (p: Point) => this.checking.get(p.id) === p;
     try {
-      const check = await testSshWorkspace(remote);
+      const check = await testSshWorkspace(remote, harness ? { harness } : undefined);
       if (this.shutdownPromise) throw new Error('Server is shutting down');
       if (!check.ok) throw new SshPrecheckError(check.error || `SSH check failed for ${remote.sshTarget}`);
       return pending.filter(owns);
     } finally {
       for (const p of pending) if (owns(p)) this.checking.delete(p.id);
     }
+  }
+
+  private remoteHarnessPointError(
+    goal: Goal,
+    point: Point,
+    opts: {
+      harness?: HarnessKind;
+      model?: string | null;
+      mode?: 'auto' | 'fresh' | 'resume';
+      inheritFromPointId?: string | null;
+      inheritStrategy?: InheritStrategy;
+      extraInstruction?: string;
+      autoResumeOf?: Run;
+      allPoints?: Point[];
+      edges?: Edge[];
+      task?: Task | null;
+      settings?: TrifoldSettings;
+      plan?: PointContextPlan | null;
+    } = {},
+  ): string | null {
+    if (!isRemoteHarnessGoal(goal)) return null;
+    const { store, apiUrl, cliPath } = this.options;
+    const harness = opts.harness ?? point.harness;
+    const settings = opts.settings ?? store.getSettings();
+    const task = opts.task !== undefined ? opts.task : store.getTask(point.taskId);
+    const allPoints = opts.allPoints ?? store.listPoints(goal.id);
+    const edges = opts.edges ?? store.listEdges(goal.id);
+    const plan = opts.plan !== undefined
+      ? opts.plan
+      : task && supportsRemoteHarness(harness)
+        ? planPointContext({
+            goal, task, point, allPoints, edges,
+            previousRuns: store.listRunsForPoint(point.id), apiUrl, cliPath,
+            harness, mode: opts.mode, inheritFromPointId: opts.inheritFromPointId,
+            inheritStrategy: opts.inheritStrategy, extraInstruction: opts.extraInstruction,
+            autoResumeOf: opts.autoResumeOf,
+          })
+        : null;
+    return remoteHarnessCandidateError(goal, point, {
+      harness,
+      model: opts.model,
+      extraInstruction: opts.extraInstruction,
+      allPoints,
+      edges,
+      task,
+      settings,
+      plan,
+    });
   }
 
   async startPointRun(args: Args<'startPointRun'>, applyAnswer?: ApplyAnswer, autoResumeOf?: Run) {
@@ -801,7 +1024,15 @@ export class HarnessRunner implements HarnessRunnerLike {
     }
     const goal = store.getGoal(point.goalId);
     if (!goal) throw new Error('Goal not found');
-    if (goal.remote && !(await this.preflight(goal.remote, [point])).length) {
+    const requestedHarness = args.harness ?? point.harness;
+    if (!isHarness(requestedHarness)) throw new Error('Invalid harness');
+    const remoteErr = this.remoteHarnessPointError(goal, point, {
+      harness: requestedHarness, model: args.model, mode: args.mode,
+      inheritFromPointId: args.inheritFromPointId, inheritStrategy: args.inheritStrategy,
+      extraInstruction: args.extraInstruction, autoResumeOf,
+    });
+    if (remoteErr) throw new RemoteHarnessError(remoteErr);
+    if (goal.remote && !(await this.preflight(goal.remote, [point], requestedHarness)).length) {
       throw new WorkerConflictError('SSH launch cancelled');
     }
     return this.launchPointRun(args, point, goal, applyAnswer, autoResumeOf);
@@ -834,6 +1065,8 @@ export class HarnessRunner implements HarnessRunnerLike {
     if (autoResumeOf && task.archived) throw new WorkerConflictError('Task was archived');
     const harness = args.harness ?? current.harness;
     if (!isHarness(harness)) throw new Error('Invalid harness');
+    const remoteHarness = isRemoteHarnessGoal(goal);
+    assertRemoteHarnessSupported(goal, harness);
     if (goal.remote && goal.cwd === join(store.dataDir, 'remote-workspaces', goal.id)) {
       mkdirSync(goal.cwd, { recursive: true });
     }
@@ -856,26 +1089,42 @@ export class HarnessRunner implements HarnessRunnerLike {
     )) {
       throw new WorkerConflictError('Native session is still active in another running Point; wait for it to exit or run in fresh mode');
     }
+    const settings = store.getSettings();
+    const allPoints = store.listPoints(goalId);
+    const edges = store.listEdges(goalId);
+    if (remoteHarness) {
+      const remoteErr = this.remoteHarnessPointError(goal, current, {
+        harness, model: args.model, mode, inheritFromPointId, inheritStrategy,
+        extraInstruction, autoResumeOf, allPoints, edges, task, settings, plan: preview,
+      });
+      if (remoteErr) throw new RemoteHarnessError(remoteErr);
+    }
     const decision = applyAnswer?.();
     const point = decision?.point ?? current;
-    const settings = store.getSettings();
     const explicitEffort = Boolean(args.effort);
     const model = args.model || (point.harness === harness && point.model) || settings.defaultModels[harness] || 'default';
     const effort = args.effort ?? resolveEffort(harness, model, point.effort ?? settings.defaultEffort);
     const plan = applyAnswer ? compilePlan(point) : preview;
     const { compiledPrompt, sessionStrategy, inheritNativeSessionId: inheritedId } = plan;
+    if (remoteHarness) {
+      assertNoRemoteAttachments(collectRemoteInputTexts({
+        goal, task, point, allPoints: applyAnswer ? store.listPoints(goalId) : allPoints, edges, plan, extraInstruction,
+      }));
+    }
     const forkId = sessionStrategy === 'fork_upstream' ? inheritedId : null;
     const resumeId = sessionStrategy === 'fork_upstream' ? null : inheritedId;
-    // Resume writes to the same transcript/rollout, so snapshot cumulative totals before spawning.
-    const baselinePath = (harness === 'codex' || harness === 'agy') && inheritedId
+    // Resume writes to the same transcript/rollout, so snapshot cumulative totals before spawning (remote harness reads it over SSH).
+    const baselinePath = !remoteHarness && (harness === 'codex' || harness === 'agy') && inheritedId
       ? nativeFile(harness, inheritedId) : null;
-    const baseline = baselinePath
+    let baseline: RemoteCodexBaseline | CumulativeTokenCounts | null = baselinePath
       ? harness === 'codex'
         ? readCodexCumulativeUsage(baselinePath)
         : readAgyTranscriptUsage(baselinePath)?.cumulative ?? null
       : null;
     const persistedMode: 'fresh' | 'resume' = inheritedId ? 'resume' : 'fresh';
     const initialNativeId = sessionStrategy === 'resume_self' ? resumeId : null;
+    const initialNativePath = !remoteHarness && initialNativeId ? point.nativeSessionPath : null;
+    const launchedRemote = goal.remote;
     // Any new run, by a person or by Trifold, replaces a resume that was still waiting.
     clearTimeout(this.resumeTimers.get(pointId)?.timer);
     this.resumeTimers.delete(pointId);
@@ -884,7 +1133,7 @@ export class HarnessRunner implements HarnessRunnerLike {
       answer: decision?.answer,
       pointVersion: point.version,
       upstreamVersions: Object.fromEntries(plan.upstreams.map(u => [u.pointId, u.version])),
-      nativeSessionId: initialNativeId, nativeSessionPath: initialNativeId ? point.nativeSessionPath : null,
+      nativeSessionId: initialNativeId, nativeSessionPath: initialNativePath,
     });
     if (forkId || sessionStrategy === 'append_upstream') {
       this.append(run, {
@@ -912,13 +1161,15 @@ export class HarnessRunner implements HarnessRunnerLike {
     let liveText = '', liveTimer: NodeJS.Timeout | undefined;
     const clearLive = () => { clearTimeout(liveTimer); liveTimer = undefined; liveText = ''; };
     const execution = execute({
-      harness, model, effort, explicitEffort, settings, prompt: expandAttachments(compiledPrompt, join(store.dataDir, 'attachments'), !!goal.remote),
+      harness, model, effort, explicitEffort, settings,
+      prompt: remoteHarness ? compiledPrompt : expandAttachments(compiledPrompt, join(store.dataDir, 'attachments'), !!goal.remote),
       resumeId: resumeId ?? undefined,
       forkId: forkId ?? undefined,
+      remoteHarness: remoteHarness ? goal.remote! : undefined,
       cwd: goal.cwd,
       // Nobody watches an unattended Goal, so a hung worker must not hold it forever. Other Goals keep no limit.
       timeoutMs: goal.autoAdvance ? runTimeoutMs() : undefined,
-      env: {
+      env: remoteHarness ? undefined : {
         TRIFOLD_API_URL: apiUrl, TRIFOLD_POINT_ID: pointId, TRIFOLD_RUN_ID: run.id,
         TRIFOLD_GOAL_ID: goalId, TRIFOLD_CLI: cliPath,
         ...(goal.remote ? {
@@ -929,12 +1180,18 @@ export class HarnessRunner implements HarnessRunnerLike {
       stopped: () => active?.stopping ?? false,
       onSpawn: child => {
         if (!active) {
-          active = { child, ...ids, harness, sessionId: resumeId ?? undefined, stopping: false, finished: Promise.resolve() };
+          active = { child, ...ids, harness, sessionId: resumeId ?? undefined, remote: launchedRemote, stopping: false, finished: Promise.resolve() };
           this.activeProcesses.set(pointId, active);
         } else active.child = child;
         // A compatibility retry can respawn after a stop was requested; it must not outlive that stop.
         if (active.stopping) terminate(child, 'SIGKILL');
         run = store.updateRun(run.id, { pid: child.pid ?? null })!;
+      },
+      onRemoteProc: proc => {
+        if (active) active.remoteProc = proc;
+      },
+      onRemoteBaseline: remoteBaseline => {
+        baseline = remoteBaseline;
       },
       onSession: nativeSessionId => {
         if (active) active.sessionId = nativeSessionId;
@@ -944,6 +1201,8 @@ export class HarnessRunner implements HarnessRunnerLike {
           run = bound;
           const current = store.getPoint(pointId);
           if (current?.activeRunId !== run.id) return;
+          // Never attach a session from a previous host/mode after the Goal's execution domain changed mid-run.
+          if (remoteExecutionDomainChanged(launchedRemote, store.getGoal(goalId)?.remote ?? null)) return;
           const committedDone = current.status === 'done' && current.conclusion?.source === 'agent_commit';
           this.runtime(pointId, {
             nativeSessionId,
@@ -977,7 +1236,7 @@ export class HarnessRunner implements HarnessRunnerLike {
         }
         // The leader is gone, but a tool child in its group may not be: clean the group before `finish` releases it.
         if (active) terminate(active.child, 'SIGKILL');
-        this.finish(run, point, result, active, baseline);
+        this.finish(run, point, result, active, baseline, launchedRemote);
       })
       .catch(error => console.error('Failed to finalize run', run.id, error));
     if (active) active.finished = finished;
@@ -987,8 +1246,12 @@ export class HarnessRunner implements HarnessRunnerLike {
   }
 
   private finish(
-    run: Run, initial: Point, result: Result, active: Active | undefined,
+    run: Run,
+    initial: Point,
+    result: Result,
+    active: Active | undefined,
     baseline: CumulativeTokenCounts | null = null,
+    launchedRemote: GoalRemoteConfig | null = null,
   ) {
     const { stopping: stopped = false, shutdown = false, interrupted = false } = active ?? {};
     const { store, eventBus } = this.options;
@@ -1000,7 +1263,9 @@ export class HarnessRunner implements HarnessRunnerLike {
     try {
       const endedAt = now();
       const summary = result.message.trim();
-      const path = run.nativeSessionId ? nativeFile(run.harness, run.nativeSessionId) : null;
+      const isRemoteRun = Boolean(launchedRemote && effectiveRemoteExecutionMode(launchedRemote) === 'remote-harness');
+      const remoteExitConfirmed = Boolean(result.remoteExitConfirmed || active?.remoteExitConfirmed);
+      const path = !isRemoteRun && run.nativeSessionId ? nativeFile(run.harness, run.nativeSessionId) : null;
       // Headless projects committed steps, but compaction is only in the durable log.
       if (run.harness === 'dsh' && path && run.nativeSessionId) {
         try {
@@ -1031,16 +1296,32 @@ export class HarnessRunner implements HarnessRunnerLike {
         const current = store.getRun(runId);
         if (!point || !current) return null;
         const { nativeSessionId } = current;
-        const nativeSessionPath = nativeSessionId === run.nativeSessionId ? path ?? current.nativeSessionPath : current.nativeSessionPath;
-        const error = shutdown ? SHUT_DOWN : stopped ? null
+        const nativeSessionPath = isRemoteRun
+          ? null
+          : nativeSessionId === run.nativeSessionId ? path ?? current.nativeSessionPath : current.nativeSessionPath;
+        let error = shutdown ? SHUT_DOWN : stopped ? null
           : result.error || (point.status === 'running' && !summary
             ? ['No final assistant message', result.stderr].filter(Boolean).join('\n') : null);
+        if (isRemoteRun && !remoteExitConfirmed) {
+          if (shutdown) {
+            error = SHUT_DOWN_REMOTE_UNCONFIRMED;
+          } else if (!stopped && error && (result.remoteProcessStarted || interrupted || error === RUN_TIMED_OUT || /\b255\b|connection/i.test(error))) {
+            error = `Remote process exit unconfirmed: ${error}`;
+          }
+        }
         const finished = store.updateRun(runId, {
           status: interrupted ? 'interrupted' : stopped ? 'stopped' : error ? 'failed' : 'done',
           endedAt, error, usage: result.usage, nativeSessionPath,
         });
         if (point.activeRunId !== runId) return finished;
-        const runtime: UpdatePointRuntimeInput = { activeRunId: null, lastRunId: runId, nativeSessionId, nativeSessionPath };
+        const domainChanged = remoteExecutionDomainChanged(launchedRemote, store.getGoal(goalId)?.remote ?? null);
+        const runtime: UpdatePointRuntimeInput = {
+          activeRunId: null,
+          lastRunId: runId,
+          nativeSessionId: domainChanged ? null : nativeSessionId,
+          nativeSessionPath: domainChanged ? null : nativeSessionPath,
+          ...(domainChanged && { sessionVersion: null }),
+        };
         // An explicit commit or human decision before close already owns the conclusion.
         if (point.status === 'running') {
           if (interrupted || stopped || error) {
@@ -1050,6 +1331,7 @@ export class HarnessRunner implements HarnessRunnerLike {
           } else Object.assign(runtime, runConclusionPatch(store, point, current, {
             summary, artifacts: [], highlights: [], updatedAt: endedAt, source: 'stream_extract',
           }));
+          if (domainChanged) runtime.sessionVersion = null;
         }
         const final = this.runtime(pointId, runtime);
         if (runtime.bumpVersion) propagateStale(store, pointId, `Updated: ${final.title} (v${final.version})`);
@@ -1060,6 +1342,17 @@ export class HarnessRunner implements HarnessRunnerLike {
         this.append(run, {
           timestamp: endedAt, kind: 'error', title: updated.status === 'interrupted' ? 'Run interrupted' : 'Run failed',
           text: updated.error, status: 'error',
+          ...(isRemoteRun && { raw: { remoteExitConfirmed } }),
+        });
+      } else if (isRemoteRun && (shutdown || stopped)) {
+        this.append(run, {
+          timestamp: endedAt, kind: 'system',
+          title: remoteExitConfirmed ? 'Remote process exited' : 'Remote process exit unconfirmed',
+          text: remoteExitConfirmed
+            ? 'Remote process group exited before Trifold stopped this run.'
+            : 'Trifold could not confirm that the remote process group exited. Automatic restart is held until manual review.',
+          status: remoteExitConfirmed ? 'ok' : 'error',
+          raw: { remoteExitConfirmed },
         });
       }
     } finally {
@@ -1071,14 +1364,17 @@ export class HarnessRunner implements HarnessRunnerLike {
   }
 
   private resumable(point: Point, goal: Goal) {
-    const candidate = goal.autoAdvance ? this.resumeCandidate(point) : null;
+    const candidate = goal.autoAdvance ? this.resumeCandidate(point, goal) : null;
     return candidate && this.options.store.getTask(point.taskId)?.archived ? null : candidate;
   }
 
   // A stop must persist even when automation is off or the Task is temporarily archived.
-  private resumeCandidate(point: Point): { run: Run; attempt: number; delayMs: number } | null {
+  private resumeCandidate(point: Point, goal?: Goal): { run: Run; attempt: number; delayMs: number } | null {
     if (point.status !== 'failed' || point.activeRunId || this.activeProcesses.has(point.id) ||
         !canAutoResume(point.harness)) return null;
+    const targetGoal = goal ?? this.options.store.getGoal(point.goalId);
+    const remoteHarness = isRemoteHarnessGoal(targetGoal);
+    if (remoteHarness && !supportsRemoteHarness(point.harness)) return null;
     const runs = this.options.store.listRunsForPoint(point.id);
     const [run] = runs;
     const attempt = autoResumeCount(runs);
@@ -1086,6 +1382,8 @@ export class HarnessRunner implements HarnessRunnerLike {
     if (!run?.endedAt || wait === undefined) return null;
     // A run stopped by a person is `stopped`, and never matches.
     if (run.status !== 'interrupted' && !(run.status === 'failed' && isTransientFailure(run.error))) return null;
+    // Remote-harness auto-resume requires explicit durable confirmation that the remote process group exited.
+    if (remoteHarness && !remoteRunExitConfirmed(run)) return null;
     // Resume continues that run's own session or nothing.
     if (!run.nativeSessionId || run.nativeSessionId !== point.nativeSessionId || run.harness !== point.harness) return null;
     return { run, attempt, delayMs: Math.max(0, Date.parse(run.endedAt) + wait - Date.now()) };
@@ -1128,9 +1426,16 @@ export class HarnessRunner implements HarnessRunnerLike {
         this.deferredGoals.add(run.goalId);
         return;
       }
-      if (run.status === 'interrupted' && !workerExited(run)) {
-        console.error(`[trifold] point ${pointId} stays failed: the worker of run ${run.id} (pid ${run.pid}) may still be running`);
-        return;
+      if (run.status === 'interrupted') {
+        if (isRemoteHarnessGoal(goal)) {
+          if (!remoteRunExitConfirmed(run)) {
+            console.error(`[trifold] point ${pointId} stays failed: remote-harness run ${run.id} exit was not confirmed and requires manual resume`);
+            return;
+          }
+        } else if (!workerExited(run)) {
+          console.error(`[trifold] point ${pointId} stays failed: the worker of run ${run.id} (pid ${run.pid}) may still be running`);
+          return;
+        }
       }
       await this.startPointRun({ pointId, mode: 'resume' }, undefined, run);
       // This failure no longer pauses the Goal, so the free slots need not wait for the resumed run to end.
@@ -1150,10 +1455,27 @@ export class HarnessRunner implements HarnessRunnerLike {
   private async stopActive(active: Active) {
     if (!active.stopping) {
       active.stopping = true;
-      terminate(active.child, 'SIGTERM');
-      const timer = setTimeout(() => terminate(active.child, 'SIGKILL'), 3000);
+      const isRemote = Boolean(active.remote && effectiveRemoteExecutionMode(active.remote) === 'remote-harness');
+      if (isRemote && active.remoteProc && active.remote) {
+        void signalRemoteProcess(active.remote, active.remoteProc, 'TERM').then(ok => {
+          if (ok) active.remoteExitConfirmed = true;
+        });
+      } else {
+        terminate(active.child, 'SIGTERM');
+      }
+      let cancelled = false;
+      const timer = setTimeout(() => {
+        void (async () => {
+          if (cancelled) return;
+          if (isRemote && active.remoteProc && active.remote) {
+            const confirmed = await signalRemoteProcess(active.remote, active.remoteProc, 'KILL');
+            if (confirmed) active.remoteExitConfirmed = true;
+          }
+          if (!cancelled) terminate(active.child, 'SIGKILL');
+        })();
+      }, 3000);
       try { await active.finished; }
-      finally { clearTimeout(timer); }
+      finally { cancelled = true; clearTimeout(timer); }
     } else await active.finished;
   }
 
@@ -1306,7 +1628,116 @@ export class HarnessRunner implements HarnessRunnerLike {
     return this.checking.has(pointId);
   }
 
-  selectWave({ goalId, includeStale, maxConcurrency }: Args<'runReadyPoints'>, automatic = false) {
+  /**
+   * Plan and validate a ready wave sequentially against simulated launch transitions.
+   * Each accepted candidate applies the same synchronous runtime state change that `launchPointRun`
+   * will perform (status='running', clearing nativeSessionId on fresh/inherited launches, and
+   * reserving any resumed native session), so previews, manual preflight, and auto-advance agree
+   * on the exact execution plan every point in the wave will observe when launched.
+   */
+  private planRemoteHarnessWave(
+    goal: Goal,
+    candidates: Point[],
+    allPoints: Point[],
+    edges: Edge[],
+    tasks: Task[],
+    opts: { automatic: boolean; limit: number },
+  ): {
+    accepted: Point[];
+    validationError: string | null;
+    conflictError: string | null;
+  } {
+    if (!isRemoteHarnessGoal(goal)) {
+      return { accepted: candidates.slice(0, opts.limit), validationError: null, conflictError: null };
+    }
+    const { store, apiUrl, cliPath } = this.options;
+    const tasksById = new Map(tasks.map(t => [t.id, t]));
+    const settings = store.getSettings();
+    // Shallow-copy only the array so untouched Points keep non-enumerable domain getters (e.g. sessionCompacted).
+    const simPoints = [...allPoints];
+    const simIndexById = new Map(simPoints.map((p, idx) => [p.id, idx]));
+    const activeSessions = new Set<string>();
+    for (const live of this.activeProcesses.values()) {
+      if (live.sessionId) activeSessions.add(`${live.harness}:${live.sessionId}`);
+    }
+    const accepted: Point[] = [];
+    for (const point of candidates) {
+      if (accepted.length >= opts.limit) break;
+      const idx = simIndexById.get(point.id);
+      const current = idx !== undefined ? simPoints[idx] : point;
+      const task = tasksById.get(current.taskId) ?? null;
+      const harness = current.harness;
+      const plan = task && isHarness(harness) && supportsRemoteHarness(harness)
+        ? planPointContext({
+            goal,
+            task,
+            point: current,
+            allPoints: simPoints,
+            edges,
+            previousRuns: store.listRunsForPoint(current.id),
+            apiUrl,
+            cliPath,
+            harness,
+            mode: 'auto',
+          })
+        : null;
+      const remoteErr = remoteHarnessCandidateError(goal, current, {
+        harness,
+        allPoints: simPoints,
+        edges,
+        task,
+        settings,
+        plan,
+      });
+      if (remoteErr) {
+        if (opts.automatic) continue;
+        return { accepted, validationError: remoteErr, conflictError: null };
+      }
+      const upstreamConflict = plan?.inheritFromPointId &&
+        (this.activeProcesses.has(plan.inheritFromPointId) || this.checking.has(plan.inheritFromPointId))
+        ? 'Upstream session is still active; wait for it to exit or run in fresh mode'
+        : null;
+      const targetSessionId = plan?.inheritNativeSessionId ?? null;
+      const sessionConflict = !upstreamConflict && targetSessionId && activeSessions.has(`${harness}:${targetSessionId}`)
+        ? 'Native session is still active in another running Point; wait for it to exit or run in fresh mode'
+        : null;
+      const conflictErr = upstreamConflict ?? sessionConflict;
+      if (conflictErr) {
+        if (opts.automatic) continue;
+        return { accepted, validationError: null, conflictError: conflictErr };
+      }
+      accepted.push(point);
+      if (idx !== undefined) {
+        const sessionStrategy = plan?.sessionStrategy ?? 'fresh';
+        const inheritedId = plan?.inheritNativeSessionId ?? null;
+        const resumeId = sessionStrategy === 'fork_upstream' ? null : inheritedId;
+        const initialNativeId = sessionStrategy === 'resume_self' ? resumeId : null;
+        const nextSim: Point = {
+          ...current,
+          status: 'running',
+          activeRunId: '__planned__',
+          nativeSessionId: initialNativeId,
+          nativeSessionPath: null,
+          pendingQuestion: null,
+          staleReason: null,
+          staleCodes: [],
+        };
+        if (initialNativeId && initialNativeId === current.nativeSessionId) {
+          const compactedDesc = Object.getOwnPropertyDescriptor(current, 'sessionCompacted');
+          if (compactedDesc) Object.defineProperty(nextSim, 'sessionCompacted', compactedDesc);
+        }
+        simPoints[idx] = nextSim;
+        if (resumeId) activeSessions.add(`${harness}:${resumeId}`);
+      }
+    }
+    return { accepted, validationError: null, conflictError: null };
+  }
+
+  selectWave(
+    { goalId, includeStale, maxConcurrency }: Args<'runReadyPoints'>,
+    automatic = false,
+    assumeAutoAdvance = false,
+  ) {
     const { store } = this.options;
     const goal = store.getGoal(goalId);
     const points = store.listPoints(goalId);
@@ -1317,24 +1748,75 @@ export class HarnessRunner implements HarnessRunnerLike {
     const ready = getReadyPoints(points, edges, includeStale).filter(p => !archived.has(p.taskId));
     const failed = points.filter(p => !archived.has(p.taskId) && p.status === 'failed');
     const pausedReason = automatic && failed.length ? 'failed' : undefined;
-    const paused = automatic && (pausedReason || !goal?.autoAdvance);
+    const paused = automatic && Boolean(pausedReason || (!assumeAutoAdvance && !goal?.autoAdvance));
     // A worker that committed early runs on with its Point `done`, and can outlive a server that crashed: its run is
     // then `interrupted`. Unattended dispatch must not build on its session until that process group is known gone.
     const mayStillRun = (id: string) => {
       if (this.activeProcesses.has(id)) return true;
       const run = automatic ? store.listRunsForPoint(id)[0] : undefined;
-      return run?.status === 'interrupted' && !workerExited(run);
+      if (!run) return false;
+      if (isRemoteHarnessGoal(goal)) return remoteRunHasUnconfirmedExit(run);
+      if (run.status !== 'interrupted') return false;
+      return !workerExited(run);
     };
     const waitingForExit = (p: Point) => edges.some(e => e.toPointId === p.id && mayStillRun(e.fromPointId));
     // The Goal's limit paces auto-advance. With that off, starting every ready Point is one decision by a person,
     // the same as running them one by one, so nothing is held back for a later wave that would never come.
-    const limit = maxConcurrency ?? (goal?.autoAdvance ? goal.maxConcurrency : Infinity);
+    const limit = maxConcurrency ?? (goal && (goal.autoAdvance || assumeAutoAdvance) ? goal.maxConcurrency : Infinity);
     const running = points.filter(p => this.activeProcesses.has(p.id)).length;
-    // A Point whose last run a person stopped waits for a person: auto-advance must not start it again, now or after a restart.
-    const stopped = (p: Point) => automatic && stoppedByPerson(store.listRunsForPoint(p.id)[0]);
-    const eligible = paused ? [] : ready.filter(p => !waitingForExit(p) && !stopped(p));
+    // A Point whose last run a person stopped (or whose remote shutdown exit was unconfirmed) waits for a person:
+    // auto-advance must not start it again, now or after a restart.
+    const stopped = (p: Point) => {
+      if (!automatic) return false;
+      const lastRun = store.listRunsForPoint(p.id)[0];
+      return stoppedByPerson(lastRun) || (isRemoteHarnessGoal(goal) && remoteRunHasUnconfirmedExit(lastRun));
+    };
+    const baseEligible = paused ? [] : ready.filter(p => !waitingForExit(p) && !stopped(p));
+    const eligible = automatic && goal && isRemoteHarnessGoal(goal)
+      ? this.planRemoteHarnessWave(goal, baseEligible, points, edges, tasks, { automatic: true, limit: Infinity }).accepted
+      : baseEligible;
     const candidates = eligible.slice(0, Math.max(0, limit - running));
     return { ready, eligible, candidates, pausedReason, points, edges, archived, failed, tasks, limit, running };
+  }
+
+  private validateManualWave(
+    targetGoal: Goal,
+    pointsToLaunch: Point[],
+    allPoints: Point[],
+    edges: Edge[],
+    tasks: Task[],
+  ) {
+    if (!isRemoteHarnessGoal(targetGoal)) return;
+    const { validationError, conflictError } = this.planRemoteHarnessWave(
+      targetGoal, pointsToLaunch, allPoints, edges, tasks,
+      { automatic: false, limit: pointsToLaunch.length },
+    );
+    if (validationError) throw new RemoteHarnessError(validationError);
+    if (conflictError) throw new WorkerConflictError(conflictError);
+  }
+
+  previewReadyWave(
+    { goalId, includeStale, maxConcurrency }: Args<'runReadyPoints'>,
+    opts: { automatic?: boolean; assumeAutoAdvance?: boolean } = {},
+  ) {
+    const goal = this.options.store.getGoal(goalId);
+    if (!goal) throw new Error('Goal not found');
+    const automatic = Boolean(opts.automatic);
+    const wave = this.selectWave({ goalId, includeStale, maxConcurrency }, automatic, Boolean(opts.assumeAutoAdvance));
+    let validationError: string | null = null;
+    if (!automatic) {
+      try {
+        this.validateManualWave(goal, wave.candidates, wave.points, wave.edges, wave.tasks);
+      } catch (error) {
+        if (error instanceof RemoteHarnessError) validationError = error.message;
+        else throw error;
+      }
+    }
+    return {
+      points: wave.candidates,
+      pausedReason: wave.pausedReason ?? null,
+      validationError,
+    };
   }
 
   async runReadyPoints(
@@ -1359,13 +1841,44 @@ export class HarnessRunner implements HarnessRunnerLike {
       };
     };
     let eligible = wave.candidates;
+    if (!automatic) this.validateManualWave(goal, eligible, wave.points, wave.edges, wave.tasks);
     if (goal.remote && eligible.length) {
       // One SSH check per workspace. Never widen the requested wave while waiting.
       const checked = await this.preflight(goal.remote, eligible);
       wave = select();
       if (wave.pausedReason) return report([]);
+      const freshGoal = store.getGoal(goalId);
+      if (!freshGoal || freshGoal.cwd !== goal.cwd || !sameGoalRemote(freshGoal.remote, goal.remote)) {
+        if (!automatic) throw new WorkerConflictError('Point or workspace changed during SSH pre-flight. Refresh and retry.');
+        return report([]);
+      }
       const ids = new Set(wave.candidates.map(p => p.id));
       eligible = checked.filter(p => ids.has(p.id));
+      const freshById = new Map(wave.points.map(p => [p.id, p]));
+      if (!automatic) {
+        for (const point of eligible) {
+          const current = freshById.get(point.id);
+          if (!current || !isDeepStrictEqual(current, point)) {
+            throw new WorkerConflictError('Point or workspace changed during SSH pre-flight. Refresh and retry.');
+          }
+        }
+        const freshEligible = eligible.map(p => freshById.get(p.id) ?? p);
+        this.validateManualWave(freshGoal, freshEligible, wave.points, wave.edges, wave.tasks);
+      } else {
+        eligible = eligible.filter(point => {
+          const current = freshById.get(point.id);
+          return Boolean(current && isDeepStrictEqual(current, point));
+        });
+        if (isRemoteHarnessGoal(freshGoal)) {
+          const freshEligible = eligible.map(p => freshById.get(p.id) ?? p);
+          const { accepted } = this.planRemoteHarnessWave(
+            freshGoal, freshEligible, wave.points, wave.edges, wave.tasks,
+            { automatic: true, limit: freshEligible.length },
+          );
+          const acceptedIds = new Set(accepted.map(p => p.id));
+          eligible = eligible.filter(p => acceptedIds.has(p.id));
+        }
+      }
     }
     const startedRuns: Run[] = [];
     for (const point of eligible) {
@@ -1384,6 +1897,9 @@ export class HarnessRunner implements HarnessRunnerLike {
     if (!snapshot) throw new Error('Goal not found');
     if (!isHarness(harness)) throw new Error('Invalid planner harness');
     const { goal } = snapshot;
+    if (goal.remote && goal.cwd === join(this.options.store.dataDir, 'remote-workspaces', goal.id)) {
+      mkdirSync(goal.cwd, { recursive: true });
+    }
     const tasks = snapshot.tasks.filter(t => !t.archived);
     const taskIds = new Set(tasks.map(t => t.id));
     const points = snapshot.points.filter(p => taskIds.has(p.taskId));
@@ -1518,16 +2034,28 @@ export class HarnessRunner implements HarnessRunnerLike {
   }
 
   private saveNativeSession(goalId: string, taskId: string, session: PreparedSession) {
-    const { store } = this.options;
+    const { store, eventBus } = this.options;
     const { harness, sessionId, path, title, prompt, summary, eventsPath } = session;
-    const goalCwd = store.getGoal(goalId)?.cwd;
-    const resumable = path !== null && (
+    const goal = store.getGoal(goalId);
+    const goalCwd = goal?.cwd;
+    const remoteHarnessSnapshot = isRemoteHarnessGoal(goal) && path !== null;
+    const resumable = !remoteHarnessSnapshot && path !== null && (
       harness === 'cursor' ? Boolean(goalCwd && hasCursorChatStore(sessionId, goalCwd))
         : harness === 'dsh' ? Boolean(session.dshResumable && sameWorkspace(goalCwd, session.dshCwd))
           : true
     );
+    if (remoteHarnessSnapshot) {
+      eventBus.appendSessionEvent(eventsPath, {
+        kind: 'system',
+        title: '本地会话快照',
+        timestamp: now(),
+        text: `${harness} · ${sessionId}（远端执行模式仅导入只读快照，不绑定本地会话）`,
+      });
+    }
     const { point } = store.createPoint({ goalId, taskId, harness, title: title?.trim() || prompt.slice(0, 100), prompt });
-    const native = { nativeSessionId: resumable ? sessionId : null, nativeSessionPath: path };
+    const native = remoteHarnessSnapshot
+      ? { nativeSessionId: null, nativeSessionPath: null }
+      : { nativeSessionId: resumable ? sessionId : null, nativeSessionPath: path };
     const run = store.createRun({ goalId, pointId: point.id, harness, model: 'native', mode: 'fresh',
       eventsPath, compiledPrompt: prompt, ...native });
     const endedAt = now();

@@ -12,7 +12,7 @@ import type {
   MoveTaskInput, UpdateGoalInput, UpdatePointInput, UpdateTaskInput,
 } from '../../../shared/interfaces.ts';
 import {
-  ATTACHMENT_NAME, IMAGE_FORMATS, MAX_IMAGE_BYTES, AUTO_SPAWNS, CONCURRENCY, isAutoSpawnLimit, isConcurrencyLimit, isHarness, isReasoningEffort, isStaleCode, PERMISSION_MODES, POINT_STATUSES, REASONING_EFFORTS, SESSION_EVENT_KINDS,
+  ATTACHMENT_NAME, ATTACHMENT_URL, IMAGE_FORMATS, MAX_IMAGE_BYTES, AUTO_SPAWNS, CONCURRENCY, isAutoSpawnLimit, isConcurrencyLimit, isHarness, isReasoningEffort, isRemoteHarnessGoal, isStaleCode, PERMISSION_MODES, POINT_STATUSES, REASONING_EFFORTS, SESSION_EVENT_KINDS,
   type Edge, type GraphPatchOp, type Point, type PointConclusion, type PreviousPlan, type PointQuestion, type GoalRemoteConfig, type HarnessKind, type OrganizedGoalDraft, type PointStatus, type ReasoningEffort,
   type Run, type SessionEvent, type SessionEventKind, type SshHostEntry, type SshTestResult, type StaleCode,
 } from '../../../shared/types.ts';
@@ -38,13 +38,13 @@ import {
   type TrifoldStore,
 } from '../core/store.ts';
 import {
-  type HarnessRunner, InvalidNativeSessionError, nativeSessionPoints, SessionPlannerError, SshPrecheckError, WorkerConflictError,
+  type HarnessRunner, InvalidNativeSessionError, nativeSessionPoints, RemoteHarnessError, SessionPlannerError, SshPrecheckError, WorkerConflictError,
 } from '../harnesses/runner.ts';
 import {
   listRemoteSessions, readRemoteSession, RemoteSessionChangedError, RemoteSessionTooLargeError,
 } from '../harnesses/remote-sessions.ts';
 import {
-  listSshDirectories, listSshHosts, normalizeGoalRemote, sameGoalRemote, SshDirectoryError, SshReadError, testSshWorkspace,
+  listSshDirectories, listSshHosts, normalizeGoalRemote, remoteExecutionDomainChanged, sameGoalRemote, SshDirectoryError, SshReadError, testSshWorkspace,
 } from '../harnesses/ssh.ts';
 
 export interface PickDirectoryResult {
@@ -158,7 +158,7 @@ interface RouterDeps {
   };
   runner: Pick<
     HarnessRunner,
-    keyof HarnessRunnerLike | 'selectWave' | 'isLaunching' | 'getActivePlannerCount' | 'getLaunchingCount' | 'isReloading' | 'beginDrain' | 'waitForRunExit' | 'scheduleAskHumanStop'
+    keyof HarnessRunnerLike | 'selectWave' | 'previewReadyWave' | 'isLaunching' | 'getActivePlannerCount' | 'getLaunchingCount' | 'isReloading' | 'beginDrain' | 'waitForRunExit' | 'scheduleAskHumanStop'
   >;
   staticDir: string;
   apiUrl?: string;
@@ -166,7 +166,7 @@ interface RouterDeps {
   reload?: { readonly generation: number; request: () => void; lastError?: () => string | null };
   pickDirectory?: (initialPath?: string) => Promise<PickDirectoryResult>;
   listSshHosts?: () => SshHostEntry[];
-  testSsh?: (remote: GoalRemoteConfig) => Promise<SshTestResult>;
+  testSsh?: (remote: GoalRemoteConfig, opts?: { harness?: HarnessKind }) => Promise<SshTestResult>;
 }
 
 const MIME_TYPES: Record<string, string> = {
@@ -916,12 +916,17 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
 
       // POST /api/system/test-ssh
       if (method === 'POST' && pathname === '/api/system/test-ssh') {
-        const body = await readJsonBody<{ sshTarget?: unknown; remoteCwd?: unknown }>(req);
+        const body = await readJsonBody<{ sshTarget?: unknown; remoteCwd?: unknown; executionMode?: unknown; harness?: unknown }>(req);
         const remote = normalizeGoalRemote(body);
         if (!remote) {
           return sendError(res, 400, 'sshTarget and remoteCwd are required');
         }
-        const result = await (deps.testSsh?.(remote) ?? testSshWorkspace(remote, { diagnoseReuse: true }));
+        let harness: HarnessKind | undefined;
+        if (body.harness !== undefined) {
+          if (!isHarness(body.harness)) return sendError(res, 400, 'Invalid harness');
+          harness = body.harness;
+        }
+        const result = await (deps.testSsh?.(remote, { harness }) ?? testSshWorkspace(remote, { diagnoseReuse: true, harness }));
         sendJson(res, 200, result);
         return;
       }
@@ -1025,6 +1030,9 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             const staledPointIds = goalChanges.length
               ? propagateGoalStale(store, goalId, goalChanges)
               : [];
+            if (remoteExecutionDomainChanged(existing.remote, goal.remote)) {
+              store.detachGoalNativeSessions?.(goalId);
+            }
             return { goal, staledPointIds };
           });
           if (!result) return sendError(res, 404, 'Goal not found');
@@ -1191,6 +1199,21 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           });
           eventBus.publish({ type: 'graph.changed', goalId });
           sendJson(res, 201, { edge, staledPointIds });
+          return;
+        }
+
+        if (sub === 'ready-wave' && method === 'GET') {
+          if (!store.getGoal(goalId)) return sendError(res, 404, 'Goal not found');
+          const automatic = url.searchParams.get('automatic') === 'true';
+          const assumeAutoAdvance = url.searchParams.get('assumeAutoAdvance') === 'true';
+          const includeStale = url.searchParams.get('includeStale') === 'true';
+          const maxParam = url.searchParams.get('maxConcurrency');
+          const maxConcurrency = maxParam === null ? undefined : (maxParam.trim() ? Number(maxParam) : NaN);
+          validateConcurrencyLimit(maxConcurrency);
+          sendJson(res, 200, runner.previewReadyWave(
+            { goalId, includeStale, maxConcurrency },
+            { automatic, assumeAutoAdvance },
+          ));
           return;
         }
 
@@ -1695,6 +1718,9 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           };
           const selected = openGate();
           const answer = body.answer.trim();
+          if (body.rerunPoint && isRemoteHarnessGoal(store.getGoal(selected.goalId)) && answer.match(ATTACHMENT_URL)) {
+            return sendError(res, 400, 'Remote harness mode does not support local image attachments. Remove attached images or switch the Goal to local-ssh.');
+          }
           let staledPointIds: string[] = [];
           const applyAnswer = () => store.transaction(() => {
             // A decision can change during SSH preflight.
@@ -2024,7 +2050,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
       if (err instanceof TargetGoalNotFoundError) return sendError(res, 404, message);
       if (err instanceof InvalidRequestError || err instanceof InvalidPatchError || err instanceof InvalidPointEffortError || err instanceof InvalidEdgeEndpointError ||
           err instanceof InvalidTargetTaskError || err instanceof InvalidNativeSessionError ||
-          err instanceof InvalidRemoteConfigError) return sendError(res, 400, message);
+          err instanceof InvalidRemoteConfigError || err instanceof RemoteHarnessError) return sendError(res, 400, message);
       if (err instanceof RemoteSessionChangedError) return sendError(res, 409, message);
       if (err instanceof RemoteSessionTooLargeError) return sendError(res, 413, message);
       if (err instanceof SessionPlannerError || err instanceof SshPrecheckError ||
