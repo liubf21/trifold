@@ -16,7 +16,7 @@ import { routeEdges } from './edges.ts';
 
 export const NODE_WIDTH = 250;
 export const NODE_HEIGHT = 122;
-export const COL_GAP = 126;
+export const COL_GAP = Math.round(NODE_WIDTH * (1 - 0.618));
 export const ROW_GAP = 25;
 export const LANE_PADDING_X = 24;
 export const LANE_PADDING_TOP = 64;
@@ -606,10 +606,12 @@ export function computeGraphLayout(
       }
     }
 
+    let laneMaxCol = 0;
     for (const p of bucket.points) {
       const d = depth.get(p.id) ?? 0;
-      if (d > maxCol) maxCol = d;
+      if (d > laneMaxCol) laneMaxCol = d;
     }
+    if (laneMaxCol > maxCol) maxCol = laneMaxCol;
 
     // Assign stable integer rows: start at the parent's row (or 0 for roots) and walk downward
     // to the first free row in the same column, so nothing drifts to the center or shifts existing nodes.
@@ -635,7 +637,7 @@ export function computeGraphLayout(
       if (row > maxRowInLane) maxRowInLane = row;
     }
 
-    return { bucket, rowByPoint, rowCount: maxRowInLane + 1 };
+    return { bucket, rowByPoint, rowCount: maxRowInLane + 1, maxCol: laneMaxCol };
   });
 
   // Widen only the gutters with archived inputs, keeping columns aligned across all lanes.
@@ -650,26 +652,27 @@ export function computeGraphLayout(
     if (col === undefined) continue;
     gutters[col] = Math.max(gutters[col]!, badgeSpace(id) + LANE_PADDING_X);
   }
-  let laneWidth = 0;
+  let maxLaneWidth = 0;
   const columnX = gutters.map((gap) => {
-    const x = CANVAS_PAD + laneWidth + gap;
-    laneWidth += gap + NODE_WIDTH;
+    const x = CANVAS_PAD + maxLaneWidth + gap;
+    maxLaneWidth += gap + NODE_WIDTH;
     return x;
   });
-  laneWidth += LANE_PADDING_X;
+  maxLaneWidth += LANE_PADDING_X;
 
   const nodes: LayoutNode[] = [];
   const nodesById = new Map<string, LayoutNode>();
   const lanes: LayoutLane[] = [];
 
-  // Stack every Task as a full-width, left-aligned horizontal swimlane.
+  // Stack every Task as a left-aligned horizontal swimlane sized to its own column span.
   let cursorY = CANVAS_PAD;
-  for (const { bucket, rowByPoint, rowCount } of lanePlans) {
+  for (const { bucket, rowByPoint, rowCount, maxCol: laneMaxCol } of lanePlans) {
     const contentHeight =
       bucket.points.length === 0
         ? 64
         : rowCount * NODE_HEIGHT + Math.max(0, rowCount - 1) * ROW_GAP;
     const laneHeight = LANE_PADDING_TOP + contentHeight + LANE_PADDING_BOTTOM;
+    const laneWidth = columnX[laneMaxCol]! - CANVAS_PAD + NODE_WIDTH + LANE_PADDING_X;
     const laneY = cursorY;
     cursorY += laneHeight + LANE_GAP;
 
@@ -779,7 +782,7 @@ export function computeGraphLayout(
     });
   }
 
-  const totalWidth = CANVAS_PAD * 2 + laneWidth;
+  const totalWidth = CANVAS_PAD * 2 + maxLaneWidth;
   const totalHeight = lanes.length > 0 ? cursorY - LANE_GAP + CANVAS_PAD : CANVAS_PAD * 2;
 
   return {
