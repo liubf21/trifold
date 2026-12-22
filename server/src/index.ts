@@ -29,6 +29,8 @@ type ServerOptions = {
   recover?: boolean;
   /** Supervisor hook for graceful drain-and-reload (`--supervised` / `--watch`). */
   reload?: ReloadControl;
+  /** Override OS file manager reveal (for isolated tests / browser verification). */
+  revealFile?: (resolvedPath: string, info: { isDirectory: boolean }) => Promise<void>;
 };
 
 export function startServer(options: ServerOptions = {}) {
@@ -60,6 +62,7 @@ export function startServer(options: ServerOptions = {}) {
 
   const app = {
     ...runtime, server, runner, staticDir: STATIC_DIR, port, host, reload: options.reload,
+    revealFile: options.revealFile,
     get apiUrl() { return apiUrl(); },
   };
   server.on('request', createRequestHandler(app));

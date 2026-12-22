@@ -128,6 +128,19 @@ export function pickDirectory(
   );
 }
 
+export function revealPointFile(
+  pointId: string,
+  filePath: string,
+): Promise<{ ok: true; path: string }> {
+  return requestJson<{ ok: true; path: string }>(
+    `/api/points/${encodeURIComponent(pointId)}/reveal-file`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ path: filePath }),
+    },
+  );
+}
+
 export function fetchSshHosts(): Promise<{ hosts: SshHostEntry[] }> {
   return requestJson<{ hosts: SshHostEntry[] }>('/api/system/ssh-hosts');
 }

@@ -5437,8 +5437,34 @@ ol.tf-md-list {
   text-underline-offset: 2px;
 }
 
+.tf-local-file-btn {
+  display: inline;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  line-height: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.tf-local-file-btn:disabled,
+.tf-file-card:disabled {
+  cursor: wait;
+  opacity: 0.72;
+}
+
 .tf-md .tf-md-link > .tf-md-code {
   color: inherit;
+}
+
+.tf-file-card-wrap {
+  display: inline-flex;
+  max-width: 100%;
+  vertical-align: middle;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
 .tf-file-card,
@@ -5456,6 +5482,25 @@ ol.tf-md-list {
   padding: 7px 10px;
   font-size: var(--text-caption);
   line-height: 1.4;
+}
+
+button.tf-file-card {
+  text-align: left;
+  cursor: pointer;
+}
+
+.tf-file-error {
+  color: var(--color-danger);
+  font-size: var(--text-caption);
+}
+
+.tf-file-card small.tf-file-error {
+  color: var(--color-danger);
+}
+
+.tf-file-fallback-link {
+  font-size: var(--text-caption);
+  white-space: nowrap;
 }
 
 .tf-file-card > span {
