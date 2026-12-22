@@ -10,6 +10,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Overview's Recently done list now covers the last 2 hours instead of the last hour.
 
 ### Fixed
+- When a worker adds a prerequisite to its own Point, auto-advance now runs the prerequisite and then reruns the Point with the new input. Previously the Goal could stall.
 - Opening a plan's details right as a new plan arrives keeps them open and moves the keyboard focus into them. On a slow machine they could close again or leave the focus on the button.
 
 ## [0.13.0] - 2026-12-22
