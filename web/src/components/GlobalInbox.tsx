@@ -137,7 +137,7 @@ export function GlobalInbox({ goals, current, refreshRef, onOpen, onAnswer }: {
           })}
         </div>}
         {loading && <span role="status">{tr('正在汇总目标…')}</span>}
-        {!loading && !nonempty.length && <p>{tr('没有运行中、待拍板、失败或最近 1 小时完成的探索点。')}</p>}
+        {!loading && !nonempty.length && <p>{tr('没有运行中、待拍板、失败或最近 2 小时完成的探索点。')}</p>}
         {nonempty.map(({ goal, rows }) => {
           const isError = 'error' in rows;
           const totalDone = isError ? 0 : rows.reduce((n, r) => n + (r.point.status === 'done' ? 1 : 0), 0);

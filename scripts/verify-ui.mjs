@@ -3766,8 +3766,8 @@ function createPageChecks(fixture, width, height) {
     const targetDoneId = targetDone.point.id;
     const extraDoneSpecs = [
       { title: 'Recent frontier kept', minutesAgo: 10 },
-      { title: 'Recent frontier trimmed', minutesAgo: 20 },
-      { title: 'Expired frontier hidden', minutesAgo: 65 },
+      { title: 'Recent frontier trimmed', minutesAgo: 90 },
+      { title: 'Expired frontier hidden', minutesAgo: 125 },
     ];
     const extraCreated = await Promise.all(extraDoneSpecs.map(({ title }) =>
       fetch(`/api/goals/${fixture.session.goalId}/points`, {
@@ -3830,13 +3830,13 @@ function createPageChecks(fixture, width, height) {
         && !!find('.tf-global-row[data-status="done"]', 'Release notes drafted')
         && !!find('.tf-global-counts', '最近完成 5')
         && !!find('button.tf-global-more', '展开其余 1 条'),
-      'global inbox shows 3 newest recent completions collapsed with true 1h total badge');
+      'global inbox shows 3 newest recent completions collapsed with true 2h total badge');
       await click('button.tf-global-more', '展开其余 1 条');
       await wait(() =>
         !!find('.tf-global-row[data-status="done"]', 'Recent frontier trimmed')
         && !find('.tf-global-row[data-status="done"]', 'Expired frontier hidden')
         && !!find('button.tf-global-more', '收起'),
-      'expanding recent completions reveals remaining items within 1h only');
+      'expanding recent completions reveals remaining items within 2h only');
       await click('button.tf-global-more', '收起');
       await wait(() =>
         !find('.tf-global-row[data-status="done"]', 'Recent frontier trimmed')

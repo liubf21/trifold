@@ -4718,7 +4718,7 @@ test('selectGlobalInboxPoints keeps recent unarchived completion frontiers and o
   const siblingDone = add('Sibling done', [branchRoot.id]);
   store.updatePoint(branchRoot.id, { status: 'done', conclusion: doneConclusion(20) });
   store.updatePoint(runningChild.id, { status: 'running' });
-  store.updatePoint(siblingDone.id, { status: 'done', conclusion: doneConclusion(15) });
+  store.updatePoint(siblingDone.id, { status: 'done', conclusion: doneConclusion(90) });
 
   // Done upstream feeding an active human gate is superseded; not-yet-due gate keeps upstream visible.
   const beforeDueGate = add('Before due gate');
@@ -4741,7 +4741,7 @@ test('selectGlobalInboxPoints keeps recent unarchived completion frontiers and o
   store.updatePoint(beforeFailed.id, { status: 'done', conclusion: doneConclusion(18) });
   store.updatePoint(failedChild.id, { status: 'failed' });
 
-  // Excluded done points: archived task, native import (including edited conclusion), older than 1h.
+  // Excluded done points: archived task, native import (including edited conclusion), older than 2h.
   const archivedDone = add('Archived done', [], archivedTask.id);
   store.updatePoint(archivedDone.id, { status: 'done', conclusion: doneConclusion(1) });
   const importedDone = add('Imported done');
@@ -4770,7 +4770,7 @@ test('selectGlobalInboxPoints keeps recent unarchived completion frontiers and o
   store.updateRun(workerRun.id, { status: 'done', endedAt: iso(3) });
   store.updatePoint(rerunImport.id, { status: 'done', conclusion: doneConclusion(3, 'agent_commit') });
   const oldDone = add('Old done');
-  store.updatePoint(oldDone.id, { status: 'done', conclusion: doneConclusion(60 + 5) });
+  store.updatePoint(oldDone.id, { status: 'done', conclusion: doneConclusion(120 + 5) });
 
   // Active done point whose only child is in an archived task stays visible.
   const activeBeforeArchived = add('Active before archived');
@@ -4779,7 +4779,7 @@ test('selectGlobalInboxPoints keeps recent unarchived completion frontiers and o
   store.updatePoint(archivedChild.id, { status: 'done', conclusion: doneConclusion(6) });
 
   const snapshot = store.getGoalGraphSnapshot(goal.id, [])!;
-  assert.equal(RECENT_DONE_WINDOW_MS, 60 * 60 * 1000);
+  assert.equal(RECENT_DONE_WINDOW_MS, 2 * 60 * 60 * 1000);
   assert.equal(RECENT_DONE_PREVIEW_LIMIT, 3);
   const selected = selectGlobalInboxPoints(snapshot, now, RECENT_DONE_WINDOW_MS);
   assert.deepEqual(
@@ -4809,7 +4809,7 @@ test('selectGlobalInboxPoints keeps recent unarchived completion frontiers and o
     { goal: gError, rows: { error: 'Network error' } },
   ]);
   assert.deepEqual(sorted.map(s => s.goal.title), ['Active goal', 'Error goal', 'Done newer', 'Done older']);
-  assert.equal(isRecentDone(iso(60 - 1), now, RECENT_DONE_WINDOW_MS), true);
-  assert.equal(isRecentDone(iso(60), now, RECENT_DONE_WINDOW_MS), true);
-  assert.equal(isRecentDone(iso(60 + 1), now, RECENT_DONE_WINDOW_MS), false);
+  assert.equal(isRecentDone(iso(120 - 1), now, RECENT_DONE_WINDOW_MS), true);
+  assert.equal(isRecentDone(iso(120), now, RECENT_DONE_WINDOW_MS), true);
+  assert.equal(isRecentDone(iso(120 + 1), now, RECENT_DONE_WINDOW_MS), false);
 });
