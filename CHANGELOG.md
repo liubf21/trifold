@@ -6,6 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+- When planning an empty graph, the planner now favors one Point for a small change and its tests. You can still ask for separate steps or an independent review.
+
 ## [0.13.0] - 2026-12-22
 
 ### Added
