@@ -60,6 +60,7 @@ const explanations = new Map([
   ['无法验证 DSH 原生会话的压缩状态', 'Could not verify DSH session compaction'],
   ['分叉继承上下文（带上游完整历史，首次请求不命中缓存）', 'Fork with the full upstream history. The first request misses the cache.'],
   ['分叉继承上下文（隔离不污染上游，尝试在新线程内复用 KV Cache）', 'Try to reuse the KV cache in a fork without changing the original session.'],
+  ['同线程续接（保留上游历史，换模型时不复用缓存）', 'Continue with the upstream history. Changing models prevents cache reuse.'],
   ['同线程续接（首轮尝试直接命中上游 KV Cache）', 'Continue in the same thread to try to reuse its KV cache.'],
   ['续跑本节点原会话：尝试复用 KV Cache（以运行遥测为准）', 'Resume this session. Check run metrics for actual cache reuse.'],
   ['已注入同步增量', 'Changes included.'],

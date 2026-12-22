@@ -7,9 +7,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Changed
-- Automatic inheritance no longer forks Codex and AGY sessions at a split or across Tasks. The first request after such a fork misses the KV cache and pays for the whole history again, so these Points start fresh with upstream cards. Appending on a single path and an explicit `inheritStrategy: "fork"` work as before. The recorded reason is `fork_cache_miss`. To fork anyway, choose Fork upstream session under Next run mode, or run `trifold run <pointId> --mode fork`; before, only the API could ask for it. Automatic starts never fork these two.
-- At a split or across Tasks, a Claude Code Point about to run on another model than the upstream session last used starts fresh instead of forking it, because the cache is kept per model (`model_changed`). The only next step in a Task still continues the session on any model. If either model is unknown, nothing changes.
 - Overview's Recently done list now covers the last 2 hours instead of the last hour.
+- Automatic inheritance no longer forks Codex and AGY sessions at a split or across Tasks. The first request after such a fork misses the KV cache and pays for the whole history again, so these Points start fresh with upstream cards unless another input can be continued. Appending on a single path and an explicit `inheritStrategy: "fork"` work as before. The recorded reason for that fresh start is `fork_cache_miss`. To fork anyway, choose Fork upstream session under Next run mode, or run `trifold run <pointId> --mode fork`; before, only the API could ask for it. Automatic starts never fork these two.
+- At a split or across Tasks, a Claude Code Point about to run on another model than the upstream session last used tries another eligible input or starts fresh, because the cache is kept per model (`model_changed`). The only next step in a Task still continues the session on any model. If either model is unknown, nothing changes.
 
 ### Fixed
 - Opening a plan's details right as a new plan arrives keeps them open and moves the keyboard focus into them. On a slow machine they could close again or leave the focus on the button.

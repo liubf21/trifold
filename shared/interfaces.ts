@@ -3,6 +3,7 @@ import type {
   CommitOrganizedGoalsResult,
   CrossReadRecord,
   Edge,
+  ForkSource,
   Goal,
   GoalGraphSnapshot,
   GoalRemoteConfig,
@@ -268,6 +269,7 @@ export interface HarnessRunnerLike {
     effort?: ReasoningEffort;
     inheritFromPointId?: string | null;
     inheritStrategy?: InheritStrategy;
+    expectedFork?: ForkSource;
     extraInstruction?: string;
   }): Promise<{ run: Run; point: Point }>;
   stopPointRun(pointId: string): Promise<Point | null>;

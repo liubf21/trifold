@@ -39,10 +39,11 @@ import {
   ArrowUp,
 } from 'lucide-react';
 import type { InheritStrategy } from '../../../shared/interfaces.ts';
-import { archivedTaskIds, HARNESSES } from '../../../shared/types.ts';
+import { archivedTaskIds, forkSource, HARNESSES } from '../../../shared/types.ts';
 import type {
   CrossReadRecord,
   Edge,
+  ForkSource,
   Goal,
   GoalGraphSnapshot,
   UsageSummary,
@@ -147,6 +148,7 @@ interface PointDrawerProps {
       model?: string;
       inheritFromPointId?: string | null;
       inheritStrategy?: InheritStrategy;
+      expectedFork?: ForkSource;
     },
     savePrompt?: () => Promise<boolean>,
   ) => Promise<void>;
@@ -333,12 +335,17 @@ export function PointDrawer({
   // Context composition & KV-cache inheritance preview
   const [nextMode, setNextMode] = useState<RunMode | null>(null);
   const canForkUpstream = ['claude', 'codex', 'agy'].includes(point.harness) && edges.some(e => e.toPointId === point.id &&
-    allPoints.some(p => p.id === e.fromPointId && p.harness === point.harness && p.nativeSessionId));
-  const runContextMode: RunMode = (nextMode === 'resume' && !point.nativeSessionId) || (nextMode === 'fork' && !canForkUpstream)
-    ? 'auto' : nextMode ?? 'auto';
-  const [preview, setPreview] = useState<{ mode: RunMode; plan: PointContextPlan } | null>(null);
+    allPoints.some(p => p.id === e.fromPointId && p.harness === point.harness && /^\w[\w-]*$/.test(p.nativeSessionId ?? '')));
+  const runContextMode = nextMode === 'resume' && !point.nativeSessionId ? 'auto' : nextMode ?? 'auto';
+  const info = harnesses.find(h => h.kind === point.harness);
+  const defaultModel = settings?.defaultModels[point.harness];
+  const [preview, setPreview] = useState<{
+    mode: RunMode; plan: PointContextPlan; info?: HarnessStatus; defaultModel?: string | null;
+  } | null>(null);
   const contextPlan = preview?.plan.pointId === point.id && preview.mode === runContextMode &&
-    preview.plan.harness === point.harness ? preview.plan : null;
+    preview.plan.harness === point.harness && preview.info === info && preview.defaultModel === defaultModel ? preview.plan : null;
+  const expectedFork = forkSource(contextPlan);
+  const forkBlocked = runContextMode === 'fork' && (!canForkUpstream || !expectedFork);
 
   useLayoutEffect(() => {
     setNextMode(null);
@@ -353,7 +360,7 @@ export function PointDrawer({
       signal: controller.signal,
     })
       .then((plan) => {
-        if (!controller.signal.aborted) setPreview({ mode: runContextMode, plan });
+        if (!controller.signal.aborted) setPreview({ mode: runContextMode, plan, info, defaultModel });
       })
       .catch(() => {
         if (!controller.signal.aborted) setPreview(null);
@@ -361,7 +368,7 @@ export function PointDrawer({
     return () => {
       controller.abort();
     };
-  }, [point.id, point.harness, allPoints, edges, runs.length, runContextMode, deleting]);
+  }, [point.id, point.harness, allPoints, edges, runs.length, runContextMode, deleting, info, defaultModel]);
 
   // Conclusion editing
   const [editingConclusion, setEditingConclusion] = useState(false);
@@ -434,7 +441,7 @@ export function PointDrawer({
   const effectivePeerId = linkCandidates.some((p) => p.id === selectedPeerId) ? selectedPeerId : '';
 
   const modelProps = {
-    harness: point.harness, info: harnesses.find((h) => h.kind === point.harness), settings, value: point, disabled: live,
+    harness: point.harness, info, settings, value: point, disabled: live,
     onChange: (change: Partial<ModelOverride>) => void onUpdatePoint(point.id, change),
   };
 
@@ -456,10 +463,12 @@ export function PointDrawer({
   };
 
   const handleRun = async (mode: RunMode) => {
+    if (mode === 'fork' && forkBlocked) return;
     if (gated || actionBusy || savingPrompt || live || conflicted(prompt)) return;
     setActionBusy('run');
     try {
-      await onRunPoint(point.id, launchOptions(mode), promptDirty ? () => handleSavePrompt() : undefined);
+      const body = { ...launchOptions(mode), expectedFork: mode === 'fork' ? expectedFork : undefined };
+      await onRunPoint(point.id, body, promptDirty ? () => handleSavePrompt() : undefined);
     } finally {
       setActionBusy(null);
     }
@@ -1286,7 +1295,7 @@ export function PointDrawer({
             <button
               type="button"
               className={point.status === 'done' && !promptDirty ? 'tf-btn' : 'tf-btn tf-btn-primary'}
-              disabled={live || actionBusy !== null || savingPrompt || conflicted(prompt)}
+              disabled={live || actionBusy !== null || savingPrompt || conflicted(prompt) || forkBlocked}
               onClick={() => void handleRun(runContextMode)}
               aria-label={actionLabel}
               title={live ? tr('请等当前运行结束后再继续执行。')

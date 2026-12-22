@@ -614,7 +614,7 @@ test('imported sessions receive the missing Trifold context on resume and inheri
       allPoints: store.listPoints(goal.id), edges: store.listEdges(goal.id),
     });
     assert.equal(plan.sessionStrategy, inheritStrategy + '_upstream');
-    assert.equal(plan.kvCacheAttempted, true);
+    assert.equal(plan.kvCacheAttempted, inheritStrategy === 'append');
     for (const token of [goal.title, goal.description, goal.cwd, task.title, 'Task instructions', b.prompt,
       skillInstalled ? 'trifold skill' : 'TRIFOLD_CLI']) assert.ok(plan.compiledPrompt.includes(token), token);
     assert.ok(!plan.compiledPrompt.includes('upstream | ' + a.id));
@@ -1122,6 +1122,9 @@ function apiFixture(
     testSsh?: (remote: GoalRemoteConfig) => Promise<SshTestResult>;
   },
 ) {
+  // Context previews may discover Claude aliases. Keep them independent of installed CLIs.
+  process.env.TRIFOLD_CLAUDE_BIN = process.execPath;
+  t.after(() => { delete process.env.TRIFOLD_CLAUDE_BIN; });
   const setup = fixture(t);
   const { store } = setup;
   const eventBus = new TrifoldEventBus();
@@ -3252,7 +3255,8 @@ test('planPointContext distinguishes KV-cache fork/append, inline human decision
   });
   assert.equal(autoPlan.sessionStrategy, 'fork_upstream');
   assert.equal(autoPlan.inheritFromPointId, uCodex.id);
-  assert.equal(autoPlan.kvCacheReuse, true);
+  assert.equal(autoPlan.kvCacheReuse, false);
+  assert.equal(autoPlan.kvCacheAttempted, false);
   assert.equal(autoPlan.upstreams.find(u => u.pointId === uCodex.id)?.delivery, 'inherited_prefix');
   assert.equal(autoPlan.upstreams.find(u => u.pointId === uGate.id)?.delivery, 'inline_text');
   assert.equal(autoPlan.upstreams.find(u => u.pointId === uAgy.id)?.delivery, 'card_and_read');
@@ -4870,3 +4874,65 @@ test('selectGlobalInboxPoints keeps recent unarchived completion frontiers and o
   assert.equal(isRecentDone(iso(120), now, RECENT_DONE_WINDOW_MS), true);
   assert.equal(isRecentDone(iso(120 + 1), now, RECENT_DONE_WINDOW_MS), false);
 });
+
+test('Claude model comparison keeps distinct dates and ignores non-main replies', async t => {
+  const { store, point, request } = apiFixture(t);
+  store.updateSettings({ defaultHarness: 'claude' });
+  const source = point('Source'), next = point('Next', source);
+  point('Sibling', source);
+  const path = join(store.dataDir, 'source.jsonl');
+  store.updatePointRuntime(source.id, { status: 'done', nativeSessionId: 'source', nativeSessionPath: path });
+  const model = 'claude-sample-1-20250101';
+  const reply = (name: string, extra = {}) => JSON.stringify({ type: 'assistant', message: { model: name }, ...extra });
+  const context = async (name: string, tail = '') => {
+    writeFileSync(path, reply(model) + '\n' + tail);
+    store.updatePoint(next.id, { model: name });
+    return (await request('GET', 'points/' + next.id + '/context')).freshReason;
+  };
+  assert.deepEqual([await context('claude-sample-1-20250202'), await context('claude-sample-1[1m]'),
+    await context(model, reply('claude-other', { parent_tool_use_id: 'child' })),
+    await context(model, reply('claude-other', { isMeta: true })),
+    await context(model, reply('claude-other', { isApiErrorMessage: true })),
+    await context('claude-other', '{"type":"assistant","message":')],
+  ['model_changed', null, null, null, null, 'model_changed']);
+});
+
+test('Claude shared conflict takes precedence over a cache decision', async t => {
+  const { store, point, request } = apiFixture(t);
+  store.updateSettings({ defaultHarness: 'claude' });
+  const a = point('A'), b = point('B', a), c = point('C', a);
+  const path = join(store.dataDir, 'source.jsonl');
+  writeFileSync(path, JSON.stringify({ type: 'assistant', message: { model: 'claude-sample' } }));
+  for (const p of [a, c]) store.updatePointRuntime(p.id, { status: 'done', nativeSessionId: 'source', nativeSessionPath: path });
+  store.updatePoint(b.id, { model: 'claude-other' });
+  assert.equal((await request('GET', 'points/' + b.id + '/context')).freshReason, 'session_conflict');
+});
+
+for (const harness of ['codex', 'agy', 'claude'] as const) {
+  test(harness + ' cache miss tries another usable direct input unless the source is pinned', async t => {
+    const { store, point, request } = apiFixture(t);
+    store.updateSettings({ defaultHarness: harness });
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const a = point('A'), b = point('B'), child = point('Next', a, b);
+    point('Sibling', b);
+    if (harness === 'claude') point('Another', a);
+    const path = join(store.dataDir, 'source.jsonl');
+    writeFileSync(path, JSON.stringify({ type: 'assistant', message: { model: 'claude-other' } }));
+    store.updatePoint(child.id, { model: 'claude-sample' });
+    store.updatePointRuntime(a.id, { status: 'done', nativeSessionId: 'a' });
+    t.mock.timers.tick(1000);
+    store.updatePointRuntime(b.id, { status: 'done', nativeSessionId: 'b', nativeSessionPath: path });
+    const url = 'points/' + child.id + '/context';
+    assert.equal((await request('GET', url + '?inheritFromPointId=' + b.id)).sessionStrategy, 'fresh');
+    const plan = await request('GET', url);
+    assert.equal(plan.inheritFromPointId, a.id);
+    assert.equal(plan.sessionStrategy, harness === 'claude' ? 'fork_upstream' : 'append_upstream');
+    assert.equal(plan.freshReason, null);
+    assert.equal(plan.fallbackReason, null);
+    assert.match(plan.compiledPrompt, /upstream .*B/);
+    store.updatePointRuntime(a.id, { status: 'running', activeRunId: 'active' });
+    t.mock.timers.tick(1000);
+    store.updatePoint(b.id, { title: 'Updated B' });
+    assert.equal((await request('GET', url)).sessionStrategy, 'fresh', 'do not switch to a live alternative');
+  });
+}

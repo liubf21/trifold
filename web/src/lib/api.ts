@@ -5,6 +5,7 @@ import type { InheritStrategy, MovePointInput, MovePointResult, MoveTaskInput, M
 import type {
   CommitOrganizedGoalsResult,
   Edge,
+  ForkSource,
   Goal,
   GoalGraphSnapshot,
   GoalUsageLedger,
@@ -370,6 +371,7 @@ export function runPoint(
     effort?: ReasoningEffort;
     inheritFromPointId?: string | null;
     inheritStrategy?: InheritStrategy;
+    expectedFork?: ForkSource;
     extraInstruction?: string;
   },
 ): Promise<{ run: Run; point: Point }> {

@@ -1002,6 +1002,21 @@ export function claudeMessage(row: Row): Row | null {
   return object(row.message);
 }
 
+/** A single pass for automatic inheritance. A partial final record is not a reply. */
+export function claudeSessionInfo(lines: Iterable<string>) {
+  let model: string | null = null;
+  for (const line of lines) {
+    if (!line.includes('compact_boundary') && !line.includes('"assistant"')) continue;
+    const row = decode(line);
+    if (isCompactBoundary(row)) return { compacted: true, model: null };
+    if (row.type !== 'assistant' || row.parent_tool_use_id) continue;
+    const name = claudeMessage(row)?.model;
+    if (!name || name === '<synthetic>') continue;
+    model = typeof name === 'string' && name.startsWith('claude-') ? name : null;
+  }
+  return { compacted: false, model };
+}
+
 export function parseClaudeNativeTranscript(filePath: string): SessionEvent[] {
   return parseClaudeText(readTranscriptText(filePath));
 }

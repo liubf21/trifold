@@ -696,6 +696,18 @@ export interface PointContextPlan {
   lastRunPrompt: string | null;
 }
 
+export interface ForkSource {
+  harness: HarnessKind;
+  pointId: string;
+  sessionId: string;
+}
+
+export function forkSource(plan: PointContextPlan | null): ForkSource | undefined {
+  if (plan?.sessionStrategy === 'fork_upstream' && plan.inheritFromPointId && plan.inheritNativeSessionId) {
+    return { harness: plan.harness, pointId: plan.inheritFromPointId, sessionId: plan.inheritNativeSessionId };
+  }
+}
+
 export interface TrifoldSseEvent {
   type:
     | 'goals.changed'

@@ -8,7 +8,7 @@ import type { EventBusLike } from '../../../shared/interfaces.ts';
 import { SESSION_EVENT_KINDS } from '../../../shared/types.ts';
 import type { Point, Run, SessionEvent, SessionEventKind, SessionView, TrifoldSseEvent } from '../../../shared/types.ts';
 import { compressedRolloutLines } from '../harnesses/native-sessions.ts';
-import { compactionEvent, hasNativeCompaction } from '../harnesses/parsers.ts';
+import { claudeSessionInfo, compactionEvent, hasNativeCompaction } from '../harnesses/parsers.ts';
 
 const eventFile = 'events.jsonl';
 const eventLock = '.events-lock.sqlite';
@@ -118,21 +118,8 @@ export function nativeSessionCompacted({ harness, nativeSessionPath }: Pick<Poin
   return !!nativeSessionPath?.endsWith('.jsonl') && hasNativeCompaction(harness, jsonlLines(nativeSessionPath));
 }
 
-/** Full ID of the model that wrote the last main-thread reply of a Claude Code transcript, or null if it does not tell. */
-export function claudeSessionModel(path: string | null): string | null {
-  if (!path?.endsWith('.jsonl')) return null;
-  let last = '';
-  for (const line of jsonlLines(path)) {
-    // Claude Code writes its own error notices as replies of a "<synthetic>" model.
-    if (line.includes('"type":"assistant"') && !line.includes('"model":"<synthetic>"') &&
-        !line.includes('"isSidechain":true')) last = line;
-  }
-  try {
-    const model: unknown = JSON.parse(last).message?.model;
-    return typeof model === 'string' && model.startsWith('claude-') ? model : null;
-  } catch {
-    return null;
-  }
+export function claudeSessionContext(path: string | null) {
+  return claudeSessionInfo(path?.endsWith('.jsonl') ? jsonlLines(path) : []);
 }
 
 // Scan only the tail in the normal case. A torn record must not consume an index

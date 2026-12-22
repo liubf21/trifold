@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 import {
-  archivedTaskIds, AUTO_SPAWNS, CONCURRENCY, EFFORT_LEVELS, HARNESSES, parseAutoSpawnLimit, parseConcurrencyLimit, REASONING_EFFORTS, resolveModelChoice,
+  archivedTaskIds, AUTO_SPAWNS, CONCURRENCY, EFFORT_LEVELS, forkSource, HARNESSES, parseAutoSpawnLimit, parseConcurrencyLimit, REASONING_EFFORTS, resolveModelChoice,
 } from '../../../shared/types.ts';
 import type {
   Edge, Goal, GoalGraphSnapshot, GraphPatchOp, GoalUsageSummary, HarnessKind, HarnessStatus, ModelChoice, Point, PointContextPlan,
@@ -285,17 +285,23 @@ async function run(argv: string[]) {
   }
   if (point.activeRunId || point.status === 'running') throw new CliError('This Point is already running.', EXIT.conflict);
   const query = new URLSearchParams({ mode, ...(inheritStrategy && { inheritStrategy }), ...(harness && { harness }) });
-  const { sessionStrategy } = await request<PointContextPlan>(`points/${id(pointId)}/context?${query}`);
+  if (model) query.set('model', model);
+  const context = await request<PointContextPlan>(`points/${id(pointId)}/context?${query}`);
+  const { sessionStrategy } = context;
   if (mode === 'resume' && sessionStrategy !== 'resume_self') {
     throw new CliError('There is no session to resume with this harness. Use --mode auto or fresh.', EXIT.usage);
   }
-  if (chosen === 'fork' && sessionStrategy !== 'fork_upstream') {
+  const expectedFork = chosen === 'fork' ? forkSource(context) : undefined;
+  if (chosen === 'fork' && !expectedFork) {
+    if (context.freshReason === 'session_conflict') {
+      throw new CliError('Upstream session conflict. Check the owners or use --mode fresh.', EXIT.conflict);
+    }
     throw new CliError('There is no upstream session this harness can fork. Use --mode auto or fresh.', EXIT.usage);
   }
   const plan = await launchPlan(graph.goal, [point], { harness, model, effort });
   if (values.yes) {
     const { run } = await request<{ run: Run }>(
-      `points/${id(pointId)}/run`, { mode, inheritStrategy, harness, model, effort, extraInstruction }, undefined, LAUNCH,
+      `points/${id(pointId)}/run`, { mode, inheritStrategy, expectedFork, harness, model, effort, extraInstruction }, undefined, LAUNCH,
     );
     return printStarted(values.json, [run]);
   }

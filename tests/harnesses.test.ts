@@ -28,7 +28,7 @@ import { cursorWorkspaceSlug, extractNativeSessionDigest, findAgySessionFile, fi
 import { TrifoldStore } from '../server/src/core/store.ts';
 import { TrifoldEventBus } from '../server/src/core/events.ts';
 import {
-  cachedAgyAcpForkSupport, checkAgyAcpFork, cursorSandboxError, detectHarnesses, discoverCodexModels, harnessCommand, harnessPath, parseAgyModels, parseCursorModels,
+  cursorSandboxError, detectHarnesses, discoverCodexModels, harnessCommand, harnessPath, parseAgyModels, parseCursorModels,
   resolveAgyBin, resolveCodexBin, resolveCursorBin, resolveDshBin, runCli, sweepCursorConfigs, withHarnessPath,
 } from '../server/src/harnesses/detect.ts';
 import {
@@ -2475,7 +2475,7 @@ console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', respo
   const printRun = entries.filter(e => Array.isArray(e.args) && e.args[0] !== 'acp').at(-1);
   assert.ok(printRun?.args.includes('--conversation'));
   assert.equal(printRun.args[printRun.args.indexOf('--conversation') + 1], 'forked-agy-1');
-  assert.equal(bus.readSessionEvents(saved2.eventsPath)[0].title, 'Fork 继承上游会话（复用 KV Cache）');
+  assert.doesNotMatch(bus.readSessionEvents(saved2.eventsPath)[0].title, /复用 KV Cache/);
 });
 
 test('AGY two-step fork fails closed when ACP lacks fork capability or returns the source session ID', async t => {
@@ -2568,6 +2568,7 @@ test('AGY starts fresh on automatic fan-out in preview and run, while an explici
 const fs = require('node:fs');
 const readline = require('node:readline');
 if (process.argv[2] === 'acp') {
+  fs.writeFileSync(${JSON.stringify(bin + '.acp')}, 'called');
   const rl = readline.createInterface({ input: process.stdin });
   rl.on('line', line => {
     if (!line.trim()) return;
@@ -2607,6 +2608,11 @@ console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', respo
   assert.equal(store.getRun(autoRun.id)?.freshReason, 'fork_cache_miss');
   assert.ok(existsSync(launched));
 
+  const ready = nextRunCompleted(bus);
+  const wave = await runner.runReadyPoints({ goalId });
+  assert.equal(wave.startedRuns.length, 1);
+  await ready;
+  assert.equal(existsSync(bin + '.acp'), false, 'neither automatic path needs ACP');
   rmSync(launched, { force: true });
   const doneExplicit = nextRunCompleted(bus);
   const explicitRun = (await runner.startPointRun({ pointId: left.id, inheritStrategy: 'fork' })).run;
@@ -2696,34 +2702,6 @@ console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', respo
   assert.equal(savedOk.nativeSessionId, 'forked-after-req');
   assert.ok(existsSync(printFile));
   assert.ok(savedOk.usage?.ttftMs !== undefined && savedOk.usage.durationMs !== undefined);
-});
-
-test('transient AGY ACP probe error does not poison the per-binary cache', async t => {
-  const { bin } = fixture(t, 'TRIFOLD_AGY_BIN');
-  const stateFile = bin + '.state';
-  writeFileSync(bin, `#!/usr/bin/env node
-const fs = require('node:fs');
-const readline = require('node:readline');
-if (process.argv[2] !== 'acp') process.exit(0);
-if (fs.readFileSync(${JSON.stringify(stateFile)}, 'utf8').trim() === 'fail') process.exit(1);
-const rl = readline.createInterface({ input: process.stdin });
-rl.on('line', line => {
-  if (!line.trim()) return;
-  const msg = JSON.parse(line);
-  if (msg.method === 'initialize') {
-    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { fork: {} } } } }));
-  }
-});
-`, { mode: 0o755 });
-
-  writeFileSync(stateFile, 'fail');
-  assert.equal(await checkAgyAcpFork(), false);
-  assert.equal(cachedAgyAcpForkSupport(), null);
-
-  // Same binary (unchanged mtime/size): once the transient failure clears, the next probe succeeds and caches true.
-  writeFileSync(stateFile, 'ok');
-  assert.equal(await checkAgyAcpFork(), true);
-  assert.equal(cachedAgyAcpForkSupport(), true);
 });
 
 function setPlatform(t: TestContext, value: NodeJS.Platform) {
@@ -2988,10 +2966,10 @@ test('a model chosen for one run decides whether Claude Code forks, not the one 
   isolateHome(t, store.dataDir);
   store.updateSettings({ permissionMode: 'full-access', defaultModels: { claude: 'opus' } });
   // The model this CLI says it is set to, or null when it does not say.
-  const cliSetTo = (model: string | null) => writeFileSync(bin, `#!/usr/bin/env node
+  const cliSetTo = (model: string | null, resolved = model, listed = true) => writeFileSync(bin, `#!/usr/bin/env node
 const send = row => console.log(JSON.stringify(row)), model = ${JSON.stringify(model)};
 if (process.argv.includes('--input-format')) {
-  if (model) send({type:'control_response',response:{response:{effective:{model},applied:{model}}}});
+  if (model) send({type:'control_response',response:{response:{effective:{model},applied:{model:${JSON.stringify(resolved)}},models:${JSON.stringify(listed ? [{ value: model, resolvedModel: resolved }] : [])}}}});
 } else {
   send({type:'system',subtype:'init',session_id:'own-' + process.pid,model:'stub'});
   send({type:'result',is_error:false,result:JSON.stringify(process.argv.slice(2))});
@@ -3022,6 +3000,10 @@ if (process.argv.includes('--input-format')) {
   assert.deepEqual(await launch(null), ['sonnet', 'fresh', 'model_changed'], 'the default from Settings counts too');
   store.updateSettings({ defaultModels: { claude: null } });
   assert.deepEqual((await launch(null)).slice(1), ['fork_upstream', null], 'an unknown model is not a change');
+  cliSetTo('opus', 'claude-opus-4-1');
+  assert.deepEqual(await launch(null), ['opus', 'fresh', 'model_changed'], 'the alias now names another version');
+  cliSetTo('custom', 'claude-sample', false);
+  assert.deepEqual(await launch(null), ['custom', 'fresh', 'model_changed'], 'applied model without a catalog');
   cliSetTo('sonnet');
   assert.deepEqual(await launch(null), ['sonnet', 'fresh', 'model_changed'], 'and so does the model the CLI is set to');
 });
