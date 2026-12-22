@@ -4020,7 +4020,6 @@ test('setting the effort before or after the model gives the same result', async
 
 test('a database from before per-harness effort keeps what its runs really used', t => {
   const dir = mkdtempSync(join(tmpdir(), 'trifold-model-effort-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
   const old = new TrifoldStore(dir);
   const goal = old.createGoal({ title: 'Old', cwd: dir });
   const taskId = old.createTask({ goalId: goal.id, title: 'T' }).id;
@@ -4039,7 +4038,11 @@ test('a database from before per-harness effort keeps what its runs really used'
     INSERT INTO settings VALUES ('defaultEffort', 'xhigh', ''), ('defaultModels', '{"agy":"base-medium"}', '')`);
 
   let store = new TrifoldStore(dir);
-  t.after(() => store.close());
+  t.after(() => {
+    // Windows cannot remove a database that is still open.
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
   assert.deepEqual(store.getSettings().defaultEfforts, { claude: 'xhigh', codex: 'xhigh' }, 'the AGY model name had its own');
   assert.deepEqual([suffixed, plain, codex].map(id => store.getPoint(id)!.effort), [null, 'high', 'high']);
   assert.equal(store.getPoint(suffixed)!.model, 'base-low');
