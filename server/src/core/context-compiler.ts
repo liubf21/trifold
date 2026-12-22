@@ -125,10 +125,10 @@ function stripMarkdown(value: string): string {
   return value.replace(/[#*`>_]+/g, '').replace(/\s+/g, ' ').trim();
 }
 
-const CARD_SUMMARY_LIMIT = 400;
-const HUMAN_CARD_SUMMARY_LIMIT = 2000;
-const HUMAN_CARD_HEAD_CHARS = 300;
-const HUMAN_CARD_TAIL_MIN_CHARS = 1600;
+// Nearly every conclusion fits. The limit only keeps a runaway one from filling the prompt.
+const CARD_SUMMARY_LIMIT = 8000;
+const CARD_HEAD_CHARS = 400;
+const CARD_TAIL_CHARS = 7600;
 
 function slicePrefix(value: string, limit: number): string {
   return value.slice(0, limit).replace(/[\uD800-\uDBFF]$/, '');
@@ -249,21 +249,23 @@ function formatCardSummary(item: UpstreamContextItem, point: Point): string {
   const summary = rawSummary.replace(/\s+/g, ' ').trim();
   const highlights = point.conclusion?.highlights?.map((h) => h.replace(/\s+/g, ' ').trim()).filter(Boolean) ?? [];
   const isHumanOrInline = point.conclusion?.source === 'human_edit' || item.delivery === 'inline_text';
-  if (!isHumanOrInline) {
-    return summary.length > CARD_SUMMARY_LIMIT ? slicePrefix(summary, CARD_SUMMARY_LIMIT - 1) + '…' : summary;
-  }
-  const latestHighlight = highlights.at(-1) ?? '';
+  const latestHighlight = isHumanOrInline ? highlights.at(-1) ?? '' : '';
   let body = summary;
-  if (body.length > HUMAN_CARD_SUMMARY_LIMIT) {
+  if (body.length > CARD_SUMMARY_LIMIT) {
     const lastParagraph = rawSummary
       .split(/\n\s*\n/)
       .map((part) => part.replace(/\s+/g, ' ').trim())
       .filter(Boolean)
       .at(-1) ?? '';
-    const tailSize = Math.max(HUMAN_CARD_TAIL_MIN_CHARS, latestHighlight.length, lastParagraph.length);
-    body = body.length <= HUMAN_CARD_HEAD_CHARS + tailSize + 3
+    // What a person wrote last is kept whole. An agent's result has a fixed size, whatever its last paragraph.
+    const tailSize = isHumanOrInline
+      ? Math.max(CARD_TAIL_CHARS, latestHighlight.length, lastParagraph.length)
+      : CARD_TAIL_CHARS;
+    // Say what is missing: a bare ellipsis reads like the author's own.
+    const cut = `[… cut here; all ${summary.length} chars: node "$TRIFOLD_CLI" read-session ${point.id} --level card …]`;
+    body = body.length <= CARD_HEAD_CHARS + tailSize + 3
       ? body
-      : `${slicePrefix(body, HUMAN_CARD_HEAD_CHARS).trimEnd()} … ${sliceSuffix(body, tailSize).trimStart()}`;
+      : `${slicePrefix(body, CARD_HEAD_CHARS).trimEnd()} ${cut} ${sliceSuffix(body, tailSize).trimStart()}`;
   }
   // A Point decided before decisions were records has its decision only in its last highlight. Records go on the card by themselves.
   if (point.decisions.length === 0 && latestHighlight && !body.includes(latestHighlight)) {

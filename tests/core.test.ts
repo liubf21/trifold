@@ -3350,8 +3350,8 @@ test('adding a prerequisite to a completed Point invalidates it and blocks downs
 
 test('long upstream conclusions never truncate the latest human decision in compiled context or previews', async t => {
   const { store, goal, task, point, request } = apiFixture(t);
-  const longPrefix = 'Background audit analysis. '.repeat(260); // ~7,000 chars
-  assert.ok(longPrefix.length > 6000);
+  const longPrefix = 'Background audit analysis. '.repeat(400); // More than a card holds.
+  assert.ok(longPrefix.length > 10000);
 
   // 1. Answered gate on a Point with a long pre-existing conclusion & native session (card_and_read).
   const answered = point('GateWithLongReport');
@@ -3378,14 +3378,7 @@ test('long upstream conclusions never truncate the latest human decision in comp
     conclusion: { ...conclusion, summary: 'Spec start. '.repeat(100) + 'INLINE_SPEC_TAIL_RULE', source: 'human_edit' },
   });
 
-  // 4. Ordinary agent conclusion (non-human_edit, card_and_read) stays compact at <= 400 chars.
-  const agent = point('AgentLongReport');
-  store.updatePointRuntime(agent.id, {
-    status: 'done', nativeSessionId: 'codex-upstream-3', sessionVersion: 1,
-    conclusion: { ...conclusion, summary: longPrefix + 'AGENT_TAIL_NOT_IN_L0', source: 'agent_commit' },
-  });
-
-  const consumer = point('Consumer', answered, manual, inline, agent);
+  const consumer = point('Consumer', answered, manual, inline);
   const plan = planPointContext({
     goal, task, point: consumer,
     allPoints: store.listPoints(goal.id), edges: store.listEdges(goal.id),
@@ -3396,12 +3389,47 @@ test('long upstream conclusions never truncate the latest human decision in comp
   assert.ok(plan.compiledPrompt.includes('LIMIT-FIVE-TAIL-TOKEN'));
   assert.ok(plan.compiledPrompt.includes('MANUAL-EDIT-TAIL-RULE'));
   assert.ok(plan.compiledPrompt.includes('INLINE_SPEC_TAIL_RULE'));
-  assert.ok(!plan.compiledPrompt.includes('AGENT_TAIL_NOT_IN_L0'));
 
   const answeredPreview = plan.upstreams.find(u => u.pointId === answered.id)?.summaryPreview ?? '';
   const manualPreview = plan.upstreams.find(u => u.pointId === manual.id)?.summaryPreview ?? '';
   assert.ok(answeredPreview.includes('LIMIT-FIVE-TAIL-TOKEN'));
   assert.ok(manualPreview.includes('MANUAL-EDIT-TAIL-RULE'));
+});
+
+test('an upstream card carries an agent conclusion whole, and the end of one too long to fit', async t => {
+  const { store, point, request } = apiFixture(t);
+  const cardOf = async (summary: string, source: 'stream_extract' | 'human_edit' = 'stream_extract') => {
+    const a = point('Report');
+    store.updatePointRuntime(a.id, {
+      status: 'done', nativeSessionId: 'thread', sessionVersion: 1, conclusion: { ...conclusion, artifacts: [], summary, source },
+    });
+    const b = point('Next', a);
+    const { compiledPrompt } = await request('GET', `points/${b.id}/context?mode=fresh`);
+    const lines: string[] = compiledPrompt.split('\n');
+    return { id: a.id, card: lines.find(line => line.startsWith(`upstream | ${a.id} | `))! };
+  };
+
+  // What was not checked comes last, long after the first 400 characters.
+  const ending = 'The browser checks were not run.';
+  const usual = 'Shipped the fix. ' + 'Detail. '.repeat(990) + ending;
+  assert.ok(usual.length > 7900 && usual.length <= 8000);
+  assert.ok((await cardOf(usual)).card.endsWith(' | ' + usual), 'a conclusion within the limit is passed on whole');
+
+  const long = 'Shipped the fix. ' + 'Detail. '.repeat(2000) + '\n\n' + ending;
+  const { id, card } = await cardOf(long);
+  assert.match(card, /Shipped the fix\./);
+  assert.ok(card.endsWith(ending));
+  assert.ok(card.includes(`[… cut here; all ${long.replace(/\s+/g, ' ').length} chars: node "$TRIFOLD_CLI" read-session ${id} --level card …]`));
+  const { card: full } = await request('GET', `points/${id}/session?level=card`);
+  assert.equal(full.conclusion.summary, long, 'the command in the card returns the whole conclusion');
+
+  // One huge last paragraph does not grow an agent's card. A person's is still kept whole.
+  const huge = 'Intro.\n\nLAST_PARAGRAPH ' + '🙂 '.repeat(6000) + 'OK';
+  const agent = (await cardOf(huge)).card;
+  assert.ok(agent.length < 8300, String(agent.length));
+  assert.ok(agent.endsWith('🙂 OK'));
+  assert.doesNotMatch(agent, /\p{Surrogate}/u, 'an emoji at a cut is not split');
+  assert.ok((await cardOf(huge, 'human_edit')).card.includes('LAST_PARAGRAPH'));
 });
 
 test('PATCH task validates title and trims fields; DELETE task stops points in that task before cascading', async t => {
