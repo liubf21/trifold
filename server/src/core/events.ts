@@ -95,10 +95,11 @@ function* jsonlLines(path: string): Generator<string> {
   }
 }
 
-function* sessionEvents(path: string): Generator<SessionEvent> {
+export function* sessionEvents(path: string, strict = false): Generator<SessionEvent> {
   for (const line of jsonlLines(path)) {
     const event = parseEvent(line);
     if (event) yield event;
+    else if (strict && line.trim()) throw new Error('Incomplete session event');
   }
 }
 
