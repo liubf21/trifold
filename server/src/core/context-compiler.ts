@@ -393,8 +393,9 @@ export function planPointContext(args: {
       const upstreamOutDegree = edges.filter((e) => e.fromPointId === chosen.id).length;
       const singleLine = chosen.taskId === point.taskId && upstreamOutDegree === 1;
       const conflict = sessionConflict(chosen, point, allPoints, edges);
+      // The only next step keeps the thread even on another model: it pays for the history once, and continuity is worth it.
       const blocked: InheritanceBlock | null =
-        (inheritStrategy === 'auto' ? autoInheritanceBlock(chosen, args.model) : null)
+        (inheritStrategy === 'auto' ? autoInheritanceBlock(chosen, singleLine ? undefined : args.model) : null)
         ?? (conflict ? { code: 'session_conflict', reason: conflict } : null);
       if (blocked) {
         fallbackReason = blocked.reason;

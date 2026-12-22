@@ -2754,7 +2754,7 @@ for (const harness of HARNESSES) {
   });
 }
 
-test('Claude Code inherits automatically only when the session did not run on another model', async t => {
+test('Claude Code forks automatically only when the session did not run on another model', async t => {
   const { store, goalId, task, request } = apiFixture(t);
   const path = join(store.dataDir, 'parent.jsonl');
   const reply = (model: string, extra = {}) => JSON.stringify({ type: 'assistant', ...extra, message: { model, content: [] } });
@@ -2771,8 +2771,10 @@ test('Claude Code inherits automatically only when the session did not run on an
   // The model of the last real reply counts, not a subagent's or an error notice's.
   transcript(reply('claude-haiku-4-5'), reply('claude-opus-4-5-20251101'),
     reply('claude-haiku-4-5', { isSidechain: true }), reply('<synthetic>'));
+  assert.equal((await context('sonnet')).sessionStrategy, 'append_upstream', 'the only next step keeps the thread on any model');
+  store.createPoint({ ...base, title: 'Sibling', dependsOn: [a.id] });
   for (const model of ['opus', 'opus[1m]', 'claude-opus-4-5', 'claude-opus-4-5-20251101']) {
-    assert.equal((await context(model)).sessionStrategy, 'append_upstream', model);
+    assert.equal((await context(model)).sessionStrategy, 'fork_upstream', model);
   }
   for (const model of ['sonnet', 'claude-opus-4-1', 'claude-haiku-4-5']) {
     const plan = await context(model);
@@ -2786,16 +2788,13 @@ test('Claude Code inherits automatically only when the session did not run on an
   }
   // Which model these start is not known here, so nothing changes.
   for (const model of [null, 'default', 'opusplan', 'my-gateway-model']) {
-    assert.equal((await context(model)).sessionStrategy, 'append_upstream', String(model));
+    assert.equal((await context(model)).sessionStrategy, 'fork_upstream', String(model));
   }
   // Without a model of its own, the Point runs on the one from Settings.
   store.updateSettings({ defaultModels: { claude: 'sonnet' } });
   assert.equal((await context(null)).freshReason, 'model_changed');
   store.updateSettings({ defaultModels: { claude: 'opus' } });
-  assert.equal((await context(null)).sessionStrategy, 'append_upstream');
-  store.createPoint({ ...base, title: 'Sibling', dependsOn: [a.id] });
-  assert.equal((await context('opus')).sessionStrategy, 'fork_upstream');
-  assert.equal((await context('sonnet')).freshReason, 'model_changed');
+  assert.equal((await context(null)).sessionStrategy, 'fork_upstream');
 
   for (const lines of [[], [reply('gateway/custom')], [reply('claude-opus-4-5').slice(0, -5)]]) {
     transcript(...lines);

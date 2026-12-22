@@ -2966,7 +2966,7 @@ for (const since of [spent(100, 0.5), {}, spent(20, 0.25)]) send({type:'result',
   assert.equal((await runner.planGraph({ goalId, instruction: 'x', harness: 'claude' })).plannerHarness, 'claude');
 });
 
-test('a model chosen for one run decides whether Claude Code inherits, not the one set on the Point', async t => {
+test('a model chosen for one run decides whether Claude Code forks, not the one set on the Point', async t => {
   const { goalId, taskId, store, bus, bin, runner } = fixture(t, 'TRIFOLD_CLAUDE_BIN');
   isolateHome(t, store.dataDir);
   store.updateSettings({ permissionMode: 'full-access', defaultModels: { claude: 'opus' } });
@@ -2984,16 +2984,17 @@ send({type:'result',is_error:false,result:JSON.stringify(process.argv.slice(2))}
     const source = create('Source'), sessionId = 'thread-' + source.id;
     store.updatePointRuntime(source.id, { status: 'done', nativeSessionId: sessionId, nativeSessionPath: transcript, sessionVersion: 1 });
     const next = create('Next', [source.id]);
+    create('Sibling', [source.id]);
     const done = nextRunCompleted(bus);
     const { run } = await runner.startPointRun({ pointId: next.id, model: chosen });
     await done;
     const saved = store.getRun(run.id)!, args: string[] = JSON.parse(store.getPoint(next.id)!.conclusion!.summary);
-    assert.equal(args.includes(sessionId), saved.sessionStrategy === 'append_upstream', 'the CLI gets the session only when inherited');
+    assert.equal(args.includes(sessionId), saved.sessionStrategy === 'fork_upstream', 'the CLI gets the session only when inherited');
     return [args[args.indexOf('--model') + 1], saved.sessionStrategy, saved.freshReason];
   };
   assert.deepEqual(await launch('opus', 'sonnet'), ['sonnet', 'fresh', 'model_changed']);
-  assert.deepEqual(await launch('sonnet', 'opus'), ['opus', 'append_upstream', null]);
-  assert.deepEqual(await launch(null), ['opus', 'append_upstream', null]);
+  assert.deepEqual(await launch('sonnet', 'opus'), ['opus', 'fork_upstream', null]);
+  assert.deepEqual(await launch(null), ['opus', 'fork_upstream', null]);
   store.updateSettings({ defaultModels: { claude: 'sonnet' } });
   assert.deepEqual(await launch(null), ['sonnet', 'fresh', 'model_changed'], 'the default from Settings counts too');
 });
