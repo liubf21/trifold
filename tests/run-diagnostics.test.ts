@@ -51,7 +51,7 @@ function fixture(t: TestContext) {
   }
   function diagnose(...args: string[]) {
     const result = spawnSync(process.execPath, ['--experimental-strip-types', script, '--data-dir', data, ...args],
-      { encoding: 'utf8', env: { ...process.env, HOME: root, USERPROFILE: root } });
+      { encoding: 'utf8', env: { ...process.env, HOME: root, USERPROFILE: root, TMPDIR: root } });
     return { ...result, report: args.includes('--json') && result.status === 0 ? JSON.parse(result.stdout) : null };
   }
   return { root, data, goal: goal.id, otherGoal, points, jsonl, run, diagnose };
@@ -89,8 +89,12 @@ test('first request hits are grouped by harness, strategy and model, and unmeasu
   run({ ...session, pointId: points.up, sessionStrategy: 'append_upstream', status: 'stopped', startedAt: at(80), endedAt: at(82) });
   // A session of its own in between, whose first line is torn: that line could have been its first request.
   const torn = jsonl(join(root, 'torn.jsonl'), [claudeReply(at(121), 'm9', { input_tokens: 10, cache_read_input_tokens: 190 })]);
-  writeFileSync(torn, '{"timestamp":"2026-01-01T02:00:59Z","type":"assis\n' + readFileSync(torn, 'utf8') + JSON.stringify(claudeReply(at(122), 'm9', { input_tokens: 1, cache_read_input_tokens: 0 })) + '\n');
+  const none = claudeReply(at(120), '<synthetic>', { input_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 });
+  writeFileSync(torn, 'null\n{"timestamp":"2026-01-01T02:00:59Z","type":"assis\n' + JSON.stringify(none) + '\n' + readFileSync(torn, 'utf8') + JSON.stringify(claudeReply(at(122), 'm9', { input_tokens: 1, cache_read_input_tokens: 0 })) + '\n');
   run({ harness: 'claude', nativeSessionId: 's11', nativeSessionPath: torn, pointId: points.down, startedAt: at(120), endedAt: at(123) });
+  // A later Run in that session is not affected by it.
+  writeFileSync(torn, readFileSync(torn, 'utf8') + JSON.stringify(claudeReply(at(131), 'm9', { input_tokens: 40, cache_read_input_tokens: 60 })) + '\n');
+  run({ harness: 'claude', nativeSessionId: 's11', nativeSessionPath: torn, pointId: points.down, sessionStrategy: 'resume_self', startedAt: at(130), endedAt: at(132) });
   // This one failed before its first request, so the next resume compares with the Run before it.
   run({ ...session, pointId: points.down, sessionStrategy: 'resume_self', status: 'failed', startedAt: at(24), endedAt: at(25) });
   run({ ...session, pointId: points.down, sessionStrategy: 'resume_self', startedAt: at(30), endedAt: at(32) });
@@ -123,9 +127,11 @@ test('first request hits are grouped by harness, strategy and model, and unmeasu
 
   const packed = join(root, 'packed.jsonl.zst');
   writeFileSync(packed, zstdCompressSync(readFileSync(codexUp)));
-  run({ pointId: points.down, sessionStrategy: null, nativeSessionId: 's10', nativeSessionPath: packed });
+  run({ pointId: points.down, nativeSessionId: 's10', nativeSessionPath: packed });
+  // Nobody recorded how this one started, so its hit rate says nothing.
+  run({ pointId: points.down, sessionStrategy: null, nativeSessionId: 's12', nativeSessionPath: jsonl(join(root, 'other.jsonl'), [codexCount(at(0), 7, 0, 7)]) });
   writeFileSync(join(root, 'broken.jsonl.zst'), 'not zstd');
-  run({ pointId: points.up, sessionStrategy: null, nativeSessionId: 's6', nativeSessionPath: join(root, 'broken.jsonl.zst'), startedAt: at(70), endedAt: at(71) });
+  run({ pointId: points.up, nativeSessionId: 's6', nativeSessionPath: join(root, 'broken.jsonl.zst'), startedAt: at(70), endedAt: at(71) });
 
   const { report } = diagnose('--json');
   assert.deepEqual(report.firstRequest, [
@@ -134,14 +140,14 @@ test('first request hits are grouped by harness, strategy and model, and unmeasu
     { harness: 'claude', strategy: 'append_upstream', model: 'different', idle: 'up to 1 hour', runs: 1, measured: 1, medianHitRate: 0, missed: 1 },
     { harness: 'claude', strategy: 'fresh', model: 'new session', idle: 'new session', runs: 2, measured: 1, medianHitRate: 0 },
     { harness: 'claude', strategy: 'resume_self', model: 'same', idle: 'over 1 hour', runs: 1, measured: 1, medianHitRate: 0, missed: 1 },
-    { harness: 'claude', strategy: 'resume_self', model: 'same', idle: 'up to 1 hour', runs: 1, measured: 1, medianHitRate: 0.75, missed: 0 },
+    { harness: 'claude', strategy: 'resume_self', model: 'same', idle: 'up to 1 hour', runs: 2, measured: 2, medianHitRate: 0.75, missed: 0 },
     { harness: 'codex', strategy: 'fork_upstream', model: 'same', idle: 'up to 1 hour', runs: 1, measured: 1, medianHitRate: 0.09, missed: 1 },
-    { harness: 'codex', strategy: 'fresh', model: 'new session', idle: 'new session', runs: 1, measured: 1, medianHitRate: 0.1 },
-    { harness: 'codex', strategy: 'unknown', model: null, idle: null, runs: 2, measured: 1, medianHitRate: 0.1, missed: null },
+    { harness: 'codex', strategy: 'fresh', model: 'new session', idle: 'new session', runs: 3, measured: 2, medianHitRate: 0.1 },
+    { harness: 'codex', strategy: 'unknown', model: null, idle: null, runs: 1, measured: 0, medianHitRate: null, missed: null },
     { harness: 'cursor', strategy: 'fresh', model: 'new session', idle: 'new session', runs: 1, measured: 0, medianHitRate: null },
     { harness: 'dsh', strategy: 'fresh', model: 'new session', idle: 'new session', runs: 1, measured: 1, medianHitRate: 0.6 },
   ]);
-  assert.deepEqual(report.details.firstRequests.filter((r: { strategy: string }) => r.strategy === 'resume_self').map((r: { idleMinutes: number }) => r.idleMinutes), [9, 90]);
+  assert.deepEqual(report.details.firstRequests.filter((r: { strategy: string }) => r.strategy === 'resume_self').map((r: { idleMinutes: number }) => r.idleMinutes), [9, 9, 90]);
   assert.match(diagnose().stdout, /'cursor'.*'unknown'/);
 });
 
@@ -159,8 +165,11 @@ test('cards are checked against the conclusion they were made from', t => {
   run(card(long), [other]);
   run(card('Written by nobody we know…'), [other]);
   run({ pointId: up, startedAt: at(2), endedAt: at(3) }, [{ kind: 'message', text: 'All steps' }]);
-  // An inherited upstream has no card, whatever the brief quotes.
-  run({ pointId: down, sessionStrategy: 'fork_upstream', upstreamVersions: { [up]: 1 }, startedAt: at(5), endedAt: at(6), compiledPrompt: `Point\nupstream | ${up} | Upstream | ${long}` });
+  // None of these has a card of its own: an inherited upstream, no upstream at all, and an imported worker session.
+  const quoted = `Continuing from upstream session "Upstream" (${up}).\nPoint\n${heading}\nupstream | ${up} | Upstream | ${long}`;
+  run({ pointId: down, sessionStrategy: 'fork_upstream', upstreamVersions: { [up]: 1 }, startedAt: at(5), endedAt: at(6), compiledPrompt: quoted });
+  run({ pointId: down, sessionStrategy: 'fresh', startedAt: at(5), endedAt: at(6), compiledPrompt: quoted });
+  run({ pointId: down, sessionStrategy: null, model: 'native', startedAt: at(5), endedAt: at(6), compiledPrompt: quoted });
   // None of these Runs changed the conclusion, although their last words start like it.
   run({ pointId: up, status: 'stopped', startedAt: at(2), endedAt: at(3) }, [{ kind: 'message', text: long + ' Then stopped.' }]);
   run({ pointId: up, status: 'failed', startedAt: at(2), endedAt: at(3) }, [{ kind: 'message', text: long + ' Then it failed.' }]);
@@ -180,7 +189,7 @@ test('a card is unknown when the text it was made from is no longer stored', t =
   const { data, points: { up, down }, run, diagnose } = fixture(t);
   const agent = 'Step by step, as planned. '.repeat(20) + 'Checked on Linux.', human = agent.replace('Linux', 'Linux and Windows');
   // Old Runs did not record which upstream versions they were given.
-  const card = (text: string) => ({ pointId: down, startedAt: at(5), endedAt: at(6), compiledPrompt: `${heading}\nupstream | ${up} | Upstream | ${text}` });
+  const card = (text: string) => ({ pointId: down, sessionStrategy: null, startedAt: at(5), endedAt: at(6), compiledPrompt: `${heading}\nupstream | ${up} | Upstream | ${text}` });
   const edit = (summary: string, updatedAt: string) => {
     const db = new DatabaseSync(join(data, 'trifold.sqlite'));
     db.prepare('UPDATE points SET conclusion = ? WHERE id = ?').run(JSON.stringify({ summary, updatedAt, source: 'human_edit' }), up);
@@ -208,9 +217,13 @@ test('delivered text counts the ending once and only where it is', t => {
   run(card(lines.slice(0, 300) + ' … ' + lines.slice(-200)));
   run({ pointId: up, startedAt: at(2), endedAt: at(3) }, [{ kind: 'message', text: own }]);
   run(card(own.slice(0, 399) + '…'));
+  // An ending that looks like the next field of the card.
+  const table = 'z'.repeat(500) + ' | case | result | done';
+  run({ pointId: up, startedAt: at(3), endedAt: at(4) }, [{ kind: 'message', text: table }]);
+  run(card(table.slice(0, 300) + ' … ' + table.slice(501)));
   const { report } = diagnose('--json'), { cards } = report.details;
-  assert.deepEqual(report.cards.originalLength[0], { card: 'truncated', cards: 4, p50: lines.length, p75: lines.length, p90: lines.length, max: lines.length });
-  assert.deepEqual(cards.map((c: { delivered: number; endDelivered: boolean }) => [c.delivered, c.endDelivered]), [[399, false], [450, false], [500, true], [399, false]]);
+  assert.deepEqual(report.cards.originalLength[0], { card: 'truncated', cards: 5, p50: lines.length, p75: lines.length, p90: lines.length, max: lines.length });
+  assert.deepEqual(cards.map((c: { delivered: number; endDelivered: boolean }) => [c.delivered, c.endDelivered]), [[399, false], [450, false], [500, true], [399, false], [322, false]]);
 });
 
 test('only results a person should check are listed as possibly empty', t => {
@@ -238,7 +251,7 @@ test('only results a person should check are listed as possibly empty', t => {
 });
 
 test('filters apply, fresh reasons without a record are unknown, and the data directory is not written to', t => {
-  const { data, goal, otherGoal, points: { up: pointId }, run, diagnose } = fixture(t);
+  const { root, data, goal, otherGoal, points: { up: pointId }, run, diagnose } = fixture(t);
   run({ pointId });
   run({ pointId, freshReason: 'no_upstream', startedAt: at(5) });
   run({ pointId, freshReason: 'cross_harness', startedAt: at(9) });
@@ -253,23 +266,23 @@ test('filters apply, fresh reasons without a record are unknown, and the data di
   assert.equal(diagnose('--json', '--goal', otherGoal).report.runs, 0);
   assert.equal(diagnose('--goal', otherGoal).status, 0);
   assert.deepEqual(state(), before);
-  // What a crash or a plain copy leaves: a -wal without its -shm.
-  writeFileSync(join(data, 'trifold.sqlite-wal'), '');
-  const crashed = state();
-  assert.equal(diagnose('--json').report.runs, 3);
-  assert.deepEqual(state(), crashed);
-  rmSync(join(data, 'trifold.sqlite-wal'));
-
   // A running server keeps its latest rows in the -wal file.
   const live = new TrifoldStore(data);
   t.after(() => live.close());
   live.createRun({ pointId, goalId: goal, harness: 'codex', model: 'default', mode: 'fresh', eventsPath: '', compiledPrompt: '' });
   assert.equal(diagnose('--json').report.stillRunning, 2);
+  // What a crash or a plain copy leaves: a -wal without its -shm.
+  const crashed = join(root, 'crashed'), listing = () => readdirSync(crashed).sort();
+  mkdirSync(crashed);
+  for (const end of ['', '-wal']) writeFileSync(join(crashed, 'trifold.sqlite' + end), readFileSync(join(data, 'trifold.sqlite' + end)));
+  assert.equal(diagnose('--json', '--data-dir', crashed).report.stillRunning, 2);
+  assert.deepEqual(listing(), ['trifold.sqlite', 'trifold.sqlite-wal']);
+  assert.deepEqual(readdirSync(root).filter(name => name.startsWith('trifold-diagnostics-')), [], 'the temporary copy is gone');
 
   for (const args of [['--until', 'yesterday-ish'], ['--goal', 'g_missing'], ['--nope'], ['--data-dir', join(data, 'missing')]]) {
     const { status, stderr } = diagnose(...args);
     assert.equal(status, 2, args.join(' '));
-    assert.doesNotMatch(stderr, /at .*\.mjs/, 'no stack trace');
+    assert.doesNotMatch(stderr, /at .*\.mjs|old version/, 'no stack trace and no wrong advice');
   }
 });
 

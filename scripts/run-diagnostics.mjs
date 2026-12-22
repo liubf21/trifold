@@ -14,7 +14,7 @@ const HELP = `Usage: node scripts/run-diagnostics.mjs [--data-dir DIR] [--since 
 
 Measures waste and lost context from recorded Runs, without calling a model. Needs Node >=22.18.
 
-  --data-dir DIR  Trifold data directory (default: $TRIFOLD_DATA_DIR or ~/.trifold). Nothing in it is changed.
+  --data-dir DIR  Trifold data directory (default: $TRIFOLD_DATA_DIR or ~/.trifold). The database is never changed.
   --since TIME    only Runs started at or after this ISO time
   --until TIME    only Runs started at or before this ISO time
   --goal ID       only Runs of this Goal
@@ -56,7 +56,7 @@ if (!existsSync(file)) fail('No trifold.sqlite in ' + resolve(values['data-dir']
 
 // A read-only connection still creates a missing -shm file. Without a -wal file nothing has the database open and the
 // file is complete, so read it as immutable. With a -wal but no -shm, as after a crash, read a temporary copy.
-let points, allRuns, copy;
+let points, allRuns, copy, goalFound, problem;
 try {
   let path = file;
   if (existsSync(file + '-wal') && !existsSync(file + '-shm')) {
@@ -66,20 +66,22 @@ try {
   }
   const db = new DatabaseSync(existsSync(path + '-wal') ? path : new URL(pathToFileURL(path).href + '?immutable=1'), { readOnly: true });
   db.exec('BEGIN');
-  if (values.goal && !db.prepare('SELECT 1 FROM goals WHERE id = ?').get(values.goal)) throw new Error('Goal not found: ' + values.goal);
+  goalFound = !values.goal || !!db.prepare('SELECT 1 FROM goals WHERE id = ?').get(values.goal);
   points = new Map(db.prepare('SELECT id, title, conclusion FROM points').all().map(p => [p.id, p]));
   allRuns = db.prepare('SELECT * FROM runs ORDER BY startedAt').all();
   db.close();
 } catch (error) {
-  if (copy) rmSync(copy, { recursive: true, force: true });
-  fail(`Cannot read ${file}: ${error.message}. A database from an old version has to be opened by Trifold once.`);
+  problem = `Cannot read ${file}: ${error.message}.`;
+  if (/no such (?:table|column)/.test(error.message)) problem += ' Open it with Trifold once if it is from an old version.';
 }
 if (copy) rmSync(copy, { recursive: true, force: true });
+if (problem) fail(problem);
+if (!goalFound) fail('Goal not found: ' + values.goal);
 
 const inRange = allRuns.filter(r => (!values.goal || r.goalId === values.goal) &&
   !(time(r.startedAt) < time(values.since)) && !(time(r.startedAt) > time(values.until)));
 const runs = inRange.filter(r => r.status !== 'running');
-const runsOf = Map.groupBy(allRuns, r => r.pointId);
+const runsOf = Map.groupBy(allRuns, r => r.pointId), runsIn = Map.groupBy(allRuns.filter(r => r.nativeSessionId), r => r.nativeSessionId);
 
 const flat = text => text.replace(/\s+/g, ' ').trim();
 const memo = fn => {
@@ -141,12 +143,12 @@ const requests = memo(run => {
     lines = sessionLines(path);
     // A Codex fork can copy the counts of the session it came from, under new times.
     if (run.harness === 'codex' && run.sessionStrategy === 'fork_upstream') {
-      for (const line of sessionLines(inheritedRun(run).nativeSessionPath)) counted.add(JSON.stringify(codexCount(JSON.parse(line))?.total_token_usage));
+      for (const line of sessionLines(earlierInSession(run).at(-1).nativeSessionPath)) counted.add(JSON.stringify(codexCount(JSON.parse(line) ?? {})?.total_token_usage));
     }
   } catch { return null; }
   for (const line of lines) {
     let row;
-    try { row = JSON.parse(line); } catch { torn = true; continue; }
+    try { row = JSON.parse(line) ?? {}; } catch { torn = true; continue; }
     let input, cached, written = 0;
     if (run.harness === 'claude') {
       const message = row.type === 'assistant' ? claudeMessage(row) : null;
@@ -174,32 +176,33 @@ const requests = memo(run => {
     if (at > time(run.endedAt)) continue;
     // A torn line right before the first request could have been the first one.
     if (at >= from && context !== 0) found.push(torn && !found.length || Number.isNaN(context) ? null : { at, context, cached, model });
-    torn = false;
+    if (context !== 0) torn = false;
   }
   return found.length ? found : null;
 });
 
-/** The last earlier Run, of any Point, in the session this Run continues. */
-function inheritedRun(run) {
-  const earlier = allRuns.filter(r => r.nativeSessionId && time(r.endedAt) <= time(run.startedAt));
-  let session = run.nativeSessionId;
-  if (run.sessionStrategy === 'fork_upstream') {
-    const upstreams = JSON.parse(run.upstreamVersions ?? '{}');
-    // A Goal description comes first and can quote such a line from elsewhere.
-    const upstream = [...run.compiledPrompt.matchAll(/^Continuing from upstream session ".*" \((p_\w+)\)\.$/gm)]
-      .map(match => match[1]).find(id => Object.hasOwn(upstreams, id));
-    session = earlier.findLast(r => r.pointId === upstream)?.nativeSessionId;
-  }
-  // A Run that failed before its first request says nothing about the session, so look past it.
-  return earlier.findLast(r => r.nativeSessionId === session && requests(r));
+/** The upstream whose session a Run continues or forks. A Goal description comes first and can quote such a line from elsewhere. */
+function inheritedPoint(run) {
+  const upstreams = JSON.parse(run.upstreamVersions ?? '{}');
+  return [...run.compiledPrompt.matchAll(/^Continuing from upstream session ".*" \((p_\w+)\)\.$/gm)]
+    .map(match => match[1]).find(id => Object.hasOwn(upstreams, id));
+}
+
+/** Earlier Runs, of any Point, in the session this Run continues or forks. */
+function earlierInSession(run) {
+  const earlier = list => (list ?? []).filter(r => r.nativeSessionId && time(r.endedAt) <= time(run.startedAt));
+  const session = run.sessionStrategy === 'fork_upstream' ? earlier(runsOf.get(inheritedPoint(run))).at(-1)?.nativeSessionId : run.nativeSessionId;
+  return earlier(runsIn.get(session));
 }
 
 const HOUR = 3_600_000;
 const strategyOf = run => run.sessionStrategy ?? 'unknown';
 const firstRequests = runs.filter(r => r.status === 'done').map(run => {
-  const first = requests(run)?.[0];
+  // Without a recorded strategy nobody can tell what the first request should have found in the cache.
+  const first = run.sessionStrategy ? requests(run)?.[0] : null;
   const fresh = run.sessionStrategy === 'fresh';
-  const parent = fresh ? null : inheritedRun(run), before = parent && requests(parent).at(-1);
+  // A Run that failed before its first request says nothing about the session, so look past it.
+  const parent = fresh ? null : earlierInSession(run).findLast(requests), before = parent && requests(parent).at(-1);
   return {
     runId: run.id, harness: run.harness, strategy: strategyOf(run),
     model: fresh ? 'new session' : before?.model && first?.model ? (before.model === first.model ? 'same' : 'different') : null,
@@ -228,10 +231,9 @@ function held(card, text) {
   const cut = /^ ?…/.exec(rest.slice(head));
   if (!cut) return null;
   const after = rest.slice(head + cut[0].length);
-  if (closes(after)) return { delivered: head, end: 0 };
   let end = Math.min(text.length - head, after.length - 1);
   while (end > 0 && !(after.startsWith(text.slice(-end), 1) && closes(after.slice(end + 1)))) end--;
-  return end > 0 ? { delivered: head + end, end } : null;
+  return end > 0 ? { delivered: head + end, end } : closes(after) ? { delivered: head, end: 0 } : null;
 }
 
 /** The upstream conclusion a card was made from: the latest one before the Run that fits the card. */
@@ -248,12 +250,14 @@ function originalOf(pointId, card, run) {
 
 // "decision/inline" cards are left out: those upstreams have no session, so nothing could be read back.
 const cards = runs.flatMap(run => {
-  const upstreams = JSON.parse(run.upstreamVersions ?? '{}'), known = Object.keys(upstreams).length > 0;
+  const upstreams = JSON.parse(run.upstreamVersions ?? '{}'), known = Object.keys(upstreams).length > 0, inherited = inheritedPoint(run);
+  // Only Runs from before strategies were recorded can have cards without upstream versions. Imported sessions are not launches.
+  if (!known && (run.sessionStrategy || run.model === 'native')) return [];
   // Cards have their own heading after the brief, which can quote one.
   const start = [...run.compiledPrompt.matchAll(/^(?:.*L0 cards \(evidence|Additional upstream points \()/gm)].at(-1)?.index;
   if (start === undefined) return [];
   const lines = new Map([...run.compiledPrompt.slice(start).matchAll(/^upstream \| (p_\w+) \| (.*)$/gm)].map(match => [match[1], match[2]]));
-  return [...lines].filter(([id]) => !known || Object.hasOwn(upstreams, id)).map(([upstream, card]) => {
+  return [...lines].filter(([id]) => id !== inherited && (!known || Object.hasOwn(upstreams, id))).map(([upstream, card]) => {
     const original = originalOf(upstream, card, run);
     return {
       runId: run.id, upstreamPointId: upstream, strategy: strategyOf(run),
@@ -280,7 +284,7 @@ const report = {
     const rates = rows.map(r => r.hitRate).filter(r => r !== null);
     return { ...key, runs: rows.length, measured: rates.length, medianHitRate: quantile(rates, 0.5),
       // A new session has no earlier context to miss.
-      ...(key.strategy !== 'fresh' && { missed: rates.length && key.strategy !== 'unknown' ? count(rates, r => r < 0.5) : null }) };
+      ...(key.strategy !== 'fresh' && { missed: rates.length ? count(rates, r => r < 0.5) : null }) };
   }),
   cards: {
     byStrategy: byStrategy(rows => {
