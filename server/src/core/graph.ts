@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { isActiveHumanGate } from '../../../shared/human-gate.ts';
 import type { StoreLike, UpdatePointRuntimeInput } from '../../../shared/interfaces.ts';
-import { archivedTaskIds, HARNESSES, isArchivedConclusion, isHarness, isReasoningEffort, REASONING_EFFORTS } from '../../../shared/types.ts';
+import { archivedTaskIds, EFFORT_LEVELS, HARNESSES, isArchivedConclusion, isHarness, isReasoningEffort } from '../../../shared/types.ts';
 import type { Edge, Goal, GraphPatchOp, Point, PointConclusion, Run, StaleCode } from '../../../shared/types.ts';
 
 export { getReadyPoints } from '../../../shared/ready-points.ts';
@@ -325,7 +325,7 @@ export function forkPoint(
 
 export const graphPatchFields: Record<GraphPatchOp['op'], { required: string[]; optional: string[] }> = {
   create_task: { required: ['title'], optional: ['tempId', 'description'] },
-  create_point: { required: ['taskId', 'title', 'prompt'], optional: ['tempId', 'harness', 'model', 'effort', 'dependsOn'] },
+  create_point: { required: ['taskId', 'title', 'prompt'], optional: ['tempId', 'harness', 'model', 'effort', 'effortReason', 'dependsOn'] },
   update_point: { required: ['pointId'], optional: ['title', 'prompt', 'harness', 'model', 'effort'] },
   add_edge: { required: ['fromPointId', 'toPointId'], optional: [] },
   remove_edge: { required: ['fromPointId', 'toPointId'], optional: [] },
@@ -351,7 +351,7 @@ function opProblem(value: unknown): string | null {
     if (key === 'dependsOn') {
       if (!Array.isArray(field) || !field.every(v => typeof v === 'string' && v.trim())) return 'dependsOn must be an array of IDs';
     } else if (key === 'effort') {
-      if (field !== null && !isReasoningEffort(field)) return `effort must be one of ${REASONING_EFFORTS.join(', ')}, or null`;
+      if (field !== null && !isReasoningEffort(field)) return `effort must be one of ${EFFORT_LEVELS.join(', ')}, or null`;
     } else if (key === 'harness') {
       if (!isHarness(field)) return `harness must be one of ${HARNESSES.join(', ')}`;
     } else if (typeof field !== 'string' || (!field.trim() && key !== 'description')) return `${key} must be a non-empty string`;

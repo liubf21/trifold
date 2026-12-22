@@ -7,7 +7,7 @@ import { basename, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { isDeepStrictEqual } from 'node:util';
 import type { EventBusLike, HarnessRunnerLike, UpdatePointRuntimeInput } from '../../../shared/interfaces.ts';
-import { archivedTaskIds, HARNESSES, HARNESS_NAMES, isHarness, REASONING_EFFORTS } from '../../../shared/types.ts';
+import { agyModelEffort, archivedTaskIds, EFFORT_LEVELS, HARNESSES, HARNESS_NAMES, isHarness, isReasoningEffort, resolveModelChoice } from '../../../shared/types.ts';
 import type {
   CommitOrganizedGoalsResult, Goal, GoalRemoteConfig, GraphPatchOp, HarnessKind, NativeSessionSummary, OrganizeSessionItem,
   Point, ReasoningEffort, Run, RunUsage, SessionEvent, TrifoldSettings,
@@ -21,8 +21,10 @@ import {
 import { buildDeterministicOrganizePlan, buildOrganizePrompt, validateOrganizePlan } from '../core/session-organizer.ts';
 import { ensureActiveTask, TargetGoalNotFoundError } from '../core/store.ts';
 import {
-  ACP_CLIENT_INFO, agyModelEffort, cachedAgyAcpForkSupport, checkAgyAcpFork, claudeSandboxError, cursorCliError, cursorSandboxError,
-  detectHarnesses, dshVersionError, harnessCommand, hasAgyAcpForkCapability, resolveEffort, resolveHarnessBin,
+  ACP_CLIENT_INFO, cachedAgyAcpForkSupport, checkAgyAcpFork, claudeSandboxError, createCursorConfig, CURSOR_RUN_PID, cursorCliError,
+  cursorSandboxError,
+  detectHarnesses, dshVersionError, harnessCommand, hasAgyAcpForkCapability, lastHarnessModels, launchModel, prepareHarness,
+  resolveHarnessBin, sweepCursorConfigs,
   terminateProcess, withHarnessPath,
 } from './detect.ts';
 import {
@@ -68,15 +70,19 @@ type Active = {
 type ResumeTimer = { timer: NodeJS.Timeout; runId: string };
 type Result = { message: string; usage?: RunUsage; error?: string; stderr?: string };
 type Invocation = {
-  harness: HarnessKind; model: string; effort: ReasoningEffort; explicitEffort?: boolean;
+  harness: HarnessKind;
+  /** Null: not known, so the CLI is left to its own. */
+  model: string | null; effort: ReasoningEffort | null;
   cwd: string; prompt: string; resumeId?: string; forkId?: string;
   env?: NodeJS.ProcessEnv; planning?: { timeoutMs: number }; timeoutMs?: number;
   stopped?: () => boolean;
   onSpawn?: (child: ChildProcess) => void;
   onSession?: (id: string) => void;
+  onModel?: (model: string) => void;
   onEvent?: (event: Event) => void;
   onDelta?: (text: string) => void;
   settings: TrifoldSettings;
+  dataDir: string;
 };
 
 const CLAUDE_SANDBOX = {
@@ -395,6 +401,8 @@ function spawnDsh(bin: string, args: Invocation, env: NodeJS.ProcessEnv) {
     ? 'danger-full-access' : 'workspace-write';
   // Override the profile's presets, not just their names. Session-log upload
   // and feedback telemetry are separate from the model's normal request.
+  const { model, provider } = args.model ? launchModel('dsh', args.model, args.effort) : {};
+  if (model && !provider) throw new Error('DSH did not report its model provider, so this run was not started. Check `dsh headless --dump-config`.');
   const dir = mkdtempSync(join(tmpdir(), 'trifold-dsh-'));
   const patch = join(dir, 'policy.yml');
   try {
@@ -413,7 +421,11 @@ function spawnDsh(bin: string, args: Invocation, env: NodeJS.ProcessEnv) {
     mode: ${mode}
     workspaceRoot: !!js process.cwd()
     additionalWritableRoots: []
-`, { mode: 0o600 });
+${model ? `- id: agent-default-model
+  config:
+    provider: ${JSON.stringify(provider)}
+    model: ${JSON.stringify(model)}
+${args.effort ? `    reasoningEffort: ${JSON.stringify(args.effort)}\n` : ''}` : ''}`, { mode: 0o600 });
     const child = spawnHarness(bin, ['--profile', 'headless', '--patch', patch, '--json',
       '--permission-mode', mode, '--approval-policy', 'never',
       ...(args.resumeId ? ['--session-id', args.resumeId] : []), '-'], {
@@ -431,35 +443,35 @@ function spawnDsh(bin: string, args: Invocation, env: NodeJS.ProcessEnv) {
 }
 
 function command(args: Invocation, plain: boolean, noEphemeral = false) {
-  const { harness, model, effort, explicitEffort, prompt, resumeId, forkId, cwd, planning, settings } = args;
+  const { harness, effort, prompt, resumeId, forkId, cwd, planning, settings } = args;
   const fullAccess = !planning && settings.permissionMode === 'full-access';
-  const useModel = Boolean(model && model !== 'default');
+  const model = args.model && launchModel(harness, args.model, effort).model;
   if (harness === 'cursor') {
     return ['--print', '--output-format', 'stream-json', '--sandbox', fullAccess ? 'disabled' : 'enabled',
       ...(planning ? ['--mode', 'ask'] : fullAccess ? ['--force'] : []),
-      ...(useModel ? ['--model', model] : []), ...(resumeId ? ['--resume', resumeId] : [])];
+      ...(model ? ['--model', model] : []), ...(resumeId ? ['--resume', resumeId] : [])];
   }
   if (harness === 'agy') {
-    const effortArgs = (!agyModelEffort(model) || explicitEffort) ? ['--effort', effort] : [];
+    const effortArgs = effort && !(model && agyModelEffort(model) === effort) ? ['--effort', effort] : [];
     const modeArgs = planning
       ? ['plan', '--sandbox', '--disable-slash-commands']
       : fullAccess
         ? ['auto', '--dangerously-skip-permissions']
         : ['accept-edits', '--sandbox', '--settings', AGY_LIMITS];
-    return ['--output-format', 'stream-json', ...(useModel ? ['--model', model] : []), ...effortArgs, '--mode',
+    return ['--output-format', 'stream-json', ...(model ? ['--model', model] : []), ...effortArgs, '--mode',
       ...modeArgs,
       ...(resumeId ? ['--conversation', resumeId] : []), '-p=' + prompt];
   }
   if (harness === 'claude') {
     const sessionId = forkId ?? resumeId;
-    return ['-p', '--output-format', 'stream-json', '--verbose', ...(useModel ? ['--model', model] : []), '--effort', effort,
+    return ['-p', '--output-format', 'stream-json', '--verbose', ...(model ? ['--model', model] : []), ...(effort ? ['--effort', effort] : []),
       ...(planning ? ['--tools', '', '--strict-mcp-config', '--disable-slash-commands', '--no-session-persistence']
         : ['--include-partial-messages', '--permission-mode', 'bypassPermissions']),
       ...claudeSettings(Boolean(planning), settings),
       ...(sessionId ? ['--resume', sessionId] : []), ...(forkId ? ['--fork-session'] : [])];
   }
-  const modelArgs = useModel ? ['-m', model] : [];
-  const effortArgs = ['-c', `model_reasoning_effort="${effort}"`];
+  const modelArgs = model ? ['-m', model] : [];
+  const effortArgs = effort ? ['-c', `model_reasoning_effort="${effort}"`] : [];
   const approval = fullAccess
     ? ['--dangerously-bypass-approvals-and-sandbox', ...effortArgs]
     : [
@@ -587,7 +599,10 @@ function stream(args: Invocation, markFirstEvent: () => void) {
       sessionId = frame.sessionId;
       args.onSession?.(sessionId);
     }
-    if (frame.model) sessionModel = frame.model;
+    if (frame.model && frame.model !== sessionModel) {
+      sessionModel = frame.model;
+      args.onModel?.(sessionModel);
+    }
     if (args.harness !== 'dsh') {
       if (frame.contextTokens !== undefined) lastContextTokens = frame.contextTokens;
       if (frame.usage?.contextTokens !== undefined) lastContextTokens = frame.usage.contextTokens;
@@ -727,13 +742,10 @@ async function execute(
       'Use another harness, or choose full access in Settings (permissionMode: full-access).');
   }
   if (harness === 'cursor') {
-    if (args.explicitEffort) throw new Error('Cursor does not support a separate effort override');
-    const error = cursorCliError(await cliProbe(bin, args, env, ['--help'])) ??
-      (limited || planning ? cursorSandboxError(cwd) : undefined);
+    const error = cursorCliError(await cliProbe(bin, args, env, ['--help']));
     if (error) throw new Error(error);
   }
   if (harness === 'dsh') {
-    if (args.model !== 'default' || args.explicitEffort) throw new Error('DSH model and effort are configured by the headless profile');
     const error = dshVersionError(await cliProbe(bin, args, env, ['--version']));
     if (error) throw new Error(error);
   }
@@ -749,10 +761,35 @@ async function execute(
     const forkedId = await forkAgySession(bin, args, env, args.forkId);
     launchArgs = { ...args, resumeId: forkedId, forkId: undefined };
   }
+  let cursorConfig: string | undefined;
+  const removeCursorConfig = () => {
+    if (!cursorConfig) return;
+    try { rmSync(cursorConfig, { recursive: true, force: true }); }
+    catch (error) { console.warn('Cannot remove a Cursor run configuration', error); }
+  };
+  if (harness === 'cursor') {
+    env.CURSOR_CONFIG_DIR = cursorConfig = createCursorConfig(cwd, args.dataDir);
+    // Check the copy: that is what this run obeys, whatever changes in the original.
+    const error = limited || planning ? cursorSandboxError(cwd, cursorConfig) : undefined;
+    if (error) {
+      removeCursorConfig();
+      throw new Error(error);
+    }
+  }
   // Start TTFT/duration at the worker turn spawn so AGY's pre-turn ACP fork does not skew cache comparisons.
   const start = retry.start ?? performance.now();
-  const child = harness === 'dsh' ? spawnDsh(bin, launchArgs, env)
-    : spawnHarness(bin, command(launchArgs, plain, noEphemeral), { cwd, env });
+  let child: ReturnType<typeof spawnHarness>;
+  try {
+    child = harness === 'dsh' ? spawnDsh(bin, launchArgs, env)
+      : spawnHarness(bin, command(launchArgs, plain, noEphemeral), { cwd, env });
+  } catch (error) {
+    removeCursorConfig();
+    throw error;
+  }
+  if (cursorConfig) {
+    child.once('close', removeCursorConfig);
+    if (child.pid) writeFileSync(join(cursorConfig, CURSOR_RUN_PID), String(child.pid));
+  }
   let stderr = '', output = '', failure = '';
   const limit = planning?.timeoutMs ?? args.timeoutMs;
   let killTimer: NodeJS.Timeout | undefined;
@@ -827,6 +864,39 @@ async function execute(
   return result;
 }
 
+/**
+ * Makes the planner's efforts ones that can run, instead of refusing the plan over them, and keeps those a person set.
+ * A new Point follows the settings unless the planner asks for more than they give and says why.
+ */
+function settleEfforts(ops: unknown, points: Point[], settings: TrifoldSettings, previous: GraphPatchOp[] = []) {
+  if (!Array.isArray(ops)) return;
+  for (const op of ops) {
+    if (op?.op !== 'create_point' && op?.op !== 'update_point') continue;
+    let byPerson = false;
+    if (op.op === 'create_point') {
+      const reason = typeof op.effortReason === 'string' && op.effortReason.trim();
+      const before = previous.find(old => old.op === 'create_point' &&
+        (op.tempId && old.tempId ? old.tempId === op.tempId : old.title === op.title && old.taskId === op.taskId));
+      byPerson = before?.op === 'create_point' && !!before.effort && !before.effortReason;
+      if (byPerson && !reason && before?.op === 'create_point') op.effort = before.effort;
+      else if (!reason) delete op.effort;
+    }
+    if (op.effort != null) {
+      const point = points.find(p => p.id === op.pointId);
+      const harness = op.harness ?? point?.harness ?? settings.defaultHarness;
+      if (!isReasoningEffort(op.effort)) delete op.effort;
+      else if (isHarness(harness)) {
+        const { effort, efforts } = resolveModelChoice(harness, lastHarnessModels(harness), settings, point, op);
+        if (effort) op.effort = effort;
+        else if (efforts) delete op.effort;
+        const usual = resolveModelChoice(harness, lastHarnessModels(harness), settings, null, { model: op.model }).effort;
+        if (op.op === 'create_point' && !byPerson && op.effort && usual && EFFORT_LEVELS.indexOf(op.effort) <= EFFORT_LEVELS.indexOf(usual)) delete op.effort;
+      }
+    }
+    if (op.op === 'update_point' || !op.effort || typeof op.effortReason !== 'string' || !op.effortReason.trim()) delete op.effortReason;
+  }
+}
+
 export class HarnessRunner implements HarnessRunnerLike {
   private readonly options: RunnerOptions;
   private readonly activeProcesses = new Map<string, Active>();
@@ -842,6 +912,7 @@ export class HarnessRunner implements HarnessRunnerLike {
 
   constructor(options: RunnerOptions) {
     this.options = options;
+    sweepCursorConfigs(options.store.dataDir);
     this.resumeDelays = options.autoResumeDelaysMs ?? [60_000, 300_000];
   }
 
@@ -915,6 +986,14 @@ export class HarnessRunner implements HarnessRunnerLike {
     let point = store.getPoint(args.pointId);
     if (!point) throw new Error('Point not found');
     const selectedHarness = args.harness ?? point.harness;
+    const preparing = prepareHarness(selectedHarness);
+    if (preparing) {
+      await preparing;
+      this.checkDispatch();
+      point = store.getPoint(args.pointId);
+      if (!point) throw new Error('Point not found');
+      if ((args.harness ?? point.harness) !== selectedHarness) throw new WorkerConflictError('Point changed before launch. Refresh and retry.');
+    }
     const targetPointId = point.id;
     let agyForkSupported = selectedHarness === 'agy' ? cachedAgyAcpForkSupport() : null;
     if (selectedHarness === 'agy' && (args.mode ?? 'auto') === 'auto' &&
@@ -993,9 +1072,7 @@ export class HarnessRunner implements HarnessRunnerLike {
     const decision = applyAnswer?.();
     const point = decision?.point ?? current;
     const settings = store.getSettings();
-    const explicitEffort = Boolean(args.effort);
-    const model = args.model || (point.harness === harness && point.model) || settings.defaultModels[harness] || 'default';
-    const effort = args.effort ?? resolveEffort(harness, model, point.effort ?? settings.defaultEffort);
+    const { model, effort } = resolveModelChoice(harness, lastHarnessModels(harness), settings, point, args);
     const plan = applyAnswer ? compilePlan(point) : preview;
     const { compiledPrompt, sessionStrategy, inheritNativeSessionId: inheritedId } = plan;
     const forkId = sessionStrategy === 'fork_upstream' ? inheritedId : null;
@@ -1014,7 +1091,7 @@ export class HarnessRunner implements HarnessRunnerLike {
     clearTimeout(this.resumeTimers.get(pointId)?.timer);
     this.resumeTimers.delete(pointId);
     let run = store.createRun({
-      goalId, pointId, mode: persistedMode, sessionStrategy, freshReason: plan.freshReason, harness, model, compiledPrompt, eventsPath: newEventsPath(store.runsDir),
+      goalId, pointId, mode: persistedMode, sessionStrategy, freshReason: plan.freshReason, harness, model: model ?? 'default', effort, compiledPrompt, eventsPath: newEventsPath(store.runsDir),
       answer: decision?.answer,
       pointVersion: point.version,
       upstreamVersions: Object.fromEntries(plan.upstreams.map(u => [u.pointId, u.version])),
@@ -1044,7 +1121,7 @@ export class HarnessRunner implements HarnessRunnerLike {
         text: `Trifold resumed this session after run ${autoResumeOf.id} ended early.`, status: 'ok',
       });
     }
-    if (point.harness !== harness || args.model) store.updatePoint(pointId, { harness, model });
+    if (point.harness !== harness || args.model) store.updatePoint(pointId, { harness, ...(args.model ? { model: args.model } : {}) });
     const running = this.runtime(pointId, {
       status: 'running', activeRunId: run.id, nativeSessionId: initialNativeId, nativeSessionPath: run.nativeSessionPath,
       pendingQuestion: null, staleReason: null, staleCodes: [],
@@ -1054,7 +1131,7 @@ export class HarnessRunner implements HarnessRunnerLike {
     let liveText = '', liveTimer: NodeJS.Timeout | undefined;
     const clearLive = () => { clearTimeout(liveTimer); liveTimer = undefined; liveText = ''; };
     const execution = execute({
-      harness, model, effort, explicitEffort, settings, prompt: expandAttachments(compiledPrompt, join(store.dataDir, 'attachments'), !!goal.remote),
+      harness, model, effort, settings, dataDir: store.dataDir, prompt: expandAttachments(compiledPrompt, join(store.dataDir, 'attachments'), !!goal.remote),
       resumeId: resumeId ?? undefined,
       forkId: forkId ?? undefined,
       cwd: goal.cwd,
@@ -1077,6 +1154,9 @@ export class HarnessRunner implements HarnessRunnerLike {
         // A compatibility retry can respawn after a stop was requested; it must not outlive that stop.
         if (active.stopping) terminate(child, 'SIGKILL');
         run = store.updateRun(run.id, { pid: child.pid ?? null })!;
+      },
+      onModel: reported => {
+        if (!model) run = store.updateRun(run.id, { model: reported }) ?? run;
       },
       onSession: nativeSessionId => {
         if (active) active.sessionId = nativeSessionId;
@@ -1501,6 +1581,17 @@ export class HarnessRunner implements HarnessRunnerLike {
       };
     };
     let eligible = wave.candidates;
+    // Never widen the requested wave while waiting: a Point that became ready, or changed its harness, is for the next one.
+    const requested = new Map(eligible.map(p => [p.id, p.harness]));
+    const stillReady = () => wave.candidates.filter(p => requested.get(p.id) === p.harness);
+    const preparing = [...new Set(eligible.map(p => p.harness))].flatMap(kind => prepareHarness(kind) ?? []);
+    if (preparing.length) {
+      await Promise.all(preparing);
+      if (this.shutdownPromise) return report([]);
+      wave = select();
+      if (wave.pausedReason) return report([]);
+      eligible = stillReady();
+    }
     let agyForkSupported = cachedAgyAcpForkSupport();
     if (agyForkSupported === null &&
         eligible.some(p => p.harness === 'agy' && wave.edges.some(e => e.toPointId === p.id))) {
@@ -1508,14 +1599,14 @@ export class HarnessRunner implements HarnessRunnerLike {
       if (this.shutdownPromise) return report([]);
       wave = select();
       if (wave.pausedReason) return report([]);
-      eligible = wave.candidates;
+      eligible = stillReady();
     }
     if (goal.remote && eligible.length) {
-      // One SSH check per workspace. Never widen the requested wave while waiting.
+      // One SSH check per workspace.
       const checked = await this.preflight(goal.remote, eligible);
       wave = select();
       if (wave.pausedReason) return report([]);
-      const ids = new Set(wave.candidates.map(p => p.id));
+      const ids = new Set(stillReady().map(p => p.id));
       eligible = checked.filter(p => ids.has(p.id));
     }
     const startedRuns: Run[] = [];
@@ -1531,10 +1622,21 @@ export class HarnessRunner implements HarnessRunnerLike {
   }
 
   async planGraph({ goalId, instruction, harness = this.options.store.getSettings().defaultHarness, previous, signal }: Args<'planGraph'>) {
+    if (!isHarness(harness)) throw new Error('Invalid planner harness');
+    // The prompt names the models and efforts of the harnesses this Goal is likely to use.
+    const { defaultHarness } = this.options.store.getSettings();
+    const preparing = [...new Set([harness, defaultHarness, ...this.options.store.listPoints(goalId).map(p => p.harness)])]
+      .flatMap(kind => prepareHarness(kind) ?? []);
+    if (preparing.length) {
+      this.checkDispatch();
+      this.activePlanners++;
+      try { await Promise.all(preparing); } finally { this.activePlanners--; }
+      if (this.shutdownPromise || signal?.aborted) throw new Error('Planner cancelled');
+    }
     const snapshot = this.options.store.getGoalGraphSnapshot(goalId, this.getLiveRunIds());
     if (!snapshot) throw new Error('Goal not found');
-    if (!isHarness(harness)) throw new Error('Invalid planner harness');
     const { goal } = snapshot;
+    const settings = this.options.store.getSettings();
     const tasks = snapshot.tasks.filter(t => !t.archived);
     const taskIds = new Set(tasks.map(t => t.id));
     const points = snapshot.points.filter(p => taskIds.has(p.taskId));
@@ -1546,7 +1648,12 @@ export class HarnessRunner implements HarnessRunnerLike {
       'Propose a minimal graph patch only. Do not run tools, modify files or execute tasks.',
       'Return STRICT JSON only: {"summary":"...","ops":[{"op":"..."}]}. No Markdown.',
       'Allowed ops and fields: ' + JSON.stringify(graphPatchFields),
-      `Fields are strings except dependsOn (string array). harness: ${HARNESSES.join('|')}. effort: ${REASONING_EFFORTS.join('|')} or null.`,
+      `Fields are strings except dependsOn (string array). harness: ${HARNESSES.join('|')}. effort: one of the efforts listed for the harness below.`,
+      'What each harness uses when a Point names no model or effort: ' + JSON.stringify(Object.fromEntries(HARNESSES.map(kind => {
+        const { model, effort, efforts } = resolveModelChoice(kind, lastHarnessModels(kind), settings);
+        return [kind, { model: model ?? 'not known', effort, efforts: efforts ?? 'not known' }];
+      }))),
+      'Leave effort out by default. Only for a new Point that is really hard, such as concurrency, crash recovery or data migration, suggest a higher effort than its harness uses, and say why in one sentence in effortReason, in the language of the instruction. Never give effortReason without effort.',
       'Each edge means toPoint builds on fromPoint. No duplicates or cycles, including dependsOn.',
       'Use existing IDs or earlier tempIds. Never change title or prompt when lockedByHuman is true.',
       'Use remove_edge, delete_point, archive_task or delete_task only when an instruction asks to remove something. Never delete a Point that has lockedByHuman true or a live run, nor a Task that holds one.',
@@ -1558,6 +1665,7 @@ export class HarnessRunner implements HarnessRunnerLike {
       ...previous ? [
         'A previous plan for this graph has not been applied. The person read it and adds the follow-up instruction below.',
         'Return the complete revised plan, not only the difference: keep each previous op that the follow-up does not reject or change, change what it changes, and add what it asks for.',
+        'In the previous plan, an effort without effortReason was set by the person: keep it as it is. Change it only if the follow-up asks for that, and then give effortReason.',
         'Earlier instructions: ' + JSON.stringify(previous.instructions),
         'Previous plan: ' + JSON.stringify({ summary: previous.summary, ops: previous.ops }),
         'Follow-up instruction: ' + instruction,
@@ -1568,6 +1676,7 @@ export class HarnessRunner implements HarnessRunnerLike {
         !('ops' in plan)) {
       throw new Error('Invalid graph patch from planner: expected a summary and ops');
     }
+    settleEfforts(plan.ops, points, settings, previous?.ops);
     const problem = graphPatchProblem(plan.ops);
     if (problem) throw new Error(`Invalid graph patch from planner: ${problem}`);
     return { summary: plan.summary, ops: plan.ops as GraphPatchOp[], plannerHarness: harness, usage };
@@ -1576,9 +1685,11 @@ export class HarnessRunner implements HarnessRunnerLike {
   private async planJson(harness: HarnessKind, prompt: string, cwd: string, timeoutMs: number, model?: string, signal?: AbortSignal) {
     const settings = this.options.store.getSettings();
     this.checkDispatch();
-    const plannerModel = model || settings.defaultModels[harness] || 'default';
     this.activePlanners++;
     try {
+      await prepareHarness(harness);
+      if (this.shutdownPromise || signal?.aborted) throw new Error('Planner cancelled');
+      const choice = resolveModelChoice(harness, lastHarnessModels(harness), settings, null, { model });
       const result = await execute({
         harness, prompt, cwd, planning: { timeoutMs }, stopped: () => !!this.shutdownPromise || !!signal?.aborted,
         onSpawn: child => {
@@ -1588,8 +1699,7 @@ export class HarnessRunner implements HarnessRunnerLike {
           child.once('close', () => { this.plannerProcesses.delete(child); signal?.removeEventListener('abort', cancel); });
           if (this.shutdownPromise || signal?.aborted) terminate(child, 'SIGKILL');
         },
-        model: plannerModel,
-        effort: resolveEffort(harness, plannerModel, settings.defaultEffort), settings,
+        model: choice.model, effort: choice.effort, settings, dataDir: this.options.store.dataDir,
       });
       if (signal?.aborted) throw new Error('Planner cancelled');
       if (result.error) throw new Error(result.error);

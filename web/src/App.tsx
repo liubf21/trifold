@@ -1627,6 +1627,7 @@ export function App() {
                   key={snapshot.goal.id}
                   goalId={snapshot.goal.id}
                   harnesses={health?.harnesses}
+                  settings={health?.settings}
                   viewports={viewports}
                   pointsById={planPoints ?? pointsById}
                   archivedInputs={archivedInputs}
@@ -1724,7 +1725,7 @@ export function App() {
               {planGraph && planPoints && previewPlan && planOpen && planPreview!.items.length > 0 && (
                 <PlanReview plan={previewPlan} instructions={[...planPreview!.earlier ?? [], planPreview!.instruction]} adjusted={!!planPreview!.adjusted} items={planPreview!.items} removed={planPreview!.removed} checking={!!planPreview!.checking}
                   onAdjust={handleAdjustPreview} before={pointsById} after={planPoints} tasksBefore={activeTasks} tasks={planGraph.tasks} edges={edges} runsByPoint={runsByPoint}
-                  defaultHarness={health?.settings?.defaultHarness ?? 'codex'}
+                  defaultHarness={health?.settings?.defaultHarness ?? 'codex'} harnesses={health?.harnesses ?? []} settings={health?.settings}
                   focus={planFocus} onFocus={setPlanFocus} onClose={() => togglePlan(false)} />
               )}
               {!planGraph && selectedPoint && (
@@ -1750,7 +1751,7 @@ export function App() {
                   liveRunIds={liveRunIds}
                   resuming={snapshot?.resumingPointIds?.includes(selectedPoint.id) ?? false}
                   harnesses={health?.harnesses ?? []}
-                  defaultEffort={health?.settings?.defaultEffort ?? 'high'}
+                  settings={health?.settings}
                   tab={route.tab}
                   setTab={tab => navigate({ tab })}
                   timelineScope={route.scope}
@@ -1802,8 +1803,7 @@ export function App() {
           tasks={activeTasks}
           points={activePoints}
           harnesses={health?.harnesses ?? []}
-          defaultHarness={health?.settings?.defaultHarness}
-          defaultEffort={health?.settings?.defaultEffort ?? 'high'}
+          settings={health?.settings}
           continueFromPoint={
             activeCreateDraft.continueFromPointId
               ? points.find((p) => p.id === activeCreateDraft.continueFromPointId) ?? null

@@ -846,7 +846,7 @@ function createPageChecks(fixture, width, height) {
       $('#cp-harness')?.value === '' && !$(cp + ' [aria-label="模型"]') &&
       $(cp + ' button[type="submit"]')?.disabled && !find(cp + ' button', '创建并运行'));
     choose('#cp-harness', 'codex');
-    await audit('explicit tool reselection', () => $(cp + ' [aria-label="模型"]')?.value === 'default' &&
+    await audit('explicit tool reselection', () => $(cp + ' [aria-label="模型"]')?.value === 'sample' &&
       !$(cp + ' option[value="alternate"]') && !!$(cp + ' button[type="submit"]:enabled') &&
       $('#cp-title').value === 'Permission change');
     await click(cp + ' button', '取消');
@@ -867,10 +867,15 @@ function createPageChecks(fixture, width, height) {
     choose(cp + ' #cp-harness', 'codex');
     choose(cp + ' .tf-point-effort', 'low');
     choose(cp + ' #cp-harness', 'cursor');
-    check(!$(cp + ' .tf-point-effort'), 'Cursor must not expose a separate effort');
-    await audit('Cursor CLI model', () => !!$(cp + ' [aria-label="模型"]:disabled') && !!find(cp, '自动（CLI 默认）'));
+    await audit('Cursor picks the model', () => $(cp + ' [aria-label="模型"]:enabled')?.value === 'auto' &&
+      !!$(cp + ' .tf-point-effort:disabled') && $(cp + ' .tf-point-effort').selectedOptions[0].text === '不可调' &&
+      [...$(cp + ' [aria-label="模型"]').querySelectorAll('optgroup')].map(g => g.label).join() === 'OpenAI,Cursor 与 Grok');
+    choose(cp + ' [aria-label="模型"]', 'gpt-sample');
+    await audit('Cursor levels follow the model', () =>
+      [...$(cp + ' .tf-point-effort').options].map(o => o.value).join() === 'none,low,high' && !!find(cp + ' button', '恢复默认'));
     choose(cp + ' #cp-harness', 'dsh');
-    await audit('DSH profile model', () => !!$(cp + ' [aria-label="模型"]:disabled') && !!find(cp, '由 dsh 配置'));
+    await audit('DSH current model', () => $(cp + ' [aria-label="模型"]:enabled')?.value === 'sample' &&
+      $(cp + ' .tf-point-effort')?.value === 'max' && !find(cp + ' button', '恢复默认'));
     choose(cp + ' #cp-task', '__new__');
     await audit('create point new task', () => visible($(cp + ' input[aria-label="新任务名称"]')));
     setVal($(cp + ' input[aria-label="新任务名称"]'), 'Temp lane');
@@ -891,7 +896,8 @@ function createPageChecks(fixture, width, height) {
       $('.tf-drawer')?.getAttribute('aria-label') === '探索点详情：Temporary check' &&
       !!find('.tf-drawer', '下游') && !!find('.tf-drawer', fixture.spawned.title));
     check($('.tf-drawer [aria-label="切换执行器"]')?.value === 'dsh' &&
-      !!$('.tf-drawer [aria-label="选择模型"]:disabled'), 'DSH Point should retain its profile-managed model');
+      $('.tf-drawer [aria-label="选择模型"]:enabled')?.value === 'sample' && !find('.tf-drawer button', '恢复默认'),
+      'an untouched Point should follow the settings, not store them');
     await click('.tf-drawer button[aria-label="添加下游探索点"]');
     await audit('drawer downstream picker', () => !!$('.tf-drawer select[aria-label="选择下游探索点"]'));
     choose('.tf-drawer select[aria-label="选择下游探索点"]', fixture.interrupted.id);
@@ -1319,12 +1325,10 @@ function createPageChecks(fixture, width, height) {
       await click('.tf-point-actions button', '续接');
       const input = $('#cp-prompt');
       setVal(input, 'Offline draft');
-      choose(cp + ' [aria-label="模型"]', 'sample');
+      choose(cp + ' [aria-label="模型"]', 'deep');
       await recheck(['codex', 'agy']);
-      await audit('removed model', () => $(cp + ' button[type="submit"]')?.disabled &&
-        !$(cp + ' option[value="sample"]') && input.value === 'Offline draft');
-      shortcut();
-      choose(cp + ' [aria-label="模型"]', 'default');
+      await audit('unlisted model kept', () => $(cp + ' [aria-label="模型"]')?.value === 'deep' &&
+        !!$(cp + ' button[type="submit"]:enabled') && input.value === 'Offline draft');
       await recheck(['agy']);
       await audit('offline upstream', () => $('#cp-harness')?.value === '' &&
         !$('#cp-harness option[value="codex"]') && $(cp + ' button[type="submit"]')?.disabled);
@@ -1445,16 +1449,15 @@ function createPageChecks(fixture, width, height) {
     await audit('harnesses refreshed', () => !!$(refresh + ':enabled') && !!find(section, '2.0') &&
       !find(section, '离线') && !!find('.tf-toast', 'AGY 就绪'));
     checkDiagnostics();
-    check(!$(dialog + ' [aria-label="默认思考强度"]'), 'the harness tab should not show run settings');
+    check(!$(dialog + ' #settings-default-limit'), 'the harness tab should not show run settings');
     await click(dialog + ' [aria-label="关闭窗口"]');
     await openSidebar();
     check(!!find(summaryBar, '5/5 就绪') && $(summaryBar).title.includes('Codex（默认）'),
       `expected a refreshed harness row saying 5/5 ready, got ${$(summaryBar)?.textContent}`);
     await click('.tf-sidebar button[aria-label="打开设置"]');
     const permGroup = dialog + ' [aria-label="执行权限"]';
-    await audit('settings modal', () => !!$(dialog + ' .tf-modal') && !!$(dialog + ' [aria-label="默认思考强度"]') &&
-      !!$(permGroup) && find(permGroup + ' button', '工作区沙盒')?.getAttribute('aria-pressed') === 'true' &&
-      !!find(dialog + ' [aria-label="默认思考强度"] button', 'max'));
+    await audit('settings modal', () => !!$(dialog + ' .tf-modal') && !!$(dialog + ' #settings-default-limit') &&
+      !!$(permGroup) && find(permGroup + ' button', '工作区沙盒')?.getAttribute('aria-pressed') === 'true');
     check(!$(rows), 'the run page should not list the tools');
     const modalHeight = $(dialog + ' .tf-modal').offsetHeight;
     await click(dialog + ' [role="tab"]', '界面');
@@ -1514,6 +1517,7 @@ function createPageChecks(fixture, width, height) {
       await wait(() => $(runLimit + ':enabled')?.value === value, 'saved run limit shown');
     }
     await audit('run limit for new goals', () => visible($(runLimit)));
+    await click(dialog + ' [role="tab"]', '执行器与模型');
     const defaults = dialog + ' [aria-label="默认执行器"]';
     check($(defaults)?.value === 'codex', 'default harness should not follow alphabetical order');
     choose(defaults, 'cursor');
@@ -1526,6 +1530,7 @@ function createPageChecks(fixture, width, height) {
     await click('.tf-create-dock button', '取消');
     await openSidebar();
     await click('.tf-sidebar button[aria-label="打开设置"]');
+    await click(dialog + ' [role="tab"]', '执行器与模型');
     choose(defaults, 'codex');
     await audit('default harness restored', () => $(defaults + ':enabled')?.value === 'codex' &&
       $('.tf-command-form select').value === 'codex');
@@ -1533,11 +1538,25 @@ function createPageChecks(fixture, width, height) {
     await audit('default models again', () => !!$(rows + ' select'));
     const modelRows = all(rows);
     check(modelRows.map(row => row.querySelector('strong').firstChild.textContent).join(',') === 'AGY,Claude,Codex,Cursor,DeepSeek Harness' &&
-      !!$(dialog + ' [aria-label="DSH 默认模型"]:disabled') &&
-      !!find(rows, '由 dsh 配置') &&
-      modelRows[0].textContent.endsWith('max') && modelRows[2].textContent.endsWith('medium') &&
+      modelRows.every(row => row.querySelector('.tf-model-select').value) &&
+      modelRows.map(row => row.querySelector('.tf-effort-select').selectedOptions[0].text).join() === 'max,max,medium,不可调,max' &&
       modelRows.every((row, index) => !index || row.getBoundingClientRect().top >= modelRows[index - 1].getBoundingClientRect().bottom),
-      'each harness should have its own model row in alphabetical order with the effort it really uses');
+      'each harness should have its own model row in alphabetical order with the model and effort it really uses');
+    const all5 = dialog + ' [aria-label="批量设置思考强度"] button';
+    const levels = () => all(rows + ' .tf-effort-select').map(s => s.selectedOptions[0].text).join();
+    check(all(all5).map(b => b.textContent).join() === 'low,medium,high,xhigh,max', 'effort for all');
+    await click(all5, 'high');
+    await audit('effort for every harness', () => levels() === 'high,high,medium,不可调,high' &&
+      find(all5, 'high').getAttribute('aria-pressed') === 'true' && !!$(rows + ' select:enabled'));
+    choose(dialog + ' [aria-label="Cursor 模型"]', 'grok-sample');
+    await audit('Cursor levels after choosing a model', () => levels() === 'high,high,medium,medium,high');
+    choose(dialog + ' [aria-label="DSH 思考强度"]', 'off');
+    await audit('one harness apart', () => levels().endsWith(',off') && all(all5).every(b => b.getAttribute('aria-pressed') === 'false'));
+    // Later scenarios start from these.
+    choose(dialog + ' [aria-label="DSH 思考强度"]', 'max');
+    await audit('DSH effort restored', () => levels().endsWith(',max') && !!$(rows + ' select:enabled'));
+    choose(dialog + ' [aria-label="Cursor 模型"]', 'auto');
+    await audit('Cursor picks again', () => levels() === 'high,high,medium,不可调,max' && !!$(rows + ' select:enabled'));
     await click(dialog + ' [role="tab"]', '运行');
     await click(permGroup + ' button', '完全权限');
     await audit('permission mode full-access', () =>
@@ -1733,8 +1752,11 @@ function createPageChecks(fixture, width, height) {
     await closeDrawer();
     await drawer(fixture.session);
     check($('.tf-drawer .tf-point-effort')?.value === 'low', 'Point lost its effort');
-    choose('.tf-drawer .tf-point-effort', '');
-    await audit('point effort reset', () => $('.tf-drawer .tf-point-effort')?.value === '');
+    const card = `.tf-node-card[data-point-id="${fixture.session.id}"]`;
+    check(!$(card + ' .tf-node-effort'), 'a run that recorded no effort must not borrow the current one');
+    check(!!find('.tf-drawer .tf-point-used', '未记录'), 'an older run should say its model was not recorded');
+    await click('.tf-drawer button', '恢复默认');
+    await audit('point effort reset', () => $('.tf-drawer .tf-point-effort')?.value === 'medium' && !find('.tf-drawer button', '恢复默认'));
     await closeDrawer();
     await drawer(fixture.failed);
     const model = $('.tf-point-model');
@@ -4560,6 +4582,79 @@ function createPageChecks(fixture, width, height) {
     } finally { window.fetch = fetch; }
   });
 
+  scenarios.set('plan effort', async () => {
+    const { fetch } = window;
+    const { rich } = fixture;
+    const goalId = rich.goalId, taskId = rich.taskId;
+    const reason = 'Concurrent writes are easy to get wrong';
+    const planner = $('.tf-command-form select');
+    check(planner.selectedOptions[0].text === 'Codex', 'the planner choice should be the harness name: ' + planner.selectedOptions[0].text);
+    await reachable(planner);
+    const sent = [];
+    window.fetch = (url, init) => {
+      const body = init?.body && JSON.parse(init.body);
+      if (url.endsWith('/plan')) {
+        sent.push(body);
+        return Promise.resolve(planned({ previewId: 'v_a', ops: body.previous?.ops ?? [
+          { op: 'create_point', taskId, title: 'Rewrite locks', prompt: 'Rewrite', effort: 'low', effortReason: reason },
+          { op: 'create_point', taskId, title: 'Fix examples', prompt: 'Fix' },
+          { op: 'create_point', taskId, title: 'Check wording', prompt: 'Check', harness: 'cursor' },
+          { op: 'update_point', pointId: rich.id, effort: 'low' },
+        ] }));
+      }
+      return fetch(url, init);
+    };
+    const row = name => all('.tf-plan-rows > li').find(li => li.querySelector('.tf-plan-name')?.textContent.includes(name));
+    const effort = name => `.tf-plan-run [aria-label="「${name}」的思考强度"]`;
+    const settled = () => !find('.tf-plan-bar', '正在重新核对') && $('.tf-plan-bar .tf-btn-primary:enabled');
+    try {
+      setVal($('.tf-command-form textarea'), 'Rewrite the locks');
+      await click('.tf-command-form button', '生成改动预览');
+      await wait(() => find('.tf-plan-bar', 'Tidy up'), 'plan');
+      await openReview();
+      // Everything is readable and editable without opening a row.
+      await audit('efforts in the plan', () => $(effort('Rewrite locks'))?.value === 'low' && $(effort('Fix examples'))?.value === 'medium');
+      check(!$('.tf-plan-rows > li[data-open="true"]') && row('Rewrite locks').textContent.includes(reason), 'the reason is not beside the suggestion');
+      check(row('Fix examples').querySelector('.tf-plan-run-name').textContent === 'Codex sample', 'the harness and model are not named');
+      check($(effort('Check wording')).disabled && ['不可调', '未知'].includes($(effort('Check wording')).selectedOptions[0].text), 'Cursor offers an effort for Auto, or before it was read');
+      row(rich.title).querySelector('.tf-plan-row button').click();
+      await wait(() => row(rich.title).querySelector('del')?.textContent === 'medium' &&
+        row(rich.title).querySelector('ins').textContent === 'low', 'old and new effort of an existing Point');
+      await reachable($(effort('Rewrite locks')));
+      choose(effort('Rewrite locks'), 'medium');
+      await wait(() => $(effort('Rewrite locks')).value === 'medium' && settled(), 'effort changed');
+      check(!row('Rewrite locks').textContent.includes(reason), 'the reason for another effort is still shown');
+      for (const label of ['去掉', '恢复']) {
+        [...row('Rewrite locks').querySelectorAll('.tf-plan-row button')].find(b => b.textContent.includes(label)).click();
+        await frame();
+        await wait(settled, label);
+      }
+      check($(effort('Rewrite locks')).value === 'medium', 'taking the item out and back lost the effort');
+      await closeReview();
+      setVal($('.tf-command-form textarea'), 'Go on');
+      await click('.tf-command-form button', '修改计划');
+      await wait(() => sent.length === 2 && settled(), 'revised plan');
+      const [first, second] = sent[1].previous.ops;
+      check(first.effort === 'medium' && !('effortReason' in first) && !('effort' in second), 'the follow-up lost the edit or invented one: ' + JSON.stringify([first, second]));
+      // The planner is stubbed, so its preview ID is not one of the server. Changing an item gets a real one.
+      await openReview();
+      choose(effort('Fix examples'), 'low');
+      await wait(() => $(effort('Fix examples')).value === 'low' && settled(), 'second edit');
+      await closeReview();
+      await click('.tf-plan-bar button', '应用改动');
+      await wait(() => !$('.tf-plan-bar'), 'plan applied');
+      const graph = await (await fetch(`/api/goals/${goalId}/graph`)).json();
+      const saved = title => graph.points.find(p => p.title === title);
+      check(saved('Rewrite locks').effort === 'medium' && saved('Fix examples').effort === 'low' && saved('Check wording').effort === null,
+        'the applied efforts are not the ones on screen');
+      check(!JSON.stringify(graph.points).includes(reason), 'the reason was stored');
+      for (const title of ['Rewrite locks', 'Fix examples', 'Check wording']) await fetch('/api/points/' + saved(title).id, { method: 'DELETE' });
+      await fetch('/api/points/' + rich.id, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ effort: rich.effort }) });
+      await wait(() => cards() === fixture.count, 'fixture restored');
+      setVal($('.tf-command-form textarea'), '');
+    } finally { window.fetch = fetch; }
+  });
+
   scenarios.set('refused plan', async () => {
     const { fetch } = window;
     const { rich, spawned } = fixture;
@@ -5747,14 +5842,19 @@ async function verifySettingsResilience(send, navigate, url, store, report) {
         pressed: b.getAttribute('aria-pressed'),
         disabled: b.disabled,
       }));
-      const efforts = all(run + ' [aria-label="默认思考强度"] button').map(b => ({
+      const tab = name => [...document.querySelectorAll('.tf-settings [role="tab"]')].find(b => b.textContent.includes(name)).click();
+      const limit = $(run + ' #settings-default-limit');
+      const page = { limitDisabled: limit?.disabled, limitValue: limit?.value, warning: !!$(run + ' .tf-settings-warning') };
+      tab('执行器与模型');
+      const tools = '.tf-settings section[aria-label="执行器与模型"]';
+      await wait(() => !!$(tools), 'harness tab');
+      const efforts = all(tools + ' [aria-label="批量设置思考强度"] button').map(b => ({
         text: b.textContent.trim(),
         pressed: b.getAttribute('aria-pressed'),
         active: b.dataset.active,
         disabled: b.disabled,
       }));
-      const harness = $(run + ' [aria-label="默认执行器"]');
-      const limit = $(run + ' #settings-default-limit');
+      const harness = $(tools + ' [aria-label="默认执行器"]');
       return {
         alertText: alert.textContent.trim(),
         alertTitle: alert.title,
@@ -5762,9 +5862,7 @@ async function verifySettingsResilience(send, navigate, url, store, report) {
         efforts,
         harnessDisabled: harness?.disabled,
         harnessValue: harness?.value,
-        limitDisabled: limit?.disabled,
-        limitValue: limit?.value,
-        warning: !!$(run + ' .tf-settings-warning'),
+        ...page,
       };
     });
     check(unknown.alertText.includes('检测失败') && unknown.alertTitle === 'health unavailable',
@@ -5963,12 +6061,18 @@ fi
     if (opts?.forceRefresh) refreshed = true;
     const oldClaude = kind === 'claude' && !refreshed;
     const available = kind === 'codex' || refreshed || (oldClaude && settings.permissionMode === 'full-access');
-    const cliManaged = kind === 'dsh' || kind === 'cursor';
+    const levels = {
+      codex: { sample: ['low', 'medium'], deep: ['low', 'medium', 'high', 'xhigh'] },
+      cursor: { auto: [], 'gpt-sample': ['none', 'low', 'high'], 'grok-sample': ['low', 'medium'] },
+      dsh: { sample: ['off', 'low', 'high', 'max'] },
+    }[kind] ?? { [oldClaude ? 'alternate' : 'sample']: ['low', 'medium', 'high', 'xhigh', 'max'] };
     const version = kind === 'claude' ? (oldClaude ? '2.1.313' : '2.1.314') : kind === 'codex' ? '1.0' : '2.0';
     return {
-      kind, available, defaultModel: '', defaultEffort: cliManaged ? 'none' : kind === 'codex' ? 'medium' : 'max',
-      efforts: cliManaged ? [] : kind === 'codex' ? ['low', 'medium'] : ['low', 'medium', 'high', 'xhigh', 'max'],
-      models: oldClaude ? ['alternate'] : available && !cliManaged ? ['sample'] : [],
+      kind, available, defaultModel: '', defaultEffort: 'medium', efforts: [],
+      ...(available || oldClaude ? {
+        models: Object.keys(levels), modelEfforts: levels, currentModel: Object.keys(levels)[0],
+        ...(kind !== 'cursor' && { currentEffort: kind === 'codex' ? 'medium' : 'max' }),
+      } : { models: [] }),
       ...(!available && kind === 'claude' && { detail: 'Requires macOS and Claude Code 2.1.314 or later.' }),
       binaryPath: available || kind === 'claude' ? join(home, 'local-harness-installation'.repeat(4), 'bin', kind) : null,
       version: available || oldClaude ? version : null,

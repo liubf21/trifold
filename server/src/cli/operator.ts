@@ -2,9 +2,12 @@ import { readFileSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
-import { archivedTaskIds, AUTO_SPAWNS, CONCURRENCY, HARNESSES, parseAutoSpawnLimit, parseConcurrencyLimit, REASONING_EFFORTS } from '../../../shared/types.ts';
+import {
+  archivedTaskIds, AUTO_SPAWNS, CONCURRENCY, EFFORT_LEVELS, HARNESSES, parseAutoSpawnLimit, parseConcurrencyLimit, REASONING_EFFORTS, resolveModelChoice,
+} from '../../../shared/types.ts';
 import type {
-  Edge, Goal, GoalGraphSnapshot, GraphPatchOp, GoalUsageSummary, HarnessKind, Point, PointContextPlan, Run, Task, TrifoldSettings,
+  Edge, Goal, GoalGraphSnapshot, GraphPatchOp, GoalUsageSummary, HarnessKind, HarnessStatus, ModelChoice, Point, PointContextPlan,
+  ReasoningEffort, Run, Task, TrifoldSettings,
 } from '../../../shared/types.ts';
 import { assessGoal, isCursor } from '../core/attention.ts';
 import type { GoalAttention } from '../core/attention.ts';
@@ -212,27 +215,26 @@ function oneOf<T extends string>(flag: string, value: string | undefined, allowe
   throw new CliError(`--${flag} must be one of: ${allowed.join(', ')}.`, EXIT.usage);
 }
 
-/** DSH reads both from its own profile, and Cursor has no effort switch. The server fails a run that overrides them. */
-function refuseOverride(harness: HarnessKind, model?: string | null, effort?: string) {
-  if (harness === 'dsh' && ((model && model !== 'default') || effort)) {
-    throw new CliError('DSH takes its model and effort from the headless profile.', EXIT.usage);
-  }
-  if (harness === 'cursor' && effort) throw new CliError('Cursor has no separate effort setting.', EXIT.usage);
-}
+interface Choices { settings: TrifoldSettings; harnesses: HarnessStatus[] }
+
+// The server may have to ask every CLI for its models first.
+const readChoices = () => request<Choices>('health', undefined, undefined, { timeoutMs: 60000 });
+
+/** Names what will run, or says that it is not known. `default` is how older records and Points put that. */
+const describe = ({ model, effort, efforts }: Pick<ModelChoice, 'model' | 'effort'> & Partial<ModelChoice>) =>
+  `model ${model && model !== 'default' ? model : 'not known'}` +
+  (effort ? `, effort ${effort}` : efforts && !efforts.length ? ', no effort setting' : '');
 
 /** What the server will use for this launch. See launchPointRun. */
-async function launchPlan({ remote }: Goal, points: Point[], override: { harness?: HarnessKind; model?: string; effort?: string } = {}) {
-  const { settings } = await request<{ settings: TrifoldSettings }>('settings');
+async function launchPlan({ remote }: Goal, points: Point[], override: { harness?: HarnessKind; model?: string; effort?: ReasoningEffort } = {}) {
+  const { settings, harnesses } = await readChoices();
   return {
     permissionMode: settings.permissionMode,
     ...(remote && { remote }),
     points: points.map(point => {
       const harness = override.harness ?? point.harness;
-      const model = override.model || (point.harness === harness && point.model) || settings.defaultModels[harness] || 'default';
-      refuseOverride(harness, model, override.effort);
-      // Neither takes an effort from Trifold.
-      const effort = harness === 'dsh' || harness === 'cursor' ? null : override.effort ?? point.effort ?? settings.defaultEffort;
-      return { id: point.id, title: point.title, harness, model, effort };
+      return { id: point.id, title: point.title, harness,
+        ...resolveModelChoice(harness, harnesses.find(h => h.kind === harness), settings, point, override) };
     }),
   };
 }
@@ -250,16 +252,15 @@ function showPreview(json: boolean | undefined, data: object, lines: string[], n
 const workspace = ({ remote }: Plan, { goal }: GoalGraphSnapshot) => remote
   ? `remote workspace ${remote.remoteCwd} on ${remote.sshTarget} over SSH (local folder ${goal.cwd})` : `workspace ${goal.cwd}`;
 
-const launchLines = (plan: Plan, graph: GoalGraphSnapshot, explicitEffort = false) => [
-  ...plan.points.map(p => `  ${p.id} ${p.title} [${p.harness}, model ${p.model}${p.effort ? `, effort ${p.effort}` : ''}]`),
-  ...(explicitEffort ? [] : ['A model that lacks this effort uses the nearest level it supports.']),
+const launchLines = (plan: Plan, graph: GoalGraphSnapshot) => [
+  ...plan.points.map(p => `  ${p.id} ${p.title} [${p.harness}, ${describe(p)}]`),
   `Permission ${plan.permissionMode}, ${workspace(plan, graph)}`,
   'This uses model quota.',
 ];
 
 const printStarted = (json: boolean | undefined, runs: Run[]) => json
-  ? printJson({ started: runs.map(run => ({ pointId: run.pointId, runId: run.id, harness: run.harness, model: run.model })) })
-  : console.log((runs.map(run => `Started ${run.pointId} [${run.harness}, model ${run.model}] as ${run.id}.`).join('\n') || 'Nothing started.'));
+  ? printJson({ started: runs.map(run => ({ pointId: run.pointId, runId: run.id, harness: run.harness, model: run.model, effort: run.effort ?? null })) })
+  : console.log((runs.map(run => `Started ${run.pointId} [${run.harness}, ${describe({ model: run.model, effort: run.effort ?? null })}] as ${run.id}.`).join('\n') || 'Nothing started.'));
 
 async function run(argv: string[]) {
   const { values, positionals } = parseArgs({
@@ -273,7 +274,7 @@ async function run(argv: string[]) {
   }
   const mode = oneOf('mode', values.mode, ['auto', 'fresh', 'resume']) ?? 'auto';
   const harness = oneOf('harness', values.harness, HARNESSES);
-  const effort = oneOf('effort', values.effort, REASONING_EFFORTS);
+  const effort = oneOf('effort', values.effort, EFFORT_LEVELS);
   const { model } = values;
   const extraInstruction = values.extra && readText(values.extra);
   const { point, graph } = await findPoint(pointId);
@@ -297,7 +298,7 @@ async function run(argv: string[]) {
   const unfinished = graph.edges.filter(e => e.toPointId === pointId).map(e => statusOf.get(e.fromPointId)!)
     .filter(p => p.status !== 'done').map(({ id, title, status }) => ({ id, title, status }));
   showPreview(values.json, { ...plan, sessionStrategy, unfinishedInputs: unfinished }, [
-    'Would start:', ...launchLines(plan, graph, Boolean(effort)), `Session: ${sessionStrategy}`,
+    'Would start:', ...launchLines(plan, graph), `Session: ${sessionStrategy}`,
     ...(unfinished.length ? ['Warning: these inputs are not done, so the result will end up stale:',
       ...unfinished.map(p => `  ${p.id} ${p.title} [${p.status}]`)] : []),
   ]);
@@ -432,7 +433,8 @@ function describeOps(ops: GraphPatchOp[], { tasks, points }: GoalGraphSnapshot):
     switch (op.op) {
       case 'create_task': return `  + Task ${op.title}`;
       case 'create_point': return `  + Point ${op.title} in ${name(op.taskId)}` +
-        (op.dependsOn?.length ? `, after ${op.dependsOn.map(name).join(', ')}` : '');
+        (op.dependsOn?.length ? `, after ${op.dependsOn.map(name).join(', ')}` : '') +
+        (op.effort ? `, effort ${op.effort}${op.effortReason ? ` (${op.effortReason})` : ''}` : '');
       case 'update_point': {
         const { op: _op, pointId, ...fields } = op;
         const locked = points.find(p => p.id === pointId)?.lockedByHuman;
@@ -538,7 +540,7 @@ async function edit(argv: string[]) {
     maxAutoSpawns: spawnLimit(values['max-auto-spawns']),
     maxConcurrency: concurrencyLimit('max-concurrency', values['max-concurrency']),
     cwd: values.cwd === undefined ? undefined : resolve(values.cwd),
-    pinned: values.pin, effort: values.effort === 'default' ? null : oneOf('effort', values.effort, REASONING_EFFORTS),
+    pinned: values.pin, effort: values.effort === 'default' ? null : oneOf('effort', values.effort, EFFORT_LEVELS),
     archived: values.archive, lockedByHuman: values.lock,
     harness: oneOf('harness', values.harness, HARNESSES),
     // `default` follows the setting for the harness.
@@ -642,12 +644,12 @@ async function fork(argv: string[]) {
     options: { title: string, prompt: string, harness: string, model: string, effort: string, json: boolean },
   });
   if (positionals.length !== 1) {
-    throw new CliError("Usage: trifold fork <pointId> [--title '...'] [--prompt '...'] [--harness <kind>] [--model <id>]", EXIT.usage);
+    throw new CliError("Usage: trifold fork <pointId> [--title '...'] [--prompt '...'] [--harness <kind>] [--model <id|default>] [--effort <level|default>]", EXIT.usage);
   }
   const harness = oneOf('harness', values.harness, HARNESSES);
   const { point } = await request<{ point: Point }>(`points/${id(positionals[0])}/fork`, {
     title: values.title, prompt: values.prompt && readText(values.prompt), harness,
-    effort: values.effort === 'default' ? null : oneOf('effort', values.effort, REASONING_EFFORTS),
+    effort: values.effort === 'default' ? null : oneOf('effort', values.effort, EFFORT_LEVELS),
     // A model belongs to one harness, so do not carry it over to another.
     model: values.model === 'default' || (harness && !values.model) ? null : values.model,
   });
@@ -691,29 +693,37 @@ async function remove(argv: string[]) {
 }
 
 async function settings(argv: string[]) {
-  const { values } = parseArgs({ args: argv, options: { model: { type: 'string', multiple: true }, effort: string,
+  const { values } = parseArgs({ args: argv, options: { model: { type: 'string', multiple: true }, effort: { type: 'string', multiple: true },
     'max-auto-spawns': string, 'max-concurrency': string, 'default-harness': string, json: boolean } });
   const maxAutoSpawns = spawnLimit(values['max-auto-spawns']);
   const maxConcurrency = concurrencyLimit('max-concurrency', values['max-concurrency']);
   const defaultHarness = oneOf('default-harness', values['default-harness'], HARNESSES);
-  const defaultEffort = oneOf('effort', values.effort, REASONING_EFFORTS);
+  // A level alone is for every harness, `<harness>=<level>` for one.
+  const defaultEffort = oneOf('effort', values.effort?.findLast(value => !value.includes('=')), REASONING_EFFORTS);
+  const defaultEfforts = Object.fromEntries((values.effort ?? []).filter(value => value.includes('=')).map(pair => {
+    const [harness, level] = pair.split('=');
+    return [oneOf('effort', harness, HARNESSES)!, level === 'default' ? null : oneOf('effort', level, EFFORT_LEVELS)];
+  }));
   const defaultModels = values.model && Object.fromEntries(values.model.map(pair => {
     const [, harness, model] = /^([^=]+)=(.+)$/.exec(pair) ?? [];
-    if (!model) throw new CliError('Use --model <harness>=<model>, or <harness>=default to clear it.', EXIT.usage);
-    const kind = oneOf('model', harness, HARNESSES)!;
-    refuseOverride(kind, model);
-    return [kind, model === 'default' ? null : model];
+    if (!model) throw new CliError('Use --model <harness>=<model>, or <harness>=default to use what its CLI is set to.', EXIT.usage);
+    return [oneOf('model', harness, HARNESSES)!, model === 'default' ? null : model];
   }));
-  const write = defaultEffort || defaultModels || defaultHarness || maxAutoSpawns !== undefined || maxConcurrency !== undefined;
-  const { settings } = await request<{ settings: TrifoldSettings }>('settings',
-    write ? { defaultEffort, defaultModels, defaultHarness, maxAutoSpawns, maxConcurrency } : undefined, undefined,
+  const write = values.effort || defaultModels || defaultHarness || maxAutoSpawns !== undefined || maxConcurrency !== undefined;
+  const { settings, harnesses } = write ? await request<Choices>('settings',
+    { defaultEffort, ...(values.effort && { defaultEfforts }), defaultModels, defaultHarness, maxAutoSpawns, maxConcurrency }, undefined,
     // The server checks every harness again after a change.
-    write ? { ...PATCH, timeoutMs: 60000 } : {});
-  if (values.json) return printJson({ settings });
+    { ...PATCH, timeoutMs: 60000 }) : await readChoices();
+  const choices = HARNESSES.map(harness => ({
+    harness, ...resolveModelChoice(harness, harnesses.find(h => h.kind === harness), settings),
+  }));
+  if (values.json) return printJson({ settings, harnesses: choices });
   console.log([
     `Default harness: ${settings.defaultHarness}, new Goal spawn limit: ${settings.maxAutoSpawns}, run limit: ${settings.maxConcurrency}`,
-    `Default effort: ${settings.defaultEffort}`, `Permission: ${settings.permissionMode} (change it in the web UI)`,
-    ...HARNESSES.map(harness => `Default model for ${harness}: ${settings.defaultModels[harness] ?? 'default'}`),
+    `Permission: ${settings.permissionMode} (change it in the web UI)`,
+    'A Point that names no model or effort uses:',
+    ...choices.map(choice => `  ${choice.harness}: ${describe(choice)}` +
+      (choice.efforts?.length ? ` (${choice.efforts.join(', ')})` : '')),
   ].join('\n'));
 }
 

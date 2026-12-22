@@ -1,9 +1,12 @@
 import { ArrowRight, RotateCcw, X } from 'lucide-react';
 import { dropItem, restoreItem, type RemovedItems } from '../lib/plan-preview.ts';
-import type { Edge, GraphPatchOp, HarnessKind, PlanResult, Point, Run, Task } from '../../../shared/types.ts';
+import type {
+  Edge, GraphPatchOp, HarnessKind, HarnessStatus, PlanResult, Point, ReasoningEffort, Run, Task, TrifoldSettings,
+} from '../../../shared/types.ts';
 import { tr } from '../lib/i18n.ts';
-import { getHarnessShortName } from '../lib/layout.ts';
+import { getHarnessShortName, modelName } from '../lib/layout.ts';
 import { HarnessIcon } from './HarnessIcon.tsx';
+import { choose, EffortSelect, type ModelOverride } from './ModelEffort.tsx';
 import { ResizeHandle } from './ResizeHandle.tsx';
 
 /** The card a change is about, so the graph can bring it into view. */
@@ -54,14 +57,14 @@ function Editable({ label, before, value, multiline, onSave }: {
 function Change({ label, before, after }: { label: string; before: string; after: string }) {
   return (
     <Field label={label}>
-      <del>{before || tr('（空）')}</del>
+      {before !== after && <del>{before || tr('（空）')}</del>}
       <ins>{after}</ins>
     </Field>
   );
 }
 
 export function PlanReview({
-  plan, instructions, adjusted, items, removed, checking, onAdjust, before, after, tasksBefore, tasks, edges, runsByPoint, defaultHarness, focus, onFocus, onClose,
+  plan, instructions, adjusted, items, removed, checking, onAdjust, before, after, tasksBefore, tasks, edges, runsByPoint, defaultHarness, harnesses, settings, focus, onFocus, onClose,
 }: {
   plan: PlanResult;
   /** What the person asked for, oldest first, to read against what the plan does. */
@@ -82,13 +85,15 @@ export function PlanReview({
   edges: Edge[];
   runsByPoint: Record<string, Run[]>;
   defaultHarness: HarnessKind;
+  harnesses: HarnessStatus[];
+  settings: TrifoldSettings | undefined;
   focus: string | null;
   onFocus: (pointId: string | null) => void;
   onClose: () => void;
 }) {
   const title = (id: string) => after.get(id)?.title ?? items.flatMap(op =>
     (op.op === 'create_point' || op.op === 'create_task') && op.tempId === id ? [op.title] : [])[0] ?? id;
-  const edit = (index: number, change: Partial<Record<'title' | 'prompt', string | undefined>>) =>
+  const edit = (index: number, change: { title?: string; prompt?: string; effort?: ReasoningEffort; effortReason?: undefined }) =>
     onAdjust((items, removed) => ({ items: items.map((op, i) => i === index ? { ...op, ...change } as GraphPatchOp : op), removed }));
   const taskWas = (id: string) => tasksBefore.find(t => t.id === id);
   const taskTitle = (id: string) => tasks.find(t => t.id === id)?.title ?? id;
@@ -98,7 +103,33 @@ export function PlanReview({
     ...plan.staledPointIds.map(id => ({ id, kind: 'stale', label: before.get(id)?.pendingQuestion ? tr('要重新拍板') : tr('将过期') })),
     ...(plan.inputLostPointIds ?? []).map(id => ({ id, kind: 'input-lost', label: tr('少一个输入') })),
   ];
-  const harness = (kind: HarnessKind) => <><HarnessIcon kind={kind} />{getHarnessShortName(kind)}</>;
+  const infoOf = (kind: HarnessKind) => harnesses.find(h => h.kind === kind);
+  /** What a Point will use, by name: its own values, else those in the settings. */
+  const uses = (kind: HarnessKind, value: ModelOverride) => {
+    const info = infoOf(kind);
+    const { model, effort, efforts } = choose({ harness: kind, info, settings, value });
+    const loaded = info && settings;
+    return {
+      model: model ? modelName(info, model) : loaded ? tr('未读取到模型') : '—',
+      effort: effort ?? (efforts ? tr('不可调') : loaded ? tr('未知') : '—'),
+    };
+  };
+
+  /** Who will run a new Point and how hard it thinks. A level set here is the person's, so the planner's reason goes. */
+  const run = (op: Extract<GraphPatchOp, { op: 'create_point' }>, index: number) => {
+    const kind = op.harness ?? defaultHarness;
+    const value = { model: op.model ?? null, effort: op.effort ?? null };
+    return (
+      <div className="tf-plan-run">
+        <HarnessIcon kind={kind} />
+        <span className="tf-plan-run-name">{getHarnessShortName(kind)} <span className="tf-mono">{uses(kind, value).model}</span></span>
+        <EffortSelect harness={kind} info={infoOf(kind)} settings={settings} value={value}
+          label={tr('「{0}」的思考强度', op.title)}
+          onChange={({ effort }) => edit(index, { effort, effortReason: undefined })} />
+        {op.effort && op.effortReason && <p className="tf-plan-note">{op.effortReason}</p>}
+      </div>
+    );
+  };
 
   const row = (op: GraphPatchOp, index: number): { name: React.ReactNode; detail: React.ReactNode; refused?: string } => {
     switch (op.op) {
@@ -109,9 +140,6 @@ export function PlanReview({
           name: op.title,
           detail: <>
             <Field label={tr('任务')}>{tasks.find(t => t.id === op.taskId)?.title ?? op.taskId}</Field>
-            <Field label={tr('执行器')}>
-              {harness(op.harness ?? defaultHarness)}{!op.harness && <> {tr('（默认）')}</>}{op.model && <> / {op.model}</>}{op.effort && <> / {op.effort}</>}
-            </Field>
             {op.dependsOn?.length ? <Field label={tr('前置')}>{op.dependsOn.map(title).join('、')}</Field> : null}
             <Editable label={tr('标题')} value={op.title} onSave={title => edit(index, { title })} />
             <Editable label={tr('意图与要求')} value={op.prompt} multiline onSave={prompt => edit(index, { prompt })} />
@@ -120,6 +148,13 @@ export function PlanReview({
       case 'update_point': {
         const was = before.get(op.pointId);
         const locked = was?.lockedByHuman;
+        // Changing the harness drops the model and effort set for the old one.
+        const kept = was && (!op.harness || op.harness === was.harness) ? was : { model: null, effort: null };
+        const [old, now] = [was && uses(was.harness, was), uses(op.harness ?? was?.harness ?? defaultHarness,
+          { model: op.model ?? kept.model, effort: op.effort === undefined ? kept.effort : op.effort })];
+        const switched = !!op.harness && op.harness !== was?.harness;
+        const touched = (field: 'model' | 'effort') => (op[field] !== undefined && op[field] !== was?.[field]) ||
+          ((switched || !!op.model) && old?.[field] !== now[field]);
         return {
           name: was?.title ?? op.pointId,
           detail: <>
@@ -132,8 +167,8 @@ export function PlanReview({
                 onSave={prompt => edit(index, { prompt: prompt === was.prompt ? undefined : prompt })} />
             </>}
             {op.harness && op.harness !== was?.harness && <Change label={tr('执行器')} before={was ? getHarnessShortName(was.harness) : ''} after={getHarnessShortName(op.harness)} />}
-            {op.model && op.model !== was?.model && <Change label={tr('模型')} before={was?.model ?? ''} after={op.model} />}
-            {op.effort !== undefined && op.effort !== was?.effort && <Change label={tr('思考强度')} before={was?.effort ?? ''} after={op.effort ?? tr('默认值')} />}
+            {touched('model') && <Change label={tr('模型')} before={old?.model ?? ''} after={now.model} />}
+            {touched('effort') && <Change label={tr('思考强度')} before={old?.effort ?? ''} after={now.effort} />}
           </>,
         };
       }
@@ -257,6 +292,7 @@ export function PlanReview({
                 </p>
               ) : <>
                 {refused && <p className="tf-plan-refused">{refused}</p>}
+                {op.op === 'create_point' && run(op, index)}
                 {(open || target === null) && detail ? <div className="tf-plan-detail">{detail}</div> : null}
               </>}
             </li>

@@ -27,19 +27,20 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import type { UpdateGoalInput } from '../../../shared/interfaces.ts';
-import { HARNESSES } from '../../../shared/types.ts';
+import { HARNESSES, resolveModelChoice } from '../../../shared/types.ts';
 import type {
   Edge,
   Goal,
   HarnessKind,
   Point,
   Task,
+  TrifoldSettings,
 } from '../../../shared/types.ts';
 import {
   type HealthResponse,
   type SseConnectionState,
 } from '../lib/api.ts';
-import { getHarnessShortName, getStatusPresentation, harnessStatusLabel, isFutureHumanGate, isPointLive } from '../lib/layout.ts';
+import { getHarnessShortName, getStatusPresentation, harnessStatusLabel, modelName, isFutureHumanGate, isPointLive } from '../lib/layout.ts';
 import { StatusLabel } from './StatusIcon.tsx';
 import type { SettingsTab } from './SettingsModal.tsx';
 import { ResizeHandle } from './ResizeHandle.tsx';
@@ -687,7 +688,7 @@ export function Sidebar({
           </button>
           <HarnessSummaryBar
             harnesses={harnesses}
-            defaultHarness={health?.settings?.defaultHarness}
+            settings={health?.settings}
             loaded={Boolean(health)}
             hasError={Boolean(healthError)}
             onOpenSettings={() => onOpenSettings('harnesses')}
@@ -735,13 +736,13 @@ export function Sidebar({
 
 function HarnessSummaryBar({
   harnesses,
-  defaultHarness,
+  settings,
   loaded,
   hasError,
   onOpenSettings,
 }: {
   harnesses: HealthResponse['harnesses'];
-  defaultHarness?: HarnessKind;
+  settings?: TrifoldSettings;
   loaded: boolean;
   hasError: boolean;
   onOpenSettings: () => void;
@@ -754,9 +755,11 @@ function HarnessSummaryBar({
 
   const tooltipLines = harnesses.map((h) => {
     const name = getHarnessShortName(h.kind);
-    const label = h.kind === defaultHarness ? tr('{0}（默认）', name) : name;
+    const label = h.kind === settings?.defaultHarness ? tr('{0}（默认）', name) : name;
+    const choice = settings && resolveModelChoice(h.kind, h, settings);
+    const model = choice?.model && [modelName(h, choice.model), choice.effort].filter(Boolean).join(' ');
     return h.available
-      ? tr('{0}：就绪{1}{2}', label, h.version ? ` (${h.version})` : '', h.defaultModel ? tr(' · 默认 {0}', h.modelLabels?.[h.defaultModel] ?? h.defaultModel) : '')
+      ? tr('{0}：就绪{1}{2}', label, h.version ? ` (${h.version})` : '', model ? ` · ${model}` : '')
       : tr('{0}：{1}{2}', label, harnessStatusLabel(h), h.detail ? `（${h.detail}）` : '');
   });
   const titleText = [
