@@ -3317,11 +3317,13 @@ function createPageChecks(fixture, width, height) {
     };
     const { fetch, confirm } = window;
     const runs = [];
+    let contexts = 0;
     let warning = '';
     window.confirm = message => { warning = message; return false; };
     window.fetch = (url, init) => {
+      if (String(url).includes('/points/' + fixture.blocked.id + '/context')) contexts++;
       if (!/\/run$/.test(url)) return fetch(url, init);
-      runs.push({ url, method: init.method, mode: JSON.parse(init.body).mode });
+      runs.push({ url, method: init.method, ...JSON.parse(init.body) });
       return Promise.resolve(Response.json({}));
     };
     async function expectRun(button, point, mode) {
@@ -3340,6 +3342,36 @@ function createPageChecks(fixture, width, height) {
         await frame();
         await expectRun($('.tf-drawer button[aria-label="重跑"]'), fixture.session, mode);
       }
+      const forkOption = () => $('.tf-drawer [aria-label="下次运行模式"] option[value="fork"]');
+      check(forkOption().disabled, 'fork must be off without an upstream session of the same harness');
+      await closeDrawer();
+      await drawer(fixture.blocked, 'fork mode');
+      check(!forkOption().disabled, 'fork must be offered for an upstream session of the same harness');
+      const strategy = () => $('.tf-context-head strong')?.textContent;
+      await wait(() => strategy() === '洁净新会话', 'automatic start at a split');
+      if (width === 1440) {
+        await openSidebar();
+        await click('.tf-sidebar button.tf-harness-summary');
+        const model = '.tf-settings [aria-label="Codex 模型"]';
+        await wait(() => !!$(model), 'Codex default');
+        const before = contexts;
+        const saved = $(model).value;
+        choose(model, saved === 'deep' ? 'sample' : 'deep');
+        await wait(() => contexts > before, 'open drawer refresh after default model change');
+        await wait(() => !$(model).disabled, 'model change saved');
+        choose(model, saved);
+        await wait(() => contexts > before + 1 && !$(model).disabled, 'default model restored');
+        await click('.tf-settings [aria-label="关闭窗口"]');
+        await closeSidebar();
+      }
+      choose('.tf-drawer [aria-label="下次运行模式"]', 'fork');
+      await wait(() => strategy() === '分叉继承', 'fork preview');
+      window.confirm = () => true;
+      $('.tf-point-actions [aria-label="运行"], .tf-point-actions [aria-label="重跑"]').click();
+      await wait(() => runs.length, 'fork run');
+      const forked = runs.shift();
+      check(forked.mode === 'auto' && forked.inheritStrategy === 'fork' && forked.expectedFork?.sessionId && forked.expectedFork.pointId, 'fork run: ' + JSON.stringify(forked));
+      window.confirm = message => { warning = message; return false; };
       await closeDrawer();
       await view('列表');
       const rows = '.tf-workspace-body tbody tr';

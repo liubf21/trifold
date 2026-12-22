@@ -267,6 +267,8 @@ export const FRESH_REASONS = [
   'compaction_unverifiable',
   'session_conflict',
   'fork_unsupported',
+  'fork_cache_miss',
+  'model_changed',
 ] as const;
 
 export type FreshReason = (typeof FRESH_REASONS)[number];
@@ -692,6 +694,18 @@ export interface PointContextPlan {
   upstreams: UpstreamContextItem[];
   compiledPrompt: string;
   lastRunPrompt: string | null;
+}
+
+export interface ForkSource {
+  harness: HarnessKind;
+  pointId: string;
+  sessionId: string;
+}
+
+export function forkSource(plan: PointContextPlan | null): ForkSource | undefined {
+  if (plan?.sessionStrategy === 'fork_upstream' && plan.inheritFromPointId && plan.inheritNativeSessionId) {
+    return { harness: plan.harness, pointId: plan.inheritFromPointId, sessionId: plan.inheritNativeSessionId };
+  }
 }
 
 export interface TrifoldSseEvent {

@@ -614,7 +614,7 @@ test('imported sessions receive the missing Trifold context on resume and inheri
       allPoints: store.listPoints(goal.id), edges: store.listEdges(goal.id),
     });
     assert.equal(plan.sessionStrategy, inheritStrategy + '_upstream');
-    assert.equal(plan.kvCacheAttempted, true);
+    assert.equal(plan.kvCacheAttempted, inheritStrategy === 'append');
     for (const token of [goal.title, goal.description, goal.cwd, task.title, 'Task instructions', b.prompt,
       skillInstalled ? 'trifold skill' : 'TRIFOLD_CLI']) assert.ok(plan.compiledPrompt.includes(token), token);
     assert.ok(!plan.compiledPrompt.includes('upstream | ' + a.id));
@@ -1122,6 +1122,9 @@ function apiFixture(
     testSsh?: (remote: GoalRemoteConfig) => Promise<SshTestResult>;
   },
 ) {
+  // Context previews may discover Claude aliases. Keep them independent of installed CLIs.
+  process.env.TRIFOLD_CLAUDE_BIN = process.execPath;
+  t.after(() => { delete process.env.TRIFOLD_CLAUDE_BIN; });
   const setup = fixture(t);
   const { store } = setup;
   const eventBus = new TrifoldEventBus();
@@ -1178,6 +1181,7 @@ test('usage ledger weights comparable inputs and counts every persisted Run in i
     freshReasons: {
       explicit_fresh: 0, no_upstream: 0, no_inheritable_session: 0, cross_harness: 0,
       compaction_fallback: 0, compaction_unverifiable: 0, session_conflict: 0, fork_unsupported: 0,
+      fork_cache_miss: 0, model_changed: 0,
       unknown: 2,
     },
     observed: { inputTokens: 4, cachedInputTokens: 4, uncachedInputTokens: 2, outputTokens: 3,
@@ -2744,13 +2748,19 @@ for (const harness of HARNESSES) {
     }
     store.updatePointRuntime(tip.id, { status: 'done', nativeSessionId: 'thread', conclusion });
     const left = point('Left', tip), right = point('Right', tip);
-    const canFork = harness === 'codex' || harness === 'claude' || harness === 'agy';
+    // Codex and AGY can fork, but their forks miss the cache, so only a person's choice forks them.
+    const automatic = { claude: null, codex: 'fork_cache_miss', agy: 'fork_cache_miss', dsh: 'fork_unsupported', cursor: 'fork_unsupported' }[harness];
+    const explicit = automatic === 'fork_unsupported' ? automatic : null;
     for (const branch of [left, right]) {
-      const plan = await context(branch);
-      assert.equal(plan.sessionStrategy, canFork ? 'fork_upstream' : 'fresh');
-      assert.equal(plan.inheritNativeSessionId, canFork ? 'thread' : null);
-      assert.equal(plan.freshReason, canFork ? null : 'fork_unsupported');
-      if (!canFork) assert.match(plan.fallbackReason, /不支持分叉/);
+      for (const [query, reason] of [['', automatic], ['?inheritStrategy=fork', explicit]] as const) {
+        const plan = await context(branch, query);
+        assert.equal(plan.sessionStrategy, reason ? 'fresh' : 'fork_upstream', query);
+        assert.equal(plan.inheritNativeSessionId, reason ? null : 'thread');
+        assert.equal(plan.freshReason, reason);
+        assert.equal(plan.upstreams[0].delivery, reason ? 'card_and_read' : 'inherited_prefix');
+        assert.equal(plan.fallbackReason !== null, reason === 'fork_unsupported', 'a chosen fresh start is not a fallback');
+        assert.equal(/不命中缓存/.test(plan.upstreams[0].reason), reason === 'fork_cache_miss' || (!reason && harness !== 'claude'));
+      }
     }
     assert.equal((await context(left, '?inheritStrategy=append')).sessionStrategy, 'append_upstream');
     assert.equal((await context(left, '?mode=fresh')).sessionStrategy, 'fresh');
@@ -2759,6 +2769,56 @@ for (const harness of HARNESSES) {
     assert.equal((await context(tip, '?mode=resume')).freshReason, null);
   });
 }
+
+test('Claude Code forks automatically only when the session did not run on another model', async t => {
+  const { store, goalId, task, request } = apiFixture(t);
+  const path = join(store.dataDir, 'parent.jsonl');
+  const reply = (model: string, extra = {}) => JSON.stringify({ type: 'assistant', ...extra, message: { model, content: [] } });
+  const transcript = (...lines: string[]) => writeFileSync(path, lines.join('\n') + '\n');
+  const base = { goalId, taskId: task.id, harness: 'claude' as const, prompt: 'Review' };
+  const a = store.createPoint({ ...base, title: 'A' }).point;
+  store.updatePointRuntime(a.id, { status: 'done', nativeSessionId: 'parent', nativeSessionPath: path, sessionVersion: 1, conclusion });
+  const b = store.createPoint({ ...base, title: 'B', dependsOn: [a.id] }).point;
+  const context = async (model: string | null, query = '') => {
+    store.updatePoint(b.id, { model });
+    return request('GET', `points/${b.id}/context${query}`);
+  };
+
+  // The model of the last real reply counts, not a subagent's or an error notice's.
+  transcript(reply('claude-haiku-4-5'), reply('claude-opus-4-5-20251101'),
+    reply('claude-haiku-4-5', { isSidechain: true }), reply('<synthetic>'));
+  assert.equal((await context('sonnet')).sessionStrategy, 'append_upstream', 'the only next step keeps the thread on any model');
+  store.createPoint({ ...base, title: 'Sibling', dependsOn: [a.id] });
+  for (const model of ['opus', 'opus[1m]', 'claude-opus-4-5', 'claude-opus-4-5-20251101']) {
+    assert.equal((await context(model)).sessionStrategy, 'fork_upstream', model);
+  }
+  for (const model of ['sonnet', 'claude-opus-4-1', 'claude-haiku-4-5']) {
+    const plan = await context(model);
+    assert.deepEqual([plan.sessionStrategy, plan.freshReason], ['fresh', 'model_changed'], model);
+    const [{ reason }] = plan.upstreams;
+    assert.ok(reason.includes('claude-opus-4-5-20251101') && reason.includes(model), reason);
+    assert.equal(plan.fallbackReason, null);
+    assert.equal(plan.upstreams[0].delivery, 'card_and_read');
+    assert.equal((await context(model, '?inheritStrategy=append')).sessionStrategy, 'append_upstream');
+    assert.equal((await context(model, '?inheritStrategy=fork')).sessionStrategy, 'fork_upstream');
+  }
+  // Which model these start is not known here, so nothing changes.
+  for (const model of ['opusplan', 'my-gateway-model']) {
+    assert.equal((await context(model)).sessionStrategy, 'fork_upstream', model);
+  }
+  // Without a model of its own, the Point runs on the one from Settings.
+  store.updateSettings({ defaultModels: { claude: 'sonnet' } });
+  assert.equal((await context(null)).freshReason, 'model_changed');
+  store.updateSettings({ defaultModels: { claude: 'opus' } });
+  assert.equal((await context(null)).sessionStrategy, 'fork_upstream');
+
+  for (const lines of [[], [reply('gateway/custom')], [reply('claude-opus-4-5').slice(0, -5)]]) {
+    transcript(...lines);
+    assert.equal((await context('sonnet')).sessionStrategy, 'fork_upstream', 'an unreadable model is not a change');
+  }
+  rmSync(path);
+  assert.equal((await context('sonnet')).sessionStrategy, 'fork_upstream');
+});
 
 test('a shared session stays isolated from live or unfinished ancestors and other branches', async t => {
   const { store, point, request, run } = apiFixture(t);
@@ -2820,16 +2880,16 @@ for (const harness of ['codex', 'agy', 'dsh', 'cursor'] as const) {
     const b = store.createPoint({ ...base, title: 'B', dependsOn: [a.id] }).point;
     store.updatePointRuntime(a.id, { status: 'done', nativeSessionId: 'parent', conclusion });
     const context = (strategy = 'auto') => request('GET', 'points/' + b.id + '/context?inheritStrategy=' + strategy);
-    const isolated = harness === 'codex' || harness === 'agy' ? 'fork_upstream' : 'fresh';
+    const forked = harness === 'codex' || harness === 'agy' ? 'fork_upstream' : 'fresh';
     assert.equal((await context()).sessionStrategy, 'append_upstream');
-    assert.equal((await context('fork')).sessionStrategy, isolated);
+    assert.equal((await context('fork')).sessionStrategy, forked);
 
     store.updatePoint(b.id, { taskId: other.id });
-    assert.equal((await context()).sessionStrategy, isolated);
+    assert.equal((await context()).sessionStrategy, 'fresh');
     assert.equal((await context('append')).sessionStrategy, 'append_upstream');
     store.updatePoint(b.id, { taskId: task.id });
     const sibling = point('Sibling', a);
-    assert.equal((await context()).sessionStrategy, isolated);
+    assert.equal((await context()).sessionStrategy, 'fresh');
     assert.equal((await context('append')).sessionStrategy, 'append_upstream');
 
     store.updatePointRuntime(sibling.id, { nativeSessionId: 'parent' });
@@ -3191,11 +3251,12 @@ test('planPointContext distinguishes KV-cache fork/append, inline human decision
   const autoPlan = planPointContext({
     goal: store.getGoal(goalId)!, task: task2, point: synth,
     allPoints: store.listPoints(goalId), edges: store.listEdges(goalId),
-    previousRuns: [], apiUrl: 'http://127.0.0.1:4319', cliPath: '/bin/trifold.mjs', mode: 'auto', skillInstalled: false,
+    previousRuns: [], apiUrl: 'http://127.0.0.1:4319', cliPath: '/bin/trifold.mjs', mode: 'auto', inheritStrategy: 'fork', skillInstalled: false,
   });
   assert.equal(autoPlan.sessionStrategy, 'fork_upstream');
   assert.equal(autoPlan.inheritFromPointId, uCodex.id);
-  assert.equal(autoPlan.kvCacheReuse, true);
+  assert.equal(autoPlan.kvCacheReuse, false);
+  assert.equal(autoPlan.kvCacheAttempted, false);
   assert.equal(autoPlan.upstreams.find(u => u.pointId === uCodex.id)?.delivery, 'inherited_prefix');
   assert.equal(autoPlan.upstreams.find(u => u.pointId === uGate.id)?.delivery, 'inline_text');
   assert.equal(autoPlan.upstreams.find(u => u.pointId === uAgy.id)?.delivery, 'card_and_read');
@@ -3814,7 +3875,7 @@ test('archived native inputs pass on a revised Goal brief without reopening the 
   const b = store.createPoint({ goalId, taskId, title: 'Next', prompt: 'Build', dependsOn: [a.id] }).point;
   await request('PATCH', 'goals/' + goalId, { description: 'Use the revised brief' });
   assert.equal(store.getPoint(a.id)?.status, 'done');
-  const plan = await request('GET', 'points/' + b.id + '/context');
+  const plan = await request('GET', 'points/' + b.id + '/context?inheritStrategy=fork');
   assert.equal(plan.sessionStrategy, 'fork_upstream');
   assert.match(plan.compiledPrompt, /Use the revised brief/);
 });
@@ -4813,3 +4874,65 @@ test('selectGlobalInboxPoints keeps recent unarchived completion frontiers and o
   assert.equal(isRecentDone(iso(120), now, RECENT_DONE_WINDOW_MS), true);
   assert.equal(isRecentDone(iso(120 + 1), now, RECENT_DONE_WINDOW_MS), false);
 });
+
+test('Claude model comparison keeps distinct dates and ignores non-main replies', async t => {
+  const { store, point, request } = apiFixture(t);
+  store.updateSettings({ defaultHarness: 'claude' });
+  const source = point('Source'), next = point('Next', source);
+  point('Sibling', source);
+  const path = join(store.dataDir, 'source.jsonl');
+  store.updatePointRuntime(source.id, { status: 'done', nativeSessionId: 'source', nativeSessionPath: path });
+  const model = 'claude-sample-1-20250101';
+  const reply = (name: string, extra = {}) => JSON.stringify({ type: 'assistant', message: { model: name }, ...extra });
+  const context = async (name: string, tail = '') => {
+    writeFileSync(path, reply(model) + '\n' + tail);
+    store.updatePoint(next.id, { model: name });
+    return (await request('GET', 'points/' + next.id + '/context')).freshReason;
+  };
+  assert.deepEqual([await context('claude-sample-1-20250202'), await context('claude-sample-1[1m]'),
+    await context(model, reply('claude-other', { parent_tool_use_id: 'child' })),
+    await context(model, reply('claude-other', { isMeta: true })),
+    await context(model, reply('claude-other', { isApiErrorMessage: true })),
+    await context('claude-other', '{"type":"assistant","message":')],
+  ['model_changed', null, null, null, null, 'model_changed']);
+});
+
+test('Claude shared conflict takes precedence over a cache decision', async t => {
+  const { store, point, request } = apiFixture(t);
+  store.updateSettings({ defaultHarness: 'claude' });
+  const a = point('A'), b = point('B', a), c = point('C', a);
+  const path = join(store.dataDir, 'source.jsonl');
+  writeFileSync(path, JSON.stringify({ type: 'assistant', message: { model: 'claude-sample' } }));
+  for (const p of [a, c]) store.updatePointRuntime(p.id, { status: 'done', nativeSessionId: 'source', nativeSessionPath: path });
+  store.updatePoint(b.id, { model: 'claude-other' });
+  assert.equal((await request('GET', 'points/' + b.id + '/context')).freshReason, 'session_conflict');
+});
+
+for (const harness of ['codex', 'agy', 'claude'] as const) {
+  test(harness + ' cache miss tries another usable direct input unless the source is pinned', async t => {
+    const { store, point, request } = apiFixture(t);
+    store.updateSettings({ defaultHarness: harness });
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const a = point('A'), b = point('B'), child = point('Next', a, b);
+    point('Sibling', b);
+    if (harness === 'claude') point('Another', a);
+    const path = join(store.dataDir, 'source.jsonl');
+    writeFileSync(path, JSON.stringify({ type: 'assistant', message: { model: 'claude-other' } }));
+    store.updatePoint(child.id, { model: 'claude-sample' });
+    store.updatePointRuntime(a.id, { status: 'done', nativeSessionId: 'a' });
+    t.mock.timers.tick(1000);
+    store.updatePointRuntime(b.id, { status: 'done', nativeSessionId: 'b', nativeSessionPath: path });
+    const url = 'points/' + child.id + '/context';
+    assert.equal((await request('GET', url + '?inheritFromPointId=' + b.id)).sessionStrategy, 'fresh');
+    const plan = await request('GET', url);
+    assert.equal(plan.inheritFromPointId, a.id);
+    assert.equal(plan.sessionStrategy, harness === 'claude' ? 'fork_upstream' : 'append_upstream');
+    assert.equal(plan.freshReason, null);
+    assert.equal(plan.fallbackReason, null);
+    assert.match(plan.compiledPrompt, /upstream .*B/);
+    store.updatePointRuntime(a.id, { status: 'running', activeRunId: 'active' });
+    t.mock.timers.tick(1000);
+    store.updatePoint(b.id, { title: 'Updated B' });
+    assert.equal((await request('GET', url)).sessionStrategy, 'fresh', 'do not switch to a live alternative');
+  });
+}

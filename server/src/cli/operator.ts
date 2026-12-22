@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 import {
-  archivedTaskIds, AUTO_SPAWNS, CONCURRENCY, EFFORT_LEVELS, HARNESSES, parseAutoSpawnLimit, parseConcurrencyLimit, REASONING_EFFORTS, resolveModelChoice,
+  archivedTaskIds, AUTO_SPAWNS, CONCURRENCY, EFFORT_LEVELS, forkSource, HARNESSES, parseAutoSpawnLimit, parseConcurrencyLimit, REASONING_EFFORTS, resolveModelChoice,
 } from '../../../shared/types.ts';
 import type {
   Edge, Goal, GoalGraphSnapshot, GraphPatchOp, GoalUsageSummary, HarnessKind, HarnessStatus, ModelChoice, Point, PointContextPlan,
@@ -269,10 +269,12 @@ async function run(argv: string[]) {
   });
   const [pointId] = positionals;
   if (positionals.length !== 1) {
-    throw new CliError('Usage: trifold run <pointId> [--mode auto|fresh|resume] [--harness <kind>] [--model <id>] ' +
+    throw new CliError('Usage: trifold run <pointId> [--mode auto|fresh|fork|resume] [--harness <kind>] [--model <id>] ' +
       "[--effort <level>] [--extra '...'] [--yes]", EXIT.usage);
   }
-  const mode = oneOf('mode', values.mode, ['auto', 'fresh', 'resume']) ?? 'auto';
+  const chosen = oneOf('mode', values.mode, ['auto', 'fresh', 'fork', 'resume']) ?? 'auto';
+  // The API has no fork mode: it is automatic selection with the way to inherit fixed.
+  const { mode, inheritStrategy } = chosen === 'fork' ? { mode: 'auto', inheritStrategy: 'fork' } : { mode: chosen };
   const harness = oneOf('harness', values.harness, HARNESSES);
   const effort = oneOf('effort', values.effort, EFFORT_LEVELS);
   const { model } = values;
@@ -282,15 +284,24 @@ async function run(argv: string[]) {
     throw new CliError('This Point is waiting for a decision. Use `trifold answer`.', EXIT.conflict);
   }
   if (point.activeRunId || point.status === 'running') throw new CliError('This Point is already running.', EXIT.conflict);
-  const query = new URLSearchParams({ mode, ...(harness && { harness }) });
-  const { sessionStrategy } = await request<PointContextPlan>(`points/${id(pointId)}/context?${query}`);
+  const query = new URLSearchParams({ mode, ...(inheritStrategy && { inheritStrategy }), ...(harness && { harness }) });
+  if (model) query.set('model', model);
+  const context = await request<PointContextPlan>(`points/${id(pointId)}/context?${query}`);
+  const { sessionStrategy } = context;
   if (mode === 'resume' && sessionStrategy !== 'resume_self') {
     throw new CliError('There is no session to resume with this harness. Use --mode auto or fresh.', EXIT.usage);
+  }
+  const expectedFork = chosen === 'fork' ? forkSource(context) : undefined;
+  if (chosen === 'fork' && !expectedFork) {
+    if (context.freshReason === 'session_conflict') {
+      throw new CliError('Upstream session conflict. Check the owners or use --mode fresh.', EXIT.conflict);
+    }
+    throw new CliError('There is no upstream session this harness can fork. Use --mode auto or fresh.', EXIT.usage);
   }
   const plan = await launchPlan(graph.goal, [point], { harness, model, effort });
   if (values.yes) {
     const { run } = await request<{ run: Run }>(
-      `points/${id(pointId)}/run`, { mode, harness, model, effort, extraInstruction }, undefined, LAUNCH,
+      `points/${id(pointId)}/run`, { mode, inheritStrategy, expectedFork, harness, model, effort, extraInstruction }, undefined, LAUNCH,
     );
     return printStarted(values.json, [run]);
   }

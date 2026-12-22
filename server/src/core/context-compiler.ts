@@ -19,7 +19,7 @@ import type {
 import { standingDecisions } from '../../../shared/human-gate.ts';
 import { formatSshExample } from '../harnesses/ssh.ts';
 import { dshSessionCompacted } from '../harnesses/native-sessions.ts';
-import { nativeSessionCompacted } from './events.ts';
+import { claudeSessionContext, nativeSessionCompacted } from './events.ts';
 import { GOAL_CWD_CHANGED, GOAL_DESCRIPTION_CHANGED, GOAL_REMOTE_CHANGED, TASK_DESCRIPTION_CHANGED } from './graph.ts';
 
 function hasStaleCode(point: Pick<Point, 'staleCodes'> | null | undefined, code: StaleCode): boolean {
@@ -84,17 +84,35 @@ function sessionConflict(source: Point, target: Point, points: Point[], edges: E
 }
 
 type InheritanceBlock = {
-  code: Extract<FreshReason, 'compaction_fallback' | 'compaction_unverifiable' | 'session_conflict'>;
+  code: Extract<FreshReason, 'compaction_fallback' | 'compaction_unverifiable' | 'session_conflict' | 'model_changed'>;
   reason: string;
 };
 
-function autoInheritanceBlock(source: Point): InheritanceBlock | null {
+/** Whether a Claude Code model setting surely names another model than `ranOn`, a full ID. What it cannot tell is not a change. */
+function claudeModelChanged(ranOn: string, setting: string): boolean {
+  const normalize = (id: string) => id.toLowerCase().replace(/\[1m\]$/, '');
+  const name = normalize(setting);
+  const previous = normalize(ranOn);
+  // An unresolved family alias can rule out a different family, but not a particular version.
+  if (/^(opus|sonnet|haiku)$/.test(name)) return !previous.split('-').includes(name);
+  if (!/^claude-[\w.-]+$/.test(name)) return false;
+  const date = /-\d{8}$/;
+  if (date.test(name) && date.test(previous)) return name !== previous;
+  return name.replace(date, '') !== previous.replace(date, '');
+}
+
+function autoInheritanceBlock(source: Point, model: string | undefined): InheritanceBlock | null {
   let compacted = source.sessionCompacted;
+  let ranOn: string | null = null;
   if (!compacted) {
     try {
-      compacted = source.harness === 'dsh' && source.nativeSessionPath && source.nativeSessionId
-        ? dshSessionCompacted(source.nativeSessionPath, source.nativeSessionId)
-        : nativeSessionCompacted(source);
+      if (source.harness === 'claude' && model) {
+        ({ compacted, model: ranOn } = claudeSessionContext(source.nativeSessionPath));
+      } else {
+        compacted = source.harness === 'dsh' && source.nativeSessionPath && source.nativeSessionId
+          ? dshSessionCompacted(source.nativeSessionPath, source.nativeSessionId)
+          : nativeSessionCompacted(source);
+      }
     } catch {
       return {
         code: 'compaction_unverifiable',
@@ -102,8 +120,10 @@ function autoInheritanceBlock(source: Point): InheritanceBlock | null {
       };
     }
   }
-  return compacted
-    ? { code: 'compaction_fallback', reason: `「${source.title}」的原生上下文已发生有损压缩` }
+  if (compacted) return { code: 'compaction_fallback', reason: `「${source.title}」的原生上下文已发生有损压缩` };
+  // Claude Code caches per model, so another model pays for the whole history again.
+  return model && ranOn && claudeModelChanged(ranOn, model)
+    ? { code: 'model_changed', reason: `「${source.title}」的会话使用 ${ranOn}，与本节点的模型 ${model} 不同` }
     : null;
 }
 
@@ -313,13 +333,13 @@ export function planPointContext(args: {
   apiUrl: string;
   cliPath: string;
   harness?: HarnessKind;
+  /** Model the run will use, after a one-off choice and Settings. */
+  model?: string;
   mode?: 'auto' | 'fresh' | 'resume';
   inheritFromPointId?: string | null;
   inheritStrategy?: InheritStrategy;
   extraInstruction?: string;
   skillInstalled?: boolean;
-  /** Cached AGY ACP session/fork probe result; false degrades automatic fan-out/cross-Task to fresh. */
-  agyForkSupported?: boolean | null;
   /** The run Trifold is resuming by itself after a temporary failure. */
   autoResumeOf?: Run;
 }): PointContextPlan {
@@ -348,6 +368,9 @@ export function planPointContext(args: {
   let fallbackReason: string | null = null;
   let fallbackPointId: string | undefined;
 
+  // Their forks pay for the whole history again: Codex misses the cache (openai/codex#44716), and AGY 1.6.0 puts
+  // the conversation ID in the prompt just before the history. Remove a harness here once its forks hit.
+  const forkMissesCache = harness === 'codex' || harness === 'agy';
   const canReuse = (p: Point) => p.harness === harness && /^\w[\w-]*$/.test(p.nativeSessionId ?? '');
   if (requestedMode === 'resume') {
     if (canReuse(point)) {
@@ -369,32 +392,40 @@ export function planPointContext(args: {
     const explicit = args.inheritFromPointId
       ? candidates.find((c) => c.id === args.inheritFromPointId) ?? null
       : null;
-    const chosen = explicit ?? candidates[0] ?? null;
-
-    if (chosen) {
-      const upstreamOutDegree = edges.filter((e) => e.fromPointId === chosen.id).length;
-      const singleLine = chosen.taskId === point.taskId && upstreamOutDegree === 1;
-      const conflict = sessionConflict(chosen, point, allPoints, edges);
-      const blocked: InheritanceBlock | null =
-        (inheritStrategy === 'auto' ? autoInheritanceBlock(chosen) : null)
-        ?? (conflict ? { code: 'session_conflict', reason: conflict } : null);
-      if (blocked) {
-        fallbackReason = blocked.reason;
-        freshReason = blocked.code;
-      } else if (inheritStrategy === 'append' || (inheritStrategy === 'auto' && singleLine)) {
-        sessionStrategy = 'append_upstream';
-        inheritBase = chosen;
-      } else if (
-        harness === 'codex' || harness === 'claude' ||
-        (harness === 'agy' && (inheritStrategy === 'fork' || args.agyForkSupported !== false))
-      ) {
-        sessionStrategy = 'fork_upstream';
-        inheritBase = chosen;
-      } else {
-        fallbackReason = `${harness.toUpperCase()} 不支持分叉继承`;
-        freshReason = 'fork_unsupported';
+    if (candidates.length) {
+      for (const chosen of explicit ? [explicit] : candidates) {
+        // Only a cache miss permits switching inputs. Never switch to a live or unfinished session.
+        if (fallbackPointId && (chosen.status !== 'done' || chosen.activeRunId)) continue;
+        const singleLine = chosen.taskId === point.taskId && edges.filter(e => e.fromPointId === chosen.id).length === 1;
+        if (fallbackPointId && forkMissesCache && !singleLine) continue;
+        const conflict = sessionConflict(chosen, point, allPoints, edges);
+        const blocked: InheritanceBlock | null = conflict ? { code: 'session_conflict', reason: conflict }
+          : inheritStrategy === 'auto' ? autoInheritanceBlock(chosen, singleLine ? undefined : args.model) : null;
+        if (blocked) {
+          if (fallbackPointId) continue;
+          fallbackReason = blocked.reason;
+          freshReason = blocked.code;
+        } else if (inheritStrategy === 'append' || (inheritStrategy === 'auto' && singleLine)) {
+          sessionStrategy = 'append_upstream';
+          inheritBase = chosen;
+        } else if (inheritStrategy === 'auto' && forkMissesCache) {
+          fallbackReason = `${harness.toUpperCase()} 分叉后首次请求不命中缓存`;
+          freshReason = 'fork_cache_miss';
+        } else if (forkMissesCache || harness === 'claude') {
+          sessionStrategy = 'fork_upstream';
+          inheritBase = chosen;
+        } else {
+          fallbackReason = `${harness.toUpperCase()} 不支持分叉继承`;
+          freshReason = 'fork_unsupported';
+        }
+        if (inheritBase) {
+          freshReason = fallbackReason = null;
+          fallbackPointId = undefined;
+          break;
+        }
+        fallbackPointId = chosen.id;
+        if (args.inheritFromPointId || (freshReason !== 'model_changed' && freshReason !== 'fork_cache_miss')) break;
       }
-      if (fallbackReason) fallbackPointId = chosen.id;
     } else if (upstreamPoints.length === 0) {
       freshReason = 'no_upstream';
     } else if (upstreamPoints.some((u) => u.harness !== harness && /^\w[\w-]*$/.test(u.nativeSessionId ?? ''))) {
@@ -417,8 +448,9 @@ export function planPointContext(args: {
     isResumeSelf ? detectSelfSyncDelta(point) : { hasSyncDelta: false };
   const inheritanceReason =
     sessionStrategy === 'fork_upstream'
-      ? '分叉继承上下文（隔离不污染上游，尝试在新线程内复用 KV Cache）'
-      : '同线程续接（首轮尝试直接命中上游 KV Cache）';
+      ? forkMissesCache ? '分叉继承上下文（带上游完整历史，首次请求不命中缓存）'
+        : '分叉继承上下文（隔离不污染上游，尝试在新线程内复用 KV Cache）'
+      : '同线程续接（保留上游历史，换模型时不复用缓存）';
 
   const upstreams: UpstreamContextItem[] = upstreamPoints.map((u) => {
     const sameTask = u.taskId === point.taskId;
@@ -546,7 +578,7 @@ export function planPointContext(args: {
     .filter(Boolean)
     .join('\n');
 
-  const kvCacheAttempted = hasPriorPrefix;
+  const kvCacheAttempted = hasPriorPrefix && !(sessionStrategy === 'fork_upstream' && forkMissesCache);
   const kvCacheReuse = kvCacheAttempted;
   let strategySummary: string;
   if (isResumeSelf) {
@@ -566,7 +598,8 @@ export function planPointContext(args: {
     requestedMode,
     sessionStrategy,
     freshReason,
-    fallbackReason,
+    // These two are what automatic selection chooses, not a fallback from a better start. Each input still says why.
+    fallbackReason: freshReason === 'fork_cache_miss' || freshReason === 'model_changed' ? null : fallbackReason,
     inheritFromPointId: inheritBase?.id ?? null,
     inheritFromTitle: inheritBase?.title ?? null,
     inheritNativeSessionId:

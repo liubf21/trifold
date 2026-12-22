@@ -21,6 +21,8 @@ export const FRESH_REASON_LABEL: Record<FreshReason | 'unknown', Message> = {
   compaction_unverifiable: '压缩状态未确认',
   session_conflict: '会话冲突',
   fork_unsupported: '执行器不支持分叉',
+  fork_cache_miss: '分叉不命中缓存',
+  model_changed: '与上游模型不同',
   unknown: '原因未记录',
 };
 

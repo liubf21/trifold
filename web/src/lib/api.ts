@@ -1,10 +1,11 @@
 import { nextImageNumber } from './attachments.ts';
 import { tr } from './i18n.ts';
 import { useEffect, useRef, useState } from 'react';
-import type { MovePointInput, MovePointResult, MoveTaskInput, MoveTaskResult, RunReadyResult, UpdateGoalInput, UpdateSettingsInput, UpdateTaskInput } from '../../../shared/interfaces.ts';
+import type { InheritStrategy, MovePointInput, MovePointResult, MoveTaskInput, MoveTaskResult, RunReadyResult, UpdateGoalInput, UpdateSettingsInput, UpdateTaskInput } from '../../../shared/interfaces.ts';
 import type {
   CommitOrganizedGoalsResult,
   Edge,
+  ForkSource,
   Goal,
   GoalGraphSnapshot,
   GoalUsageLedger,
@@ -369,6 +370,8 @@ export function runPoint(
     model?: string;
     effort?: ReasoningEffort;
     inheritFromPointId?: string | null;
+    inheritStrategy?: InheritStrategy;
+    expectedFork?: ForkSource;
     extraInstruction?: string;
   },
 ): Promise<{ run: Run; point: Point }> {
@@ -387,6 +390,7 @@ export function fetchPointContext(
     mode?: 'auto' | 'fresh' | 'resume';
     harness?: HarnessKind;
     inheritFromPointId?: string | null;
+    inheritStrategy?: InheritStrategy;
     signal?: AbortSignal;
   },
 ): Promise<PointContextPlan> {
@@ -394,6 +398,7 @@ export function fetchPointContext(
   if (params?.mode) sp.set('mode', params.mode);
   if (params?.harness) sp.set('harness', params.harness);
   if (params?.inheritFromPointId) sp.set('inheritFromPointId', params.inheritFromPointId);
+  if (params?.inheritStrategy) sp.set('inheritStrategy', params.inheritStrategy);
   const qs = sp.toString();
   return requestJson<PointContextPlan>(
     `/api/points/${encodeURIComponent(pointId)}/context${qs ? `?${qs}` : ''}`,

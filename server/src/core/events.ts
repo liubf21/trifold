@@ -8,7 +8,7 @@ import type { EventBusLike } from '../../../shared/interfaces.ts';
 import { SESSION_EVENT_KINDS } from '../../../shared/types.ts';
 import type { Point, Run, SessionEvent, SessionEventKind, SessionView, TrifoldSseEvent } from '../../../shared/types.ts';
 import { compressedRolloutLines } from '../harnesses/native-sessions.ts';
-import { compactionEvent, hasNativeCompaction } from '../harnesses/parsers.ts';
+import { claudeSessionInfo, compactionEvent, hasNativeCompaction } from '../harnesses/parsers.ts';
 
 const eventFile = 'events.jsonl';
 const eventLock = '.events-lock.sqlite';
@@ -116,6 +116,10 @@ export function nativeSessionCompacted({ harness, nativeSessionPath }: Pick<Poin
     return hasNativeCompaction(harness, compressedRolloutLines(nativeSessionPath));
   }
   return !!nativeSessionPath?.endsWith('.jsonl') && hasNativeCompaction(harness, jsonlLines(nativeSessionPath));
+}
+
+export function claudeSessionContext(path: string | null) {
+  return claudeSessionInfo(path?.endsWith('.jsonl') ? jsonlLines(path) : []);
 }
 
 // Scan only the tail in the normal case. A torn record must not consume an index

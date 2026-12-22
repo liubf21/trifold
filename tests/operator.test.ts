@@ -408,6 +408,14 @@ console.log(JSON.stringify({ type: 'item.completed', item: { id: '1', type: 'age
     assert.equal((await cli(args)).code, 2, args.join(' '));
   }
   assert.equal((await json('run', a, '--mode', 'resume', '--yes')).code, 2, 'the same checks apply with --yes');
+  // Automatic selection starts fresh at a split, so forking there has to be asked for.
+  const root = create('Root'), branch = create('Branch', root);
+  create('Other branch', root);
+  assert.equal((await json('run', branch, '--mode', 'fork', '--yes')).code, 2, 'nothing to fork yet');
+  store.updatePointRuntime(root, { status: 'done', nativeSessionId: 'root-thread', sessionVersion: 1 });
+  assert.equal((await json('run', branch)).sessionStrategy, 'fresh');
+  assert.equal((await json('run', branch, '--mode', 'fork')).sessionStrategy, 'fork_upstream');
+  for (const id of [branch, root, store.listPoints(goalId).at(-1)!.id]) store.deletePoint(id);
   assert.equal((await json('run', gate, '--yes')).code, 4, 'running a gate would drop its question');
   assert.deepEqual([runs(), store.getGoal(goalId)?.autoAdvance], [0, false], 'nothing has started yet');
 
@@ -670,4 +678,52 @@ test('previews of a remote Goal show where the work runs, without connecting', a
     assert.ok(stdout.includes(`Permission workspace-write, remote workspace /work on host over SSH (local folder ${store.getGoal(goalId)!.cwd})\n`), stdout);
   }
   assert.deepEqual([store.listRunsForGoal(goalId), existsSync(join(dir, 'connected'))], [[], false]);
+});
+
+test('run previews Claude with the CLI default on cold start and with either model override', { skip: process.platform === 'win32' && 'needs a shebang stub' }, async t => {
+  const { dir, store, create, cli } = await serve(t);
+  const bin = join(dir, 'stub');
+  writeFileSync(bin, `#!/usr/bin/env node
+if (process.argv.includes('--input-format')) console.log(JSON.stringify({
+  type:'control_response',response:{response:{effective:{model:'sonnet'},applied:{model:'sonnet'}}}
+}));
+`, { mode: 0o755 });
+  for (const kind of ['CLAUDE', 'AGY', 'DSH', 'CURSOR', 'CODEX']) setEnv(t, 'TRIFOLD_' + kind + '_BIN', bin);
+  store.updateSettings({ defaultHarness: 'claude' });
+  const a = create('Source'), b = create('Next', a);
+  create('Sibling', a);
+  const path = join(dir, 'parent.jsonl');
+  writeFileSync(path, JSON.stringify({ type: 'assistant', message: { model: 'claude-opus-4-5' } }));
+  store.updatePointRuntime(a, { status: 'done', nativeSessionId: 'thread', nativeSessionPath: path });
+  const preview = async (own: string | null, ...args: string[]) => {
+    store.updatePoint(b, { model: own });
+    const result = await cli(['run', b, '--json', ...args]);
+    assert.equal(result.code, 3, result.stderr);
+    return JSON.parse(result.stdout).sessionStrategy;
+  };
+  assert.deepEqual([await preview(null), await preview('opus', '--model', 'sonnet'), await preview('sonnet', '--model', 'opus')],
+    ['fresh', 'fresh', 'fork_upstream']);
+});
+
+test('explicit fork rejects a changed source instead of opening a fresh or different session', async t => {
+  const { store, create, cli, runner, onRequest } = await serve(t);
+  for (const kind of ['CLAUDE', 'AGY', 'DSH', 'CURSOR', 'CODEX']) setEnv(t, 'TRIFOLD_' + kind + '_BIN', process.execPath);
+  const a = create('A'), b = create('B'), child = create('Next', a, b);
+  const fork = () => cli(['run', child, '--mode', 'fork', '--yes']);
+  for (const change of ['lost', 'replaced', 'other']) {
+    store.updatePointRuntime(a, { status: 'done', nativeSessionId: 'thread' });
+    onRequest(req => {
+      if (!req.url?.endsWith('/run')) return;
+      store.updatePointRuntime(a, { nativeSessionId: change === 'replaced' ? 'new' : null });
+      if (change === 'other') store.updatePointRuntime(b, { status: 'done', nativeSessionId: 'other' });
+    });
+    const result = await fork();
+    if (store.listRunsForPoint(child).length) await runner().shutdown();
+    assert.equal(result.code, 4, change + result.stderr);
+    assert.equal(store.listRunsForPoint(child).length, 0);
+  }
+  store.updatePointRuntime(a, { nativeSessionId: 'other' });
+  const conflict = await fork();
+  assert.equal(conflict.code, 4);
+  assert.match(conflict.stderr, /session conflict/i);
 });

@@ -109,7 +109,7 @@ A **Goal** defines the outcome and workspace. A **Task** groups related work. A 
 
 ### Context Assembly: KV Cache Reuse vs. Cross-Session Reading
 
-- **Fork or append (KV Cache reuse).** A Point can inherit one same-harness upstream session prefix to reuse **KV Cache** (actual cache hits depend on the model provider). By default, all five can append to an unclaimed session on a single path within a Task. At a split or across Tasks, Claude Code, Codex and Antigravity (via ACP `session/fork`) fork; older Antigravity builds without ACP fork, DSH and Cursor start fresh with upstream summaries. Automatic inheritance also starts fresh after detected context compaction.
+- **Fork or append (KV Cache reuse).** A Point can inherit one same-harness upstream session prefix to reuse **KV Cache** (actual cache hits depend on the model provider). By default, all five can append to an unclaimed session on a single path within a Task. At a split or across Tasks, Claude Code forks unless a model change is known. Codex and Antigravity forks miss the cache. DSH and Cursor cannot fork. When a cache miss or model change rules out a fork, automatic selection tries another eligible input before starting fresh with upstream summaries. To give a Codex or Antigravity Point the full upstream history anyway, choose Fork upstream session as its next run mode or use `trifold run --mode fork`. Automatic inheritance also starts fresh after detected context compaction.
 - **Cross-harness reading.** Start with a summary card, search the event index, then fetch one event by index. The agents don’t need to share a native session.
 - **Inline human decisions.** Decisions without a session (such as “roll back if p99 exceeds 400 ms”) go directly into the compiled prompt.
 

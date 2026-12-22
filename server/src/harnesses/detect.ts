@@ -556,6 +556,7 @@ export function resolveHarnessBin(kind: HarnessKind): string | null {
 }
 
 interface KnownModels {
+  resolvedModels?: Map<string, string>;
   models: string[];
   labels: Record<string, string>;
   /** Of each model. Empty: it has no effort setting. Missing: not known. */
@@ -838,9 +839,6 @@ const detectCache = new Map<HarnessKind, CachedHarnessProbe>();
 const modelCache = new Map<HarnessKind, { key: string; bin: string | null; known: KnownModels; retryAt?: number }>();
 const inflightModels = new Map<HarnessKind, { key: string; promise: Promise<void> }>();
 const inflightProbes = new Map<HarnessKind, { key: string; promise: Promise<RawHarnessProbe> }>();
-const agyForkCache = new Map<string, boolean>();
-const agyForkInflight = new Map<string, Promise<boolean>>();
-
 export const ACP_CLIENT_INFO = { name: 'trifold', version: pkg.version } as const;
 
 export function hasAgyAcpForkCapability(msg: Record<string, unknown>): boolean {
@@ -851,62 +849,6 @@ export function hasAgyAcpForkCapability(msg: Record<string, unknown>): boolean {
   const caps = result?.agentCapabilities;
   const sessionCaps = caps?.sessionCapabilities ?? caps?.session_capabilities;
   return typeof sessionCaps?.fork === 'object' && sessionCaps.fork !== null;
-}
-
-export function parseAgyAcpForkSupport(output: string): boolean | null {
-  for (const line of output.split('\n')) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    let msg: Record<string, unknown>;
-    try { msg = JSON.parse(trimmed) as Record<string, unknown>; } catch { continue; }
-    if (typeof msg.method === 'string' || msg.id !== 1) continue;
-    if (msg.error) return null;
-    return hasAgyAcpForkCapability(msg);
-  }
-  return null;
-}
-
-export function cachedAgyAcpForkSupport(): boolean | null {
-  const bin = resolveHarnessBin('agy');
-  if (!bin) return null;
-  return agyForkCache.get(cacheKey('agy', bin)) ?? null;
-}
-
-export async function checkAgyAcpFork(): Promise<boolean | null> {
-  const bin = resolveHarnessBin('agy');
-  if (!bin) return null;
-  const key = cacheKey('agy', bin);
-  const cached = agyForkCache.get(key);
-  if (cached !== undefined) return cached;
-  const inflight = agyForkInflight.get(key);
-  if (inflight) return inflight;
-  const promise = runCli(bin, ['acp'], 5000, {
-    stdoutOnly: true,
-    input: JSON.stringify({
-      jsonrpc: '2.0',
-      id: 1,
-      method: 'initialize',
-      params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: ACP_CLIENT_INFO },
-    }) + '\n',
-  })
-    .then(
-      (out) => {
-        const parsed = parseAgyAcpForkSupport(out);
-        if (parsed !== null) {
-          if (agyForkCache.size >= 16) agyForkCache.clear();
-          agyForkCache.set(key, parsed);
-          return parsed;
-        }
-        return false;
-      },
-      // Do not cache probe errors/timeouts so a transient failure cannot stick across later launches.
-      () => false,
-    )
-    .finally(() => {
-      if (agyForkInflight.get(key) === promise) agyForkInflight.delete(key);
-    });
-  agyForkInflight.set(key, promise);
-  return promise;
 }
 
 function fileStamp(path: string | null): string {
@@ -1135,6 +1077,9 @@ async function discoverClaudeModels(bin: string): Promise<KnownModels> {
       // `default` ignores the model in the user's settings.
       if (typeof item?.value !== 'string' || !item.value || item.value === 'default') continue;
       known.models.push(item.value);
+      if (typeof item.resolvedModel === 'string' && item.resolvedModel) {
+        (known.resolvedModels ??= new Map()).set(item.value.toLowerCase(), item.resolvedModel);
+      }
       if (typeof item.displayName === 'string' && item.displayName) known.labels[item.value] = item.displayName;
       const levels: unknown = item.supportedEffortLevels;
       known.efforts[item.value] = EFFORT_LEVELS.filter(effort => Array.isArray(levels) && levels.includes(effort));
@@ -1145,6 +1090,9 @@ async function discoverClaudeModels(bin: string): Promise<KnownModels> {
         // A name that is not listed, such as a full one, has the efforts of the model it stands for.
         if (own) known.efforts[own] ??= known.efforts[item.value];
       }
+    }
+    if (own && typeof applied === 'string' && applied.startsWith('claude-')) {
+      (known.resolvedModels ??= new Map()).set(own.toLowerCase(), applied);
     }
     known.currentModel ??= own ?? (typeof applied === 'string' && applied ? applied : undefined);
     known.currentEffort = effortOf(settings?.applied?.effort) ?? usual(applied);
@@ -1247,6 +1195,13 @@ function applySettings(raw: RawHarnessProbe, settings?: TrifoldSettings): Harnes
     ...status, defaultModel: status.available ? choice.model ?? '' : '',
     defaultEffort: choice.effort ?? 'none', efforts: choice.efforts ?? [],
   };
+}
+
+/** Compare concrete model IDs without changing the name sent to the CLI. */
+export function contextModel(harness: HarnessKind, model: string | null): string | undefined {
+  if (harness !== 'claude' || !model) return undefined;
+  const name = model.toLowerCase().replace(/\[1m\]$/, '');
+  return modelCache.get(harness)?.known.resolvedModels?.get(name) ?? name;
 }
 
 /** The models last read for one harness, however old: launching reads them without waiting. */

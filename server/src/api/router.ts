@@ -13,8 +13,8 @@ import type {
   MoveTaskInput, UpdateGoalInput, UpdatePointInput, UpdateTaskInput,
 } from '../../../shared/interfaces.ts';
 import {
-  ATTACHMENT_NAME, IMAGE_FORMATS, MAX_IMAGE_BYTES, AUTO_SPAWNS, CONCURRENCY, EFFORT_LEVELS, HARNESSES, isAutoSpawnLimit, isBulkEffort, isConcurrencyLimit, isHarness, isReasoningEffort, isStaleCode, PERMISSION_MODES, POINT_STATUSES, REASONING_EFFORTS, SESSION_EVENT_KINDS,
-  type Edge, type GraphPatchOp, type Point, type PointConclusion, type PreviousPlan, type PointQuestion, type GoalRemoteConfig, type HarnessKind, type OrganizedGoalDraft, type PointStatus, type ReasoningEffort,
+  ATTACHMENT_NAME, IMAGE_FORMATS, MAX_IMAGE_BYTES, AUTO_SPAWNS, CONCURRENCY, EFFORT_LEVELS, HARNESSES, isAutoSpawnLimit, isBulkEffort, isConcurrencyLimit, isHarness, isReasoningEffort, isStaleCode, PERMISSION_MODES, POINT_STATUSES, REASONING_EFFORTS, resolveModelChoice, SESSION_EVENT_KINDS,
+  type Edge, type ForkSource, type GraphPatchOp, type Point, type PointConclusion, type PreviousPlan, type PointQuestion, type GoalRemoteConfig, type HarnessKind, type OrganizedGoalDraft, type PointStatus, type ReasoningEffort,
   type Run, type SessionEvent, type SessionEventKind, type SshHostEntry, type SshTestResult, type StaleCode,
 } from '../../../shared/types.ts';
 import { isActiveHumanGate } from '../../../shared/human-gate.ts';
@@ -38,7 +38,7 @@ import {
   ensureActiveTask, InvalidPointEffortError, InvalidEdgeEndpointError, InvalidRemoteConfigError, InvalidTargetTaskError, PointRunConflictError, TargetGoalNotFoundError,
   type TrifoldStore,
 } from '../core/store.ts';
-import { cachedAgyAcpForkSupport, checkAgyAcpFork } from '../harnesses/detect.ts';
+import { contextModel, lastHarnessModels, prepareHarness } from '../harnesses/detect.ts';
 import {
   type HarnessRunner, InvalidNativeSessionError, nativeSessionPoints, SessionPlannerError, SshPrecheckError, WorkerConflictError,
 } from '../harnesses/runner.ts';
@@ -1931,7 +1931,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           return;
         }
 
-        const existing = store.getPoint(pointId);
+        let existing = store.getPoint(pointId);
         if (!existing) return sendError(res, 404, 'Point not found');
 
         if (!sub && method === 'DELETE') {
@@ -1955,9 +1955,6 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
         }
 
         if (sub === 'context' && method === 'GET') {
-          const goal = store.getGoal(existing.goalId);
-          const task = store.getTask(existing.taskId);
-          if (!goal || !task) return sendError(res, 404, 'Goal or task not found');
           const modeParam = url.searchParams.get('mode');
           const mode: 'auto' | 'fresh' | 'resume' =
             modeParam === 'fresh' || modeParam === 'resume' ? modeParam : 'auto';
@@ -1969,7 +1966,23 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           if (!validInheritStrategy(inheritStrategy)) {
             return sendError(res, 400, 'inheritStrategy must be one of: auto, append, fork');
           }
-          const planArgs = {
+          if (harness === 'claude' && mode === 'auto' && (inheritStrategy ?? 'auto') === 'auto') {
+            const preparing = prepareHarness(harness);
+            if (preparing) {
+              await preparing;
+              existing = store.getPoint(pointId);
+              if (!existing) return sendError(res, 404, 'Point not found');
+              if (!isHarness(harnessParam) && existing.harness !== harness) {
+                return sendError(res, 409, 'Point changed. Preview the run again.');
+              }
+            }
+          }
+          const goal = store.getGoal(existing.goalId);
+          const task = store.getTask(existing.taskId);
+          if (!goal || !task) return sendError(res, 404, 'Goal or task not found');
+          const { model } = resolveModelChoice(harness, lastHarnessModels(harness), store.getSettings(), existing,
+            { model: url.searchParams.get('model') });
+          const plan = planPointContext({
             goal,
             task,
             point: existing,
@@ -1979,19 +1992,11 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             apiUrl: deps.apiUrl ?? 'http://127.0.0.1:4319',
             cliPath: deps.cliPath ?? path.resolve(import.meta.dirname, '../../../bin/trifold.mjs'),
             harness,
+            model: contextModel(harness, model),
             mode,
             inheritFromPointId,
             inheritStrategy,
-          };
-          let agyForkSupported = harness === 'agy' ? cachedAgyAcpForkSupport() : null;
-          let plan = planPointContext({ ...planArgs, agyForkSupported });
-          if (plan.sessionStrategy === 'fork_upstream' && harness === 'agy' &&
-              (inheritStrategy ?? 'auto') === 'auto' && agyForkSupported === null) {
-            agyForkSupported = await checkAgyAcpFork();
-            if (agyForkSupported === false) {
-              plan = planPointContext({ ...planArgs, agyForkSupported: false });
-            }
-          }
+          });
           sendJson(res, 200, plan);
           return;
         }
@@ -2004,10 +2009,17 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             effort?: ReasoningEffort;
             inheritFromPointId?: string | null;
             inheritStrategy?: unknown;
+            expectedFork?: ForkSource;
             extraInstruction?: string;
           }>(req);
           if (!validInheritStrategy(body.inheritStrategy)) {
             return sendError(res, 400, 'inheritStrategy must be one of: auto, append, fork');
+          }
+          const { expectedFork } = body;
+          if (expectedFork !== undefined && (body.inheritStrategy !== 'fork' || !expectedFork ||
+              !isHarness(expectedFork.harness) || typeof expectedFork.pointId !== 'string' || !expectedFork.pointId ||
+              typeof expectedFork.sessionId !== 'string' || !expectedFork.sessionId)) {
+            return sendError(res, 400, 'expectedFork requires a fork with a harness, pointId and sessionId');
           }
           if (
             body.effort !== undefined &&
@@ -2023,6 +2035,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             effort: body.effort,
             inheritFromPointId: body.inheritFromPointId,
             inheritStrategy: body.inheritStrategy,
+            expectedFork,
             extraInstruction: body.extraInstruction,
           });
           sendJson(res, 200, started);
