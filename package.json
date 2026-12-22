@@ -1,6 +1,6 @@
 {
   "name": "trifold",
-  "version": "0.12.0",
+  "version": "0.13.0",
   "license": "MIT",
   "type": "module",
   "description": "Plan and run local task graphs with Codex, Antigravity (AGY), Claude Code, DeepSeek Harness (dsh) and Cursor Agent.",
