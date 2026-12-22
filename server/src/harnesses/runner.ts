@@ -940,6 +940,25 @@ function settleEfforts(ops: unknown, points: Point[], settings: TrifoldSettings,
   }
 }
 
+// Check at exit, including changes since an early commit. Only the worker's conclusion may have bumped its version.
+function onlyAddedOwnInputs(store: TransactionalStore, point: Point, run: Run): boolean {
+  if (point.version !== run.pointVersion + 1 || point.pendingQuestion ||
+      (point.conclusion?.source !== 'agent_commit' && point.conclusion?.source !== 'stream_extract')) return false;
+  const original = new Set(Object.keys(run.upstreamVersions));
+  let added = false;
+  for (const { fromPointId, toPointId } of store.listEdges(point.goalId)) {
+    if (toPointId !== point.id) continue;
+    const input = store.getPoint(fromPointId);
+    if (original.delete(fromPointId)) {
+      if (input?.status !== 'done' || input.version !== run.upstreamVersions[fromPointId]) return false;
+    } else {
+      if (input?.spawnedByRunId !== run.id) return false;
+      added = true;
+    }
+  }
+  return added && original.size === 0;
+}
+
 export class HarnessRunner implements HarnessRunnerLike {
   private readonly options: RunnerOptions;
   private readonly activeProcesses = new Map<string, Active>();
@@ -1327,6 +1346,11 @@ export class HarnessRunner implements HarnessRunnerLike {
         confirmation = runtime.pendingQuestion ?? undefined;
         if (runtime.bumpVersion) propagateStale(store, pointId, `Updated: ${final.title} (v${final.version})`);
         advanceAfterExit = final.status === 'done' || final.status === 'needs_human';
+        if (finished?.status === 'done' && final.status === 'stale' && store.getGoal(goalId)?.autoAdvance &&
+            onlyAddedOwnInputs(store, final, current)) {
+          this.runtime(pointId, { status: 'pending', staleReason: null });
+          advanceAfterExit = true;
+        }
         return finished;
       });
       if (confirmation) {
