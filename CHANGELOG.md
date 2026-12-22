@@ -6,6 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+- Overview's Recently done list now covers the last 2 hours instead of the last hour.
+
 ## [0.13.0] - 2026-12-22
 
 ### Added

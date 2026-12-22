@@ -8,7 +8,7 @@ import {
   type Run,
 } from '../../../shared/types.ts';
 
-export const RECENT_DONE_WINDOW_MS = 60 * 60 * 1000;
+export const RECENT_DONE_WINDOW_MS = 2 * 60 * 60 * 1000;
 export const RECENT_DONE_PREVIEW_LIMIT = 3;
 
 export interface GlobalInboxEntry {
