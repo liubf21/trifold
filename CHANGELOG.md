@@ -8,6 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 - When planning an empty graph, the planner now favors one Point for a small change and its tests. You can still ask for separate steps or an independent review.
+- Overview's Recently done list now covers the last 2 hours instead of the last hour.
 
 ## [0.13.0] - 2026-12-22
 
