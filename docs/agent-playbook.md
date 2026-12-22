@@ -287,7 +287,9 @@ node "$TRIFOLD_CLI" read-session "$upstream" --level index --query 'test' --limi
 node "$TRIFOLD_CLI" read-session "$upstream" --event-index "$index" --max-chars 2000
 ```
 
-The card reports the conclusion and event count. Index searches signals (220-character previews, 4,000-character budget); `--level slice` searches all event kinds including tool output (8,000). Advance `--from` by `events.length`, not the last index. CLI pages default to 30, maximum 200. Exact zero-based `--event-index` bypasses filters, paging and default budgets. `--max-chars` bounds text in UTF-16 units, not metadata or optional `--include-raw` payloads. Worker reads of other Points are recorded.
+A card supplied in a prompt holds the whole conclusion up to 8,000 characters. A longer one keeps its first 400 and last 7,600 characters, and gives the full length and the command that returns all of it. A person's last paragraph and latest highlight are never cut.
+
+`--level card` reports the full conclusion and event count. Index searches signals (220-character previews, 4,000-character budget); `--level slice` searches all event kinds including tool output (8,000). Advance `--from` by `events.length`, not the last index. CLI pages default to 30, maximum 200. Exact zero-based `--event-index` bypasses filters, paging and default budgets. `--max-chars` bounds text in UTF-16 units, not metadata or optional `--include-raw` payloads. Worker reads of other Points are recorded.
 
 ### 2.4 MCP Stdio Server Contract
 

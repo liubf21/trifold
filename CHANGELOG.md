@@ -9,6 +9,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Changed
 - Overview's Recently done list now covers the last 2 hours instead of the last hour.
 
+### Fixed
+- A Point that starts in a new session reads the whole conclusion of each upstream Point, up to 8,000 characters. Before, it got the first 400, so results, open risks and anything not verified were often missing, because agents write them last. A longer conclusion keeps its beginning and its end, with the full length and the `read-session` command for the rest. This adds input tokens to such a run: about 600 on average in 16 measured handoffs.
+
 ## [0.13.0] - 2026-12-22
 
 ### Added
