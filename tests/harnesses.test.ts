@@ -2063,7 +2063,8 @@ send({event:'step_update',step_update:{step_index:4,state:'DONE',step_type:'agen
 send({event:'result',result:{status:'SUCCESS',response:'Release blocked.\\nTests passed.\\n'}});
 `);
   assert.deepEqual(trailingTool.messages, ['Release blocked.\n', 'Tests passed.\n', '   \n']);
-  assert.equal(trailingTool.point.conclusion?.summary, 'Release blocked.\nTests passed.');
+  assert.equal(trailingTool.point.status, 'needs_human');
+  assert.equal(trailingTool.point.pendingQuestion?.unconfirmedReply, 'Release blocked.\nTests passed.');
 
   // Earlier pre-tool progress is still dropped when a multi-part final answer is followed by a trailing tool.
   const preAndTrailingTool = await runCase(`
@@ -2077,7 +2078,7 @@ send({event:'step_update',step_update:{step_index:5,state:'DONE',step_type:'tool
 send({event:'result',result:{status:'SUCCESS',response:'Checking...\\nRelease blocked.\\nTests passed.\\n'}});
 `);
   assert.deepEqual(preAndTrailingTool.messages, ['Checking...\n', 'Release blocked.\n', 'Tests passed.\n']);
-  assert.equal(preAndTrailingTool.point.conclusion?.summary, 'Release blocked.\nTests passed.');
+  assert.equal(preAndTrailingTool.point.pendingQuestion?.unconfirmedReply, 'Release blocked.\nTests passed.');
 
   // Interleaved AGY trailing tool starting before an earlier response step finishes flushing preserves both parts.
   const interleavedDone = await runCase(`
@@ -2091,7 +2092,7 @@ send({event:'step_update',step_update:{step_index:3,state:'DONE',step_type:'tool
 send({event:'result',result:{status:'SUCCESS',response:'Release blocked.\\nTests passed.\\n'}});
 `);
   assert.deepEqual(interleavedDone.messages, ['Release blocked.\n', 'Tests passed.\n']);
-  assert.equal(interleavedDone.point.conclusion?.summary, 'Release blocked.\nTests passed.');
+  assert.equal(interleavedDone.point.pendingQuestion?.unconfirmedReply, 'Release blocked.\nTests passed.');
 
   // Same interleaved sequence where step 2 remains pending until flushed by the terminal result frame.
   const interleavedPending = await runCase(`
@@ -2104,7 +2105,7 @@ send({event:'step_update',step_update:{step_index:3,state:'DONE',step_type:'tool
 send({event:'result',result:{status:'SUCCESS',response:'Release blocked.\\nTests passed.\\n'}});
 `);
   assert.deepEqual(interleavedPending.messages, ['Release blocked.\n', 'Tests passed.\n']);
-  assert.equal(interleavedPending.point.conclusion?.summary, 'Release blocked.\nTests passed.');
+  assert.equal(interleavedPending.point.pendingQuestion?.unconfirmedReply, 'Release blocked.\nTests passed.');
 
   // A pre-tool response can finish after the post-tool answer has already been published.
   const lateProgress = await runCase(`
@@ -2132,7 +2133,7 @@ send({event:'step_update',step_update:{step_index:3,state:'DONE',step_type:'agen
 send({event:'result',result:{status:'SUCCESS',response:'Checking...\\nRelease blocked.\\nTests passed.\\n'}});
 `);
   assert.deepEqual(reverseCompletion.messages, ['Checking...\n', 'Tests passed.\n', 'Release blocked.\n']);
-  assert.equal(reverseCompletion.point.conclusion?.summary, 'Release blocked.\nTests passed.');
+  assert.equal(reverseCompletion.point.pendingQuestion?.unconfirmedReply, 'Release blocked.\nTests passed.');
 
   // Planner responses split across multiple response steps must keep the complete JSON object.
   writePortableNodeStub(bin, `
@@ -2262,6 +2263,125 @@ const { TRIFOLD_API_URL, TRIFOLD_POINT_ID, TRIFOLD_RUN_ID } = process.env;
     { type: 'result', subtype: 'success', is_error: false, result: 'Reading the diff.' },
   ].map(row => ({ session_id: 'cursor-reply', ...row }));
 
+  const answer = (id: string, body: object) =>
+    fetch(`${apiUrl}/api/points/${id}/answer`, { method: 'POST', body: JSON.stringify(body) });
+  const progress = [codexStart, codexSay('Checking.', 'commentary'), codexEnd];
+  const say = (i: number, text: string) => agyStep(i, 'DONE', 'agent_response', { text_delta: text });
+  const result = (response: string) => ({ event: 'result', result: { status: 'SUCCESS', response } });
+  for (const [name, harness, rows] of [
+    ['AGY recap with changed whitespace', 'agy', [...refused.slice(0, -1), result('Reading  the diff.')]],
+    ['DSH completion without start', 'dsh', dshRows.filter((_, i) => i !== 2)],
+    ['AGY refusal without ACTIVE', 'agy', [agyInit, refused[1], refused[6], refused[7]]],
+    ['AGY completion without ACTIVE', 'agy', [agyInit, refused[1], refused[3], refused[7]]],
+    ['Codex completion without start', 'codex', [codexStart, codexSay('Checking.'), codexTool[1], codexEnd]],
+    ['Cursor completion without start', 'cursor', cursorRows.filter((_, i) => i !== 2)],
+    ['Codex commentary after unlabelled text', 'codex', [codexStart, codexSay('Earlier'), ...progress.slice(1)]],
+    ['Codex collaboration tool', 'codex', [codexStart, codexSay('Checking.'),
+      { type: 'item.started', item: { type: 'collab_tool_call', tool: 'spawn_agent' } }, codexEnd]],
+    ['Claude tool and text in one turn', 'claude', [claudeRows('')[0],
+      { type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Read' }, { type: 'text', text: 'Checking.' }] } }, claudeRows('')[3]]],
+  ] as const) await t.test(name, async () => {
+    assert.equal((await runCase(harness, [...rows])).point.status, 'needs_human');
+  });
+
+  await t.test('late tool results do not split an answer', async () => {
+    const { point } = await runCase('agy', [agyInit, say(1, 'Checking.'), agyTool(2, 'ACTIVE'), say(3, 'Blocked.'),
+      agyTool(2, 'DONE'), say(4, 'Tests passed.'), result('Checking.\nBlocked.\nTests passed.')]);
+    assert.equal(point.conclusion?.summary, 'Blocked.\nTests passed.');
+  });
+  await t.test('repeated updates of a running tool are not new calls', async () => {
+    const { point } = await runCase('agy', [agyInit, agyTool(1, 'ACTIVE'), say(2, 'Done'),
+      agyTool(1, 'ACTIVE'), agyTool(1, 'DONE'), result('Done')]);
+    assert.equal(point.status, 'done');
+  });
+  await t.test('Claude sidechain cannot clear the main reply', async () => {
+    const { point } = await runCase('claude', [...claudeRows('Done'),
+      { type: 'assistant', isSidechain: true, message: { content: [{ type: 'tool_use', name: 'Read' }] } }]);
+    assert.equal(point.status, 'done');
+  });
+  await t.test('AGY reports step errors outside tool_info', () => {
+    const row = agyStep(2, 'ERROR', 'tool', { error: { message: 'Denied' } });
+    assert.equal(parseAgyStreamLine(JSON.stringify(row)).events[0].text, 'Denied');
+  });
+  await t.test('no invented tool call for commentary alone', async () => {
+    const { point } = await runCase('codex', progress);
+    assert.doesNotMatch(point.pendingQuestion!.question, /ended on a tool call/);
+  });
+  await t.test('quote does not split supplementary characters', async () => {
+    const text = '🧪' + 'x'.repeat(299);
+    const { point } = await runCase('codex', [codexStart, codexSay(text, 'commentary'), codexEnd]);
+    assert.doesNotMatch(point.pendingQuestion!.question, /[\uD800-\uDFFF]/u);
+  });
+  await t.test('the event log marks an automatic question', async () => {
+    const { events } = await runCase('agy', refused);
+    assert.ok(events.some(e => e.kind === 'graph_op' && e.title.endsWith('(ask-human)')));
+  });
+  await t.test('CLI accept does not rerun', async () => {
+    const { point } = await runCase('codex', progress);
+    const cli = async (...args: string[]) => JSON.parse((await promisify(execFile)(process.execPath, ['bin/trifold.mjs', ...args, '--json'], {
+      env: { TRIFOLD_API_URL: apiUrl, TRIFOLD_GOAL_ID: goalId },
+    })).stdout);
+    const status = await cli('status', '--goal', goalId);
+    const q = status.needsHuman.find((item: { id: string }) => item.id === point.id);
+    await cli('answer', point.id, '--question-id', q.questionId, '--text', q.options[0]);
+    while (runner.getLiveRunIds().length) await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(store.listRunsForPoint(point.id).length, 1);
+    assert.equal(q.rerunsAfterAnswer, null);
+  });
+  await t.test('reject conflicting actions before dispatch', async () => {
+    const { point } = await runCase('codex', progress);
+    assert.equal((await answer(point.id, { answer: point.pendingQuestion!.options[1], rerunPoint: false })).status, 400);
+    assert.equal((await answer(point.id, { answer: point.pendingQuestion!.options[0], rerunPoint: true })).status, 400);
+    assert.equal(store.getPoint(point.id)?.status, 'needs_human');
+  });
+  await t.test('accept does not inject a permanent instruction', async () => {
+    const { point } = await runCase('codex', progress);
+    assert.equal((await answer(point.id, { answer: point.pendingQuestion!.options[0] })).status, 200);
+    const saved = store.getPoint(point.id)!;
+    assert.deepEqual([saved.decisions, saved.conclusion?.highlights, saved.lockedByHuman], [[], [], false]);
+    assert.equal(saved.conclusion?.summary, 'Checking.');
+  });
+  await t.test('continue only versions the actual result', async () => {
+    const { point } = await runCase('codex', progress);
+    const child = store.createPoint({ goalId, taskId, title: 'Next', prompt: 'Next', dependsOn: [point.id] }).point;
+    store.updatePoint(child.id, { status: 'done' });
+    writePortableNodeStub(bin, `
+console.log(JSON.stringify({ type: 'thread.started', thread_id: 'codex-reply' }));
+console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'Verified.', phase: 'final_answer' } }));
+`);
+    const res = await answer(point.id, { answer: point.pendingQuestion!.options[1], rerunPoint: true });
+    const data = await res.json();
+    while (runner.getLiveRunIds().length) await new Promise(resolve => setTimeout(resolve, 10));
+    const saved = store.getPoint(point.id)!;
+    assert.deepEqual(data.staledPointIds, []);
+    assert.doesNotMatch(data.run.compiledPrompt, /Checking\.|human_edit/);
+    assert.equal(data.run.sessionStrategy, 'resume_self');
+    assert.deepEqual([saved.decisions, saved.version, saved.lockedByHuman, saved.conclusion?.summary], [[], 2, false, 'Verified.']);
+    assert.equal(store.getPoint(child.id)?.status, 'stale');
+  });
+  for (const concurrent of [false, true]) await t.test(concurrent ? 'protect concurrent edits' : 'preserve prior report', async () => {
+    const { point } = store.createPoint({ goalId, taskId, title: 'Retry', prompt: 'Retry', harness: 'codex' });
+    const conclusion = { summary: 'Earlier', artifacts: ['report.md'], highlights: ['Detail'], updatedAt: now, source: 'human_edit' as const };
+    if (!concurrent) store.updatePoint(point.id, { status: 'stale', conclusion });
+    writePortableNodeStub(bin, `for (const row of ${JSON.stringify(progress)}) console.log(JSON.stringify(row));`);
+    await runner.startPointRun({ pointId: point.id });
+    if (concurrent) store.updatePoint(point.id, { conclusion, bumpVersion: true });
+    while (runner.getLiveRunIds().length) await new Promise(resolve => setTimeout(resolve, 10));
+    const pending = store.getPoint(point.id)!;
+    assert.deepEqual(pending.conclusion, conclusion);
+    assert.equal(pending.status, 'needs_human');
+    if (concurrent) {
+      await answer(point.id, { answer: pending.pendingQuestion!.options[0] });
+      assert.equal(store.getPoint(point.id)?.status, 'stale');
+      assert.deepEqual(store.getPoint(point.id)?.conclusion, conclusion);
+    }
+  });
+  await t.test('planner rejects a progress-only draft', async () => {
+    const rows = [codexStart, codexSay('{"summary":"draft","ops":[]}', 'commentary'), ...codexTool, codexEnd];
+    writePortableNodeStub(bin, `for (const row of ${JSON.stringify(rows)}) console.log(JSON.stringify(row));`);
+    await assert.rejects(runner.planGraph({ goalId, instruction: 'Plan', harness: 'codex' }), /final reply/);
+  });
+
   for (const [harness, rows] of [
     ['dsh', dshRows],
     ['cursor', cursorRows],
@@ -2275,7 +2395,8 @@ const { TRIFOLD_API_URL, TRIFOLD_POINT_ID, TRIFOLD_RUN_ID } = process.env;
   ] as const) {
     const { run, point } = await runCase(harness, [...rows]);
     assert.deepEqual([run.status, run.error, point.status], ['done', null, 'needs_human'], harness);
-    const text = point.conclusion!.summary;
+    assert.equal(point.conclusion, null);
+    const text = point.pendingQuestion!.unconfirmedReply!;
     assert.match(text, /^(Reading the diff|Tests ran)\.$/, harness);
     assert.equal(point.pendingQuestion?.runId, run.id);
     assert.ok(point.pendingQuestion.question.endsWith(text), harness);
@@ -2286,8 +2407,6 @@ const { TRIFOLD_API_URL, TRIFOLD_POINT_ID, TRIFOLD_RUN_ID } = process.env;
   const { events, point: open } = await runCase('agy', refused);
   assert.deepEqual(events.filter(e => e.kind === 'tool_result').map(e => [e.status, e.text]),
     [['ok', 'ok'], ['error', 'user denied permission to run command']]);
-  const answer = (id: string, body: object) =>
-    fetch(`${apiUrl}/api/points/${id}/answer`, { method: 'POST', body: JSON.stringify(body) });
   assert.equal((await answer(open.id, { answer: 'Use this text as the result', rerunPoint: false })).status, 200);
   assert.deepEqual([store.getPoint(open.id)?.status, store.getPoint(open.id)?.conclusion?.summary], ['done', 'Reading the diff.']);
 
@@ -2298,7 +2417,7 @@ if (!process.argv.includes('resume') || !process.argv.includes('codex-reply')) p
 console.log(JSON.stringify({ type: 'thread.started', thread_id: 'codex-reply' }));
 console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'LGTM', phase: 'final_answer' } }));
 `);
-  assert.equal((await answer(again.id, { answer: 'Continue', rerunPoint: true })).status, 200);
+  assert.equal((await answer(again.id, { answer: again.pendingQuestion!.options[1], rerunPoint: true })).status, 200);
   while (runner.getLiveRunIds().length) await new Promise(resolve => setTimeout(resolve, 10));
   assert.deepEqual([store.getPoint(again.id)?.status, store.getPoint(again.id)?.conclusion?.summary], ['done', 'LGTM']);
 
@@ -2460,7 +2579,7 @@ emit({type:'result', subtype:'success', is_error:false, result:${JSON.stringify(
   assert.deepEqual(concat.messages, ['Checking\n', 'Done\n']);
   assert.equal(concat.point.conclusion?.summary, 'Done');
 
-  // Cursor multi-part answer followed by a trailing tool keeps both parts in conclusion.
+  // A trailing tool leaves both parts awaiting confirmation.
   writePortableNodeStub(bin, `
 const args = process.argv.slice(2);
 if (args[0] === '--help') { console.log('Cursor Agent --print --output-format stream-json --sandbox --mode --resume'); process.exit(0); }
@@ -2490,7 +2609,8 @@ emit({type:'result', subtype:'success', is_error:false, result:'Release blocked.
     bus.readSessionEvents(trailingRun.eventsPath).filter(e => e.kind === 'message').map(e => e.text),
     ['Release blocked.\n', 'Tests passed.\n'],
   );
-  assert.equal(store.getPoint(trailingPointId)?.conclusion?.summary, 'Release blocked.\nTests passed.');
+  assert.equal(store.getPoint(trailingPointId)?.status, 'needs_human');
+  assert.equal(store.getPoint(trailingPointId)?.pendingQuestion?.unconfirmedReply, 'Release blocked.\nTests passed.');
 
   const empty = await runCase('');
   assert.equal(empty.run.status, 'failed');

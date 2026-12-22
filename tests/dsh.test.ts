@@ -300,7 +300,17 @@ emit({type:'final', sessionId, reason:{kind:'completed'}, text:'Part 1\\nPart 2'
 `);
   assert.equal(multiBlock.run.status, 'done', multiBlock.run.error ?? '');
   assert.deepEqual(multiBlock.messages, ['Progress', 'Part 1\n', 'Part 2']);
-  assert.equal(multiBlock.point.conclusion?.summary, 'Part 1\nPart 2');
+  assert.equal(multiBlock.point.status, 'needs_human');
+  assert.equal(multiBlock.point.pendingQuestion?.unconfirmedReply, 'Part 1\nPart 2');
+
+  const truncatedBeforeTool = await runStub(`
+emit({type:'text', text:'Checking', truncated:true});
+emit({type:'tool_call', callId:'1', tool:'bash', input:{}});
+emit({type:'tool_result', callId:'1', status:'completed', result:'ok'});
+emit({type:'final', sessionId, reason:{kind:'completed'}, text:'Checking the full report.'});
+`);
+  assert.equal(truncatedBeforeTool.point.status, 'needs_human');
+  assert.equal(truncatedBeforeTool.point.pendingQuestion?.unconfirmedReply, 'Checking the full report.');
 
   // Repeated identical non-final text across a tool call is preserved while final is still deduplicated.
   const repeat = await runStub(`

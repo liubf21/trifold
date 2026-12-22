@@ -67,6 +67,31 @@ export function DecisionForm({
     }
   }
 
+  if (question?.unconfirmedReply) {
+    return (
+      <div className="tf-point-decision">
+        <div className="tf-decision-kicker">{tr('待拍板')}</div>
+        {children}
+        <div className="tf-decision-question">{tr('本次运行没有明确的最终回复。请核对以下文字。')}</div>
+        <div className="tf-decision-question">{question.unconfirmedReply}</div>
+        <div className="tf-decision-footer">
+          <span>
+            {tr('继续执行会调用 AI，可能消耗额度。')}
+            {autoAdvance && downstreamCount > 0 && ' ' + tr('自动推进已开启，保存后就绪的下游仍可能自动继续运行。')}
+          </span>
+          <div className="tf-decision-buttons">
+            <button type="button" className="tf-btn" disabled={busy} onClick={() => void submit(false, question.options[0])}>
+              {tr('采用这段文字')}
+            </button>
+            <button type="button" className="tf-btn" disabled={busy} onClick={() => void submit(true, question.options[1])}>
+              {tr('继续执行并给出最终回复')}
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   function action(run: boolean) {
     const primary = run === workerQuestion;
     const waitingSubmit = run && submitting === 'run' && waitingForExit;

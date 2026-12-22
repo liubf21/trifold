@@ -12,7 +12,7 @@ import type {
   CommitOrganizedGoalsResult, Goal, GoalRemoteConfig, GraphPatchOp, HarnessKind, NativeSessionSummary, OrganizeSessionItem,
   Point, PointConclusion, PointQuestion, ReasoningEffort, Run, RunUsage, SessionEvent, TrifoldSettings,
 } from '../../../shared/types.ts';
-import { autoResumeCount, expandAttachments, planPointContext } from '../core/context-compiler.ts';
+import { autoResumeCount, expandAttachments, planPointContext, sliceSuffix } from '../core/context-compiler.ts';
 import { newEventsPath, removeRunEvents } from '../core/events.ts';
 import {
   gateNotDueReason, getReadyPoints, graphPatchFields, graphPatchProblem, mergeReason, mergeStaleCodes, propagateStale,
@@ -70,7 +70,7 @@ type Active = {
 type ResumeTimer = { timer: NodeJS.Timeout; runId: string };
 type Result = {
   message: string; usage?: RunUsage; error?: string; stderr?: string;
-  /** The run ended on a tool call, so `message`, written before it, may be the reply or only progress. */
+  /** The last message may be progress rather than a final reply. */
   unconfirmed?: boolean;
 };
 type Invocation = {
@@ -518,6 +518,9 @@ function stream(args: Invocation, markFirstEvent: () => void) {
   let turnEnded = false;
   // Only a tool call that starts after the text counts: one that started earlier can finish while the reply is written.
   let answered = false;
+  let truncated = false;
+  const activeTools = new Set<string | number>();
+  let anonymousTools = 0;
   let sessionId: string | undefined;
   let sessionModel: string | undefined;
   let lastContextTokens: number | undefined;
@@ -546,10 +549,7 @@ function stream(args: Invocation, markFirstEvent: () => void) {
         if (messageIndex !== undefined) messages[index] = e.text;
         if (index === lastNonBlank) result.message = e.text;
       } else if (e.text.trim()) result.message = e.text;
-    } else if (trackMessages && (e.kind === 'tool_call' || e.kind === 'tool_result')) {
-      turnEnded = true;
     }
-    if (e.kind === 'tool_call') answered = false;
     if (e.kind === 'error') lastError = e.text;
     args.onEvent?.(e);
   }
@@ -642,6 +642,10 @@ function stream(args: Invocation, markFirstEvent: () => void) {
       const { index, done } = frame.step;
       const e = frame.events[0];
       let entry = pending.get(index);
+      if (!entry && e?.kind === 'tool_call') {
+        answered = false;
+        turnEnded = true;
+      }
       if (e && entry) entry.event.text += e.text;
       else if (e) {
         entry = { event: e };
@@ -657,14 +661,33 @@ function stream(args: Invocation, markFirstEvent: () => void) {
     }
     if (frame.finalMessage !== undefined || frame.failure) pending.forEach((_, index) => flush(index));
     const isFinal = frame.finalMessage !== undefined;
-    const answeredBefore = answered;
+    let startsTool = false;
     for (const e of frame.events) {
       if (trackMessages && isFinal && e.kind === 'message' && dedupeFinal(e.text)) continue;
-      emit(e);
+      if (e.kind === 'message' && e.text.trim()) {
+        // A lossless DSH final or a reformatted recap can repeat pre-tool text.
+        const recap = trackMessages && isFinal && !answered && (truncated ||
+          result.message.trim().replace(/\s+/g, ' ') === e.text.trim().replace(/\s+/g, ' '));
+        emit(e);
+        if (!trackMessages) answered = isFinal;
+        else if (recap) answered = false;
+        truncated = Boolean(e.truncated);
+      } else emit(e);
+      if (frame.subagent) continue;
+      const id = frame.toolId;
+      if (e.kind === 'tool_call') {
+        startsTool = id === undefined || id === '' || !activeTools.has(id);
+        if (id === '') anonymousTools++;
+        else if (id !== undefined) activeTools.add(id);
+      } else if (e.kind === 'tool_result' && id !== undefined) {
+        // A missing start is ambiguous. A known background completion cannot split a reply.
+        if (id === '' && anonymousTools) anonymousTools--;
+        else startsTool = !activeTools.delete(id);
+      }
     }
-    if (isFinal && trackMessages) turnEnded = true;
-    if (args.harness === 'codex' && frame.finalMessage?.trim()) answered = true;
-    if (frame.subagent) answered = answeredBefore;
+    // All blocks in a Claude assistant frame predate the tool's result, regardless of order.
+    if (startsTool) answered = false;
+    if (startsTool || isFinal) turnEnded = true;
   }
 
   return { line, finish() {
@@ -689,10 +712,10 @@ function stream(args: Invocation, markFirstEvent: () => void) {
 }
 
 function unconfirmedReply(text: string, runId: string, askedAt: string): PointQuestion {
-  const quote = text.length > 300 ? '…' + text.slice(-300) : text;
+  const quote = text.length > 300 ? '…' + sliceSuffix(text, 300) : text;
   return {
-    runId, askedAt, options: ['Use this text as the result', 'Continue and finish with a final reply'],
-    question: `The run ended on a tool call without a final reply. Its last text may be the result or only progress:\n\n${quote}`,
+    runId, askedAt, unconfirmedReply: text, options: ['Use this text as the result', 'Continue and finish with a final reply'],
+    question: `The run ended without a clear final reply. Its last text may be the result or only progress:\n\n${quote}`,
   };
 }
 
@@ -1239,6 +1262,7 @@ export class HarnessRunner implements HarnessRunnerLike {
     this.activeProcesses.delete(pointId);
     let updated: Run | null = null;
     let advanceAfterExit = false;
+    let confirmation: PointQuestion | undefined;
     try {
       const endedAt = now();
       const summary = result.message.trim();
@@ -1295,15 +1319,20 @@ export class HarnessRunner implements HarnessRunnerLike {
             };
             // Keep the text and let a person say what it is. Like a worker's question, this changes no version yet.
             Object.assign(runtime, result.unconfirmed
-              ? { status: 'needs_human', conclusion, pendingQuestion: unconfirmedReply(summary, runId, endedAt) }
+              ? { status: 'needs_human', pendingQuestion: unconfirmedReply(summary, runId, endedAt) }
               : runConclusionPatch(store, point, current, conclusion));
           }
         }
         const final = this.runtime(pointId, runtime);
+        confirmation = runtime.pendingQuestion ?? undefined;
         if (runtime.bumpVersion) propagateStale(store, pointId, `Updated: ${final.title} (v${final.version})`);
         advanceAfterExit = final.status === 'done' || final.status === 'needs_human';
         return finished;
       });
+      if (confirmation) {
+        this.append(run, { timestamp: endedAt, kind: 'graph_op', status: 'ok',
+          title: 'Confirm final reply (ask-human)', text: confirmation.question });
+      }
       if (updated?.error && updated.status !== 'stopped') {
         this.append(run, {
           timestamp: endedAt, kind: 'error', title: updated.status === 'interrupted' ? 'Run interrupted' : 'Run failed',
@@ -1729,6 +1758,7 @@ export class HarnessRunner implements HarnessRunnerLike {
       });
       if (signal?.aborted) throw new Error('Planner cancelled');
       if (result.error) throw new Error(result.error);
+      if (result.unconfirmed && result.message.trim()) throw new Error('Planner ended without a clear final reply');
       return { json: extractJsonFromText(result.message), usage: result.usage };
     } finally {
       this.activePlanners--;
