@@ -21,7 +21,8 @@ Measures waste and lost context from recorded Runs, without calling a model. Nee
   --json          print the report with one record per request and card
 
 First request      Completed Runs. Share of the first request's context read from cache; under 50% is a miss.
-                   Model compares that request with the last one of the session it continues.
+                   Model and idle compare it with the last request of the session it continues. Providers drop
+                   caches after a while. Another fork of the same session can keep one alive for longer.
 Upstream cards     A card is truncated when the upstream conclusion it was made from is not in it in full.
                    textDelivered is the share of the truncated conclusions' characters that reached the card.
                    endLost counts those without their last 200 characters, where agents mostly write what they did
@@ -167,6 +168,7 @@ function inheritedRequest(run) {
   return parent && requests(parent).at(-1);
 }
 
+const HOUR = 3_600_000;
 const strategyOf = run => run.sessionStrategy ?? 'unknown';
 const firstRequests = runs.filter(r => r.status === 'done').map(run => {
   const first = requests(run)?.[0];
@@ -175,6 +177,7 @@ const firstRequests = runs.filter(r => r.status === 'done').map(run => {
   return {
     runId: run.id, harness: run.harness, strategy: strategyOf(run),
     model: fresh ? 'new session' : before?.model && first?.model ? (before.model === first.model ? 'same' : 'different') : null,
+    idle: fresh ? 'new session' : before && first ? (first.at - before.at > HOUR ? 'over 1 hour' : 'up to 1 hour') : null,
     idleMinutes: before && first ? Math.round((first.at - before.at) / 60000) : null,
     context: first?.context ?? null, cached: first?.cached ?? null, hitRate: first ? first.cached / first.context : null,
   };
@@ -232,7 +235,7 @@ const freshRuns = runs.filter(r => r.sessionStrategy === 'fresh');
 const report = {
   filter: { since: values.since ?? null, until: values.until ?? null, goal: values.goal ?? null },
   runs: runs.length, stillRunning: inRange.length - runs.length,
-  firstRequest: groups(firstRequests, ['harness', 'strategy', 'model']).map(([key, rows]) => {
+  firstRequest: groups(firstRequests, ['harness', 'strategy', 'model', 'idle']).map(([key, rows]) => {
     const rates = rows.map(r => r.hitRate).filter(r => r !== null);
     return { ...key, runs: rows.length, measured: rates.length, medianHitRate: quantile(rates, 0.5),
       // A new session has no earlier context to miss.

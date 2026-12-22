@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -9,6 +12,7 @@ import { zstdCompressSync } from 'node:zlib';
 import type { TestContext } from 'node:test';
 import type { Run, SessionEvent } from '../shared/types.ts';
 import { TrifoldStore } from '../server/src/core/store.ts';
+import { startServer } from '../server/src/index.ts';
 
 const script = join(import.meta.dirname, '../scripts/run-diagnostics.mjs');
 const at = (minute: number) => new Date(Date.UTC(2026, 0, 1, 0, minute)).toISOString();
@@ -74,6 +78,7 @@ test('first request hits are grouped by harness, strategy and model, and unmeasu
     claudeReply(at(21), '<synthetic>', { input_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }),
     claudeReply(at(22), 'm2', { input_tokens: 10, cache_read_input_tokens: 0, cache_creation_input_tokens: 190 }),
     claudeReply(at(31), 'm2', { input_tokens: 10, cache_read_input_tokens: 190 }),
+    claudeReply(at(101), 'm2', { input_tokens: 10, cache_read_input_tokens: 0, cache_creation_input_tokens: 190 }),
   ]);
   const session = { harness: 'claude', nativeSessionId: 's3', nativeSessionPath: claude } as const;
   run({ ...session, pointId: points.up, startedAt: at(10), endedAt: at(12) });
@@ -81,6 +86,7 @@ test('first request hits are grouped by harness, strategy and model, and unmeasu
   // This one failed before its first request, so the next resume compares with the Run before it.
   run({ ...session, pointId: points.down, sessionStrategy: 'resume_self', status: 'failed', startedAt: at(24), endedAt: at(25) });
   run({ ...session, pointId: points.down, sessionStrategy: 'resume_self', startedAt: at(30), endedAt: at(32) });
+  run({ ...session, pointId: points.down, sessionStrategy: 'resume_self', startedAt: at(100), endedAt: at(102) });
 
   jsonl(join(root, '.gemini/antigravity-cli/brain/s4/.system_generated/logs/transcript.jsonl'), [
     { created_at: '2026-01-01T00:40:00Z', model: 'm3', input_tokens: 30, cache_read_tokens: 70, output_tokens: 1 },
@@ -106,16 +112,17 @@ test('first request hits are grouped by harness, strategy and model, and unmeasu
 
   const { report } = diagnose('--json');
   assert.deepEqual(report.firstRequest, [
-    { harness: 'agy', strategy: 'append_upstream', model: 'same', runs: 1, measured: 1, medianHitRate: 0, missed: 1 },
-    { harness: 'agy', strategy: 'fresh', model: 'new session', runs: 1, measured: 1, medianHitRate: 0.7 },
-    { harness: 'claude', strategy: 'append_upstream', model: 'different', runs: 1, measured: 1, medianHitRate: 0, missed: 1 },
-    { harness: 'claude', strategy: 'fresh', model: 'new session', runs: 1, measured: 1, medianHitRate: 0 },
-    { harness: 'claude', strategy: 'resume_self', model: 'same', runs: 1, measured: 1, medianHitRate: 0.95, missed: 0 },
-    { harness: 'codex', strategy: 'fork_upstream', model: 'same', runs: 1, measured: 1, medianHitRate: 0.09, missed: 1 },
-    { harness: 'codex', strategy: 'fresh', model: 'new session', runs: 1, measured: 1, medianHitRate: 0.1 },
-    { harness: 'codex', strategy: 'unknown', model: null, runs: 1, measured: 0, medianHitRate: null, missed: null },
-    { harness: 'cursor', strategy: 'fresh', model: 'new session', runs: 1, measured: 0, medianHitRate: null },
-    { harness: 'dsh', strategy: 'fresh', model: 'new session', runs: 1, measured: 1, medianHitRate: 0.6 },
+    { harness: 'agy', strategy: 'append_upstream', model: 'same', idle: 'up to 1 hour', runs: 1, measured: 1, medianHitRate: 0, missed: 1 },
+    { harness: 'agy', strategy: 'fresh', model: 'new session', idle: 'new session', runs: 1, measured: 1, medianHitRate: 0.7 },
+    { harness: 'claude', strategy: 'append_upstream', model: 'different', idle: 'up to 1 hour', runs: 1, measured: 1, medianHitRate: 0, missed: 1 },
+    { harness: 'claude', strategy: 'fresh', model: 'new session', idle: 'new session', runs: 1, measured: 1, medianHitRate: 0 },
+    { harness: 'claude', strategy: 'resume_self', model: 'same', idle: 'over 1 hour', runs: 1, measured: 1, medianHitRate: 0, missed: 1 },
+    { harness: 'claude', strategy: 'resume_self', model: 'same', idle: 'up to 1 hour', runs: 1, measured: 1, medianHitRate: 0.95, missed: 0 },
+    { harness: 'codex', strategy: 'fork_upstream', model: 'same', idle: 'up to 1 hour', runs: 1, measured: 1, medianHitRate: 0.09, missed: 1 },
+    { harness: 'codex', strategy: 'fresh', model: 'new session', idle: 'new session', runs: 1, measured: 1, medianHitRate: 0.1 },
+    { harness: 'codex', strategy: 'unknown', model: null, idle: null, runs: 1, measured: 0, medianHitRate: null, missed: null },
+    { harness: 'cursor', strategy: 'fresh', model: 'new session', idle: 'new session', runs: 1, measured: 0, medianHitRate: null },
+    { harness: 'dsh', strategy: 'fresh', model: 'new session', idle: 'new session', runs: 1, measured: 1, medianHitRate: 0.6 },
   ]);
   assert.equal(report.details.firstRequests.find((r: { strategy: string }) => r.strategy === 'resume_self').idleMinutes, 9);
   assert.match(diagnose().stdout, /'cursor'.*'unknown'/);
@@ -197,4 +204,84 @@ test('filters apply, fresh reasons without a record are unknown, and the data di
     assert.equal(status, 2, args.join(' '));
     assert.doesNotMatch(stderr, /at .*\.mjs/, 'no stack trace');
   }
+});
+
+// Stub Codex. The brief picks what it does. It uses the real worker CLI and leaves a session file as Codex does.
+const stubSource = `#!/usr/bin/env node
+const { execFileSync } = require('node:child_process');
+const { mkdirSync, appendFileSync } = require('node:fs');
+const args = process.argv.slice(2);
+if (args[0] !== 'exec') process.exit(0);
+const session = args[1] === 'resume' ? args.at(-2) : 'session-' + process.env.TRIFOLD_POINT_ID;
+const out = row => console.log(JSON.stringify(row));
+const cli = (...list) => execFileSync(process.execPath, [process.env.TRIFOLD_CLI, ...list], { encoding: 'utf8' });
+let prompt = '';
+process.stdin.on('data', chunk => { prompt += chunk; }).on('end', () => {
+  const dir = process.env.CODEX_HOME + '/sessions/2026/01/01';
+  mkdirSync(dir, { recursive: true });
+  const row = (type, payload) => appendFileSync(dir + '/rollout-2026-01-01T00-00-00-' + session + '.jsonl', JSON.stringify({ timestamp: new Date().toISOString(), type, payload }) + '\\n');
+  row('session_meta', { id: session, cwd: process.cwd() });
+  row('turn_context', { model: 'm1' });
+  row('event_msg', { type: 'token_count', info: { last_token_usage: { input_tokens: 100, cached_input_tokens: 40 }, total_token_usage: { input_tokens: Date.now() } } });
+  out({ type: 'thread.started', thread_id: session });
+  const say = text => out({ type: 'item.completed', item: { type: 'agent_message', text } });
+  if (/DO=long/.test(prompt)) say('Every step is described here. '.repeat(100) + 'The last step was not checked!');
+  if (/DO=read/.test(prompt)) {
+    cli('read-session', /^upstream \\| (p_\\w+)/m.exec(prompt)[1], '--level', 'card');
+    cli('commit', '--summary', 'The upstream result was read in full and nothing in it needs to change. '.repeat(3));
+    say('Committed.');
+  }
+  if (/DO=talk/.test(prompt)) {
+    say('Now the full diff.');
+    out({ type: 'item.completed', item: { type: 'command_execution', command: 'git diff', status: 'failed', exit_code: 1 } });
+  }
+});
+`;
+
+test('records written by a real server and worker CLI are understood', { skip: process.platform === 'win32' && 'needs an executable stub' }, async t => {
+  const root = mkdtempSync(join(tmpdir(), 'trifold-diagnostics-live-'));
+  const probe = createServer().listen(0, '127.0.0.1');
+  await once(probe, 'listening');
+  const { port } = probe.address() as AddressInfo;
+  await new Promise(resolve => probe.close(resolve));
+  const stub = join(root, 'stub'), data = join(root, 'data');
+  writeFileSync(stub, stubSource, { mode: 0o755 });
+  // No test may read the real home, real sessions or a real CLI.
+  const env: Record<string, string> = { TRIFOLD_CODEX_BIN: stub, HOME: root, CODEX_HOME: join(root, 'codex'), TRIFOLD_PORT: String(port), TRIFOLD_HOST: '127.0.0.1', TRIFOLD_DATA_DIR: data };
+  const previous = Object.keys(env).map(key => [key, process.env[key]] as const);
+  Object.assign(process.env, env);
+  const { server, store, runner } = startServer({ host: '127.0.0.1', port, dataDir: data, seed: false });
+  t.after(async () => {
+    await runner.shutdown();
+    await new Promise(resolve => server.close(resolve));
+    store.close();
+    rmSync(root, { recursive: true, force: true });
+    for (const [key, value] of previous) if (value === undefined) delete process.env[key]; else process.env[key] = value;
+  });
+  await once(server.listen(port, '127.0.0.1'), 'listening');
+  const goalId = store.createGoal({ title: 'Goal', cwd: root }).id, taskId = store.createTask({ goalId, title: 'Task' }).id;
+  const launch = async (title: string, options: object, ...dependsOn: string[]) => {
+    const { id } = store.createPoint({ goalId, taskId, title, prompt: 'DO=' + title, harness: 'codex', dependsOn }).point;
+    const response = await fetch(`http://127.0.0.1:${port}/api/points/${id}/run`, { method: 'POST', body: JSON.stringify(options), headers: { 'Content-Type': 'application/json' } });
+    const body = await response.json() as { run: Run };
+    assert.ok(response.ok, JSON.stringify(body));
+    for (let i = 0; store.getRun(body.run.id)!.status === 'running' && i < 500; i++) await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(store.getRun(body.run.id)!.status, 'done', store.getRun(body.run.id)!.error ?? '');
+    return { id, run: body.run.id };
+  };
+  const long = await launch('long', { mode: 'fresh' });
+  await launch('read', { mode: 'fresh' }, long.id);
+  const talk = await launch('talk', { mode: 'fresh' });
+  await launch('long', { mode: 'auto', inheritStrategy: 'append' }, long.id);
+
+  const result = spawnSync(process.execPath, ['--experimental-strip-types', script, '--data-dir', data, '--json'], { encoding: 'utf8', env: process.env });
+  assert.equal(result.status, 0, result.stderr);
+  const report = JSON.parse(result.stdout);
+  assert.deepEqual(report.firstRequest.map((r: { strategy: string; model: string; measured: number; medianHitRate: number }) => [r.strategy, r.model, r.measured, r.medianHitRate]),
+    [['append_upstream', 'same', 1, 0.4], ['fresh', 'new session', 3, 0.4]]);
+  const all = report.cards.byStrategy.at(-1);
+  assert.deepEqual([all.cards, all.truncated, all.unknown], [1, 1, 0]);
+  assert.deepEqual([report.readBack.at(-1).truncated, report.readBack.at(-1).truncatedRead], [1, 1]);
+  assert.deepEqual(report.emptyConclusions.candidates.map((c: { runId: string; reason: string }) => [c.runId, c.reason]), [[talk.run, 'written before last tool call']]);
+  assert.deepEqual([report.freshReasons.explicit_fresh, report.freshReasons.unknown], [3, 0]);
 });
