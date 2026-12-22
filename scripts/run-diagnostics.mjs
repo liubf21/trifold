@@ -95,12 +95,14 @@ const facts = memo(run => {
   let events;
   try { events = bus.readSessionEvents(run.eventsPath); } catch { return null; }
   if (!events.length) return null;
-  const result = { conclusions: [], reply: null, replyBeforeTool: false, committed: null, asked: false, reads: new Set() };
+  const result = { conclusions: [], reply: null, replyBeforeTool: false, committed: null, asked: false, inheritedFrom: null, reads: new Set() };
   const firstSaid = new Map();
   let lastTool = -1;
   for (const e of events) {
     if (e.kind === 'tool_call' || e.kind === 'tool_result') lastTool = e.index;
     if (e.kind === 'cross_read') result.reads.add(e.targetPointId);
+    // The runner writes this when it launches a Run in an upstream's session or a fork of it.
+    if (e.kind === 'system' && e.targetPointId) result.inheritedFrom ??= e.targetPointId;
     if (e.kind === 'message' && e.text.trim()) {
       result.reply = { at: e.timestamp, text: flat(e.text) };
       if (!firstSaid.has(result.reply.text)) firstSaid.set(result.reply.text, e.index);
@@ -161,8 +163,7 @@ const requests = memo(run => {
       // Codex also repeats the last count when only rate limits changed.
       if (!info || counted.has(total)) continue;
       counted.add(total);
-      cached = info.last_token_usage.cached_input_tokens;
-      input = info.last_token_usage.input_tokens - cached;
+      ({ input_tokens: input, cached_input_tokens: cached } = info.last_token_usage);
     } else if (run.harness === 'dsh') {
       if (row.type === 'request/header') model = /"model":"([^"]+)"/.exec(line)?.[1] ?? null;
       if (row.type !== 'assistant/message' && row.type !== 'assistant/attempt') continue;
@@ -172,21 +173,20 @@ const requests = memo(run => {
       ({ input_tokens: input, cache_read_tokens: cached, cache_write_tokens: written = 0, model = null } = row);
     }
     const at = time(row.timestamp ?? row.created_at ?? row.time);
-    const context = input + cached + written;
-    if (at > time(run.endedAt)) continue;
-    // A torn line right before the first request could have been the first one.
-    if (at >= from && context !== 0) found.push(torn && !found.length || Number.isNaN(context) ? null : { at, context, cached, model });
-    if (context !== 0) torn = false;
+    // Codex counts cached tokens as part of the input. The others count them apart from it.
+    const context = run.harness === 'codex' ? input : input + cached + written;
+    const valid = [input, cached, written].every(n => Number.isSafeInteger(n) && n >= 0) && cached <= context;
+    if (at > time(run.endedAt) || (valid && context === 0)) continue;
+    // A torn or undated line right before the first request could have been the first one.
+    if (at >= from) found.push(valid && (!torn || found.length) ? { at, context, cached, model } : null);
+    torn = Number.isNaN(at);
   }
   return found.length ? found : null;
 });
 
-/** The upstream whose session a Run continues or forks. A Goal description comes first and can quote such a line from elsewhere. */
-function inheritedPoint(run) {
-  const upstreams = JSON.parse(run.upstreamVersions ?? '{}');
-  return [...run.compiledPrompt.matchAll(/^Continuing from upstream session ".*" \((p_\w+)\)\.$/gm)]
-    .map(match => match[1]).find(id => Object.hasOwn(upstreams, id));
-}
+const inherits = run => run.sessionStrategy === 'append_upstream' || run.sessionStrategy === 'fork_upstream';
+/** The upstream whose session a Run continues or forks. null: it does not, or its log does not say. */
+const inheritedPoint = run => (inherits(run) && facts(run)?.inheritedFrom) || null;
 
 /** Earlier Runs, of any Point, in the session this Run continues or forks. */
 function earlierInSession(run) {
@@ -258,7 +258,8 @@ const cards = runs.flatMap(run => {
   if (start === undefined) return [];
   const lines = new Map([...run.compiledPrompt.slice(start).matchAll(/^upstream \| (p_\w+) \| (.*)$/gm)].map(match => [match[1], match[2]]));
   return [...lines].filter(([id]) => id !== inherited && (!known || Object.hasOwn(upstreams, id))).map(([upstream, card]) => {
-    const original = originalOf(upstream, card, run);
+    // An inherited upstream has no card, only a quote at most. Without knowing which one it is, no card is certain.
+    const original = inherits(run) && !inherited ? null : originalOf(upstream, card, run);
     return {
       runId: run.id, upstreamPointId: upstream, strategy: strategyOf(run),
       truncated: original && original.delivered < original.length, originalLength: original?.length ?? null,

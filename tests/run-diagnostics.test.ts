@@ -65,14 +65,14 @@ const claudeReply = (timestamp: string, model: string, usage: object) => ({ time
 
 test('first request hits are grouped by harness, strategy and model, and unmeasured ones stay unknown', t => {
   const { root, points, jsonl, run, diagnose } = fixture(t);
-  const inherit = `Continuing from upstream session "Quoted in the Goal" (${points.down}).\nContinuing from upstream session "Upstream" (${points.up}).`;
+  const inherited = [{ kind: 'system', targetPointId: points.up }] as const;
   const codexUp = jsonl(join(root, 'codex-up.jsonl'), [codexModel(at(0), 'm1'), codexCount(at(0), 100, 10, 100), codexCount(at(1), 200, 100, 300)]);
   run({ pointId: points.up, nativeSessionId: 's1', nativeSessionPath: codexUp });
   // A fork can copy the upstream's counts under new times. They are not requests of this Run.
   const codexFork = jsonl(join(root, 'codex-fork.jsonl'), [
     codexModel(at(5), 'm1'), codexCount(at(5), 100, 10, 100), codexCount(at(5), 200, 100, 300), codexCount(at(5), 1000, 90, 1300), codexCount(at(6), 1100, 1000, 2400),
   ]);
-  run({ pointId: points.down, sessionStrategy: 'fork_upstream', compiledPrompt: inherit, upstreamVersions: { [points.up]: 1 }, nativeSessionId: 's2', nativeSessionPath: codexFork, startedAt: at(4), endedAt: at(7) });
+  run({ pointId: points.down, sessionStrategy: 'fork_upstream', nativeSessionId: 's2', nativeSessionPath: codexFork, startedAt: at(4), endedAt: at(7) }, [...inherited]);
 
   const claude = jsonl(join(root, 'claude.jsonl'), [
     claudeReply(at(11), 'm1', { input_tokens: 5, cache_read_input_tokens: 0, cache_creation_input_tokens: 95 }),
@@ -84,7 +84,7 @@ test('first request hits are grouped by harness, strategy and model, and unmeasu
   ]);
   const session = { harness: 'claude', nativeSessionId: 's3', nativeSessionPath: claude } as const;
   run({ ...session, pointId: points.up, startedAt: at(10), endedAt: at(12) });
-  run({ ...session, pointId: points.down, sessionStrategy: 'append_upstream', compiledPrompt: inherit, upstreamVersions: { [points.up]: 1 }, startedAt: at(20), endedAt: at(23) });
+  run({ ...session, pointId: points.down, sessionStrategy: 'append_upstream', startedAt: at(20), endedAt: at(23) }, [...inherited]);
   // Another Point continued the session in between. The next Run is compared with that request, not with its Point's own last one.
   run({ ...session, pointId: points.up, sessionStrategy: 'append_upstream', status: 'stopped', startedAt: at(80), endedAt: at(82) });
   // A session of its own in between, whose first line is torn: that line could have been its first request.
@@ -110,7 +110,7 @@ test('first request hits are grouped by harness, strategy and model, and unmeasu
   ]);
   const agy = { harness: 'agy', nativeSessionId: 's7' } as const;
   run({ ...agy, pointId: points.up, status: 'stopped', startedAt: at(44), endedAt: '2026-01-01T00:45:05.400Z' });
-  run({ ...agy, pointId: points.down, sessionStrategy: 'append_upstream', compiledPrompt: inherit, upstreamVersions: { [points.up]: 1 }, startedAt: '2026-01-01T00:45:05.600Z', endedAt: at(46) });
+  run({ ...agy, pointId: points.down, sessionStrategy: 'append_upstream', startedAt: '2026-01-01T00:45:05.600Z', endedAt: at(46) });
   const dsh = join(root, 'session.v4.jsonl.zstd');
   writeFileSync(dsh, zstdCompressSync([
     { type: 'request/header', time: Date.parse(at(50)), data: { model: 'm4' } },
@@ -166,8 +166,9 @@ test('cards are checked against the conclusion they were made from', t => {
   run(card('Written by nobody we know…'), [other]);
   run({ pointId: up, startedAt: at(2), endedAt: at(3) }, [{ kind: 'message', text: 'All steps' }]);
   // None of these has a card of its own: an inherited upstream, no upstream at all, and an imported worker session.
+  const inherited = { kind: 'system', targetPointId: up } as const;
   const quoted = `Continuing from upstream session "Upstream" (${up}).\nPoint\n${heading}\nupstream | ${up} | Upstream | ${long}`;
-  run({ pointId: down, sessionStrategy: 'fork_upstream', upstreamVersions: { [up]: 1 }, startedAt: at(5), endedAt: at(6), compiledPrompt: quoted });
+  run({ pointId: down, sessionStrategy: 'fork_upstream', upstreamVersions: { [up]: 1 }, startedAt: at(5), endedAt: at(6), compiledPrompt: quoted }, [inherited]);
   run({ pointId: down, sessionStrategy: 'fresh', startedAt: at(5), endedAt: at(6), compiledPrompt: quoted });
   run({ pointId: down, sessionStrategy: null, model: 'native', startedAt: at(5), endedAt: at(6), compiledPrompt: quoted });
   // None of these Runs changed the conclusion, although their last words start like it.
@@ -183,6 +184,49 @@ test('cards are checked against the conclusion they were made from', t => {
   });
   assert.deepEqual(report.cards.originalLength.map((row: { p50: number }) => row.p50), [long.length, long.length]);
   assert.deepEqual(report.readBack.at(-1), { strategy: 'all', truncated: 3, truncatedRead: 1, complete: 1, completeRead: 0, unknown: 1 });
+});
+
+test('missing, invalid or impossible token counts are unknown, not a miss', t => {
+  const { root, points: { up: pointId }, jsonl, run, diagnose } = fixture(t);
+  const codex = (input: unknown, cached: unknown, total: number) => ({ ...codexCount(at(5), 0, 0, total), payload: {
+    type: 'token_count', info: { last_token_usage: { input_tokens: input, cached_input_tokens: cached }, total_token_usage: { input_tokens: total } },
+  } });
+  const claude = (usage: object) => claudeReply(at(5), 'm1', { input_tokens: 10, cache_read_input_tokens: 90, cache_creation_input_tokens: 0, ...usage });
+  const first = {
+    codex: [codex(100, null, 1), codex(100, undefined, 1), codex(null, 0, 1), codex('100', 90, 1), codex(100, -1, 1), codex(100, 0.5, 1), codex(100, 101, 1), { ...codex(100, 90, 1), timestamp: null }],
+    claude: [claude({ cache_read_input_tokens: null }), claude({ cache_creation_input_tokens: null }), claude({ input_tokens: '10' })],
+  };
+  let n = 0;
+  for (const harness of ['codex', 'claude'] as const) {
+    // A valid second request must not stand in for the first.
+    const second = harness === 'codex' ? codex(200, 190, 2) : claude({});
+    for (const row of [...first[harness], null]) {
+      const nativeSessionId = 's' + ++n;
+      run({ harness, pointId, sessionStrategy: 'resume_self', nativeSessionId, startedAt: at(4), endedAt: at(6),
+        nativeSessionPath: jsonl(join(root, nativeSessionId + '.jsonl'), row ? [row, second] : [second]) });
+    }
+  }
+  const { report } = diagnose('--json');
+  assert.deepEqual(report.firstRequest.map((r: { runs: number; measured: number; medianHitRate: number; missed: number }) => [r.runs, r.measured, r.medianHitRate, r.missed]),
+    [[4, 1, 0.9, 0], [9, 1, 0.95, 0]]);
+});
+
+test('the inherited upstream comes from the launch record, never from the prompt', t => {
+  const { root, points: { up, down }, jsonl, run, diagnose } = fixture(t);
+  const conclusion = 'Every result is listed here. '.repeat(30).trim();
+  const launch = { pointId: down, upstreamVersions: { [up]: 1 }, startedAt: at(5), endedAt: at(6),
+    compiledPrompt: `Continuing from upstream session "Upstream" (${up}).\n${heading}\nupstream | ${up} | Upstream | ${conclusion.slice(0, 399)}…` };
+  const session = (name: string, rows: object[]) => ({ nativeSessionId: name, nativeSessionPath: jsonl(join(root, name + '.jsonl'), rows) });
+  const said = { kind: 'message', text: 'Done with it.' } as const;
+  run({ pointId: up, ...session('up', [codexCount(at(1), 100, 0, 100)]) }, [{ kind: 'message', text: conclusion }]);
+  // The brief of a fresh Run only quotes the line. Its card is real.
+  const fresh = run({ ...launch, ...session('fresh', [codexCount(at(5), 100, 0, 100)]) }, [said]);
+  // A fork whose log does not name its source: nothing about the source or the card is certain.
+  const fork = run({ ...launch, sessionStrategy: 'fork_upstream', ...session('fork', [codexCount(at(5), 200, 0, 300)]) }, [said]);
+  const { firstRequests, cards } = diagnose('--json').report.details;
+  assert.deepEqual(cards.map((c: { runId: string; truncated: boolean }) => [c.runId, c.truncated]), [[fresh, true], [fork, null]]);
+  const { hitRate, model, idleMinutes } = firstRequests.find((r: { runId: string }) => r.runId === fork);
+  assert.deepEqual([hitRate, model, idleMinutes], [null, null, null]);
 });
 
 test('a card is unknown when the text it was made from is no longer stored', t => {
