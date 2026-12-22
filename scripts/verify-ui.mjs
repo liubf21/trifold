@@ -4646,9 +4646,21 @@ function createPageChecks(fixture, width, height) {
       }
       check($(effort('Rewrite locks')).value === 'medium', 'taking the item out and back lost the effort');
       await closeReview();
+      // Where the details stay open, the new plan closes them. On a slow machine a person can open them again before
+      // the page has finished closing them.
+      const reopen = $('.tf-plan-review') && new MutationObserver(() => {
+        if ($('.tf-plan-review')) return;
+        reopen.disconnect();
+        find('.tf-plan-bar button', '改动明细').click();
+      });
+      reopen?.observe(document.body, { childList: true, subtree: true });
       setVal($('.tf-command-form textarea'), 'Go on');
       await click('.tf-command-form button', '修改计划');
       await wait(() => sent.length === 2 && settled(), 'revised plan');
+      if (reopen) {
+        await wait(() => $('.tf-plan-review'), 'details opened again');
+        check(document.activeElement.closest('.tf-plan-review'), 'opening the details while the new plan closed them left the keyboard focus behind them');
+      }
       const [first, second] = sent[1].previous.ops;
       check(first.effort === 'medium' && !('effortReason' in first) && !('effort' in second), 'the follow-up lost the edit or invented one: ' + JSON.stringify([first, second]));
       // The planner is stubbed, so its preview ID is not one of the server. Changing an item gets a real one.

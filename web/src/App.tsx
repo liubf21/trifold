@@ -564,7 +564,8 @@ export function App() {
   const [planFocus, setPlanFocus] = useState<string | null>(null);
   const [planOpen, setPlanOpen] = useState(false);
   // Only a new plan resets the panel. Adjusting one keeps it as it is.
-  useEffect(() => { setPlanFocus(null); setPlanOpen(false); }, [planPreview?.createdAt, selectedGoalId]);
+  // A layout effect, so that a click right after it cannot meet the unfinished effects of closing the panel.
+  useLayoutEffect(() => { setPlanFocus(null); setPlanOpen(false); }, [planPreview?.createdAt, selectedGoalId]);
   // Opened or closed with a button, the panel takes or returns the keyboard focus. On a narrow screen it covers the bar.
   const movePlanFocus = useRef(false);
   const togglePlan = (open: boolean) => { movePlanFocus.current = true; setPlanOpen(open); };

@@ -11,6 +11,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 - A run that ends on a tool call no longer finishes its Point with text it wrote before that call. That text may be the result or only progress, so the Point keeps it and asks: take it as the result, or continue the session. AGY ends its turn this way, reporting success, when it is refused a permission; DSH and Cursor Agent repeat earlier text as their final one. A conclusion already committed and an open question are kept, as before. A refused or failed AGY tool call now shows its error in the timeline instead of staying `running`.
+- Opening a plan's details right as a new plan arrives keeps them open and moves the keyboard focus into them. On a slow machine they could close again or leave the focus on the button.
 
 ## [0.13.0] - 2026-12-22
 
