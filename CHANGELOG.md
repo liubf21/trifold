@@ -6,7 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-22
+
 ### Added
+- Paste images into a Point's prompt, an edit or a decision's answer. No harness refuses them, but the model you use must be able to read images. An image shows in the text as a short label such as `[Image 1]` with a thumbnail that opens larger, and the worker gets it when the Point runs. PNG, JPEG, GIF and WebP up to 10 MiB are kept in the data directory, never in your repository.
+- Replies, results and decision reviews show local images as thumbnails and open the files they name. Trifold serves only regular files up to 25 MiB inside a local Goal's workspace. Paths on a remote host can be copied.
+- Move a Task to another Goal from its edit form, with `trifold move <taskId> --goal <id>` or `POST /api/tasks/:taskId/move`. Its Points, their dependencies on each other and their Run history go with it. Dependencies on other Tasks are removed, finished Points outside that built on it go stale, and the next run of a moved Point starts a fresh session.
 - Model and effort are separate choices for every harness, in Settings, on a Point, in the create dialog, in plan previews and in the CLI. Each model offers only its own effort levels, and Cursor and DSH can be set too. Settings keep an effort per harness (`defaultEfforts`), with one control that sets all of them.
 - Each Run records the effort it used next to its model (`Run.effort`). Finished Points show what their last Run used, not the current settings. Older Runs say it was not recorded.
 - AI plans can suggest a higher effort for hard new Points, with a reason. The effort of each new Point can be changed in the preview.
@@ -29,6 +34,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Single-request context window telemetry (`Run.usage.contextTokens` and, when explicitly reported, `contextWindow`): captured from Codex rollouts (`last_token_usage` / `model_context_window`), Claude Code main-thread turns and `modelUsage`, DSH final step usage, and AGY native transcripts, and shown in per-Run telemetry without being summed into cumulative ledgers.
 
 ### Changed
+- A harness with no effort set in Trifold now uses the level its CLI is set to, or the model's own default. Before, every run used `high`. A level you saved, or set with `TRIFOLD_DEFAULT_EFFORT`, still applies.
+- The dialog to create or continue a Point is a window you can drag and minimize while you use the graph, the details and the other views. What you typed stays until you create the Point, switch Goals or discard it. Below 780 px it is docked at the bottom.
+- Each Task's lane is as wide as its own cards instead of the widest Task, and columns are closer together.
+- Settings show the whole path of each harness, with the home folder written as `~`.
 - Trifold reads the model each CLI is set to, shows it by name instead of "CLI default", and passes it explicitly at launch.
 - Cursor runs use a private copy of its configuration, so a run no longer changes the default model you chose in Cursor.
 - A saved decision is kept as a record of its own (`decisions` on the Point) and no longer added to the brief and the result. The Point's details list them under Your decisions, newest first, with long questions and answers cut to a few lines until opened. Workers read the latest answer to each question once, in full, after the brief, and later Points read it with the Point's result. Briefs and results that already hold earlier decisions are left as they are.
@@ -41,11 +50,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Run ready follows auto-advance. With auto-advance off it starts every ready Point, like running them one by one; before, it stopped at three. With auto-advance on it fills the Goal's run limit and the rest start as runs finish. `run-ready` without `--max`, and `POST /api/goals/:goalId/run-ready` without `maxConcurrency`, follow the same rule; an explicit value must be 1 to 16. The response adds `maxConcurrency`, `runningCount` and `queuedCount`.
 
 ### Fixed
+- A worker that keeps running after `ask-human` is stopped after 30 seconds, so your answer goes through. Before, answering could fail with `409` until you pressed Stop. The session is kept and resumes from there.
+- `PATCH /api/points/:pointId` refuses malformed fields with `400` and writes nothing. Before, some returned `500` or were saved. Deleting an edge updates only its own Goal, and static files are checked against symlinks that lead out of the folder.
+- `trifold serve --watch` sees a backend file changed while the first server is starting. An automatic resume no longer starts slightly before its wait is over.
+- Harness checks that are still running are ended when the server exits, instead of being left behind.
+- A card reached by keyboard is no longer hidden behind the panel it opens.
 - A ready wave no longer starts Points that were not selected when it began, if the graph changes while it checks the harnesses.
 - Text typed into a Point's brief, result or title is kept whatever order a save, its answer and an update from elsewhere arrive in. The details took up the saved text a moment after showing it and dropped an edit made in between; an open editor was closed, with its text lost, when the saved text changed; a result typed in while it saved was dropped. A save that is refused leaves the draft and its pasted images to save again, and a title that could not be saved comes back in its editor. A title saves once at a time: it cannot be edited again while it saves, so an older save can no longer land on top of a newer title, and an edit dropped with Esc is not written back later. An image replaced elsewhere under the same name does not change under a brief being edited: the thumbnails are the draft's own images, the ones a save writes, and the draft keeps its Save even when the words come to match. A save answered late can no longer write over a newer one, also after the details were closed and opened again, from another tab or after a reload: each save names the saved Point it was made on, and the server refuses it with a notice if the Point changed since. An edit begun before the same text was saved elsewhere, in another tab or by a worker, stays an edit of the older text: the details show the newer text under the draft and ask whether to drop the draft or write it over the newer text, and nothing is written over unasked. After a title could not be saved, leaving its box or closing the notice no longer saves it again; Enter does.
 - Run ready no longer says no Point is ready when every slot is taken. The button is disabled and shows how many are running against the limit, and after a click the notice says how many started and how many are queued.
 - Suppress duplicate terminal assistant messages in streaming sessions while retaining the final answer across trailing tools and interleaved steps, and preserve complete planner responses.
-- After you answer a decision, its details show the saved decision once, noting that it was added to the brief. Before, it appeared in both the result and its highlights.
+- After you answer a decision, its details show the saved decision once. Before, it appeared in both the result and its highlights.
 - Answering a decision keeps your answer in view while the run resumes, including the moment its first reply is saved. Before, the session jumped to the end and showed the waiting hint again. After a reconnect the session also reloads replies it missed.
 - A change made right after you switch Goals, or go to the overview and back, is no longer missed. The page keeps one live connection instead of opening a new one each time, and reads everything once more when that connection opens: on page load and after the server restarts. Before, the graph and an open Point could stay out of date until something else changed.
 - Answering a decision shows the resumed run at once. Before, the Point looked undecided until the graph reloaded, and opening its session in that moment loaded the run that had asked as if it were the current one.
