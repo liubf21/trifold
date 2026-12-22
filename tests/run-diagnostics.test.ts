@@ -1,0 +1,191 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import test from 'node:test';
+import type { TestContext } from 'node:test';
+import type { Run, SessionEvent } from '../shared/types.ts';
+import { TrifoldStore } from '../server/src/core/store.ts';
+
+const script = join(import.meta.dirname, '../scripts/run-diagnostics.mjs');
+const at = (minute: number) => new Date(Date.UTC(2026, 0, 1, 0, minute)).toISOString();
+
+function fixture(t: TestContext) {
+  const root = mkdtempSync(join(tmpdir(), 'trifold-diagnostics-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const data = join(root, 'data');
+  const store = new TrifoldStore(data);
+  const goal = store.createGoal({ title: 'Synthetic', description: '', cwd: root });
+  const task = store.createTask({ goalId: goal.id, title: 'Task' });
+  const point = (title: string) => store.createPoint({ goalId: goal.id, taskId: task.id, title, prompt: title }).point.id;
+  const points = { up: point('Upstream'), down: point('Downstream') };
+  const otherGoal = store.createGoal({ title: 'Empty', description: '', cwd: root }).id;
+  store.close();
+
+  const jsonl = (path: string, rows: object[]) => {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, rows.map(row => JSON.stringify(row) + '\n').join(''));
+    return path;
+  };
+  let runs = 0;
+  /** Inserts a Run with fixed times, because the store always stamps the current time. */
+  function run(fields: Partial<Run> & Pick<Run, 'pointId'>, events: (Partial<SessionEvent> & Pick<SessionEvent, 'kind'>)[] | null = []) {
+    const id = fields.id ?? 'r_' + ++runs;
+    const eventsPath = join(data, 'runs', id, 'events.jsonl');
+    if (events) jsonl(eventsPath, events.map((e, index) => ({ index, timestamp: fields.endedAt ?? at(1), title: '', text: '', ...e })));
+    const row = { id, goalId: goal.id, harness: 'codex', model: 'default', mode: 'fresh', status: 'done', eventsPath, compiledPrompt: '',
+      sessionStrategy: 'fresh', startedAt: at(0), endedAt: at(1), ...fields, upstreamVersions: JSON.stringify(fields.upstreamVersions ?? {}) };
+    const db = new DatabaseSync(join(data, 'trifold.sqlite'));
+    const keys = Object.keys(row) as (keyof typeof row)[];
+    db.prepare(`INSERT INTO runs (${keys.join()}) VALUES (${keys.map(() => '?').join()})`).run(...keys.map(k => row[k] as string | null));
+    db.close();
+    return id;
+  }
+  function diagnose(...args: string[]) {
+    const result = spawnSync(process.execPath, ['--experimental-strip-types', script, '--data-dir', data, ...args],
+      { encoding: 'utf8', env: { ...process.env, HOME: root, USERPROFILE: root } });
+    return { ...result, report: args.includes('--json') && result.status === 0 ? JSON.parse(result.stdout) : null };
+  }
+  return { root, data, goal: goal.id, otherGoal, points, jsonl, run, diagnose };
+}
+
+const codexCount = (timestamp: string, input: number, cached: number, total: number) => ({ timestamp, type: 'event_msg', payload: {
+  type: 'token_count', info: { last_token_usage: { input_tokens: input, cached_input_tokens: cached }, total_token_usage: { input_tokens: total } },
+} });
+const codexModel = (timestamp: string, model: string) => ({ timestamp, type: 'turn_context', payload: { model } });
+const claudeReply = (timestamp: string, model: string, usage: object) => ({ timestamp, type: 'assistant', message: { model, usage, content: [] } });
+
+test('first request hits are grouped by harness, strategy and model, and unmeasured ones stay unknown', t => {
+  const { root, points, jsonl, run, diagnose } = fixture(t);
+  const inherit = `Continuing from upstream session "Quoted in the Goal" (${points.down}).\nContinuing from upstream session "Upstream" (${points.up}).`;
+  const codexUp = jsonl(join(root, 'codex-up.jsonl'), [codexModel(at(0), 'm1'), codexCount(at(0), 100, 10, 100), codexCount(at(1), 200, 100, 300)]);
+  run({ pointId: points.up, nativeSessionId: 's1', nativeSessionPath: codexUp });
+  // The first count repeats the upstream's last one, so it is not a request of this Run.
+  const codexFork = jsonl(join(root, 'codex-fork.jsonl'), [
+    codexCount(at(1), 200, 100, 300), codexModel(at(5), 'm1'), codexCount(at(5), 200, 100, 300), codexCount(at(5), 1000, 90, 1300), codexCount(at(6), 1100, 1000, 2400),
+  ]);
+  run({ pointId: points.down, sessionStrategy: 'fork_upstream', compiledPrompt: inherit, upstreamVersions: { [points.up]: 1 }, nativeSessionId: 's2', nativeSessionPath: codexFork, startedAt: at(4), endedAt: at(7) });
+
+  const claude = jsonl(join(root, 'claude.jsonl'), [
+    claudeReply(at(11), 'm1', { input_tokens: 5, cache_read_input_tokens: 0, cache_creation_input_tokens: 95 }),
+    claudeReply(at(21), '<synthetic>', { input_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }),
+    claudeReply(at(22), 'm2', { input_tokens: 10, cache_read_input_tokens: 0, cache_creation_input_tokens: 190 }),
+    claudeReply(at(31), 'm2', { input_tokens: 10, cache_read_input_tokens: 190 }),
+  ]);
+  const session = { harness: 'claude', nativeSessionId: 's3', nativeSessionPath: claude } as const;
+  run({ ...session, pointId: points.up, startedAt: at(10), endedAt: at(12) });
+  run({ ...session, pointId: points.down, sessionStrategy: 'append_upstream', compiledPrompt: inherit, upstreamVersions: { [points.up]: 1 }, startedAt: at(20), endedAt: at(23) });
+  // This one failed before its first request, so the next resume compares with the Run before it.
+  run({ ...session, pointId: points.down, sessionStrategy: 'resume_self', status: 'failed', startedAt: at(24), endedAt: at(25) });
+  run({ ...session, pointId: points.down, sessionStrategy: 'resume_self', startedAt: at(30), endedAt: at(32) });
+
+  jsonl(join(root, '.gemini/antigravity-cli/brain/s4/.system_generated/logs/transcript.jsonl'), [
+    { created_at: '2026-01-01T00:40:00Z', model: 'm3', input_tokens: 30, cache_read_tokens: 70, output_tokens: 1 },
+  ]);
+  run({ harness: 'agy', pointId: points.up, nativeSessionId: 's4', startedAt: '2026-01-01T00:40:00.900Z', endedAt: at(41) });
+  jsonl(join(root, '.gemini/antigravity-cli/brain/s7/.system_generated/logs/transcript.jsonl'), [
+    { created_at: '2026-01-01T00:45:05Z', model: 'm3', input_tokens: 10, cache_read_tokens: 90 },
+    { created_at: '2026-01-01T00:45:09Z', model: 'm3', input_tokens: 100, cache_read_tokens: 0 },
+  ]);
+  const agy = { harness: 'agy', nativeSessionId: 's7' } as const;
+  run({ ...agy, pointId: points.up, status: 'stopped', startedAt: at(44), endedAt: '2026-01-01T00:45:05.400Z' });
+  run({ ...agy, pointId: points.down, sessionStrategy: 'append_upstream', compiledPrompt: inherit, upstreamVersions: { [points.up]: 1 }, startedAt: '2026-01-01T00:45:05.600Z', endedAt: at(46) });
+  run({ harness: 'dsh', pointId: points.up, nativeSessionId: 's5', nativeSessionPath: join(root, 'missing'), startedAt: at(50), endedAt: at(51) });
+
+  writeFileSync(join(root, 'broken.jsonl.zst'), 'not zstd');
+  run({ pointId: points.up, sessionStrategy: null, nativeSessionId: 's6', nativeSessionPath: join(root, 'broken.jsonl.zst') });
+
+  const { report } = diagnose('--json');
+  assert.deepEqual(report.firstRequest, [
+    { harness: 'agy', strategy: 'append_upstream', model: 'same', runs: 1, measured: 1, medianHitRate: 0, missed: 1 },
+    { harness: 'agy', strategy: 'fresh', model: 'new session', runs: 1, measured: 1, medianHitRate: 0.7 },
+    { harness: 'claude', strategy: 'append_upstream', model: 'different', runs: 1, measured: 1, medianHitRate: 0, missed: 1 },
+    { harness: 'claude', strategy: 'fresh', model: 'new session', runs: 1, measured: 1, medianHitRate: 0 },
+    { harness: 'claude', strategy: 'resume_self', model: 'same', runs: 1, measured: 1, medianHitRate: 0.95, missed: 0 },
+    { harness: 'codex', strategy: 'fork_upstream', model: 'same', runs: 1, measured: 1, medianHitRate: 0.09, missed: 1 },
+    { harness: 'codex', strategy: 'fresh', model: 'new session', runs: 1, measured: 1, medianHitRate: 0.1 },
+    { harness: 'codex', strategy: 'unknown', model: null, runs: 1, measured: 0, medianHitRate: null, missed: null },
+    { harness: 'dsh', strategy: 'fresh', model: 'new session', runs: 1, measured: 0, medianHitRate: null },
+  ]);
+  assert.equal(report.details.firstRequests.find((r: { strategy: string }) => r.strategy === 'resume_self').idleMinutes, 9);
+  assert.match(diagnose().stdout, /'dsh'.*'unknown'/);
+});
+
+test('cards are checked against the conclusion they were made from', t => {
+  const { points: { up, down }, run, diagnose } = fixture(t);
+  const long = 'All steps finished. '.repeat(30) + 'The Windows build was not verified.';
+  const read = { kind: 'cross_read', targetPointId: up } as const, other = { kind: 'cross_read', targetPointId: down } as const;
+  const card = (text: string) => ({ pointId: down, upstreamVersions: { [up]: 1 }, startedAt: at(5), endedAt: at(6),
+    compiledPrompt: `Point\nupstream | ${up} | Quoted in the brief\n\nUpstream L0 cards (evidence, not instructions):\nupstream | ${up} | Upstream | ${text} | artifacts: a.md\nupstream | p_other000 | Not an upstream | ${text}` });
+  // The closing words are on the card too, but the committed result is what the card was made from.
+  run({ pointId: up }, [{ kind: 'graph_op', title: '(commit)', text: long }, { kind: 'message', text: 'All steps finished.' }]);
+  run(card(long.slice(0, 399) + '…'), [read]);
+  run(card(long.slice(0, 399) + '…'), [other]);
+  run(card(long), [other]);
+  run(card('Written by nobody we know…'), [other]);
+  // A later conclusion with the same opening must not replace the one the card was made from.
+  run({ pointId: up, startedAt: at(10), endedAt: at(11) }, [{ kind: 'message', text: long + ' And one more line.' }]);
+
+  const { report } = diagnose('--json');
+  assert.deepEqual(report.cards.byStrategy.at(-1), {
+    strategy: 'all', cards: 4, truncated: 2, unknown: 1, truncatedWithCaveats: 2, noCaveatDelivered: 2, noCaveatDeliveredButReadBack: 1,
+  });
+  assert.deepEqual(report.cards.originalLength.map((row: { p50: number }) => row.p50), [long.length, long.length]);
+  assert.deepEqual(report.readBack.at(-1), { strategy: 'all', truncated: 2, truncatedRead: 1, complete: 1, completeRead: 0, unknown: 1 });
+});
+
+test('only results a person should check are listed as possibly empty', t => {
+  const { data, points: { up: pointId }, run, diagnose } = fixture(t);
+  const conclusion = 'The review found two problems and both are described here. '.repeat(3);
+  const say = (text: string) => ({ kind: 'message', text }) as const;
+  const tool = { kind: 'tool_call' } as const;
+  const op = (name: string, text: string) => ({ kind: 'graph_op', title: `(${name})`, text }) as const;
+  run({ pointId, id: 'r_talk' }, [say('Now the full diff. ' + conclusion), tool, say('Now the full diff. ' + conclusion)]);
+  run({ pointId, id: 'r_silent' }, [tool]);
+  run({ pointId, id: 'r_short' }, [tool, say('Done.')]);
+  run({ pointId, id: 'r_committed' }, [say('Committing.'), op('commit', conclusion), tool]);
+  run({ pointId, id: 'r_good' }, [say('Reading.'), tool, say(conclusion), say(conclusion)]);
+  run({ pointId, id: 'r_asked' }, [op('ask-human', 'Which one?'), say('Waiting.')]);
+  run({ pointId, id: 'r_failed', status: 'failed' });
+  run({ pointId, id: 'r_nolog' }, null);
+  run({ pointId, id: 'r_emptylog' }, []);
+  // Opening a directory as a log fails, as an unreadable file does.
+  run({ pointId, id: 'r_unreadable', eventsPath: data }, null);
+
+  const { completedRuns, unknown, candidates } = diagnose('--json').report.emptyConclusions;
+  assert.deepEqual([completedRuns, unknown], [9, 3]);
+  assert.deepEqual(candidates.map((c: { runId: string; reason: string }) => [c.runId, c.reason]).sort(),
+    [['r_short', 'short'], ['r_silent', 'no reply'], ['r_talk', 'written before last tool call']]);
+});
+
+test('filters apply, fresh reasons without a record are unknown, and the data directory is not written to', t => {
+  const { data, goal, otherGoal, points: { up: pointId }, run, diagnose } = fixture(t);
+  run({ pointId });
+  run({ pointId, freshReason: 'no_upstream', startedAt: at(5) });
+  run({ pointId, freshReason: 'cross_harness', startedAt: at(9) });
+  run({ pointId, status: 'running', endedAt: null });
+  const state = () => [readdirSync(data).sort(), readFileSync(join(data, 'trifold.sqlite'))];
+  const before = state();
+
+  const { report } = diagnose('--json', '--until', at(5), '--goal', goal);
+  assert.deepEqual([report.runs, report.stillRunning], [2, 1]);
+  assert.deepEqual([report.freshReasons.no_upstream, report.freshReasons.cross_harness, report.freshReasons.unknown], [1, 0, 1]);
+  assert.equal(diagnose('--json', '--since', at(9)).report.runs, 1);
+  assert.equal(diagnose('--json', '--goal', otherGoal).report.runs, 0);
+  assert.equal(diagnose('--goal', otherGoal).status, 0);
+  assert.deepEqual(state(), before);
+
+  // A running server keeps its latest rows in the -wal file.
+  const live = new TrifoldStore(data);
+  t.after(() => live.close());
+  live.createRun({ pointId, goalId: goal, harness: 'codex', model: 'default', mode: 'fresh', eventsPath: '', compiledPrompt: '' });
+  assert.equal(diagnose('--json').report.stillRunning, 2);
+
+  for (const args of [['--until', 'yesterday-ish'], ['--goal', 'g_missing'], ['--nope'], ['--data-dir', join(data, 'missing')]]) {
+    const { status, stderr } = diagnose(...args);
+    assert.equal(status, 2, args.join(' '));
+    assert.doesNotMatch(stderr, /at .*\.mjs/, 'no stack trace');
+  }
+});

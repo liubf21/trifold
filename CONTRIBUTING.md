@@ -35,6 +35,12 @@ For launch or packaging changes also run `npm run test:pack`. For CLI changes ch
 
 Set `CHROME_PATH` if the [browser gate](./docs/agent-playbook.md#browser-gate) cannot locate Chrome. A blocked check is not a pass.
 
+To compare recorded Runs before and after a change, without calling a model, run the read-only diagnostics. They cover first-request cache hits, truncated upstream cards, read-backs, possibly empty conclusions and why sessions started fresh. `--help` explains each measure. The output holds excerpts of your own work, so check it before sharing.
+
+```bash
+node scripts/run-diagnostics.mjs --since 2026-01-01 --json
+```
+
 ### Commits
 
 Write the subject as `<type>(<scope>): <what changes>`, for example `fix(web): keep plans on their Goal`. The scope is optional. Types are `feat`, `fix`, `docs`, `refactor`, `perf`, `test`, `ci` and `chore`. Add `!` before the colon for a breaking change.

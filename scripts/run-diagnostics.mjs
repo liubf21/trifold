@@ -1,0 +1,273 @@
+// Read-only. Reads recorded Runs and the native session files they name. Never starts a harness or calls a model.
+import { existsSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { pathToFileURL } from 'node:url';
+import { parseArgs } from 'node:util';
+import { TrifoldEventBus } from '../server/src/core/events.ts';
+import { compressedRolloutLines, findAgySessionFile } from '../server/src/harnesses/native-sessions.ts';
+import { claudeMessage } from '../server/src/harnesses/parsers.ts';
+import { FRESH_REASONS } from '../shared/types.ts';
+
+const HELP = `Usage: node scripts/run-diagnostics.mjs [--data-dir DIR] [--since TIME] [--until TIME] [--goal ID] [--json]
+
+Measures waste and lost context from recorded Runs, without calling a model. Needs Node >=22.18.
+
+  --data-dir DIR  Trifold data directory (default: $TRIFOLD_DATA_DIR or ~/.trifold)
+  --since TIME    only Runs started at or after this ISO time
+  --until TIME    only Runs started at or before this ISO time
+  --goal ID       only Runs of this Goal
+  --json          print the report with one record per request and card
+
+First request      Completed Runs. Share of the first request's context read from cache; under 50% is a miss.
+                   Model compares that request with the last one of the session it continues.
+Upstream cards     A card is truncated when the upstream conclusion it was made from is not in it in full.
+                   Caveats are sentences such as "not verified" or "未验证", found by keyword.
+Read back          Whether the same Run opened that upstream with read-session.
+Empty conclusions  Completed Runs to check by hand: no reply, a last reply written before the last tool call,
+                   or a conclusion under 120 characters. Runs that ended by asking a person are left out.
+Fresh reasons      Why Runs started a new session. Runs from before this was recorded are unknown.
+
+"unknown" (null in JSON) means there is no record to measure, never zero. Runs still in progress are left out.
+The output holds Run IDs, Point titles and excerpts from your own work. Check it before sharing.`;
+
+const fail = message => { console.error(message); process.exit(2); };
+let values;
+try {
+  ({ values } = parseArgs({ options: {
+    'data-dir': { type: 'string', default: process.env.TRIFOLD_DATA_DIR || join(homedir(), '.trifold') },
+    since: { type: 'string' }, until: { type: 'string' }, goal: { type: 'string' },
+    json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
+  } }));
+} catch (error) { fail(error.message + '\n\n' + HELP); }
+if (values.help) { console.log(HELP); process.exit(); }
+
+const time = value => value ? Date.parse(value) : NaN;
+for (const name of ['since', 'until']) {
+  if (values[name] !== undefined && Number.isNaN(time(values[name]))) fail(`--${name} is not a valid time: ${values[name]}`);
+}
+const file = resolve(values['data-dir'], 'trifold.sqlite');
+if (!existsSync(file)) fail('No trifold.sqlite in ' + resolve(values['data-dir']));
+
+// Even a read-only connection creates -wal and -shm files when there are none. Without a -wal file no server has the
+// database open, so it can be read as immutable instead.
+const db = new DatabaseSync(existsSync(file + '-wal') ? file : new URL(pathToFileURL(file).href + '?immutable=1'), { readOnly: true });
+db.exec('BEGIN');
+if (values.goal && !db.prepare('SELECT 1 FROM goals WHERE id = ?').get(values.goal)) fail('Goal not found: ' + values.goal);
+const points = new Map(db.prepare('SELECT id, title, conclusion FROM points').all().map(p => [p.id, p]));
+const allRuns = db.prepare('SELECT * FROM runs ORDER BY startedAt').all();
+db.close();
+
+const inRange = allRuns.filter(r => (!values.goal || r.goalId === values.goal) &&
+  !(time(r.startedAt) < time(values.since)) && !(time(r.startedAt) > time(values.until)));
+const runs = inRange.filter(r => r.status !== 'running');
+const runsOf = Map.groupBy(allRuns, r => r.pointId);
+
+const flat = text => text.replace(/\s+/g, ' ').trim();
+const memo = fn => {
+  const seen = new Map();
+  return key => { if (!seen.has(key)) seen.set(key, fn(key)); return seen.get(key); };
+};
+
+/** What a Run's event log says about its result and its reads. null: the log is gone, empty or unreadable. */
+const bus = new TrifoldEventBus();
+const facts = memo(run => {
+  let events;
+  try { events = bus.readSessionEvents(run.eventsPath); } catch { return null; }
+  if (!events.length) return null;
+  const result = { conclusions: [], reply: null, replyBeforeTool: false, committed: null, asked: false, reads: new Set() };
+  const firstSaid = new Map();
+  let lastTool = -1;
+  for (const e of events) {
+    if (e.kind === 'tool_call' || e.kind === 'tool_result') lastTool = e.index;
+    if (e.kind === 'cross_read') result.reads.add(e.targetPointId);
+    if (e.kind === 'message' && e.text.trim()) {
+      result.reply = { at: e.timestamp, text: flat(e.text) };
+      if (!firstSaid.has(result.reply.text)) firstSaid.set(result.reply.text, e.index);
+    }
+    // The log marks these two only by their title.
+    if (e.kind === 'graph_op' && e.title.endsWith('(ask-human)')) result.asked = true;
+    if (e.kind === 'graph_op' && e.title.endsWith('(commit)')) {
+      result.committed = { at: e.timestamp, text: flat(e.text) };
+      result.conclusions.push(result.committed);
+    }
+  }
+  if (result.reply) {
+    // A committed result stays the conclusion, whatever the Run says after it.
+    if (!result.committed) result.conclusions.push(result.reply);
+    // Some harnesses repeat the last text as the final reply, so compare the first time it was said.
+    result.replyBeforeTool = firstSaid.get(result.reply.text) < lastTool;
+  }
+  return result;
+});
+
+/** Main-session requests a Run sent, oldest first. null: this harness or session leaves no record per request. */
+// ponytail: DSH keeps usage per step in its own session files. Read it once there are enough DSH Runs to compare.
+const requests = memo(run => {
+  const path = run.harness === 'agy' ? findAgySessionFile(run.nativeSessionId ?? '')
+    : run.harness === 'claude' || run.harness === 'codex' ? run.nativeSessionPath : null;
+  if (!path || !existsSync(path)) return null;
+  // AGY stamps whole seconds. In a continued session, the second a Run starts in can still hold its upstream's last request.
+  const round = run.sessionStrategy === 'fresh' ? Math.floor : Math.ceil;
+  const from = run.harness === 'agy' ? round(time(run.startedAt) / 1000) * 1000 : time(run.startedAt);
+  const found = [];
+  let model = null, total, lines;
+  // One damaged or oversized session must not stop the report.
+  try { lines = path.endsWith('.zst') ? [...compressedRolloutLines(path)] : readFileSync(path, 'utf8').split('\n'); } catch { return null; }
+  for (const line of lines) {
+    if (!/"(?:usage|token_count|turn_context|input_tokens)"/.test(line)) continue;
+    let row;
+    try { row = JSON.parse(line); } catch { continue; }
+    let input, cached, written = 0;
+    if (run.harness === 'claude') {
+      const message = row.type === 'assistant' ? claudeMessage(row) : null;
+      if (!message?.usage) continue;
+      ({ input_tokens: input, cache_read_input_tokens: cached, cache_creation_input_tokens: written = 0 } = message.usage);
+      model = message.model;
+    } else if (run.harness === 'codex') {
+      if (row.type === 'turn_context') model = row.payload?.model ?? null;
+      const info = row.payload?.type === 'token_count' && row.payload.info;
+      // Codex repeats the last count when only rate limits changed.
+      if (!info?.last_token_usage || JSON.stringify(info.total_token_usage) === total) continue;
+      total = JSON.stringify(info.total_token_usage);
+      cached = info.last_token_usage.cached_input_tokens;
+      input = info.last_token_usage.input_tokens - cached;
+    } else {
+      ({ input_tokens: input, cache_read_tokens: cached, cache_write_tokens: written = 0, model = null } = row);
+    }
+    const at = time(row.timestamp ?? row.created_at);
+    const context = input + cached + written;
+    if (!(at >= from) || at > time(run.endedAt) || !(context > 0)) continue;
+    found.push({ at, context, cached, model });
+  }
+  return found.length ? found : null;
+});
+
+/** The last request in the session this Run continues. */
+function inheritedRequest(run) {
+  const upstreams = JSON.parse(run.upstreamVersions ?? '{}');
+  // A Goal description comes first and can quote such a line from elsewhere.
+  const upstream = [...run.compiledPrompt.matchAll(/^Continuing from upstream session ".*" \((p_\w+)\)\.$/gm)]
+    .map(match => match[1]).find(id => Object.hasOwn(upstreams, id));
+  const self = run.sessionStrategy === 'resume_self';
+  // A Run that failed before its first request says nothing about the model, so look past it.
+  const parent = (runsOf.get(self ? run.pointId : upstream) ?? []).findLast(r =>
+    r.harness === run.harness && r.nativeSessionId && time(r.endedAt) <= time(run.startedAt) &&
+    (!self || r.nativeSessionId === run.nativeSessionId) && requests(r));
+  return parent && requests(parent).at(-1);
+}
+
+const strategyOf = run => run.sessionStrategy ?? 'unknown';
+const firstRequests = runs.filter(r => r.status === 'done').map(run => {
+  const first = requests(run)?.[0];
+  const fresh = run.sessionStrategy === 'fresh';
+  const before = fresh ? null : inheritedRequest(run);
+  return {
+    runId: run.id, harness: run.harness, strategy: strategyOf(run),
+    model: fresh ? 'new session' : before?.model && first?.model ? (before.model === first.model ? 'same' : 'different') : null,
+    idleMinutes: before && first ? Math.round((first.at - before.at) / 60000) : null,
+    context: first?.context ?? null, cached: first?.cached ?? null, hitRate: first ? first.cached / first.context : null,
+  };
+});
+
+const CAVEAT = /未验证|没有验证|没验证|未核实|没有核实|未运行|没有运行|没跑|未跑|未测|没测|没有测试|未执行|未复现|not run\b|did not run|didn.t run|not verified|unverified|untested|not tested|not checked|did not check|局限|limitation/i;
+const SENTENCE = /(?<=[。！？；])|(?<=[.!?;]) | - |\*\*|(?= #{2,4} )/;
+
+/** The upstream conclusion a card was made from: the latest one before the Run whose opening is on the card. */
+function originalOf(pointId, card, run) {
+  const texts = (runsOf.get(pointId) ?? []).flatMap(r => facts(r)?.conclusions ?? []);
+  const current = JSON.parse(points.get(pointId)?.conclusion ?? 'null');
+  if (current?.summary) texts.push({ at: current.updatedAt, text: flat(current.summary) });
+  return texts.filter(c => c.text && time(c.at) <= time(run.startedAt) && card.includes(c.text.slice(0, 200)))
+    .sort((a, b) => time(b.at) - time(a.at))[0]?.text;
+}
+
+// "decision/inline" cards are left out: those upstreams have no session, so nothing could be read back.
+const cards = runs.flatMap(run => {
+  const upstreams = JSON.parse(run.upstreamVersions ?? '{}');
+  // Cards come after the brief, which can quote one. The last line for an upstream is its card.
+  const lines = new Map(run.compiledPrompt.split('\n').map(line => [/^upstream \| (p_\w+) \| /.exec(line)?.[1], line]));
+  return [...lines].filter(([id]) => id && Object.hasOwn(upstreams, id)).map(([upstream, line]) => {
+    const original = originalOf(upstream, line, run);
+    const caveats = original?.split(SENTENCE).map(s => s.trim()).filter(s => s.length > 5 && CAVEAT.test(s));
+    return {
+      runId: run.id, upstreamPointId: upstream, strategy: strategyOf(run),
+      truncated: original ? !line.includes(original) : null, originalLength: original?.length ?? null,
+      caveats: caveats?.length ?? null, caveatsDelivered: caveats?.filter(s => line.includes(s)).length ?? null,
+      readBack: facts(run)?.reads.has(upstream) ?? null,
+    };
+  });
+});
+
+const count = (rows, test) => rows.filter(test).length;
+const quantile = (numbers, q) => numbers.length ? numbers.toSorted((a, b) => a - b)[Math.min(numbers.length - 1, Math.floor(numbers.length * q))] : null;
+const groups = (rows, keys) => [...Map.groupBy(rows, row => JSON.stringify(keys.map(k => row[k])))]
+  .sort(([a], [b]) => a < b ? -1 : 1).map(([, group]) => [Object.fromEntries(keys.map(k => [k, group[0][k]])), group]);
+const byStrategy = summary => [...groups(cards, ['strategy']), [{ strategy: 'all' }, cards]].map(([key, rows]) => ({ ...key, ...summary(rows) }));
+const cut = cards.filter(c => c.truncated), whole = cards.filter(c => c.truncated === false);
+
+const finished = runs.filter(r => r.status === 'done');
+const freshRuns = runs.filter(r => r.sessionStrategy === 'fresh');
+const report = {
+  filter: { since: values.since ?? null, until: values.until ?? null, goal: values.goal ?? null },
+  runs: runs.length, stillRunning: inRange.length - runs.length,
+  firstRequest: groups(firstRequests, ['harness', 'strategy', 'model']).map(([key, rows]) => {
+    const rates = rows.map(r => r.hitRate).filter(r => r !== null);
+    return { ...key, runs: rows.length, measured: rates.length, medianHitRate: quantile(rates, 0.5),
+      // A new session has no earlier context to miss.
+      ...(key.strategy !== 'fresh' && { missed: rates.length ? count(rates, r => r < 0.5) : null }) };
+  }),
+  cards: {
+    byStrategy: byStrategy(rows => {
+      const lossy = rows.filter(c => c.truncated && c.caveats);
+      const lost = lossy.filter(c => !c.caveatsDelivered);
+      return { cards: rows.length, truncated: count(rows, c => c.truncated), unknown: count(rows, c => c.truncated === null),
+        truncatedWithCaveats: lossy.length, noCaveatDelivered: lost.length, noCaveatDeliveredButReadBack: count(lost, c => c.readBack) };
+    }),
+    originalLength: [['truncated', cut], ['complete', whole]].map(([card, rows]) => {
+      const lengths = rows.map(c => c.originalLength);
+      return { card, cards: rows.length, p50: quantile(lengths, 0.5), p75: quantile(lengths, 0.75), p90: quantile(lengths, 0.9), max: quantile(lengths, 1) };
+    }),
+  },
+  readBack: byStrategy(rows => {
+    const known = rows.filter(c => c.truncated !== null && c.readBack !== null);
+    const some = known.filter(c => c.truncated), all = known.filter(c => !c.truncated);
+    return { truncated: some.length, truncatedRead: count(some, c => c.readBack),
+      complete: all.length, completeRead: count(all, c => c.readBack), unknown: rows.length - known.length };
+  }),
+  emptyConclusions: {
+    completedRuns: finished.length, unknown: count(finished, r => !facts(r)),
+    candidates: finished.flatMap(run => {
+      const log = facts(run);
+      if (!log || log.asked) return [];
+      const text = (log.committed ?? log.reply)?.text ?? '';
+      const reason = !text ? 'no reply' : !log.committed && log.replyBeforeTool ? 'written before last tool call' : text.length < 120 ? 'short' : null;
+      return reason ? [{ runId: run.id, harness: run.harness, reason, length: text.length,
+        point: points.get(run.pointId)?.title ?? run.pointId, text: text.slice(0, 120) }] : [];
+    }),
+  },
+  freshReasons: { freshRuns: freshRuns.length, ...Object.fromEntries([...FRESH_REASONS, null].map(reason =>
+    [reason ?? 'unknown', count(freshRuns, r => (FRESH_REASONS.includes(r.freshReason) ? r.freshReason : null) === reason)])) },
+};
+
+if (values.json) {
+  console.log(JSON.stringify({ ...report, details: { firstRequests, cards } }, null, 2));
+} else {
+  const table = (title, rows) => {
+    console.log('\n' + title);
+    if (!rows.length) return console.log('none');
+    console.table(rows.map(row => Object.fromEntries(Object.entries(row).map(([k, v]) => [k, v ?? 'unknown']))));
+  };
+  const percent = rate => rate === null ? null : Math.round(rate * 100) + '%';
+  console.log(`${report.runs} runs` + (report.stillRunning ? `, ${report.stillRunning} still running and left out` : ''));
+  table('First request: cache misses (completed runs)', report.firstRequest.map(({ medianHitRate, ...row }) => ({ ...row, medianHitRate: percent(medianHitRate) })));
+  table('Upstream cards', report.cards.byStrategy);
+  table('Length of the upstream conclusion, in characters', report.cards.originalLength);
+  table('Read back in the same run', report.readBack);
+  const { candidates, completedRuns, unknown } = report.emptyConclusions;
+  console.log(`\nPossibly empty conclusions, to check by hand (${completedRuns} completed runs, ${unknown} without a log)`);
+  for (const c of candidates) console.log(`  ${c.runId} ${c.harness}, ${c.reason}, ${c.length} characters | ${c.point} | ${c.text}`);
+  if (!candidates.length) console.log('none');
+  table('Why sessions started fresh', [report.freshReasons]);
+}
