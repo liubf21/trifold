@@ -53,7 +53,7 @@ Your browser opens [the local app](http://127.0.0.1:4319). Keep the terminal run
 
 If you have no goals at startup, Trifold creates **Starter · Add a to-do feature**. Click **Make a choice**, pick a feature and click **Save decision**. **Run ready (2)** means you can now design the user flow and write test cases in parallel. No AI tool or model call is needed to get this far.
 
-The interface follows your browser language. Use the language picker at the bottom of the sidebar (or in **Settings**) to switch between English and 简体中文. Open **Overview** in the sidebar to watch running, awaiting-review, failed, and recently completed (last hour) Points across all unarchived Goals.
+The interface follows your browser language. Use the language picker at the bottom of the sidebar (or in **Settings**) to switch between English and 简体中文. Open **Overview** in the sidebar to watch running, awaiting-review, failed, and recently completed (last 2 hours) Points across all unarchived Goals.
 
 [**Illustrated guide: finish the example, start your own project and troubleshoot setup**](./docs/getting-started.md) · [Run a checkout](./CONTRIBUTING.md#run-a-local-checkout)
 

@@ -3,10 +3,11 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import { isIP } from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { pipeline } from 'node:stream/promises';
-import { fileURLToPath, URL } from 'node:url';
+import { fileURLToPath, pathToFileURL, URL } from 'node:url';
 import type {
   CreateGoalInput, CreatePointInput, EventBusLike, HarnessRunnerLike, InheritStrategy, MovePointInput,
   MoveTaskInput, UpdateGoalInput, UpdatePointInput, UpdateTaskInput,
@@ -54,6 +55,7 @@ export interface PickDirectoryResult {
 }
 
 export class PickerUnavailableError extends Error {}
+export class FileManagerUnavailableError extends Error {}
 class InvalidRequestError extends Error {}
 
 type GraphCaller = { runId?: unknown; callerPointId?: unknown };
@@ -152,6 +154,83 @@ async function defaultPickDirectory(initialPath?: string): Promise<PickDirectory
   throw new PickerUnavailableError('Directory picker is unavailable in this environment; enter a path manually.');
 }
 
+async function defaultRevealFile(resolvedPath: string, info: { isDirectory: boolean }): Promise<void> {
+  if (process.platform === 'darwin') {
+    try {
+      await execFileAsync('open', ['-R', resolvedPath], { timeout: 15_000 });
+      return;
+    } catch (err) {
+      const e = err as { code?: unknown };
+      if (e.code === 'ENOENT') {
+        throw new FileManagerUnavailableError('File manager is unavailable in this environment.');
+      }
+      throw err;
+    }
+  }
+
+  if (process.platform === 'win32') {
+    if (resolvedPath.includes('"')) {
+      throw new InvalidRequestError('Invalid file path');
+    }
+    try {
+      await execFileAsync('explorer.exe', [`/select,"${resolvedPath}"`], {
+        windowsVerbatimArguments: true,
+        timeout: 15_000,
+      });
+      return;
+    } catch (err) {
+      const e = err as { code?: unknown };
+      // explorer.exe delegates to the active shell and frequently exits 1 on success.
+      if (e.code === 1) return;
+      if (e.code === 'ENOENT') {
+        throw new FileManagerUnavailableError('File manager is unavailable in this environment.');
+      }
+      throw err;
+    }
+  }
+
+  if (process.platform === 'linux') {
+    const uri = pathToFileURL(resolvedPath).href;
+    if (process.env.DBUS_SESSION_BUS_ADDRESS || process.env.DISPLAY || process.env.WAYLAND_DISPLAY) {
+      try {
+        await execFileAsync(
+          'dbus-send',
+          [
+            '--session',
+            '--print-reply',
+            '--dest=org.freedesktop.FileManager1',
+            '/org/freedesktop/FileManager1',
+            'org.freedesktop.FileManager1.ShowItems',
+            `array:string:${uri}`,
+            'string:',
+          ],
+          { timeout: 10_000 },
+        );
+        return;
+      } catch {
+        // Fall back to opening the containing directory via xdg-open.
+      }
+    }
+    if (!process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) {
+      throw new FileManagerUnavailableError('File manager is unavailable in this environment.');
+    }
+    // Never pass a non-directory file to xdg-open: that would launch or execute it.
+    const directory = info.isDirectory ? resolvedPath : path.dirname(resolvedPath);
+    try {
+      await execFileAsync('xdg-open', [directory], { timeout: 15_000 });
+      return;
+    } catch (err) {
+      const e = err as { code?: unknown };
+      if (e.code === 'ENOENT') {
+        throw new FileManagerUnavailableError('File manager is unavailable in this environment.');
+      }
+      throw err;
+    }
+  }
+
+  throw new FileManagerUnavailableError('File manager is unavailable in this environment.');
+}
+
 interface RouterDeps {
   store: TransactionalStore & Pick<TrifoldStore, 'getGoalUsage'>;
   eventBus: EventBusLike & {
@@ -166,6 +245,7 @@ interface RouterDeps {
   cliPath?: string;
   reload?: { readonly generation: number; request: () => void; lastError?: () => string | null };
   pickDirectory?: (initialPath?: string) => Promise<PickDirectoryResult>;
+  revealFile?: (resolvedPath: string, info: { isDirectory: boolean }) => Promise<void>;
   listSshHosts?: () => SshHostEntry[];
   testSsh?: (remote: GoalRemoteConfig) => Promise<SshTestResult>;
 }
@@ -415,6 +495,65 @@ async function servePointFile(res: http.ServerResponse, cwd: string, name: strin
     else sendError(res, 404, 'File unavailable');
   } finally {
     await file?.close();
+  }
+}
+
+function parseLocalFileInput(raw: string): { path?: string; error?: string } {
+  let name = raw;
+  if (/^file:/i.test(name)) {
+    let parsed: URL;
+    try {
+      parsed = new URL(name);
+    } catch {
+      return { error: 'Invalid file URL' };
+    }
+    if (parsed.hostname && parsed.hostname.toLowerCase() !== 'localhost') {
+      return { error: 'Invalid file URL' };
+    }
+    try {
+      name = fileURLToPath(parsed);
+    } catch {
+      return { error: 'Invalid file URL' };
+    }
+  }
+  if (!name || name.includes('\0') || /^[\\/]{2}/.test(name)) {
+    return { error: 'Invalid file path' };
+  }
+  if (name === '~') {
+    name = os.homedir();
+  } else if (name.startsWith('~/') || name.startsWith('~\\')) {
+    name = path.join(os.homedir(), name.slice(2));
+  }
+  return { path: name };
+}
+
+async function revealPointFile(
+  res: http.ServerResponse,
+  cwd: string,
+  rawPath: string,
+  revealer: (resolvedPath: string, info: { isDirectory: boolean }) => Promise<void>,
+) {
+  const parsed = parseLocalFileInput(rawPath);
+  if (!parsed.path) return sendError(res, 400, parsed.error ?? 'Invalid file path');
+  if (!path.isAbsolute(parsed.path) && !cwd) return sendError(res, 400, 'Invalid file path');
+
+  const resolved = path.resolve(cwd, parsed.path);
+  let stat: fs.Stats;
+  try {
+    stat = await fs.promises.lstat(resolved);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return sendError(res, 404, 'File or folder not found');
+    return sendError(res, 403, 'File unavailable');
+  }
+
+  try {
+    await revealer(resolved, { isDirectory: stat.isDirectory() });
+    return sendJson(res, 200, { ok: true, path: resolved });
+  } catch (err) {
+    if (err instanceof FileManagerUnavailableError) return sendError(res, 501, err.message);
+    if (err instanceof InvalidRequestError) return sendError(res, 400, err.message);
+    throw err;
   }
 }
 
@@ -686,7 +825,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
     }
 
     const pointMatch = pathname.match(/^\/api\/points\/([^/]+)(?:\/(.*))?$/);
-    if (pointMatch?.[2] === 'file' || pathname === '/api/attachments' || pathname.startsWith('/api/attachments/')) {
+    if (pointMatch?.[2] === 'file' || pointMatch?.[2] === 'reveal-file' || pathname === '/api/attachments' || pathname.startsWith('/api/attachments/')) {
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
       res.setHeader('Cache-Control', 'no-store');
@@ -1496,6 +1635,19 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           if (!goal) return sendError(res, 404, 'Point not found');
           if (goal.remote) return sendError(res, 409, 'Remote files are unavailable');
           return servePointFile(res, goal.cwd, url.searchParams.get('path') ?? '');
+        }
+
+        if (sub === 'reveal-file' && method === 'POST') {
+          const point = store.getPoint(pointId);
+          const goal = point && store.getGoal(point.goalId);
+          if (!goal) return sendError(res, 404, 'Point not found');
+          if (goal.remote) return sendError(res, 409, 'Remote files are unavailable');
+          const body = await readJsonBody<{ path?: unknown }>(req);
+          if (!body || typeof body !== 'object' || Array.isArray(body) || typeof body.path !== 'string') {
+            return sendError(res, 400, 'path must be a string');
+          }
+          const revealer = deps.revealFile ?? defaultRevealFile;
+          return revealPointFile(res, goal.cwd, body.path, revealer);
         }
 
         if (!sub && method === 'PATCH') {

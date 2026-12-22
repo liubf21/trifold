@@ -5,7 +5,7 @@ import { EventEmitter, once } from 'node:events';
 import fs, { appendFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer, ServerResponse, IncomingMessage } from 'node:http';
 import { Socket } from 'node:net';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
@@ -18,7 +18,7 @@ import { CURSOR_AUTO, effortForAll, HARNESSES, resolveModelChoice } from '../sha
 import type {
   GoalRemoteConfig, HarnessKind, HarnessStatus, NativeSessionSummary, Point, PointConclusion, PointDecision, ReasoningEffort, Run, SessionEvent, SshTestResult,
 } from '../shared/types.ts';
-import { createRequestHandler, PickerUnavailableError, type PickDirectoryResult } from '../server/src/api/router.ts';
+import { createRequestHandler, FileManagerUnavailableError, PickerUnavailableError, type PickDirectoryResult } from '../server/src/api/router.ts';
 import { ensureStarterGoal } from '../server/src/api/seed.ts';
 import { HarnessRunner } from '../server/src/harnesses/runner.ts';
 import { listSshHosts } from '../server/src/harnesses/ssh.ts';
@@ -709,10 +709,15 @@ test('Markdown math delimiters preserve code and prices; previews are one clean 
         displayBlocks === undefined ? helpers[name](text) : helpers[name](text, displayBlocks),
       );
       const html = renderToStaticMarkup(createElement(helpers.MarkdownView, { text: ssrInput }));
-      const { RemoteFiles } = await vite.ssrLoadModule('/src/components/PointFile.tsx');
+      const { PointFile, RemoteFiles } = await vite.ssrLoadModule('/src/components/PointFile.tsx');
       const remote = renderToStaticMarkup(createElement(RemoteFiles.Provider, { value: true },
         createElement(helpers.MarkdownView, { pointId: 'remote', text: '![Plot](plot.png) [Results](result.csv)' })));
-      process.stdout.write(JSON.stringify({ values, html, remote }));
+      const localFiles = renderToStaticMarkup(createElement('div', null,
+        createElement(PointFile, { pointId: 'p_local', path: '/tmp/outside-archive.tar.gz' }),
+        createElement(PointFile, { pointId: 'p_local', path: 'file://evil.example/share/secret.txt' }),
+        createElement(helpers.MarkdownView, { pointId: 'p_local', text: '[risk.rs](./src/risk.rs) [Web](https://example.org)' }),
+      ));
+      process.stdout.write(JSON.stringify({ values, html, remote, localFiles }));
     } finally {
       await vite.close();
     }
@@ -724,9 +729,14 @@ test('Markdown math delimiters preserve code and prices; previews are one clean 
     }),
     encoding: 'utf8',
   });
-  const parsed = JSON.parse(output) as { values: string[]; html: string; remote: string };
+  const parsed = JSON.parse(output) as { values: string[]; html: string; remote: string; localFiles: string };
   assert.match(parsed.remote, /tf-remote-file/);
   assert.doesNotMatch(parsed.remote, /<img|\/api\/points/);
+  assert.match(parsed.localFiles, /button[^>]*class="tf-file-card"[^>]*data-file-path="\/tmp\/outside-archive\.tar\.gz"/);
+  assert.match(parsed.localFiles, /button[^>]*class="tf-md-link tf-local-file-btn"[^>]*data-file-path="\.\/src\/risk\.rs"/);
+  assert.match(parsed.localFiles, /<a href="https:\/\/example\.org"/);
+  assert.doesNotMatch(parsed.localFiles, /\/api\/points\/p_local\/file/);
+  assert.doesNotMatch(parsed.localFiles, /data-file-path="file:\/\/evil\.example/);
   assert.deepEqual(parsed.values, cases.map(([, , expected]) => expected));
   assert.ok(!parsed.html.includes('katex-error'), parsed.html);
   assert.ok(parsed.html.includes('Next paragraph'), parsed.html);
@@ -1108,6 +1118,7 @@ function apiFixture(
   t: TestContext,
   overrides?: {
     pickDirectory?: (initialPath?: string) => Promise<PickDirectoryResult>;
+    revealFile?: (resolvedPath: string, info: { isDirectory: boolean }) => Promise<void>;
     testSsh?: (remote: GoalRemoteConfig) => Promise<SshTestResult>;
   },
 ) {
@@ -1118,6 +1129,7 @@ function apiFixture(
   const handle = createRequestHandler({
     store, eventBus, runner, staticDir: store.dataDir,
     pickDirectory: overrides?.pickDirectory,
+    revealFile: overrides?.revealFile,
     testSsh: overrides?.testSsh,
   });
   async function request(method: string, path: string, body: object = {}, status = 200) {
@@ -4562,6 +4574,92 @@ test('Point files stay inside the local Goal and only stream bounded regular fil
   assert.equal((await get(source)).status, 409);
 });
 
+test('Point reveal-file opens local files and directories in the OS file manager with safe validation', async t => {
+  const revealed: Array<{ path: string; isDirectory: boolean }> = [];
+  let unavailable = false;
+  const { goalId, goal, store, point, handle } = apiFixture(t, {
+    revealFile: async (resolvedPath, info) => {
+      if (unavailable) throw new FileManagerUnavailableError('File manager is unavailable in this environment.');
+      revealed.push({ path: resolvedPath, isDirectory: info.isDirectory });
+    },
+  });
+  const cwd = join(goal.cwd, 'project');
+  mkdirSync(cwd);
+  store.updateGoal(goalId, { cwd });
+  const p = point('Reveal');
+  const url = await serveApi(t, handle) + '/api/points/' + p.id + '/reveal-file';
+  const post = (body: unknown, headers?: Record<string, string>) => fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify(body),
+  });
+
+  const inside = join(cwd, 'report 1.js');
+  writeFileSync(inside, 'report');
+  const outside = join(goal.cwd, 'archive-export.tar.gz');
+  writeFileSync(outside, '');
+  fs.truncateSync(outside, 26 * 1024 * 1024);
+  const dir = join(goal.cwd, 'exports');
+  mkdirSync(dir);
+
+  for (const [input, expectedPath, expectedDir] of [
+    ['report 1.js', inside, false],
+    ['./report 1.js', inside, false],
+    [outside, outside, false],
+    [pathToFileURL(outside).href, outside, false],
+    [pathToFileURL(inside).href + '#L10', inside, false],
+    ['../archive-export.tar.gz', outside, false],
+    [dir, dir, true],
+    [dir + '/', dir, true],
+    ['~', homedir(), true],
+  ] as const) {
+    const res = await post({ path: input });
+    assert.equal(res.status, 200, `expected 200 for ${input}`);
+    assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(res.headers.get('cross-origin-resource-policy'), 'same-origin');
+    assert.equal(res.headers.get('cache-control'), 'no-store');
+    assert.deepEqual(await res.json(), { ok: true, path: expectedPath });
+    assert.deepEqual(revealed.at(-1), { path: expectedPath, isDirectory: expectedDir });
+  }
+
+  // Preserves literal percent signs when not a file:// URL.
+  const literal = join(cwd, 'a%41.txt');
+  writeFileSync(literal, 'literal');
+  assert.equal((await post({ path: 'a%41.txt' })).status, 200);
+  assert.deepEqual(revealed.at(-1), { path: literal, isDirectory: false });
+
+  // Cross-site requests are rejected before touching the filesystem or OS.
+  for (const site of ['cross-site', 'same-site']) {
+    assert.equal((await post({ path: inside }, { 'Sec-Fetch-Site': site })).status, 403);
+  }
+
+  // Invalid inputs, malformed file URLs, remote file hosts, and UNC paths return 400.
+  for (const bad of [
+    { path: '' },
+    { path: '\0' },
+    { path: 'file://[' },
+    { path: 'file://evil.example/share/secret.txt' },
+    { path: '//evil.example/share/secret.txt' },
+    { path: '\\\\evil.example\\share\\secret.txt' },
+    { path: 123 },
+    {},
+  ]) {
+    assert.equal((await post(bad)).status, 400, JSON.stringify(bad));
+  }
+
+  // Missing local files return 404.
+  assert.equal((await post({ path: join(goal.cwd, 'does-not-exist.tar.gz') })).status, 404);
+
+  // Unavailable file manager returns 501.
+  unavailable = true;
+  assert.equal((await post({ path: outside })).status, 501);
+  unavailable = false;
+
+  // Remote Goals return 409.
+  store.updateGoal(goalId, { remote: { sshTarget: 'host', remoteCwd: '/work' } });
+  assert.equal((await post({ path: outside })).status, 409);
+});
+
 test('static file serving enforces root containment, serves .ttf fonts, and handles read errors', async t => {
   const { store } = fixture(t);
   const root = mkdtempSync(join(tmpdir(), 'trifold-static-'));
@@ -4677,7 +4775,7 @@ test('selectGlobalInboxPoints keeps recent unarchived completion frontiers and o
   const siblingDone = add('Sibling done', [branchRoot.id]);
   store.updatePoint(branchRoot.id, { status: 'done', conclusion: doneConclusion(20) });
   store.updatePoint(runningChild.id, { status: 'running' });
-  store.updatePoint(siblingDone.id, { status: 'done', conclusion: doneConclusion(15) });
+  store.updatePoint(siblingDone.id, { status: 'done', conclusion: doneConclusion(90) });
 
   // Done upstream feeding an active human gate is superseded; not-yet-due gate keeps upstream visible.
   const beforeDueGate = add('Before due gate');
@@ -4700,7 +4798,7 @@ test('selectGlobalInboxPoints keeps recent unarchived completion frontiers and o
   store.updatePoint(beforeFailed.id, { status: 'done', conclusion: doneConclusion(18) });
   store.updatePoint(failedChild.id, { status: 'failed' });
 
-  // Excluded done points: archived task, native import (including edited conclusion), older than 1h.
+  // Excluded done points: archived task, native import (including edited conclusion), older than 2h.
   const archivedDone = add('Archived done', [], archivedTask.id);
   store.updatePoint(archivedDone.id, { status: 'done', conclusion: doneConclusion(1) });
   const importedDone = add('Imported done');
@@ -4729,7 +4827,7 @@ test('selectGlobalInboxPoints keeps recent unarchived completion frontiers and o
   store.updateRun(workerRun.id, { status: 'done', endedAt: iso(3) });
   store.updatePoint(rerunImport.id, { status: 'done', conclusion: doneConclusion(3, 'agent_commit') });
   const oldDone = add('Old done');
-  store.updatePoint(oldDone.id, { status: 'done', conclusion: doneConclusion(60 + 5) });
+  store.updatePoint(oldDone.id, { status: 'done', conclusion: doneConclusion(120 + 5) });
 
   // Active done point whose only child is in an archived task stays visible.
   const activeBeforeArchived = add('Active before archived');
@@ -4738,7 +4836,7 @@ test('selectGlobalInboxPoints keeps recent unarchived completion frontiers and o
   store.updatePoint(archivedChild.id, { status: 'done', conclusion: doneConclusion(6) });
 
   const snapshot = store.getGoalGraphSnapshot(goal.id, [])!;
-  assert.equal(RECENT_DONE_WINDOW_MS, 60 * 60 * 1000);
+  assert.equal(RECENT_DONE_WINDOW_MS, 2 * 60 * 60 * 1000);
   assert.equal(RECENT_DONE_PREVIEW_LIMIT, 3);
   const selected = selectGlobalInboxPoints(snapshot, now, RECENT_DONE_WINDOW_MS);
   assert.deepEqual(
@@ -4768,7 +4866,7 @@ test('selectGlobalInboxPoints keeps recent unarchived completion frontiers and o
     { goal: gError, rows: { error: 'Network error' } },
   ]);
   assert.deepEqual(sorted.map(s => s.goal.title), ['Active goal', 'Error goal', 'Done newer', 'Done older']);
-  assert.equal(isRecentDone(iso(60 - 1), now, RECENT_DONE_WINDOW_MS), true);
-  assert.equal(isRecentDone(iso(60), now, RECENT_DONE_WINDOW_MS), true);
-  assert.equal(isRecentDone(iso(60 + 1), now, RECENT_DONE_WINDOW_MS), false);
+  assert.equal(isRecentDone(iso(120 - 1), now, RECENT_DONE_WINDOW_MS), true);
+  assert.equal(isRecentDone(iso(120), now, RECENT_DONE_WINDOW_MS), true);
+  assert.equal(isRecentDone(iso(120 + 1), now, RECENT_DONE_WINDOW_MS), false);
 });
