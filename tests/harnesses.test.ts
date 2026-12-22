@@ -1708,7 +1708,63 @@ finish();
   }
 }
 
+for (const change of ['autoAdvance off', 'edited brief', 'changed input', 'removed input', 'external input']) {
+  test(`a self-spawned prerequisite leaves the worker stale with ${change}`, async t => {
+    const { goalId, taskId, store, bin, runner, completed, create } = fixture(t);
+    const base = create('Base'), a = create('A', base);
+    store.updatePoint(base, { status: 'done' });
+    store.updateGoal(goalId, { autoAdvance: true });
+    stubSuccessfulWorker(bin);
+    const { run } = await runner.startPointRun({ pointId: a });
+    store.createPoint({ goalId, taskId, title: 'Input', prompt: 'Input', spawnedByRunId: run.id, insertBefore: [a] });
+    if (change === 'autoAdvance off') store.updateGoal(goalId, { autoAdvance: false });
+    if (change === 'edited brief') store.updatePoint(a, { prompt: 'Edited', bumpVersion: true });
+    if (change === 'changed input') store.updatePoint(base, { bumpVersion: true, prompt: 'Edited' });
+    if (change === 'removed input') store.deleteEdge(store.listEdges(goalId).find(e => e.fromPointId === base)!.id);
+    if (change === 'external input') store.createEdge({ goalId, fromPointId: create('Other'), toPointId: a });
+    await completed;
+    assert.equal(store.getPoint(a)?.status, 'stale');
+    assert.equal(store.listRunsForGoal(goalId).length, 1);
+  });
+}
+
 for (const source of ['stream_extract', 'agent_commit'] as const) {
+  test(`${source} autoAdvance waits for a self-spawned prerequisite then reruns the worker`, { timeout: 10000 }, async t => {
+    const { goalId, taskId, store, bin, runner, bus, completed, create } = await httpFixture(t);
+    const base = create('Base'), a = create('A', base), b = create('B', a);
+    store.updatePoint(base, { status: 'done' });
+    store.updateGoal(goalId, { autoAdvance: true, maxConcurrency: 1, maxAutoSpawns: 1 });
+    writeFileSync(bin, `#!/usr/bin/env node
+const { TRIFOLD_CLI, TRIFOLD_POINT_ID: id } = process.env;
+if (id === '${a}' && !require('node:fs').existsSync('spawned')) {
+  const cli = (...args) => require('node:child_process').execFileSync(process.execPath, [TRIFOLD_CLI, ...args]);
+  cli('spawn-point', '--task', '${taskId}', '--title', 'Input', '--prompt', 'Input', '--insert-before', id);
+  require('node:fs').writeFileSync('spawned', '');
+  if (${source === 'agent_commit'}) cli('commit', '--summary', 'Waiting');
+}
+console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'OK'}}));
+`, { mode: 0o755 });
+    const order: string[] = [];
+    const finished = new Promise<void>(resolve => {
+      const publish = bus.publish.bind(bus);
+      bus.publish = event => {
+        publish(event);
+        if (event.type !== 'run.completed') return;
+        order.push(event.pointId!);
+        if (event.pointId === b) resolve();
+      };
+    });
+    const { run } = await runner.startPointRun({ pointId: a });
+    await completed;
+    const input = store.listPoints(goalId).find(p => p.spawnedByRunId === run.id)!;
+    assert.equal(store.getPoint(a)?.conclusion?.source, source);
+    assert.equal(store.getPoint(a)?.status, 'pending');
+    await finished;
+    assert.deepEqual(order, [a, input.id, a, b]);
+    assert.equal(store.listRunsForPoint(a)[0].upstreamVersions[input.id], store.getPoint(input.id)?.version);
+    assert.equal(store.getPoint(b)?.status, 'done');
+  });
+
   for (const scope of ['goal', 'task'] as const) {
     test(`${source} marks A stale and blocks autoAdvance when ${scope} description changes mid-run`, { timeout: 10000 }, async t => {
       const { goalId, taskId, store, bin, runner, completed, create, apiUrl } = await httpFixture(t);
