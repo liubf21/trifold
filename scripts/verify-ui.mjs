@@ -4111,6 +4111,7 @@ function createPageChecks(fixture, width, height) {
       await ask('Is the date final?', confirmed);
       await wait(() => !!find('.tf-node-card', 'Confirm the date'), 'gate after a decided Point');
       await drawer({ title: 'Confirm the date' }, 'review a decided input');
+      await wait(() => !!find('.tf-drawer form', 'Is the date final?'), 'confirmation gate ready');
       const input = find('.tf-drawer-body .tf-section', '待审阅');
       check(input?.textContent.includes('Pick a date') && !input.textContent.includes('暂无已提交的结论') &&
         !!find('.tf-drawer-body .tf-section .tf-decisions', 'Thursday, after the review.') &&
