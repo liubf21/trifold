@@ -250,6 +250,8 @@ export const FRESH_REASONS = [
   'compaction_unverifiable',
   'session_conflict',
   'fork_unsupported',
+  'fork_cache_miss',
+  'model_changed',
 ] as const;
 
 export type FreshReason = (typeof FRESH_REASONS)[number];

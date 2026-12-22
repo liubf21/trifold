@@ -268,10 +268,12 @@ async function run(argv: string[]) {
   });
   const [pointId] = positionals;
   if (positionals.length !== 1) {
-    throw new CliError('Usage: trifold run <pointId> [--mode auto|fresh|resume] [--harness <kind>] [--model <id>] ' +
+    throw new CliError('Usage: trifold run <pointId> [--mode auto|fresh|fork|resume] [--harness <kind>] [--model <id>] ' +
       "[--effort <level>] [--extra '...'] [--yes]", EXIT.usage);
   }
-  const mode = oneOf('mode', values.mode, ['auto', 'fresh', 'resume']) ?? 'auto';
+  const chosen = oneOf('mode', values.mode, ['auto', 'fresh', 'fork', 'resume']) ?? 'auto';
+  // The API has no fork mode: it is automatic selection with the way to inherit fixed.
+  const { mode, inheritStrategy } = chosen === 'fork' ? { mode: 'auto', inheritStrategy: 'fork' } : { mode: chosen };
   const harness = oneOf('harness', values.harness, HARNESSES);
   const effort = oneOf('effort', values.effort, REASONING_EFFORTS);
   const { model } = values;
@@ -281,15 +283,18 @@ async function run(argv: string[]) {
     throw new CliError('This Point is waiting for a decision. Use `trifold answer`.', EXIT.conflict);
   }
   if (point.activeRunId || point.status === 'running') throw new CliError('This Point is already running.', EXIT.conflict);
-  const query = new URLSearchParams({ mode, ...(harness && { harness }) });
+  const query = new URLSearchParams({ mode, ...(inheritStrategy && { inheritStrategy }), ...(harness && { harness }) });
   const { sessionStrategy } = await request<PointContextPlan>(`points/${id(pointId)}/context?${query}`);
   if (mode === 'resume' && sessionStrategy !== 'resume_self') {
     throw new CliError('There is no session to resume with this harness. Use --mode auto or fresh.', EXIT.usage);
   }
+  if (chosen === 'fork' && sessionStrategy !== 'fork_upstream') {
+    throw new CliError('There is no upstream session this harness can fork. Use --mode auto or fresh.', EXIT.usage);
+  }
   const plan = await launchPlan(graph.goal, [point], { harness, model, effort });
   if (values.yes) {
     const { run } = await request<{ run: Run }>(
-      `points/${id(pointId)}/run`, { mode, harness, model, effort, extraInstruction }, undefined, LAUNCH,
+      `points/${id(pointId)}/run`, { mode, inheritStrategy, harness, model, effort, extraInstruction }, undefined, LAUNCH,
     );
     return printStarted(values.json, [run]);
   }

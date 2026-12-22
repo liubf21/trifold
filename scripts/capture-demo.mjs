@@ -223,8 +223,8 @@ async function seed(api, home, locale) {
   assert.deepEqual(graph.edges.filter(e => e.toPointId === runbook.id).map(e => e.fromPointId), dependsOn);
   assert.equal(graph.crossReads.length, 2);
   const plan = await api(`/points/${runbook.id}/context`);
-  assert.equal(plan.sessionStrategy, 'fork_upstream');
-  assert.deepEqual(plan.upstreams.map(u => u.delivery), ['inherited_prefix', 'card_and_read', 'inline_text']);
+  assert.equal(plan.freshReason, 'fork_cache_miss');
+  assert.deepEqual(plan.upstreams.map(u => u.delivery), ['card_and_read', 'card_and_read', 'inline_text']);
   const trace = await api(`/points/${runbook.id}/session?level=slice`);
   assert.deepEqual(trace.events.filter(e => e.kind === 'cross_read').map(e => e.targetPointId), [audit.id, benchmark.id]);
   return { audit, benchmark, runbook };

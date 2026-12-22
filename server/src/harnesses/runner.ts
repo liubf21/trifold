@@ -970,9 +970,11 @@ export class HarnessRunner implements HarnessRunnerLike {
     if (goal.remote && goal.cwd === join(store.dataDir, 'remote-workspaces', goal.id)) {
       mkdirSync(goal.cwd, { recursive: true });
     }
+    const settings = store.getSettings();
+    const model = args.model || (current.harness === harness && current.model) || settings.defaultModels[harness] || 'default';
     const compilePlan = (target: Point) => planPointContext({
       goal, task, point: target, allPoints: store.listPoints(goalId), edges: store.listEdges(goalId),
-      previousRuns: store.listRunsForPoint(pointId), apiUrl, cliPath, harness, mode, inheritFromPointId, inheritStrategy, extraInstruction,
+      previousRuns: store.listRunsForPoint(pointId), apiUrl, cliPath, harness, model, mode, inheritFromPointId, inheritStrategy, extraInstruction,
       agyForkSupported: harness === 'agy' ? (agyForkSupported ?? cachedAgyAcpForkSupport()) : null,
       autoResumeOf,
     });
@@ -992,9 +994,7 @@ export class HarnessRunner implements HarnessRunnerLike {
     }
     const decision = applyAnswer?.();
     const point = decision?.point ?? current;
-    const settings = store.getSettings();
     const explicitEffort = Boolean(args.effort);
-    const model = args.model || (point.harness === harness && point.model) || settings.defaultModels[harness] || 'default';
     const effort = args.effort ?? resolveEffort(harness, model, point.effort ?? settings.defaultEffort);
     const plan = applyAnswer ? compilePlan(point) : preview;
     const { compiledPrompt, sessionStrategy, inheritNativeSessionId: inheritedId } = plan;

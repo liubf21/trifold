@@ -52,6 +52,8 @@ test('fresh session reason labels exist in English dictionary', () => {
     '压缩状态未确认',
     '会话冲突',
     '执行器不支持分叉',
+    '分叉不命中缓存',
+    '与上游模型不同',
     '原因未记录',
   ]) {
     assert.ok(dict[key], `missing English translation for ${key}`);

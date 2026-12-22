@@ -40,7 +40,7 @@ const usage = `Usage: trifold [--host <host>] [--port <port>] [--data-dir <dir>]
        Block until a decision, a failure, or a finished or idle Goal needs you
   answer <pointId> --question-id <id> --text '...' [--rerun | --no-rerun] [--json]
        Pass on a decision the user made
-  run <pointId> [--mode auto|fresh|resume] [--harness <kind>] [--model <id>] [--effort <level>]
+  run <pointId> [--mode auto|fresh|fork|resume] [--harness <kind>] [--model <id>] [--effort <level>]
                 [--extra '...'] [--yes]  Start or rerun one Point
   run-ready --goal <id> [--include-stale] [--max N] [--yes]  Start the Points whose inputs are done
   auto <goalId> on|off [--yes]  Start every later Point automatically, or stop doing so

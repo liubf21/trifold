@@ -104,16 +104,19 @@ Cross-Goal Point moves keep the Point ID and Run history but drop incident edges
 
 For `auto`, `inheritStrategy` (`auto`, `append`, or `fork`; invalid values return `400`) applies the first matching row for the selected direct upstream:
 
-| Selected direct upstream | Claude Code / Codex / AGY | DSH / Cursor |
-| --- | --- | --- |
-| No matching native session, or another Point besides the source and target shares its ID | `fresh` | `fresh` |
-| Explicit `append` | `append_upstream` | `append_upstream` |
-| Explicit `fork` | `fork_upstream` | `fresh` |
-| Automatic inheritance after detected lossy compaction | `fresh` | `fresh` |
-| Same Task and exactly one outgoing edge | `append_upstream` | `append_upstream` |
-| Fan-out or cross-Task | `fork_upstream` | `fresh` |
+| Selected direct upstream | Claude Code | Codex / AGY | DSH / Cursor |
+| --- | --- | --- | --- |
+| No matching native session, or another Point besides the source and target shares its ID | `fresh` | `fresh` | `fresh` |
+| Explicit `append` | `append_upstream` | `append_upstream` | `append_upstream` |
+| Explicit `fork` | `fork_upstream` | `fork_upstream` | `fresh` |
+| Automatic inheritance after detected lossy compaction | `fresh` | `fresh` | `fresh` |
+| Automatic inheritance, session last ran on another model | `fresh` | not checked | not checked |
+| Same Task and exactly one outgoing edge | `append_upstream` | `append_upstream` | `append_upstream` |
+| Fan-out or cross-Task | `fork_upstream` | `fresh` | `fresh` |
 
-AGY forks use a two-step flow: a short-lived `agy acp` process executes ACP `session/fork` against the local conversation store to obtain an isolated conversation ID, then Trifold runs the turn via `agy --conversation <forkedId> -p=...`. Trifold probes and caches ACP `session/fork` capability per AGY binary: under automatic inheritance (`inheritStrategy: 'auto'`), an older AGY without ACP fork degrades cleanly to `fresh` (`freshReason: 'fork_unsupported'`); an explicit `inheritStrategy: 'fork'` fails closed.
+Automatic inheritance is only worth it when the first request hits the KV cache. Forked Codex sessions miss it ([openai/codex#44716](https://github.com/openai/codex/issues/44716)). An AGY fork can only reuse the system prompt: AGY 1.6.0 ends it with the conversation ID, which a fork changes, and a [Gemini prefix match](https://ai.google.dev/gemini-api/docs/caching#cache-invalidators) stops there, before the history. So both start `fresh` with cards (`freshReason: 'fork_cache_miss'`). Claude Code caches per model: Trifold compares the model of the last reply in the upstream transcript with the model the run will use (chosen for the run, set on the Point, or from Settings) and starts `fresh` if they differ (`model_changed`). `default` or a name that Trifold cannot place counts as unknown and inherits as before.
+
+AGY forks use a two-step flow: a short-lived `agy acp` process executes ACP `session/fork` against the local conversation store to obtain an isolated conversation ID, then Trifold runs the turn via `agy --conversation <forkedId> -p=...`. Only an explicit fork starts one (Fork upstream session under Next run mode in the Point drawer, `trifold run "$point" --mode fork`, or `inheritStrategy: 'fork'` in the API), and it fails closed on an older AGY without ACP `session/fork`.
 
 Completed ancestors sharing one continuous append chain ending at the source are safe; a sibling, later writer or unfinished competing owner is not. See the [selection logic](../server/src/core/context-compiler.ts).
 
@@ -123,7 +126,7 @@ An inherited prefix replaces that input's card. Human decisions without session 
 
 Use `trifold status --goal "$goal" --json` for `usage` and `graph` for `runsByPoint`. The UI also shows [Task and Point totals](http-api.md#goal-status-and-accounting).
 
-- `Run.sessionStrategy` records the launch, not the next preview; `Run.freshReason` records the structured cause when `sessionStrategy` is `fresh` (`explicit_fresh`, `no_upstream`, `no_inheritable_session`, `cross_harness`, `compaction_fallback`, `compaction_unverifiable`, `session_conflict`, or `fork_unsupported`). Legacy Runs and imports can have neither. `kvCacheAttempted` means intent, not a hit.
+- `Run.sessionStrategy` records the launch, not the next preview; `Run.freshReason` records the structured cause when `sessionStrategy` is `fresh` (`explicit_fresh`, `no_upstream`, `no_inheritable_session`, `cross_harness`, `compaction_fallback`, `compaction_unverifiable`, `session_conflict`, `fork_unsupported`, `fork_cache_miss`, or `model_changed`). Legacy Runs and imports can have neither. `kvCacheAttempted` means intent, not a hit.
 - `hitRate` is total cached input divided by total input for comparable observations, not a mean of per-Run percentages. `null` means unknown. Check `observed` counts before comparing cost or tokens. Reasoning tokens may be included in output. `compactionFallbacks` is a subset of fresh starts (derived from `Run.freshReason`—or legacy `Run.usage.compactionFallbacks`—and left unobserved when `freshReason` is absent or `compaction_unverifiable`); `freshReasons` breaks down all `fresh` runs by cause.
 - Use persisted `Run.usage`. Codex and AGY resume, append and fork deduct a captured pre-launch baseline once when reported input covers it. Never subtract it again or add cumulative stream totals. Claude, AGY, Cursor and DSH normalize `inputTokens` to include cache reads and writes; Claude cost uses reported per-turn data, not session totals.
 - `Run.usage.contextTokens` records the input tokens of the latest single main-thread model request when reported (Codex rollout `last_token_usage`, Claude main-thread `assistant` usage, DSH final `step_end`, AGY native transcript); `contextWindow` is recorded only when explicitly reported by the harness (never guessed from model names). Both are per-Run snapshots and are never summed into Goal, Task or Point ledgers.

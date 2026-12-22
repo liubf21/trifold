@@ -118,6 +118,23 @@ export function nativeSessionCompacted({ harness, nativeSessionPath }: Pick<Poin
   return !!nativeSessionPath?.endsWith('.jsonl') && hasNativeCompaction(harness, jsonlLines(nativeSessionPath));
 }
 
+/** Full ID of the model that wrote the last main-thread reply of a Claude Code transcript, or null if it does not tell. */
+export function claudeSessionModel(path: string | null): string | null {
+  if (!path?.endsWith('.jsonl')) return null;
+  let last = '';
+  for (const line of jsonlLines(path)) {
+    // Claude Code writes its own error notices as replies of a "<synthetic>" model.
+    if (line.includes('"type":"assistant"') && !line.includes('"model":"<synthetic>"') &&
+        !line.includes('"isSidechain":true')) last = line;
+  }
+  try {
+    const model: unknown = JSON.parse(last).message?.model;
+    return typeof model === 'string' && model.startsWith('claude-') ? model : null;
+  } catch {
+    return null;
+  }
+}
+
 // Scan only the tail in the normal case. A torn record must not consume an index
 // or become the prefix of the next valid JSON line.
 function sessionTail(path: string): { next: number; separator: string } {

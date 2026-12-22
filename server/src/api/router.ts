@@ -1812,6 +1812,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             apiUrl: deps.apiUrl ?? 'http://127.0.0.1:4319',
             cliPath: deps.cliPath ?? path.resolve(import.meta.dirname, '../../../bin/trifold.mjs'),
             harness,
+            model: (existing.harness === harness && existing.model) || store.getSettings().defaultModels[harness] || 'default',
             mode,
             inheritFromPointId,
             inheritStrategy,

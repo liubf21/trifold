@@ -407,6 +407,14 @@ console.log(JSON.stringify({ type: 'item.completed', item: { id: '1', type: 'age
     assert.equal((await cli(args)).code, 2, args.join(' '));
   }
   assert.equal((await json('run', a, '--mode', 'resume', '--yes')).code, 2, 'the same checks apply with --yes');
+  // Automatic selection starts fresh at a split, so forking there has to be asked for.
+  const root = create('Root'), branch = create('Branch', root);
+  create('Other branch', root);
+  assert.equal((await json('run', branch, '--mode', 'fork', '--yes')).code, 2, 'nothing to fork yet');
+  store.updatePointRuntime(root, { status: 'done', nativeSessionId: 'root-thread', sessionVersion: 1 });
+  assert.equal((await json('run', branch)).sessionStrategy, 'fresh');
+  assert.equal((await json('run', branch, '--mode', 'fork')).sessionStrategy, 'fork_upstream');
+  for (const id of [branch, root, store.listPoints(goalId).at(-1)!.id]) store.deletePoint(id);
   const dsh = store.createPoint({ goalId, taskId: store.getPoint(a)!.taskId, title: 'D', prompt: 'D', harness: 'dsh', model: 'm1' }).point.id;
   assert.equal((await json('run', dsh, '--yes')).code, 2, 'DSH would fail with a saved model');
   store.deletePoint(dsh);

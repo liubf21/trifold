@@ -27,7 +27,7 @@ import { cursorWorkspaceSlug, extractNativeSessionDigest, findAgySessionFile, fi
 import { TrifoldStore } from '../server/src/core/store.ts';
 import { TrifoldEventBus } from '../server/src/core/events.ts';
 import {
-  cursorSandboxError, detectHarnesses, discoverCodexModels, harnessCommand, harnessPath, parseAgyModelsOutput,
+  cachedAgyAcpForkSupport, checkAgyAcpFork, cursorSandboxError, detectHarnesses, discoverCodexModels, harnessCommand, harnessPath, parseAgyModelsOutput,
   pickDefaultModelForEffort, resolveAgyBin, resolveCodexBin, resolveCursorBin, resolveDshBin, resolveEffort, runCli, withHarnessPath,
 } from '../server/src/harnesses/detect.ts';
 import {
@@ -1097,7 +1097,7 @@ send({type:'item.completed',item:{type:'agent_message',text:'Source answer'}});
     assert.equal(launched.compiledPrompt, plan.compiledPrompt);
     await runner.shutdown();
     store.updatePointRuntime(parent, { nativeSessionId: 'replacement' });
-    assert.equal((await preview()).sessionStrategy, 'fork_upstream');
+    assert.equal((await preview()).freshReason, 'fork_cache_miss', 'a replaced session is not held back as compacted');
   });
 }
 
@@ -2445,7 +2445,7 @@ console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', respo
   assert.equal(store.getPoint(root.id)?.nativeSessionId, 'root-agy-1');
 
   const done2 = nextRunCompleted(bus);
-  const r2 = (await runner.startPointRun({ pointId: left.id })).run;
+  const r2 = (await runner.startPointRun({ pointId: left.id, inheritStrategy: 'fork' })).run;
   await done2;
   const saved2 = store.getRun(r2.id)!;
   assert.equal(saved2.status, 'done', saved2.error ?? '');
@@ -2545,7 +2545,7 @@ console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', respo
   assert.equal(ledger.usage.freshReasons.compaction_fallback, 1);
 });
 
-test('older AGY without ACP fork degrades automatic fan-out to fresh in preview and run, while explicit fork fails closed', async t => {
+test('AGY starts fresh on automatic fan-out in preview and run, while an explicit fork without ACP support fails closed', async t => {
   const { apiUrl, goalId, taskId, store, bus, bin, runner } = await httpFixture(t);
   setEnv(t, 'TRIFOLD_AGY_BIN', bin);
   const launched = join(store.dataDir, 'launched-fresh');
@@ -2581,15 +2581,15 @@ console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', respo
   assert.equal(previewRes.status, 200);
   const preview = await previewRes.json() as { sessionStrategy: string; freshReason: string; fallbackReason: string };
   assert.equal(preview.sessionStrategy, 'fresh');
-  assert.equal(preview.freshReason, 'fork_unsupported');
-  assert.match(preview.fallbackReason, /AGY 不支持分叉/);
+  assert.equal(preview.freshReason, 'fork_cache_miss');
+  assert.equal(preview.fallbackReason, null, 'a chosen fresh start is not a fallback');
 
   const doneAuto = nextRunCompleted(bus);
   const autoRun = (await runner.startPointRun({ pointId: left.id })).run;
   await doneAuto;
   assert.equal(store.getRun(autoRun.id)?.status, 'done');
   assert.equal(store.getRun(autoRun.id)?.sessionStrategy, 'fresh');
-  assert.equal(store.getRun(autoRun.id)?.freshReason, 'fork_unsupported');
+  assert.equal(store.getRun(autoRun.id)?.freshReason, 'fork_cache_miss');
   assert.ok(existsSync(launched));
 
   rmSync(launched, { force: true });
@@ -2682,9 +2682,8 @@ console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', respo
   assert.ok(savedOk.usage?.ttftMs !== undefined && savedOk.usage.durationMs !== undefined);
 });
 
-test('transient AGY ACP probe error degrades once without poisoning the per-binary cache', async t => {
-  const { apiUrl, goalId, taskId, store, bin } = await httpFixture(t);
-  setEnv(t, 'TRIFOLD_AGY_BIN', bin);
+test('transient AGY ACP probe error does not poison the per-binary cache', async t => {
+  const { bin } = fixture(t, 'TRIFOLD_AGY_BIN');
   const stateFile = bin + '.state';
   writeFileSync(bin, `#!/usr/bin/env node
 const fs = require('node:fs');
@@ -2701,24 +2700,14 @@ rl.on('line', line => {
 });
 `, { mode: 0o755 });
 
-  const root = store.createPoint({ goalId, taskId, title: 'Root', prompt: 'Seed', harness: 'agy' }).point;
-  store.updatePointRuntime(root.id, {
-    status: 'done', nativeSessionId: 'source-transient', sessionVersion: root.version,
-    conclusion: { summary: 'Done', artifacts: [], highlights: [], updatedAt: new Date().toISOString(), source: 'stream_extract' },
-  });
-  const left = store.createPoint({ goalId, taskId, title: 'Left', prompt: 'A', harness: 'agy', dependsOn: [root.id] }).point;
-  store.createPoint({ goalId, taskId, title: 'Right', prompt: 'B', harness: 'agy', dependsOn: [root.id] });
-
   writeFileSync(stateFile, 'fail');
-  const first = await (await fetch(`${apiUrl}/api/points/${left.id}/context`)).json() as { sessionStrategy: string; freshReason: string };
-  assert.equal(first.sessionStrategy, 'fresh');
-  assert.equal(first.freshReason, 'fork_unsupported');
+  assert.equal(await checkAgyAcpFork(), false);
+  assert.equal(cachedAgyAcpForkSupport(), null);
 
   // Same binary (unchanged mtime/size): once the transient failure clears, the next probe succeeds and caches true.
   writeFileSync(stateFile, 'ok');
-  const second = await (await fetch(`${apiUrl}/api/points/${left.id}/context`)).json() as { sessionStrategy: string; freshReason: string | null };
-  assert.equal(second.sessionStrategy, 'fork_upstream');
-  assert.equal(second.freshReason, null);
+  assert.equal(await checkAgyAcpFork(), true);
+  assert.equal(cachedAgyAcpForkSupport(), true);
 });
 
 function setPlatform(t: TestContext, value: NodeJS.Platform) {
@@ -2975,6 +2964,38 @@ for (const since of [spent(100, 0.5), {}, spent(20, 0.25)]) send({type:'result',
   assert.notEqual(fork.point.nativeSessionId, source.point.nativeSessionId);
 
   assert.equal((await runner.planGraph({ goalId, instruction: 'x', harness: 'claude' })).plannerHarness, 'claude');
+});
+
+test('a model chosen for one run decides whether Claude Code inherits, not the one set on the Point', async t => {
+  const { goalId, taskId, store, bus, bin, runner } = fixture(t, 'TRIFOLD_CLAUDE_BIN');
+  isolateHome(t, store.dataDir);
+  store.updateSettings({ permissionMode: 'full-access', defaultModels: { claude: 'opus' } });
+  writeFileSync(bin, `#!/usr/bin/env node
+const send = row => console.log(JSON.stringify(row));
+send({type:'system',subtype:'init',session_id:'own-' + process.pid,model:'stub'});
+send({type:'result',is_error:false,result:JSON.stringify(process.argv.slice(2))});
+`, { mode: 0o755 });
+  const transcript = join(store.dataDir, 'upstream.jsonl');
+  writeFileSync(transcript, JSON.stringify({ type: 'assistant', message: { model: 'claude-opus-4-5', content: [] } }) + '\n');
+  const launch = async (own: string | null, chosen?: string) => {
+    const create = (title: string, dependsOn: string[] = []) => store.createPoint({
+      goalId, taskId, title, prompt: title, harness: 'claude', model: title === 'Next' ? own : null, dependsOn,
+    }).point;
+    const source = create('Source'), sessionId = 'thread-' + source.id;
+    store.updatePointRuntime(source.id, { status: 'done', nativeSessionId: sessionId, nativeSessionPath: transcript, sessionVersion: 1 });
+    const next = create('Next', [source.id]);
+    const done = nextRunCompleted(bus);
+    const { run } = await runner.startPointRun({ pointId: next.id, model: chosen });
+    await done;
+    const saved = store.getRun(run.id)!, args: string[] = JSON.parse(store.getPoint(next.id)!.conclusion!.summary);
+    assert.equal(args.includes(sessionId), saved.sessionStrategy === 'append_upstream', 'the CLI gets the session only when inherited');
+    return [args[args.indexOf('--model') + 1], saved.sessionStrategy, saved.freshReason];
+  };
+  assert.deepEqual(await launch('opus', 'sonnet'), ['sonnet', 'fresh', 'model_changed']);
+  assert.deepEqual(await launch('sonnet', 'opus'), ['opus', 'append_upstream', null]);
+  assert.deepEqual(await launch(null), ['opus', 'append_upstream', null]);
+  store.updateSettings({ defaultModels: { claude: 'sonnet' } });
+  assert.deepEqual(await launch(null), ['sonnet', 'fresh', 'model_changed'], 'the default from Settings counts too');
 });
 
 test('TTFT starts at spawn, ignores system frames and measures the first delta before AGY flush', async t => {
