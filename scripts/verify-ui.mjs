@@ -104,6 +104,10 @@ function seed({ store, eventBus }, home) {
   writeFileSync(join(cwd, 'invalid.png'), 'not an image');
   writeFileSync(join(cwd, 'trials#1.csv'), 'trial,value');
   writeFileSync(join(cwd, 'a%41.txt'), 'literal percent');
+  mkdirSync(join(cwd, 'src'), { recursive: true });
+  writeFileSync(join(cwd, 'src/risk.rs'), 'pub fn check() {}\n');
+  const outsideArchive = join(home, 'outside-export.tar.gz');
+  writeFileSync(outsideArchive, 'archive-bytes');
   const goal = title => store.createGoal({ title, cwd, description: 'Review exposure limits.' });
   const main = goal('Portfolio risk review');
   const target = goal('Next release');
@@ -138,7 +142,7 @@ function seed({ store, eventBus }, home) {
     ].join('\n'), ['exposure.csv']), highlights: ['exposure'] },
   });
   store.updatePoint(stale.id, {
-    harness: 'cursor', status: 'stale', staleReason: 'Exposure limits changed', conclusion: conclusion('Previous hedge ratio: 0.8'),
+    harness: 'cursor', status: 'stale', staleReason: 'Exposure limits changed', conclusion: conclusion('Previous hedge ratio: 0.8', [outsideArchive]),
   });
   let parent = gate;
   let asking;
@@ -238,7 +242,7 @@ function seed({ store, eventBus }, home) {
   const prior = run({ ...session, prompt: 'Run simulation and summarize progress' }, 'fixture-simulation');
   const longReply = '[Docs](https://example.org/guide) http://a.test **Checkpoint** `https://code.test` ' +
     'https://example.org/' + 'b'.repeat(200) + ' ' + '\n\n![Trend](chart%20%231%25.svg) ![Invalid](invalid.png)\n\n' +
-    '[Results](trials%231.csv#L10) · [Notes](a%2541.txt) · ![External](https://example.org/chart.png) ![Skipped](data:image/png;base64,AA) [unsafe](javascript:alert)\n\n' + 'a'.repeat(4200);
+    '[Results](trials%231.csv#L10) · [Notes](a%2541.txt) · [Export](' + outsideArchive + ') · ![External](https://example.org/chart.png) ![Skipped](data:image/png;base64,AA) [unsafe](javascript:alert)\n\n' + 'a'.repeat(4200);
   eventBus.appendSessionEvent(prior.eventsPath, {
     timestamp: now, kind: 'user', title: '指令', text: 'Run simulation and summarize progress',
   });
@@ -269,7 +273,7 @@ function seed({ store, eventBus }, home) {
     },
   });
   return {
-    target, archive, destination, rich, spawned, interrupted, failed, stale, blocked, gate, session, research, delivery,
+    target, archive, destination, rich, spawned, interrupted, failed, stale, blocked, gate, session, research, delivery, outsideArchive,
     // The last three Points of the first Task, for splitting it.
     tail: store.listPoints(main.id).filter(p => p.taskId === research.id).slice(-3),
     questionId: store.getGoalGraphSnapshot(main.id, []).points.find(p => p.id === gate.id).questionId,
@@ -1712,6 +1716,11 @@ function createPageChecks(fixture, width, height) {
   scenarios.set('stale', async () => {
     await drawer(fixture.stale);
     check(!!find('.tf-point-status', '已过期') && !!find('.tf-point-reason', 'Exposure limits changed'), '.tf-drawer: missing stale status or reason');
+    const outsideBtn = $('.tf-drawer button.tf-file-card[data-file-path="' + CSS.escape(fixture.outsideArchive) + '"]');
+    check(!!outsideBtn && outsideBtn.textContent.includes('outside-export.tar.gz'), '.tf-drawer: missing outside-workspace file card');
+    outsideBtn?.click();
+    await wait(() => !outsideBtn?.disabled, 'outside artifact reveal');
+    check(!outsideBtn?.querySelector('.tf-file-error'), '.tf-drawer: outside artifact reveal failed');
     await closeDrawer();
   });
   scenarios.set('drawer controls', async () => {
@@ -2486,11 +2495,14 @@ function createPageChecks(fixture, width, height) {
           .every(text => form.innerText.includes(text)), name + ' missing input details');
         check(!form.innerText.includes('No limit breaches'), name + ' should not list highlights');
         const base = '/api/points/' + fixture.session.id + '/file?path=';
-        for (const name of ['trials#1.csv', 'a%41.txt']) {
-          const file = form.querySelector('a[title="' + name + '"]');
-          check(file?.target === '_blank' && file.textContent === name &&
-            file.getAttribute('href') === base + encodeURIComponent(name), 'artifact path changed: ' + name);
+        for (const fileName of ['trials#1.csv', 'a%41.txt']) {
+          const file = form.querySelector('button.tf-file-card[data-file-path="' + CSS.escape(fileName) + '"]');
+          check(file && file.textContent.includes(fileName) && file.title.includes(fileName), 'artifact reveal button: ' + fileName);
         }
+        const csvBtn = form.querySelector('button.tf-file-card[data-file-path="trials\\#1.csv"]');
+        csvBtn?.click();
+        await wait(() => !csvBtn?.disabled, name + ' artifact reveal');
+        check(!csvBtn?.querySelector('.tf-file-error'), name + ' artifact reveal failed');
         check(form.querySelector('.tf-thumbnail img')?.getAttribute('src') === base + encodeURIComponent('chart #1%.svg') &&
           find(selector + ' .tf-badge', 'PR #12') &&
           form.querySelector('a.tf-file-card[href="https://example.org/notes"]'), name + ' artifact links');
@@ -3168,10 +3180,13 @@ function createPageChecks(fixture, width, height) {
     await audit('reply files', () => thumb.querySelector('img')?.naturalWidth > 0 &&
       !!find(reply + ' .tf-file-card', 'invalid.png'));
     check(all(reply + ' img').length === 1 && $(reply + ' a[href="https://example.org/chart.png"]')?.target === '_blank' &&
-      !find(reply + ' a', 'unsafe'), 'unsafe or broken file links');
-    for (const [name, text] of [['trials#1.csv', 'trial,value'], ['a%41.txt', 'literal percent']]) {
-      const link = $(reply + ' a[title="' + name + '"]');
-      check(link?.target === '_blank' && await (await fetch(link.href)).text() === text, 'wrong Markdown file: ' + name);
+      !find(reply + ' a, ' + reply + ' button', 'unsafe'), 'unsafe or broken file links');
+    for (const filePath of ['trials#1.csv', 'a%41.txt', fixture.outsideArchive]) {
+      const btn = $(reply + ' button.tf-local-file-btn[data-file-path="' + CSS.escape(filePath) + '"]');
+      check(!!btn && btn.title.includes(filePath), 'wrong Markdown local file button: ' + filePath);
+      btn?.click();
+      await wait(() => !btn?.disabled, 'reveal Markdown file ' + filePath);
+      check(!btn?.nextElementSibling?.classList.contains('tf-file-error'), 'reveal Markdown file failed: ' + filePath);
     }
     thumb.focus();
     thumb.click();
@@ -3751,8 +3766,8 @@ function createPageChecks(fixture, width, height) {
     const targetDoneId = targetDone.point.id;
     const extraDoneSpecs = [
       { title: 'Recent frontier kept', minutesAgo: 10 },
-      { title: 'Recent frontier trimmed', minutesAgo: 20 },
-      { title: 'Expired frontier hidden', minutesAgo: 65 },
+      { title: 'Recent frontier trimmed', minutesAgo: 90 },
+      { title: 'Expired frontier hidden', minutesAgo: 125 },
     ];
     const extraCreated = await Promise.all(extraDoneSpecs.map(({ title }) =>
       fetch(`/api/goals/${fixture.session.goalId}/points`, {
@@ -3815,13 +3830,13 @@ function createPageChecks(fixture, width, height) {
         && !!find('.tf-global-row[data-status="done"]', 'Release notes drafted')
         && !!find('.tf-global-counts', '最近完成 5')
         && !!find('button.tf-global-more', '展开其余 1 条'),
-      'global inbox shows 3 newest recent completions collapsed with true 1h total badge');
+      'global inbox shows 3 newest recent completions collapsed with true 2h total badge');
       await click('button.tf-global-more', '展开其余 1 条');
       await wait(() =>
         !!find('.tf-global-row[data-status="done"]', 'Recent frontier trimmed')
         && !find('.tf-global-row[data-status="done"]', 'Expired frontier hidden')
         && !!find('button.tf-global-more', '收起'),
-      'expanding recent completions reveals remaining items within 1h only');
+      'expanding recent completions reveals remaining items within 2h only');
       await click('button.tf-global-more', '收起');
       await wait(() =>
         !find('.tf-global-row[data-status="done"]', 'Recent frontier trimmed')
@@ -4736,9 +4751,9 @@ function createPageChecks(fixture, width, height) {
     check(all(md + ' .katex').every(visible), `${md}: hidden KaTeX output`);
     check($(md + ' pre code')?.textContent.trim() === '\\(not_math\\)', `${md} pre code: literal changed`);
     check($(md + ' del')?.textContent === 'old', `${md} del: missing strikethrough`);
-    const link = $(md + ' a[title="./src/risk.rs"]');
-    check(link?.querySelector('code')?.textContent === 'risk.rs' && link.target === '_blank' &&
-      link.pathname === '/api/points/' + fixture.rich.id + '/file', 'relative file link must open in a new tab');
+    const link = $(md + ' button.tf-local-file-btn[data-file-path="./src/risk.rs"]');
+    check(link?.querySelector('code')?.textContent === 'risk.rs' && link.title.includes('./src/risk.rs'),
+      'relative file link must reveal in file manager');
   }
 
   async function switchTheme(theme) {
@@ -6053,7 +6068,11 @@ fi
   process.env.TRIFOLD_SSH_BIN = fakeSsh;
   mkdirSync(join(home, '.ssh'), { recursive: true });
   writeFileSync(join(home, '.ssh', 'config'), 'Host devbox\n  HostName 10.0.0.8\n  User dev\nHost other\n');
-  const app = startServer({ host, port: 0, dataDir, seed: false });
+  const revealedFiles = [];
+  const app = startServer({
+    host, port: 0, dataDir, seed: false,
+    revealFile: async resolvedPath => { revealedFiles.push(resolvedPath); },
+  });
   const { server, store, runner } = app;
   // Health discovery must not execute the operator's installed CLIs or read their settings.
   let refreshed = false;
@@ -6156,6 +6175,23 @@ fi
     const { states, problems, layout } = result.value;
     for (const measurement of layout) console.log(`${width}x${height} (panel/drawer/overlap px): ${measurement}`);
     for (const problem of problems) report(problem);
+    if (requested.has('stale') && !revealedFiles.includes(fixture.outsideArchive)) {
+      report('stale did not invoke revealFile for outside-workspace artifact');
+    }
+    if (requested.has('human gate') && !revealedFiles.includes(join(home, 'workspace/risk', 'trials#1.csv'))) {
+      report('human gate did not invoke revealFile for trials#1.csv');
+    }
+    if (requested.has('session continuation')) {
+      for (const expectedPath of [
+        join(home, 'workspace/risk', 'trials#1.csv'),
+        join(home, 'workspace/risk', 'a%41.txt'),
+        fixture.outsideArchive,
+      ]) {
+        if (!revealedFiles.includes(expectedPath)) {
+          report('session continuation did not invoke revealFile for ' + expectedPath);
+        }
+      }
+    }
     if (requested.has('settings & auto-spawn quota')) {
       const updated = store.getGoal(fixture.spawned.goalId);
       if (updated?.maxAutoSpawns !== 200 || updated.maxConcurrency !== 5 || updated.autoAdvance) {
