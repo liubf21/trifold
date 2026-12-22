@@ -7,7 +7,7 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { TrifoldEventBus } from '../server/src/core/events.ts';
 import { compressedRolloutLines, findAgySessionFile } from '../server/src/harnesses/native-sessions.ts';
-import { claudeMessage } from '../server/src/harnesses/parsers.ts';
+import { claudeMessage, decodeZstdTranscript } from '../server/src/harnesses/parsers.ts';
 import { FRESH_REASONS } from '../shared/types.ts';
 
 const HELP = `Usage: node scripts/run-diagnostics.mjs [--data-dir DIR] [--since TIME] [--until TIME] [--goal ID] [--json]
@@ -23,7 +23,9 @@ Measures waste and lost context from recorded Runs, without calling a model. Nee
 First request      Completed Runs. Share of the first request's context read from cache; under 50% is a miss.
                    Model compares that request with the last one of the session it continues.
 Upstream cards     A card is truncated when the upstream conclusion it was made from is not in it in full.
-                   Caveats are sentences such as "not verified" or "未验证", found by keyword.
+                   textDelivered is the share of the truncated conclusions' characters that reached the card.
+                   endLost counts those without their last 200 characters, where agents mostly write what they did
+                   not check. It does not search for such sentences: keywords missed about half of them.
 Read back          Whether the same Run opened that upstream with read-session.
 Empty conclusions  Completed Runs to check by hand: no reply, a last reply written before the last tool call,
                    or a conclusion under 120 characters. Runs that ended by asking a person are left out.
@@ -43,7 +45,7 @@ try {
 } catch (error) { fail(error.message + '\n\n' + HELP); }
 if (values.help) { console.log(HELP); process.exit(); }
 
-const time = value => value ? Date.parse(value) : NaN;
+const time = value => typeof value === 'number' ? value : value ? Date.parse(value) : NaN;
 for (const name of ['since', 'until']) {
   if (values[name] !== undefined && Number.isNaN(time(values[name]))) fail(`--${name} is not a valid time: ${values[name]}`);
 }
@@ -103,10 +105,9 @@ const facts = memo(run => {
 });
 
 /** Main-session requests a Run sent, oldest first. null: this harness or session leaves no record per request. */
-// ponytail: DSH keeps usage per step in its own session files. Read it once there are enough DSH Runs to compare.
 const requests = memo(run => {
   const path = run.harness === 'agy' ? findAgySessionFile(run.nativeSessionId ?? '')
-    : run.harness === 'claude' || run.harness === 'codex' ? run.nativeSessionPath : null;
+    : ['claude', 'codex', 'dsh'].includes(run.harness) ? run.nativeSessionPath : null;
   if (!path || !existsSync(path)) return null;
   // AGY stamps whole seconds. In a continued session, the second a Run starts in can still hold its upstream's last request.
   const round = run.sessionStrategy === 'fresh' ? Math.floor : Math.ceil;
@@ -114,9 +115,12 @@ const requests = memo(run => {
   const found = [];
   let model = null, total, lines;
   // One damaged or oversized session must not stop the report.
-  try { lines = path.endsWith('.zst') ? [...compressedRolloutLines(path)] : readFileSync(path, 'utf8').split('\n'); } catch { return null; }
+  try {
+    lines = path.endsWith('.zst') ? compressedRolloutLines(path).toArray()
+      : (path.endsWith('.zstd') ? decodeZstdTranscript(readFileSync(path), 256 * 1024 * 1024) : readFileSync(path, 'utf8')).split('\n');
+  } catch { return null; }
   for (const line of lines) {
-    if (!/"(?:usage|token_count|turn_context|input_tokens)"/.test(line)) continue;
+    if (!/"(?:usage|token_count|turn_context|input_tokens|request\/header)"/.test(line)) continue;
     let row;
     try { row = JSON.parse(line); } catch { continue; }
     let input, cached, written = 0;
@@ -133,10 +137,15 @@ const requests = memo(run => {
       total = JSON.stringify(info.total_token_usage);
       cached = info.last_token_usage.cached_input_tokens;
       input = info.last_token_usage.input_tokens - cached;
+    } else if (run.harness === 'dsh') {
+      if (row.type === 'request/header') model = /"model":"([^"]+)"/.exec(line)?.[1] ?? null;
+      if (row.type !== 'assistant/message' && row.type !== 'assistant/attempt') continue;
+      const usage = row.data?.usage ?? row.data?.stream?.findLast(chunk => chunk.type === 'usage')?.usage;
+      ({ inputTokens: input, cacheReadTokens: cached, cacheWriteTokens: written = 0 } = usage ?? {});
     } else {
       ({ input_tokens: input, cache_read_tokens: cached, cache_write_tokens: written = 0, model = null } = row);
     }
-    const at = time(row.timestamp ?? row.created_at);
+    const at = time(row.timestamp ?? row.created_at ?? row.time);
     const context = input + cached + written;
     if (!(at >= from) || at > time(run.endedAt) || !(context > 0)) continue;
     found.push({ at, context, cached, model });
@@ -171,8 +180,18 @@ const firstRequests = runs.filter(r => r.status === 'done').map(run => {
   };
 });
 
-const CAVEAT = /未验证|没有验证|没验证|未核实|没有核实|未运行|没有运行|没跑|未跑|未测|没测|没有测试|未执行|未复现|not run\b|did not run|didn.t run|not verified|unverified|untested|not tested|not checked|did not check|局限|limitation/i;
-const SENTENCE = /(?<=[。！？；])|(?<=[.!?;]) | - |\*\*|(?= #{2,4} )/;
+/** How many characters from the start of a text the card holds, or from its end. */
+function held(card, text, part) {
+  let low = 0, high = text.length;
+  while (low < high) {
+    const middle = Math.ceil((low + high) / 2);
+    if (card.includes(part(text, middle))) low = middle; else high = middle - 1;
+  }
+  return low;
+}
+
+// Agents mostly write what they did not check near the end, so a card without the end has usually lost it.
+const END = 200;
 
 /** The upstream conclusion a card was made from: the latest one before the Run whose opening is on the card. */
 function originalOf(pointId, card, run) {
@@ -190,11 +209,12 @@ const cards = runs.flatMap(run => {
   const lines = new Map(run.compiledPrompt.split('\n').map(line => [/^upstream \| (p_\w+) \| /.exec(line)?.[1], line]));
   return [...lines].filter(([id]) => id && Object.hasOwn(upstreams, id)).map(([upstream, line]) => {
     const original = originalOf(upstream, line, run);
-    const caveats = original?.split(SENTENCE).map(s => s.trim()).filter(s => s.length > 5 && CAVEAT.test(s));
+    const start = original ? held(line, original, (text, n) => text.slice(0, n)) : null;
+    const end = original ? held(line, original, (text, n) => text.slice(text.length - n)) : null;
     return {
       runId: run.id, upstreamPointId: upstream, strategy: strategyOf(run),
       truncated: original ? !line.includes(original) : null, originalLength: original?.length ?? null,
-      caveats: caveats?.length ?? null, caveatsDelivered: caveats?.filter(s => line.includes(s)).length ?? null,
+      delivered: original ? Math.min(start + end, original.length) : null, endDelivered: original ? end >= Math.min(END, original.length) : null,
       readBack: facts(run)?.reads.has(upstream) ?? null,
     };
   });
@@ -220,10 +240,11 @@ const report = {
   }),
   cards: {
     byStrategy: byStrategy(rows => {
-      const lossy = rows.filter(c => c.truncated && c.caveats);
-      const lost = lossy.filter(c => !c.caveatsDelivered);
-      return { cards: rows.length, truncated: count(rows, c => c.truncated), unknown: count(rows, c => c.truncated === null),
-        truncatedWithCaveats: lossy.length, noCaveatDelivered: lost.length, noCaveatDeliveredButReadBack: count(lost, c => c.readBack) };
+      const short = rows.filter(c => c.truncated), sum = key => short.reduce((total, c) => total + c[key], 0);
+      const lost = short.filter(c => !c.endDelivered);
+      return { cards: rows.length, truncated: short.length, unknown: count(rows, c => c.truncated === null),
+        textDelivered: short.length ? sum('delivered') / sum('originalLength') : null,
+        endLost: lost.length, endLostButReadBack: count(lost, c => c.readBack) };
     }),
     originalLength: [['truncated', cut], ['complete', whole]].map(([card, rows]) => {
       const lengths = rows.map(c => c.originalLength);
@@ -262,7 +283,7 @@ if (values.json) {
   const percent = rate => rate === null ? null : Math.round(rate * 100) + '%';
   console.log(`${report.runs} runs` + (report.stillRunning ? `, ${report.stillRunning} still running and left out` : ''));
   table('First request: cache misses (completed runs)', report.firstRequest.map(({ medianHitRate, ...row }) => ({ ...row, medianHitRate: percent(medianHitRate) })));
-  table('Upstream cards', report.cards.byStrategy);
+  table('Upstream cards', report.cards.byStrategy.map(({ textDelivered, ...row }) => ({ ...row, textDelivered: row.truncated ? percent(textDelivered) : '' })));
   table('Length of the upstream conclusion, in characters', report.cards.originalLength);
   table('Read back in the same run', report.readBack);
   const { candidates, completedRuns, unknown } = report.emptyConclusions;

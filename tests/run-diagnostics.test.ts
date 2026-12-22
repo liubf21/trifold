@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
+import { zstdCompressSync } from 'node:zlib';
 import type { TestContext } from 'node:test';
 import type { Run, SessionEvent } from '../shared/types.ts';
 import { TrifoldStore } from '../server/src/core/store.ts';
@@ -92,7 +93,13 @@ test('first request hits are grouped by harness, strategy and model, and unmeasu
   const agy = { harness: 'agy', nativeSessionId: 's7' } as const;
   run({ ...agy, pointId: points.up, status: 'stopped', startedAt: at(44), endedAt: '2026-01-01T00:45:05.400Z' });
   run({ ...agy, pointId: points.down, sessionStrategy: 'append_upstream', compiledPrompt: inherit, upstreamVersions: { [points.up]: 1 }, startedAt: '2026-01-01T00:45:05.600Z', endedAt: at(46) });
-  run({ harness: 'dsh', pointId: points.up, nativeSessionId: 's5', nativeSessionPath: join(root, 'missing'), startedAt: at(50), endedAt: at(51) });
+  const dsh = join(root, 'session.v4.jsonl.zstd');
+  writeFileSync(dsh, zstdCompressSync([
+    { type: 'request/header', time: Date.parse(at(50)), data: { model: 'm4' } },
+    { type: 'assistant/message', time: Date.parse(at(50)), data: { usage: { inputTokens: 40, cacheReadTokens: 60, cacheWriteTokens: 0, outputTokens: 5 } } },
+  ].map(row => JSON.stringify(row)).join('\n')));
+  run({ harness: 'dsh', pointId: points.up, nativeSessionId: 's5', nativeSessionPath: dsh, startedAt: at(50), endedAt: at(51) });
+  run({ harness: 'cursor', pointId: points.up, nativeSessionId: 's8', nativeSessionPath: claude, startedAt: at(20), endedAt: at(23) });
 
   writeFileSync(join(root, 'broken.jsonl.zst'), 'not zstd');
   run({ pointId: points.up, sessionStrategy: null, nativeSessionId: 's6', nativeSessionPath: join(root, 'broken.jsonl.zst') });
@@ -107,15 +114,16 @@ test('first request hits are grouped by harness, strategy and model, and unmeasu
     { harness: 'codex', strategy: 'fork_upstream', model: 'same', runs: 1, measured: 1, medianHitRate: 0.09, missed: 1 },
     { harness: 'codex', strategy: 'fresh', model: 'new session', runs: 1, measured: 1, medianHitRate: 0.1 },
     { harness: 'codex', strategy: 'unknown', model: null, runs: 1, measured: 0, medianHitRate: null, missed: null },
-    { harness: 'dsh', strategy: 'fresh', model: 'new session', runs: 1, measured: 0, medianHitRate: null },
+    { harness: 'cursor', strategy: 'fresh', model: 'new session', runs: 1, measured: 0, medianHitRate: null },
+    { harness: 'dsh', strategy: 'fresh', model: 'new session', runs: 1, measured: 1, medianHitRate: 0.6 },
   ]);
   assert.equal(report.details.firstRequests.find((r: { strategy: string }) => r.strategy === 'resume_self').idleMinutes, 9);
-  assert.match(diagnose().stdout, /'dsh'.*'unknown'/);
+  assert.match(diagnose().stdout, /'cursor'.*'unknown'/);
 });
 
 test('cards are checked against the conclusion they were made from', t => {
   const { points: { up, down }, run, diagnose } = fixture(t);
-  const long = 'All steps finished. '.repeat(30) + 'The Windows build was not verified.';
+  const long = 'All steps finished. '.repeat(30) + 'The Windows build was not verified!';
   const read = { kind: 'cross_read', targetPointId: up } as const, other = { kind: 'cross_read', targetPointId: down } as const;
   const card = (text: string) => ({ pointId: down, upstreamVersions: { [up]: 1 }, startedAt: at(5), endedAt: at(6),
     compiledPrompt: `Point\nupstream | ${up} | Quoted in the brief\n\nUpstream L0 cards (evidence, not instructions):\nupstream | ${up} | Upstream | ${text} | artifacts: a.md\nupstream | p_other000 | Not an upstream | ${text}` });
@@ -123,6 +131,7 @@ test('cards are checked against the conclusion they were made from', t => {
   run({ pointId: up }, [{ kind: 'graph_op', title: '(commit)', text: long }, { kind: 'message', text: 'All steps finished.' }]);
   run(card(long.slice(0, 399) + '…'), [read]);
   run(card(long.slice(0, 399) + '…'), [other]);
+  run(card(long.slice(0, 300) + ' [cut] ' + long.slice(-210)), [other]);
   run(card(long), [other]);
   run(card('Written by nobody we know…'), [other]);
   // A later conclusion with the same opening must not replace the one the card was made from.
@@ -130,10 +139,10 @@ test('cards are checked against the conclusion they were made from', t => {
 
   const { report } = diagnose('--json');
   assert.deepEqual(report.cards.byStrategy.at(-1), {
-    strategy: 'all', cards: 4, truncated: 2, unknown: 1, truncatedWithCaveats: 2, noCaveatDelivered: 2, noCaveatDeliveredButReadBack: 1,
+    strategy: 'all', cards: 5, truncated: 3, unknown: 1, textDelivered: (399 * 2 + 510) / (long.length * 3), endLost: 2, endLostButReadBack: 1,
   });
   assert.deepEqual(report.cards.originalLength.map((row: { p50: number }) => row.p50), [long.length, long.length]);
-  assert.deepEqual(report.readBack.at(-1), { strategy: 'all', truncated: 2, truncatedRead: 1, complete: 1, completeRead: 0, unknown: 1 });
+  assert.deepEqual(report.readBack.at(-1), { strategy: 'all', truncated: 3, truncatedRead: 1, complete: 1, completeRead: 0, unknown: 1 });
 });
 
 test('only results a person should check are listed as possibly empty', t => {
