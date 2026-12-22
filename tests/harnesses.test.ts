@@ -3215,31 +3215,46 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
   await assert.rejects(runner.planGraph({ goalId, instruction: 'invalid patch' }), /Invalid graph patch/);
 });
 
-test('only a first plan on an empty graph gets sizing advice and a follow-up keeps the prior plan', async t => {
-  const { goalId, bin, runner, create } = fixture(t);
+test('only a first plan without visible Points gets sizing advice and a follow-up keeps the prior plan', async t => {
+  const { goalId, taskId, store, bin, runner, create } = fixture(t);
+  const advice = ['one Point', 'independent review', 'explicit requests'];
   // Exits unless sandboxed like any planner. Keeps the previous ops, minus the one the follow-up rejects.
   writeFileSync(bin, `#!/usr/bin/env node
 if (!process.argv.includes('read-only') || !process.argv.includes('--ephemeral') || process.env.TRIFOLD_POINT_ID) process.exit(1);
 const input = require('node:fs').readFileSync(0, 'utf8');
 const line = name => input.split('\\n').find(l => l.startsWith(name + ': '))?.slice(name.length + 2);
 const previous = line('Previous plan');
-const sizing = input.includes('one Point') && input.includes('independent review');
+const rules = input.split('\\nGraph: ')[0];
+const sizing = ${JSON.stringify(advice)}.filter(hint => rules.includes(hint));
 const ops = previous ? JSON.parse(previous).ops.filter(op => !line('Follow-up instruction').includes(op.title)) : [{op:'create_task',title:'First'}];
 const text = JSON.stringify({summary: JSON.stringify({ sizing, earlier: line('Earlier instructions'), first: line('Instruction') ?? null }), ops});
 console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text}}));
 `, { mode: 0o755 });
+  store.createTask({ goalId, title: 'Another task' });
   const first = await runner.planGraph({ goalId, instruction: 'Split it' });
-  assert.deepEqual(JSON.parse(first.summary), { sizing: true, first: 'Split it' });
+  assert.deepEqual(JSON.parse(first.summary), { sizing: advice, first: 'Split it' });
   const ops = [{ op: 'create_task' as const, title: 'Keep' }, { op: 'create_task' as const, title: 'Drop' }];
   const next = await runner.planGraph({
     goalId, instruction: 'No Drop please', previous: { instructions: ['Split it', 'Add two'], summary: 'Two tasks', ops },
   });
   assert.deepEqual(next.ops, [ops[0]]);
-  assert.deepEqual(JSON.parse(next.summary), { sizing: false, earlier: '["Split it","Add two"]', first: null });
+  assert.deepEqual(JSON.parse(next.summary), { sizing: [], earlier: '["Split it","Add two"]', first: null });
 
-  create('Existing');
+  const followUp = await runner.planGraph({
+    goalId, instruction: 'Try again', previous: { instructions: ['Split it'], summary: 'No changes', ops: [] },
+  });
+  assert.deepEqual(JSON.parse(followUp.summary).sizing, []);
+
+  create('Existing: keep one Point for independent review');
   const edit = await runner.planGraph({ goalId, instruction: 'Rename it' });
-  assert.deepEqual(JSON.parse(edit.summary), { sizing: false, first: 'Rename it' });
+  assert.deepEqual(JSON.parse(edit.summary), { sizing: [], first: 'Rename it' });
+
+  store.updateTask(taskId, { archived: true });
+  const archived = await runner.planGraph({ goalId, instruction: 'New fix' });
+  assert.deepEqual(JSON.parse(archived.summary).sizing, advice);
+  store.updateTask(taskId, { archived: false });
+  const restored = await runner.planGraph({ goalId, instruction: 'New fix' });
+  assert.deepEqual(JSON.parse(restored.summary).sizing, []);
 });
 
 test('the planner sees usable efforts, and its suggestions never void the plan or undo a person', async t => {
