@@ -1,3 +1,4 @@
+import './clean-env.ts';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
 import { EventEmitter, once } from 'node:events';
@@ -13,9 +14,9 @@ import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { Worker } from 'node:worker_threads';
 import { isActiveHumanGate } from '../shared/human-gate.ts';
-import { HARNESSES } from '../shared/types.ts';
+import { CURSOR_AUTO, effortForAll, HARNESSES, resolveModelChoice } from '../shared/types.ts';
 import type {
-  GoalRemoteConfig, NativeSessionSummary, Point, PointConclusion, PointDecision, Run, SessionEvent, SshTestResult,
+  GoalRemoteConfig, HarnessKind, HarnessStatus, NativeSessionSummary, Point, PointConclusion, PointDecision, ReasoningEffort, Run, SessionEvent, SshTestResult,
 } from '../shared/types.ts';
 import { createRequestHandler, PickerUnavailableError, type PickDirectoryResult } from '../server/src/api/router.ts';
 import { ensureStarterGoal } from '../server/src/api/seed.ts';
@@ -3873,7 +3874,8 @@ test('operator CLI covers editing, effort, settings, guarded deletion and worker
   await cli('move', fork.id, '--goal', other.id);
   assert.equal(store.getPoint(fork.id)?.goalId, other.id);
   await request('PATCH', 'points/' + id, { effort: 'unknown' }, 400);
-  await request('PATCH', 'points/' + id, { harness: 'cursor', effort: 'low' }, 400);
+  assert.equal((await request('PATCH', 'points/' + id, { harness: 'cursor', effort: 'low' })).point.effort, 'low');
+  await request('PATCH', 'points/' + id, { harness: 'codex' });
   assert.equal((await cli('edit', id, '--harness', 'cursor')).point.effort, null);
   assert.equal((await cli('settings', '--effort', 'medium')).settings.defaultEffort, 'medium');
   await assert.rejects(cli('delete', task.id), { code: 3 });
@@ -3900,7 +3902,7 @@ test('a Point keeps its own effort through the API, patches, forks and migration
   applyGraphPatch(store, goalId, [{ op: 'update_point', pointId: point.id, effort: 'max' }]);
   assert.deepEqual([store.getPoint(point.id)?.effort, store.getPoint(point.id)?.version], ['max', point.version]);
   assert.equal(graphPatchProblem([{ op: 'update_point', pointId: point.id, effort: null }]), null);
-  assert.match(graphPatchProblem([{ op: 'update_point', pointId: point.id, effort: 'huge' }])!, /operation 1: effort must be one of low, /);
+  assert.match(graphPatchProblem([{ op: 'update_point', pointId: point.id, effort: 'huge' }])!, /operation 1: effort must be one of off, none, /);
   assert.equal((await request('PATCH', `points/${point.id}`, { effort: null })).point.effort, null);
 
   const dir = mkdtempSync(join(tmpdir(), 'trifold-effort-'));
@@ -3916,6 +3918,154 @@ test('a Point keeps its own effort through the API, patches, forks and migration
   assert.equal(migrated.getPoint(id)?.effort, null);
   assert.equal(migrated.updatePoint(id, { effort: 'high' })?.effort, 'high');
   migrated.close();
+});
+
+test('the model and effort of a run come from the run, the Point, the settings, then the CLI', () => {
+  const status = (kind: HarnessKind, more: Partial<HarnessStatus>): HarnessStatus => ({
+    kind, available: true, binaryPath: null, version: null, defaultModel: '', defaultEffort: 'none', efforts: [], models: [], ...more,
+  });
+  const none = { defaultModels: {}, defaultEfforts: {} };
+  const codex = status('codex', {
+    currentModel: 'big', currentEffort: 'medium',
+    modelEfforts: { big: ['low', 'medium', 'high'], small: ['high', 'max'], plain: [] },
+  });
+  const pick = (...args: Parameters<typeof resolveModelChoice>) => {
+    const { model, effort } = resolveModelChoice(...args);
+    return [model, effort];
+  };
+  const settings = { defaultModels: { codex: 'small' }, defaultEfforts: { codex: 'max' as const } };
+  const point = { harness: 'codex' as const, model: null, effort: 'low' as const };
+  assert.deepEqual(pick('codex', codex, none), ['big', 'medium']);
+  assert.deepEqual(pick('codex', codex, settings), ['small', 'max']);
+  assert.deepEqual(pick('codex', codex, settings, point), ['small', 'high'], 'below the lowest level, use the lowest');
+  assert.deepEqual(pick('codex', codex, settings, { ...point, model: 'big', effort: 'max' }), ['big', 'high'], 'missing level, next lower');
+  assert.deepEqual(pick('codex', codex, settings, point, { model: 'big' }), ['big', 'low'], 'each field on its own');
+  assert.deepEqual(pick('codex', codex, settings, { ...point, harness: 'claude' }), ['small', 'max'], 'another harness');
+  assert.deepEqual(pick('codex', codex, settings, { ...point, model: 'default' }), ['big', 'low'], 'an older default is the CLI choice');
+  assert.deepEqual(resolveModelChoice('codex', codex, none, null, { model: 'plain' }), { model: 'plain', effort: null, efforts: [] });
+  assert.deepEqual(resolveModelChoice('codex', codex, none, null, { model: 'unlisted' }), { model: 'unlisted', effort: 'medium', efforts: null });
+  assert.deepEqual(resolveModelChoice('claude', undefined, none), { model: null, effort: 'high', efforts: null });
+
+  const cursor = status('cursor', {
+    currentModel: CURSOR_AUTO, modelEfforts: { [CURSOR_AUTO]: [], one: ['none', 'low', 'high'] }, modelDefaultEfforts: { one: 'low' },
+  });
+  assert.deepEqual(pick('cursor', cursor, none), [CURSOR_AUTO, null]);
+  assert.deepEqual(pick('cursor', cursor, none, null, { model: 'one' }), ['one', 'low']);
+  assert.deepEqual(pick('cursor', cursor, none, null, { model: 'one', effort: 'none' }), ['one', 'none'], 'none is a level here');
+  assert.deepEqual(pick('cursor', { ...cursor, currentModel: 'two', currentEffort: 'high' }, none, null, { model: 'one' }), ['one', 'low']);
+  assert.deepEqual(pick('cursor', { ...cursor, currentModel: 'one' }, { defaultModels: { cursor: CURSOR_AUTO }, defaultEfforts: {} }),
+    [CURSOR_AUTO, null], 'Auto is a choice of its own');
+  assert.deepEqual(pick('cursor', cursor, none, null, { model: 'one-high-odd', effort: 'low' }), ['one-high-odd', null]);
+
+  const agy = status('agy', { modelEfforts: { base: ['low', 'medium', 'high'], 'solo-max': [] } });
+  const old = { defaultModels: { agy: 'base-medium' }, defaultEfforts: {} };
+  assert.deepEqual(pick('agy', agy, old), ['base', 'medium']);
+  assert.deepEqual(pick('agy', agy, { ...old, defaultEfforts: { agy: 'high' } }), ['base', 'high']);
+  assert.deepEqual(pick('agy', agy, old, { harness: 'agy', model: 'base-low', effort: null }), ['base', 'low']);
+  assert.deepEqual(pick('agy', agy, old, null, { model: 'solo-max' }), ['solo-max', null], 'a listed name is not split');
+  assert.deepEqual(pick('agy', undefined, old), ['base-medium', 'medium'], 'without the list the name stays whole');
+
+  assert.deepEqual(effortForAll('xhigh', [codex, cursor, agy, status('dsh', {
+    currentModel: 'deep', modelEfforts: { deep: ['off', 'low', 'high', 'max'] },
+  })], none), { agy: 'xhigh', claude: 'xhigh', codex: 'high', dsh: 'high' });
+});
+
+test('effort settings are kept per harness and set all at once', async t => {
+  const { store, runner, request } = apiFixture(t);
+  t.mock.method(runner, 'detectHarnesses', async () => [
+    { kind: 'cursor', currentModel: CURSOR_AUTO, modelEfforts: { [CURSOR_AUTO]: [], one: ['low', 'high'] } },
+    { kind: 'dsh', currentModel: 'deep', modelEfforts: { deep: ['off', 'low', 'high', 'max'] } },
+  ] as unknown as HarnessStatus[]);
+  const patch = async (body: object, status?: number) => (await request('PATCH', 'settings', body, status)).settings;
+  assert.deepEqual(store.getSettings().defaultEfforts, {}, 'a level nobody set is not a setting');
+  assert.deepEqual((await patch({ defaultEfforts: { dsh: 'off' } })).defaultEfforts, { dsh: 'off' });
+  const all = { agy: 'medium', claude: 'medium', codex: 'medium', cursor: 'medium', dsh: 'medium' };
+  assert.deepEqual((await patch({ defaultEffort: 'medium' })).defaultEfforts, all);
+  assert.deepEqual((await patch({ defaultEfforts: { codex: 'max', agy: null } })).defaultEfforts,
+    { claude: 'medium', codex: 'max', cursor: 'medium', dsh: 'medium' }, 'a cleared harness does not fall back to the last level for all');
+  assert.deepEqual((await patch({ defaultEffort: 'xhigh', defaultEfforts: { dsh: 'off' } })).defaultEfforts,
+    { agy: 'xhigh', claude: 'xhigh', codex: 'xhigh', cursor: 'xhigh', dsh: 'off' }, 'one named in the same request wins');
+  const before = store.getSettings();
+  await patch({ defaultEffort: 'off' }, 400);
+  for (const defaultEfforts of [[], 'low', { codex: 'huge' }, { unknown: 'low' }]) await patch({ defaultHarness: 'agy', defaultEfforts }, 400);
+  assert.throws(() => store.updateSettings({ defaultHarness: 'agy', defaultEfforts: { codex: 'huge' as 'low' } }));
+  assert.deepEqual(store.getSettings(), before);
+});
+
+test('setting the effort before or after the model gives the same result', async t => {
+  const { goalId, task, runner, request } = apiFixture(t);
+  const statuses = [
+    { kind: 'cursor', currentModel: CURSOR_AUTO, modelEfforts: { [CURSOR_AUTO]: [], one: ['low', 'medium', 'high'] }, modelDefaultEfforts: { one: 'high' } },
+    { kind: 'agy', currentModel: 'short', modelEfforts: { short: ['low', 'high'], long: ['low', 'high', 'xhigh'] } },
+  ] as unknown as HarnessStatus[];
+  t.mock.method(runner, 'detectHarnesses', async () => statuses);
+  for (const [kind, start, model, effort] of [['cursor', CURSOR_AUTO, 'one', 'medium'], ['agy', 'short', 'long', 'xhigh']] as const) {
+    const status = statuses.find(s => s.kind === kind);
+    const setModel = { defaultModels: { [kind]: model } };
+    for (const setEffort of [{ defaultEffort: effort }, { defaultEfforts: { [kind]: effort } }]) {
+      for (const steps of [[setEffort, setModel], [setModel, setEffort]]) {
+        await request('PATCH', 'settings', { defaultModels: { [kind]: start }, defaultEfforts: { [kind]: null } });
+        let settings;
+        for (const step of steps) ({ settings } = await request('PATCH', 'settings', step));
+        assert.deepEqual(resolveModelChoice(kind, status, settings), { model, effort, efforts: status!.modelEfforts![model] }, JSON.stringify(steps));
+      }
+    }
+    for (const steps of [[{ effort }, { model }], [{ model }, { effort }]]) {
+      let { point } = await request('POST', `goals/${goalId}/points`, { taskId: task.id, title: kind, harness: kind, model: start }, 201);
+      for (const step of steps) ({ point } = await request('PATCH', 'points/' + point.id, step));
+      assert.equal(resolveModelChoice(kind, status, undefined, point).effort, effort, JSON.stringify(steps));
+    }
+  }
+});
+
+test('a database from before per-harness effort keeps what its runs really used', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'trifold-model-effort-'));
+  const old = new TrifoldStore(dir);
+  const goal = old.createGoal({ title: 'Old', cwd: dir });
+  const taskId = old.createTask({ goalId: goal.id, title: 'T' }).id;
+  const point = (model: string | null, effort: ReasoningEffort | null, harness: HarnessKind = 'agy') =>
+    old.createPoint({ goalId: goal.id, taskId, title: 'P', prompt: 'P', harness, model, effort }).point.id;
+  const [suffixed, plain, codex] = [point('base-low', 'high'), point('base', 'high'), point('base-low', 'high', 'codex')];
+  const [inherits, other, neither] = [point(null, 'high'), point('other', null), point(null, null)];
+  const run = old.createRun({ pointId: codex, goalId: goal.id, harness: 'codex', model: 'default', mode: 'fresh', eventsPath: 'e', compiledPrompt: '' });
+  old.close();
+  const edit = (sql: string) => {
+    const db = new DatabaseSync(join(dir, 'trifold.sqlite'));
+    db.exec(sql);
+    db.close();
+  };
+  edit(`ALTER TABLE points DROP COLUMN effortIgnored; ALTER TABLE runs DROP COLUMN effort;
+    INSERT INTO settings VALUES ('defaultEffort', 'xhigh', ''), ('defaultModels', '{"agy":"base-medium"}', '')`);
+
+  let store = new TrifoldStore(dir);
+  t.after(() => {
+    // Windows cannot remove a database that is still open.
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  assert.deepEqual(store.getSettings().defaultEfforts, { claude: 'xhigh', codex: 'xhigh' }, 'the AGY model name had its own');
+  assert.deepEqual([suffixed, plain, codex].map(id => store.getPoint(id)!.effort), [null, 'high', 'high']);
+  assert.equal(store.getPoint(suffixed)!.model, 'base-low');
+  assert.deepEqual([store.getRun(run.id)!.model, store.getRun(run.id)!.effort], ['default', null]);
+  assert.equal(store.updateRun(run.id, { model: 'seen', effort: 'low' })?.effort, 'low');
+  assert.equal(store.updatePoint(suffixed, { title: 'Renamed' })!.effort, null);
+  assert.equal(store.updatePoint(suffixed, { effort: 'high' })!.effort, 'high', 'an effort set now takes effect');
+  store.updateSettings({ defaultEfforts: { claude: 'low' } });
+  store.close();
+  store = new TrifoldStore(dir);
+  assert.equal(store.getPoint(suffixed)!.effort, 'high');
+  assert.deepEqual(store.getSettings().defaultEfforts, { claude: 'low', codex: 'xhigh' });
+  // AGY as before: its name's effort is for that model only, and won over the Point's own.
+  const agy = { kind: 'agy', modelEfforts: { base: ['low', 'medium', 'high', 'xhigh'], other: ['low', 'high', 'xhigh'] } } as unknown as HarnessStatus;
+  const used = (id: string) => { const { model, effort } = resolveModelChoice('agy', agy, store.getSettings(), store.getPoint(id)); return [model, effort]; };
+  assert.deepEqual([used(inherits), used(other), used(neither)], [['base', 'medium'], ['other', 'xhigh'], ['base', 'medium']]);
+  store.updatePoint(inherits, { effort: 'low' });
+  store.updateSettings({ defaultEfforts: { agy: 'high' } });
+  assert.deepEqual([used(inherits), used(other), used(neither)], [['base', 'low'], ['other', 'high'], ['base', 'high']]);
+  store.close();
+  edit("DELETE FROM settings WHERE key IN ('defaultEffort', 'defaultEfforts')");
+  store = new TrifoldStore(dir);
+  assert.deepEqual(store.getSettings().defaultEfforts, {}, 'the built-in high is not a level anyone set');
 });
 
 test('POST /api/server/reload returns 501 without supervision, drains synchronously when supervised, and refuses shutdown', async t => {

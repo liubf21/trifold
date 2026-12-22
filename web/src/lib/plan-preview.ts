@@ -65,7 +65,8 @@ export function previewGraph(
     } else if (op.op === 'update_point') {
       const { op: _, pointId, ...fields } = op;
       next.points = next.points.map(p => p.id === pointId
-        ? { ...p, ...(p.lockedByHuman ? { ...fields, title: p.title, prompt: p.prompt } : fields) } : p);
+        // A model and an effort belong to their harness, as on the server.
+        ? { ...p, ...(fields.harness && fields.harness !== p.harness && { model: null, effort: null }), ...(p.lockedByHuman ? { ...fields, title: p.title, prompt: p.prompt } : fields) } : p);
       next.changed.add(pointId);
     } else if (op.op === 'add_edge') {
       link(op.fromPointId, op.toPointId);
