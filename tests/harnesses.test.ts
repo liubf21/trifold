@@ -2185,6 +2185,129 @@ send({event:'result',result:{status:'SUCCESS',response:'Step 1\\nStep 2\\nExtra'
   assert.equal(extra.point.conclusion?.summary, 'Step 1\nStep 2\nExtra');
 });
 
+test('a run that ends on a tool call keeps its text and asks a person whether that is the result', { timeout: 30000 }, async t => {
+  const { goalId, taskId, store, bus, bin, runner, apiUrl } = await httpFixture(t);
+  isolateHome(t, store.dataDir);
+  for (const name of ['AGY', 'CLAUDE', 'DSH', 'CURSOR']) setEnv(t, `TRIFOLD_${name}_BIN`, bin);
+  store.updateSettings({ permissionMode: 'full-access' });
+  const runCase = async (harness: HarnessKind, rows: unknown[], call?: { path: string; body: object }) => {
+    writePortableNodeStub(bin, `
+if (process.argv[2] === '--version') { console.log('0.3.0-rc.2'); process.exit(0); }
+if (process.argv[2] === '--help') { console.log('Cursor Agent --print --output-format stream-json --sandbox --mode --resume'); process.exit(0); }
+const rows = ${JSON.stringify(rows)}, call = ${JSON.stringify(call ?? null)};
+const { TRIFOLD_API_URL, TRIFOLD_POINT_ID, TRIFOLD_RUN_ID } = process.env;
+(async () => {
+  for (const row of rows) console.log(JSON.stringify(row));
+  if (!call) return;
+  const res = await fetch(TRIFOLD_API_URL + '/api/points/' + TRIFOLD_POINT_ID + '/agent/' + call.path, {
+    method: 'POST', body: JSON.stringify({ ...call.body, runId: TRIFOLD_RUN_ID }),
+  });
+  if (!res.ok) process.exitCode = 1;
+})();
+`);
+    const { point } = store.createPoint({ goalId, taskId, title: harness, prompt: 'Review', harness });
+    const { run } = await runner.startPointRun({ pointId: point.id });
+    while (runner.getLiveRunIds().length) await new Promise(resolve => setTimeout(resolve, 10));
+    return { run: store.getRun(run.id)!, point: store.getPoint(point.id)!, events: bus.readSessionEvents(run.eventsPath) };
+  };
+
+  const agyInit = { event: 'init', conversation_id: 'agy-reply', init: {} };
+  const agyStep = (step_index: number, state: string, step_type: string, rest: object = {}) =>
+    ({ event: 'step_update', step_update: { step_index, state, step_type, ...rest } });
+  const agyTool = (index: number, state: string, info: object = {}) =>
+    agyStep(index, state, 'tool', { tool_name: 'run_command', tool_info: { name: 'run_command', parameters: { CommandLine: 'npm test' }, ...info } });
+  // AGY ends the turn at a refused permission, exits 0 and reports SUCCESS with the earlier progress as `response`.
+  const refused = [
+    agyInit, agyStep(1, 'DONE', 'agent_response', { text_delta: 'Reading the diff.\n' }),
+    agyTool(2, 'ACTIVE'), agyTool(2, 'DONE', { output: 'ok' }), agyStep(3, 'DONE', 'agent_response'),
+    agyTool(4, 'ACTIVE'), agyTool(4, 'ERROR', { error: { type: 'TOOL_ERROR', message: 'user denied permission to run command' } }),
+    { event: 'result', result: { status: 'SUCCESS', response: 'Reading the diff.\n', denied_actions: [{ action: 'command' }] } },
+  ];
+  const claudeRows = (last: string) => [
+    { type: 'system', subtype: 'init', session_id: 'claude-reply', model: 'stub' },
+    { type: 'assistant', message: { content: [{ type: 'text', text: 'Reading the diff.' }, { type: 'tool_use', id: 't1', name: 'Bash', input: { command: 'npm test' } }] } },
+    { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }] } },
+    ...(last ? [{ type: 'assistant', message: { content: [{ type: 'text', text: last }] } }] : []),
+    { type: 'result', subtype: 'success', is_error: false, result: last },
+  ];
+  const codexSay = (text: string, phase?: string) => ({ type: 'item.completed', item: { type: 'agent_message', text, phase } });
+  const codexTool = ['started', 'completed'].map(state =>
+    ({ type: 'item.' + state, item: { type: 'command_execution', command: 'npm test', aggregated_output: 'ok', status: state } }));
+  const codexStart = { type: 'thread.started', thread_id: 'codex-reply' }, codexEnd = { type: 'turn.completed', usage: {} };
+
+  // DSH repeats its last text as the final one. Cursor joins every text of the turn.
+  const dshRows = [
+    { type: 'session', sessionId: 'dsh-reply' }, { type: 'text', text: 'Reading the diff.' },
+    { type: 'tool_call', callId: '1', tool: 'bash', input: {} }, { type: 'tool_result', callId: '1', status: 'completed', result: 'ok' },
+    { type: 'final', sessionId: 'dsh-reply', reason: { kind: 'completed' }, text: 'Reading the diff.' },
+  ];
+  const cursorRows = [
+    { type: 'system', subtype: 'init' }, { type: 'assistant', message: { content: [{ type: 'text', text: 'Reading the diff.' }] } },
+    ...['started', 'completed'].map(subtype => ({ type: 'tool_call', subtype, tool_call: { shellToolCall: { args: {}, result: {} } } })),
+    { type: 'result', subtype: 'success', is_error: false, result: 'Reading the diff.' },
+  ].map(row => ({ session_id: 'cursor-reply', ...row }));
+
+  for (const [harness, rows] of [
+    ['dsh', dshRows],
+    ['cursor', cursorRows],
+    ['agy', refused],
+    ['claude', claudeRows('')],
+    ['codex', [codexStart, codexSay('Reading the diff.', 'commentary'), ...codexTool, codexSay('', 'final_answer'), codexEnd]],
+    // Codex names its progress text, so no tool call has to follow it.
+    ['codex', [codexStart, ...codexTool, codexSay('Tests ran.', 'commentary'), codexSay('', 'final_answer'), codexEnd]],
+    // An older Codex sends no phase.
+    ['codex', [codexStart, codexSay('Reading the diff.'), ...codexTool, codexEnd]],
+  ] as const) {
+    const { run, point } = await runCase(harness, [...rows]);
+    assert.deepEqual([run.status, run.error, point.status], ['done', null, 'needs_human'], harness);
+    const text = point.conclusion!.summary;
+    assert.match(text, /^(Reading the diff|Tests ran)\.$/, harness);
+    assert.equal(point.pendingQuestion?.runId, run.id);
+    assert.ok(point.pendingQuestion.question.endsWith(text), harness);
+    // Nothing is settled yet, so later work neither starts nor goes stale.
+    assert.equal(point.version, 1);
+  }
+
+  const { events, point: open } = await runCase('agy', refused);
+  assert.deepEqual(events.filter(e => e.kind === 'tool_result').map(e => [e.status, e.text]),
+    [['ok', 'ok'], ['error', 'user denied permission to run command']]);
+  const answer = (id: string, body: object) =>
+    fetch(`${apiUrl}/api/points/${id}/answer`, { method: 'POST', body: JSON.stringify(body) });
+  assert.equal((await answer(open.id, { answer: 'Use this text as the result', rerunPoint: false })).status, 200);
+  assert.deepEqual([store.getPoint(open.id)?.status, store.getPoint(open.id)?.conclusion?.summary], ['done', 'Reading the diff.']);
+
+  // The other answer continues the same session.
+  const { point: again } = await runCase('codex', [codexStart, codexSay('Reading the diff.', 'commentary'), codexEnd]);
+  writePortableNodeStub(bin, `
+if (!process.argv.includes('resume') || !process.argv.includes('codex-reply')) process.exit(2);
+console.log(JSON.stringify({ type: 'thread.started', thread_id: 'codex-reply' }));
+console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'LGTM', phase: 'final_answer' } }));
+`);
+  assert.equal((await answer(again.id, { answer: 'Continue', rerunPoint: true })).status, 200);
+  while (runner.getLiveRunIds().length) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.deepEqual([store.getPoint(again.id)?.status, store.getPoint(again.id)?.conclusion?.summary], ['done', 'LGTM']);
+
+  // Short replies count, also when a background tool finishes while or after they are written.
+  for (const [harness, rows] of [
+    ['agy', [agyInit, agyTool(1, 'ACTIVE'), agyStep(2, 'ACTIVE', 'agent_response', { text_delta: 'LG' }), agyTool(1, 'DONE', { output: 'ok' }),
+      agyStep(2, 'DONE', 'agent_response', { text_delta: 'TM' }), { event: 'result', result: { status: 'SUCCESS', response: 'LGTM' } }]],
+    ['claude', claudeRows('LGTM')],
+    // A background subagent can go on after the main agent has replied.
+    ['claude', [...claudeRows('LGTM'), { type: 'assistant', parent_tool_use_id: 't1', message: { content: [{ type: 'tool_use', id: 't2', name: 'Bash', input: {} }] } }]],
+    ['codex', [codexStart, codexTool[0], codexSay('LGTM', 'final_answer'), codexTool[1], codexEnd]],
+    ['codex', [codexStart, ...codexTool, codexSay('LGTM'), codexEnd]],
+  ] as const) {
+    const { run, point } = await runCase(harness, [...rows]);
+    assert.deepEqual([run.status, run.error, point.status, point.conclusion?.summary], ['done', null, 'done', 'LGTM'], harness);
+  }
+
+  // A committed conclusion or an open question already settles the Point.
+  const committed = await runCase('agy', refused, { path: 'commit', body: { summary: 'Approved' } });
+  assert.deepEqual([committed.run.status, committed.point.status, committed.point.conclusion?.summary], ['done', 'done', 'Approved']);
+  const asked = await runCase('agy', refused, { path: 'ask-human', body: { question: 'Run it outside the sandbox?' } });
+  assert.deepEqual([asked.run.status, asked.point.status, asked.point.pendingQuestion?.question], ['done', 'needs_human', 'Run it outside the sandbox?']);
+});
+
 test('Claude multi-block assistant answers preserve full conclusion while deduplicating result', async t => {
   const { goalId, taskId, store, bus, bin, runner } = fixture(t, 'TRIFOLD_CLAUDE_BIN');
   isolateHome(t, store.dataDir);

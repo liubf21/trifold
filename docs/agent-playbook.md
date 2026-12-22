@@ -293,7 +293,7 @@ The card reports the conclusion and event count. Index searches signals (220-cha
 
 ### 2.5 Worker Completion & Lock Rules
 
-Reply directly for ordinary conclusions (`stream_extract`). Only for structured output use `node "$TRIFOLD_CLI" commit --summary "$summary" --artifacts 'a,b' --highlights 'one|two'`. This is not Git. Verify `point.status`; report `staleReason` instead of claiming success when stale. If the brief includes recovery instructions, inspect the failed Run first.
+Reply directly for ordinary conclusions (`stream_extract`). Finish with that reply: a Run that ends on a tool call has none, so its last text may be the result or only progress. Trifold keeps the text and asks a person (`needs_human`) whether to take it as the result or continue the session. Only for structured output use `node "$TRIFOLD_CLI" commit --summary "$summary" --artifacts 'a,b' --highlights 'one|two'`. This is not Git. Verify `point.status`; report `staleReason` instead of claiming success when stale. If the brief includes recovery instructions, inspect the failed Run first.
 
 ## 3. RSI (Recursive Self-Improvement) Safety Protocol
 

@@ -16,6 +16,8 @@ interface Frame {
   contextWindows?: Record<string, number>;
   step?: { index: number; done: boolean };
   failure?: string;
+  /** From a subagent: its tool calls say nothing about the main agent's reply. */
+  subagent?: boolean;
   /** Live answer text. Empty for output that is not answer text, such as thinking. */
   delta?: string;
 }
@@ -409,7 +411,8 @@ export function parseCodexStreamLine(line: string, now = new Date().toISOString(
   switch (item.type) {
     case 'agent_message':
       if (!started && string(item.text)) {
-        return { finalMessage: string(item.text), events: [event(now, 'message', 'Codex', item.text)] };
+        // Codex marks progress text itself. Older versions send no phase.
+        return { finalMessage: item.phase === 'commentary' ? undefined : string(item.text), events: [event(now, 'message', 'Codex', item.text)] };
       }
       break;
     case 'reasoning':
@@ -464,9 +467,11 @@ export function parseAgyStreamLine(line: string, now = new Date().toISOString())
       const stepUsage = agyUsage(data, row);
       const contextTokens = stepUsage?.inputTokens && stepUsage.inputTokens > 0 ? stepUsage.inputTokens : undefined;
       if (type === 'tool') {
-        const kind: Event['kind'] = done ? 'tool_result' : 'tool_call';
-        const body = done ? (toolInfo.output ?? toolInfo.result ?? toolInfo.parameters) : (toolInfo.parameters ?? data.tool_call);
-        const e = event(now, kind, done ? name || 'tool' : nativeToolTitle(name, body), body, done ? 'ok' : 'running');
+        const failed = data.state === 'ERROR', ended = done || failed;
+        const kind: Event['kind'] = ended ? 'tool_result' : 'tool_call';
+        const body = failed ? object(toolInfo.error).message ?? toolInfo.error
+          : done ? (toolInfo.output ?? toolInfo.result ?? toolInfo.parameters) : (toolInfo.parameters ?? data.tool_call);
+        const e = event(now, kind, ended ? name || 'tool' : nativeToolTitle(name, body), body, failed ? 'error' : done ? 'ok' : 'running');
         if (name) e.toolName = name;
         return { sessionId, usage: stepUsage, ...(contextTokens !== undefined ? { contextTokens } : {}), events: [e] };
       }
@@ -559,6 +564,7 @@ export function parseClaudeStreamLine(line: string, now = new Date().toISOString
         : undefined;
       return {
         ...(contextTokens !== undefined ? { contextTokens } : {}),
+        ...(row.parent_tool_use_id ? { subagent: true } : {}),
         events: blocks.map(object).flatMap((block): Event[] => {
           const name = string(block.name);
           switch (block.type) {

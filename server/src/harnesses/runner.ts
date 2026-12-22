@@ -10,7 +10,7 @@ import type { EventBusLike, HarnessRunnerLike, UpdatePointRuntimeInput } from '.
 import { archivedTaskIds, HARNESSES, HARNESS_NAMES, isHarness, REASONING_EFFORTS } from '../../../shared/types.ts';
 import type {
   CommitOrganizedGoalsResult, Goal, GoalRemoteConfig, GraphPatchOp, HarnessKind, NativeSessionSummary, OrganizeSessionItem,
-  Point, ReasoningEffort, Run, RunUsage, SessionEvent, TrifoldSettings,
+  Point, PointConclusion, PointQuestion, ReasoningEffort, Run, RunUsage, SessionEvent, TrifoldSettings,
 } from '../../../shared/types.ts';
 import { autoResumeCount, expandAttachments, planPointContext } from '../core/context-compiler.ts';
 import { newEventsPath, removeRunEvents } from '../core/events.ts';
@@ -66,7 +66,11 @@ type Active = {
   interrupted?: boolean;
 };
 type ResumeTimer = { timer: NodeJS.Timeout; runId: string };
-type Result = { message: string; usage?: RunUsage; error?: string; stderr?: string };
+type Result = {
+  message: string; usage?: RunUsage; error?: string; stderr?: string;
+  /** The run ended on a tool call, so `message`, written before it, may be the reply or only progress. */
+  unconfirmed?: boolean;
+};
 type Invocation = {
   harness: HarnessKind; model: string; effort: ReasoningEffort; explicitEffort?: boolean;
   cwd: string; prompt: string; resumeId?: string; forkId?: string;
@@ -500,6 +504,8 @@ function stream(args: Invocation, markFirstEvent: () => void) {
   let lastNonBlank = -1;
   let turnStart = 0;
   let turnEnded = false;
+  // Only a tool call that starts after the text counts: one that started earlier can finish while the reply is written.
+  let answered = false;
   let sessionId: string | undefined;
   let sessionModel: string | undefined;
   let lastContextTokens: number | undefined;
@@ -514,6 +520,7 @@ function stream(args: Invocation, markFirstEvent: () => void) {
     const index = messages.push(text) - 1;
     if (text.trim()) {
       lastNonBlank = index;
+      answered = true;
       if (turnEnded) turnStart = index;
       turnEnded = false;
     }
@@ -530,6 +537,7 @@ function stream(args: Invocation, markFirstEvent: () => void) {
     } else if (trackMessages && (e.kind === 'tool_call' || e.kind === 'tool_result')) {
       turnEnded = true;
     }
+    if (e.kind === 'tool_call') answered = false;
     if (e.kind === 'error') lastError = e.text;
     args.onEvent?.(e);
   }
@@ -634,16 +642,20 @@ function stream(args: Invocation, markFirstEvent: () => void) {
     }
     if (frame.finalMessage !== undefined || frame.failure) pending.forEach((_, index) => flush(index));
     const isFinal = frame.finalMessage !== undefined;
+    const answeredBefore = answered;
     for (const e of frame.events) {
       if (trackMessages && isFinal && e.kind === 'message' && dedupeFinal(e.text)) continue;
       emit(e);
     }
     if (isFinal && trackMessages) turnEnded = true;
+    if (args.harness === 'codex' && frame.finalMessage?.trim()) answered = true;
+    if (frame.subagent) answered = answeredBefore;
   }
 
   return { line, finish() {
     pending.forEach((_, index) => flush(index));
     const missingFinal = requiresFinal && finalMessage === undefined && seen;
+    result.unconfirmed = seen && !answered;
     if (args.harness !== 'dsh' && (lastContextTokens !== undefined || lastContextWindow !== undefined)) {
       result.usage = {
         ...result.usage,
@@ -659,6 +671,14 @@ function stream(args: Invocation, markFirstEvent: () => void) {
     }
     return { result, lastError, seen, missingFinal };
   } };
+}
+
+function unconfirmedReply(text: string, runId: string, askedAt: string): PointQuestion {
+  const quote = text.length > 300 ? '…' + text.slice(-300) : text;
+  return {
+    runId, askedAt, options: ['Use this text as the result', 'Continue and finish with a final reply'],
+    question: `The run ended on a tool call without a final reply. Its last text may be the result or only progress:\n\n${quote}`,
+  };
 }
 
 // Tool subprocesses can keep the harness pipes open even after the leader exits.
@@ -1189,9 +1209,15 @@ export class HarnessRunner implements HarnessRunnerLike {
             runtime.status = !interrupted && stopped ? (initial.status === 'stale' ? 'stale' : 'pending') : 'failed';
             runtime.staleReason = point.staleReason ? mergeReason(initial.staleReason, point.staleReason) : initial.staleReason;
             runtime.staleCodes = mergeStaleCodes(initial.staleCodes, point.staleCodes);
-          } else Object.assign(runtime, runConclusionPatch(store, point, current, {
-            summary, artifacts: [], highlights: [], updatedAt: endedAt, source: 'stream_extract',
-          }));
+          } else {
+            const conclusion: PointConclusion = {
+              summary, artifacts: [], highlights: [], updatedAt: endedAt, source: 'stream_extract',
+            };
+            // Keep the text and let a person say what it is. Like a worker's question, this changes no version yet.
+            Object.assign(runtime, result.unconfirmed
+              ? { status: 'needs_human', conclusion, pendingQuestion: unconfirmedReply(summary, runId, endedAt) }
+              : runConclusionPatch(store, point, current, conclusion));
+          }
         }
         const final = this.runtime(pointId, runtime);
         if (runtime.bumpVersion) propagateStale(store, pointId, `Updated: ${final.title} (v${final.version})`);
