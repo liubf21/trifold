@@ -431,7 +431,7 @@ export function CommandBar({
           {harness ? <HarnessIcon kind={harness} /> : <Box size={16} aria-hidden="true" />}
           <select
             value={harness ?? ''}
-            title={!harness ? tr('执行器不可用，请重新选择') : undefined}
+            title={harness ? tr('规划执行器') : tr('执行器不可用，请重新选择')}
             onChange={(e) => drafts.update(goal.id, { harness: e.target.value as HarnessKind })}
             disabled={disabled || planning || noPlanner}
             aria-label={tr('规划执行器')}

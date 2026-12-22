@@ -10,9 +10,9 @@ import type {
   UpdateGoalInput, UpdatePointInput, UpdatePointRuntimeInput, UpdateRunInput, UpdateSettingsInput,
 } from '../../../shared/interfaces.ts';
 import {
-  AUTO_SPAWNS, CONCURRENCY, FRESH_REASONS, HARNESSES, isAutoSpawnLimit, isConcurrencyLimit, isHarness, isReasoningEffort, parseAutoSpawnLimit,
-  parseConcurrencyLimit, PERMISSION_MODES, supportsSeparateEffort,
-  type CrossReadRecord, type Edge, type FreshReason, type Goal, type GoalGraphSnapshot, type GoalUsageLedger, type GoalUsageSummary,
+  agyModelEffort, AUTO_SPAWNS, CONCURRENCY, FRESH_REASONS, HARNESSES, isAutoSpawnLimit, isBulkEffort, isConcurrencyLimit, isHarness, isReasoningEffort, parseAutoSpawnLimit,
+  parseConcurrencyLimit, PERMISSION_MODES, REASONING_EFFORTS, supportsSeparateEffort,
+  type BulkEffort, type CrossReadRecord, type Edge, type FreshReason, type Goal, type GoalGraphSnapshot, type GoalUsageLedger, type GoalUsageSummary,
   type HarnessKind, type PermissionMode, type Point, type ReasoningEffort, type Run, type StaleCode, type Task, type TrifoldSettings, type UsageSummary,
 } from '../../../shared/types.ts';
 import { InvalidRemoteConfigError, normalizeGoalRemote } from '../harnesses/ssh.ts';
@@ -28,7 +28,7 @@ export class InvalidPointEffortError extends Error {}
 
 function pointEffort(harness: HarnessKind, effort?: ReasoningEffort | null) {
   if (effort == null) return null;
-  if (!isReasoningEffort(effort) || !supportsSeparateEffort(harness)) {
+  if (!isReasoningEffort(effort)) {
     throw new InvalidPointEffortError('Invalid effort for ' + harness);
   }
   return effort;
@@ -57,12 +57,16 @@ const concurrencyColumn = `maxConcurrency INTEGER NOT NULL DEFAULT ${CONCURRENCY
   CHECK(maxConcurrency BETWEEN ${CONCURRENCY.min} AND ${CONCURRENCY.max})`;
 const permissionModeSet = new Set<string>(PERMISSION_MODES);
 
-function parseEffort(value: unknown): ReasoningEffort | null {
-  return isReasoningEffort(value) ? value : null;
+function parseEffort(value: unknown): BulkEffort | null {
+  return isBulkEffort(value) ? value : null;
 }
 
-function defaultEnvEffort(): ReasoningEffort {
-  return parseEffort(process.env.TRIFOLD_DEFAULT_EFFORT?.trim()) ?? 'high';
+/** The harnesses that followed the one effort setting of older versions. */
+function legacyEfforts(effort: BulkEffort, agyModel?: string): TrifoldSettings['defaultEfforts'] {
+  // An AGY model name with an effort in it won over that setting.
+  return Object.fromEntries(HARNESSES
+    .filter(harness => supportsSeparateEffort(harness) && !(harness === 'agy' && agyModel && agyModelEffort(agyModel)))
+    .map(harness => [harness, effort]));
 }
 
 function parsePermissionMode(value: unknown): PermissionMode | null {
@@ -74,7 +78,8 @@ function defaultEnvPermissionMode(): PermissionMode {
 }
 
 function hydrate<T>(row: Record<string, SQLOutputValue>): T {
-  const { locked_by_human, pins_json, constraints_json, ...data }: Record<string, unknown> = row;
+  const { locked_by_human, pins_json, constraints_json, effortIgnored, ...data }: Record<string, unknown> = row;
+  if (effortIgnored) data.effort = null;
   if (locked_by_human !== undefined) data.lockedByHuman = Boolean(locked_by_human);
   for (const key of goalFlags) {
     if (data[key] !== undefined) data[key] = Boolean(data[key]);
@@ -285,6 +290,15 @@ export class TrifoldStore implements StoreLike {
     }
     const pointColumns = this.columns('points');
     if (!pointColumns.has('effort')) this.db.exec('ALTER TABLE points ADD COLUMN effort TEXT');
+    if (!pointColumns.has('effortIgnored')) {
+      // An effort in the AGY model name, the Point's own or the one it took from the settings, used to win over the
+      // Point's effort, which therefore never took effect. Mark those Points instead of changing them, so an effort set
+      // from now on does.
+      const inSettings = agyModelEffort(this.getSettings().defaultModels.agy ?? '');
+      this.db.exec(`ALTER TABLE points ADD COLUMN effortIgnored INTEGER NOT NULL DEFAULT 0;
+        UPDATE points SET effortIgnored = 1 WHERE harness = 'agy' AND effort IS NOT NULL AND (
+          ${inSettings ? "coalesce(model, '') = '' OR " : ''}${['none', ...REASONING_EFFORTS].map(effort => `lower(model) LIKE '%_-${effort}'`).join(' OR ')})`);
+    }
     if (!pointColumns.has('spawnedByRunId')) this.db.exec('ALTER TABLE points ADD COLUMN spawnedByRunId TEXT');
     if (!pointColumns.has('locked_by_human')) {
       this.db.exec('ALTER TABLE points ADD COLUMN locked_by_human INTEGER NOT NULL DEFAULT 0');
@@ -305,6 +319,7 @@ export class TrifoldStore implements StoreLike {
       this.db.exec('ALTER TABLE runs ADD COLUMN pointVersion INTEGER NOT NULL DEFAULT 0');
     }
     if (runColumns.has('goalVersion')) this.db.exec('ALTER TABLE runs DROP COLUMN goalVersion');
+    if (!runColumns.has('effort')) this.db.exec('ALTER TABLE runs ADD COLUMN effort TEXT');
     if (!runColumns.has('answer')) this.db.exec('ALTER TABLE runs ADD COLUMN answer TEXT');
     if (!runColumns.has('sessionStrategy')) {
       this.db.exec('ALTER TABLE runs ADD COLUMN sessionStrategy TEXT');
@@ -530,7 +545,7 @@ export class TrifoldStore implements StoreLike {
     const map = new Map(rows.map(row => [row.key, row.value]));
     const harness = map.get('defaultHarness');
     const defaultHarness = isHarness(harness) ? harness : 'codex';
-    const defaultEffort = parseEffort(map.get('defaultEffort')) ?? defaultEnvEffort();
+    const setEffort = parseEffort(map.get('defaultEffort')) ?? parseEffort(process.env.TRIFOLD_DEFAULT_EFFORT?.trim());
     const permissionMode = parsePermissionMode(map.get('permissionMode')) ?? defaultEnvPermissionMode();
     const maxAutoSpawns = parseAutoSpawnLimit(map.get('maxAutoSpawns')) ?? AUTO_SPAWNS.default;
     const maxConcurrency = parseConcurrencyLimit(map.get('maxConcurrency')) ?? CONCURRENCY.default;
@@ -545,7 +560,22 @@ export class TrifoldStore implements StoreLike {
         }
       } catch { /* Ignore corrupted setting JSON and fall back cleanly. */ }
     }
-    return { defaultHarness, defaultEffort, defaultModels, permissionMode, maxAutoSpawns, maxConcurrency };
+    let defaultEfforts: TrifoldSettings['defaultEfforts'] = {};
+    const rawEfforts = map.get('defaultEfforts');
+    if (rawEfforts) {
+      try {
+        const parsed = JSON.parse(rawEfforts) as Record<string, unknown>;
+        for (const harness of HARNESSES) {
+          const effort = parsed?.[harness];
+          if (isReasoningEffort(effort)) defaultEfforts[harness] = effort;
+        }
+      } catch { /* Ignore corrupted setting JSON and fall back cleanly. */ }
+    } else if (setEffort) {
+      // Settings from before each harness had its own. A level nobody set is not carried over.
+      defaultEfforts = legacyEfforts(setEffort, defaultModels.agy);
+    }
+    const agyOtherEffort = setEffort && !defaultEfforts.agy && agyModelEffort(defaultModels.agy ?? '') ? setEffort : undefined;
+    return { defaultHarness, defaultEffort: setEffort ?? 'high', defaultModels, defaultEfforts, ...(agyOtherEffort && { agyOtherEffort }), permissionMode, maxAutoSpawns, maxConcurrency };
   }
 
   updateSettings(input: UpdateSettingsInput & { maxAutoSpawns?: number; maxConcurrency?: number }): TrifoldSettings {
@@ -564,6 +594,17 @@ export class TrifoldStore implements StoreLike {
         const effort = parseEffort(input.defaultEffort);
         if (!effort) throw new Error('Invalid defaultEffort');
         upsert.run('defaultEffort', effort, timestamp);
+      }
+      if (input.defaultEffort !== undefined || input.defaultEfforts !== undefined) {
+        const next = { ...current.defaultEfforts, ...(input.defaultEffort && legacyEfforts(input.defaultEffort)) };
+        for (const [harness, effort] of Object.entries(input.defaultEfforts ?? {})) {
+          if (!isHarness(harness)) throw new Error('Invalid harness in defaultEfforts');
+          if (effort === undefined) continue;
+          if (effort === null) delete next[harness];
+          else if (isReasoningEffort(effort)) next[harness] = effort;
+          else throw new Error('Invalid effort in defaultEfforts');
+        }
+        upsert.run('defaultEfforts', JSON.stringify(next), timestamp);
       }
       if (input.permissionMode !== undefined) {
         const mode = parsePermissionMode(input.permissionMode);
@@ -836,6 +877,9 @@ export class TrifoldStore implements StoreLike {
       'status', 'conclusion', 'pendingQuestion', 'decisions', 'staleReason', 'staleCodes',
     ];
     return this.transaction(() => {
+      if (input.harness !== undefined || input.model !== undefined || input.effort !== undefined) {
+        this.db.prepare('UPDATE points SET effort = NULL, effortIgnored = 0 WHERE id = ? AND effortIgnored = 1').run(key);
+      }
       const needsCurrent = input.harness !== undefined || input.effort !== undefined || input.taskId !== undefined;
       const current = needsCurrent ? this.getPoint(key) : null;
       if (current) pointEffort(input.harness ?? current.harness, input.effort);
@@ -959,15 +1003,15 @@ export class TrifoldStore implements StoreLike {
   createRun(input: CreateRunInput): Run {
     // Prefer versions used to compile the prompt; otherwise snapshot atomically with the insert.
     return this.one<Run>(`
-      INSERT INTO runs (id, pointId, goalId, harness, model, mode, sessionStrategy, freshReason, eventsPath, compiledPrompt, answer,
+      INSERT INTO runs (id, pointId, goalId, harness, model, effort, mode, sessionStrategy, freshReason, eventsPath, compiledPrompt, answer,
                         nativeSessionId, nativeSessionPath, startedAt, pointVersion, upstreamVersions)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
         coalesce(?, (SELECT version FROM points WHERE id = ?)),
         coalesce(?, (SELECT json_group_object(p.id, p.version)
           FROM edges e JOIN points p ON p.id = e.from_point_id
           WHERE e.goal_id = ? AND e.to_point_id = ?))
       ) RETURNING *`, id('r'), input.pointId, input.goalId,
-      input.harness, input.model, input.mode, input.sessionStrategy ?? null, input.freshReason ?? null, input.eventsPath, input.compiledPrompt,
+      input.harness, input.model, input.effort ?? null, input.mode, input.sessionStrategy ?? null, input.freshReason ?? null, input.eventsPath, input.compiledPrompt,
       JSON.stringify(input.answer) ?? null,
       input.nativeSessionId ?? null, input.nativeSessionPath ?? null, now(),
       input.pointVersion ?? null, input.pointId,
@@ -976,7 +1020,7 @@ export class TrifoldStore implements StoreLike {
 
   updateRun(key: string, input: UpdateRunInput): Run | null {
     return this.update<Run>('runs', key, input, [
-      'status', 'pid', 'nativeSessionId', 'nativeSessionPath', 'error', 'usage', 'endedAt',
+      'model', 'effort', 'status', 'pid', 'nativeSessionId', 'nativeSessionPath', 'error', 'usage', 'endedAt',
     ]);
   }
 

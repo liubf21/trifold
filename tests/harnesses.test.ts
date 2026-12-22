@@ -1,9 +1,10 @@
+import './clean-env.ts';
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import fs, {
-  existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync,
+  existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, utimesSync, writeFileSync,
 } from 'node:fs';
 import { createServer, request as httpRequest } from 'node:http';
 import { syncBuiltinESMExports } from 'node:module';
@@ -16,19 +17,19 @@ import { promisify } from 'node:util';
 import { zstdCompressSync } from 'node:zlib';
 import type {
   CommitOrganizedGoalsResult, HarnessKind, HarnessStatus, NativeSessionSummary, OrganizeSessionItem, OrganizeSessionsPlan,
-  PlanResult, RemoteSessionSummary, SessionEvent, SessionView, ReasoningEffort,
+  GraphPatchOp, PlanResult, RemoteSessionSummary, SessionEvent, SessionView, ReasoningEffort,
 } from '../shared/types.ts';
 import { HARNESSES } from '../shared/types.ts';
 import { createRequestHandler, removeStagedAttachments } from '../server/src/api/router.ts';
 import { expandAttachments, planPointContext } from '../server/src/core/context-compiler.ts';
-import { getReadyPoints } from '../server/src/core/graph.ts';
+import { applyGraphPatch, getReadyPoints } from '../server/src/core/graph.ts';
 import { HarnessRunner } from '../server/src/harnesses/runner.ts';
 import { cursorWorkspaceSlug, extractNativeSessionDigest, findAgySessionFile, findCodexSessionFile, findCursorSessionFile } from '../server/src/harnesses/native-sessions.ts';
 import { TrifoldStore } from '../server/src/core/store.ts';
 import { TrifoldEventBus } from '../server/src/core/events.ts';
 import {
-  cursorSandboxError, detectHarnesses, discoverCodexModels, harnessCommand, harnessPath, parseAgyModelsOutput,
-  pickDefaultModelForEffort, resolveAgyBin, resolveCodexBin, resolveCursorBin, resolveDshBin, resolveEffort, runCli, withHarnessPath,
+  cursorSandboxError, detectHarnesses, discoverCodexModels, harnessCommand, harnessPath, parseAgyModels, parseCursorModels,
+  resolveAgyBin, resolveCodexBin, resolveCursorBin, resolveDshBin, runCli, sweepCursorConfigs, withHarnessPath,
 } from '../server/src/harnesses/detect.ts';
 import {
   decodeZstdTranscript, extractJsonFromText, extractUsageFromEvents, parseAgyNativeTranscript, parseAgyStreamLine, parseClaudeNativeTranscript,
@@ -410,7 +411,22 @@ test('Codex reads single-quoted TOML defaults and double-quoted profile models',
 model = "secondary"
 [profiles.empty]
 model = "" # use "default"`);
-  assert.deepEqual(discoverCodexModels(dir), { defaultModel: 'primary', models: ['primary', 'secondary'], efforts: {}, labels: {} });
+  assert.deepEqual(discoverCodexModels(dir), { models: ['primary', 'secondary'], labels: {}, efforts: {}, defaultEfforts: {}, currentModel: 'primary', currentEffort: undefined });
+});
+
+test('Codex is on a profile only when the configuration names it', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'trifold-toml-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const read = (config: string) => {
+    writeFileSync(join(dir, 'config.toml'), config);
+    const { currentModel, currentEffort } = discoverCodexModels(dir);
+    return [currentModel, currentEffort];
+  };
+  const other = '\n[profiles.other]\nmodel = "other"\nmodel_reasoning_effort = "low"\n';
+  writeFileSync(join(dir, 'models_cache.json'), JSON.stringify({ models: [{ slug: 'listed', priority: 1 }] }));
+  assert.deepEqual(read(other), [undefined, undefined], 'neither an unused profile nor the first of the list');
+  assert.deepEqual(read('model = "main"\nmodel_reasoning_effort = "high"' + other), ['main', 'high']);
+  assert.deepEqual(read('profile = "other"\nmodel = "main"' + other), ['other', 'low']);
 });
 
 test('common bin directories resolve harnesses outside PATH', t => {
@@ -704,7 +720,7 @@ test('discoverCodexModels merges config.toml default with listed models_cache.js
     ],
   }));
   const discovered = discoverCodexModels(dir);
-  assert.equal(discovered.defaultModel, 'model-primary');
+  assert.equal(discovered.currentModel, 'model-primary');
   assert.deepEqual(discovered.models, ['model-primary', 'model-profile', 'model-second', 'model-third']);
 });
 
@@ -717,8 +733,9 @@ function setEnv(t: TestContext, key: string, value: string) {
   });
 }
 
-function fixture(t: TestContext, key = 'TRIFOLD_CODEX_BIN', apiUrl = 'http://localhost:4319') {
+function fixture(t: TestContext, key = 'TRIFOLD_CODEX_BIN', apiUrl = 'http://127.0.0.1:1') {
   const dir = mkdtempSync(join(tmpdir(), 'trifold-run-'));
+  isolateHome(t, dir);
   const store = new TrifoldStore(dir);
   const bus = new TrifoldEventBus();
   const bin = join(dir, 'stub');
@@ -955,30 +972,28 @@ if [ "$1" = "--version" ]; then echo "test version 1.0.0"; else cat "$0.models";
 
   writeFileSync(models, 'alpha-low\nalpha-high');
   const first = await read();
-  assert.deepEqual(first.models, ['alpha-low', 'alpha-high']);
-  assert.equal(first.defaultModel, 'alpha-high');
+  assert.deepEqual([first.models, first.efforts, first.defaultEffort], [['alpha'], ['low', 'high'], 'low']);
   const initialCalls = callCount();
 
   // Subsequent health checks and effort setting changes reuse the cached probe without spawning CLI processes.
   writeFileSync(models, 'beta-low\nbeta-high');
-  assert.deepEqual((await read('?refresh=false')).models, ['alpha-low', 'alpha-high']);
+  assert.deepEqual((await read('?refresh=false')).models, ['alpha']);
   const patchRes = await fetch(apiUrl + '/api/settings', {
-    method: 'PATCH', body: JSON.stringify({ defaultEffort: 'low' }),
+    method: 'PATCH', body: JSON.stringify({ defaultEffort: 'high' }),
   });
   assert.equal(patchRes.status, 200);
   const patched = await patchRes.json() as { harnesses: HarnessStatus[] };
-  assert.equal(patched.harnesses.find(h => h.kind === 'agy')?.defaultModel, 'alpha-low');
+  assert.equal(patched.harnesses.find(h => h.kind === 'agy')?.defaultEffort, 'high');
   assert.equal(callCount(), initialCalls);
 
   // Explicit refresh=true bypasses cache and updates models.
   const refreshed = await read('?refresh=true');
-  assert.deepEqual(refreshed.models, ['beta-low', 'beta-high']);
-  assert.equal(refreshed.defaultModel, 'beta-low');
+  assert.deepEqual([refreshed.models, refreshed.defaultModel], [['beta'], 'beta']);
   assert.ok(callCount() > initialCalls);
   const afterRefreshCalls = callCount();
 
   writeFileSync(models, 'gamma-high');
-  assert.deepEqual((await read()).models, ['beta-low', 'beta-high']);
+  assert.deepEqual((await read()).models, ['beta']);
   assert.equal(callCount(), afterRefreshCalls);
 });
 
@@ -2761,6 +2776,7 @@ if (process.argv[2] === 'acp') {
   });
   return;
 }
+if (process.argv[2] === 'models') process.exit();
 fs.writeFileSync(${JSON.stringify(printFile)}, '1');
 console.log(JSON.stringify({ event: 'init', conversation_id: 'forked-after-req', init: {} }));
 console.log(JSON.stringify({ event: 'step_update', step_update: { step_index: 1, state: 'DONE', step_type: 'agent_response', text_delta: 'OK' } }));
@@ -2856,6 +2872,7 @@ test('outside macOS, Claude Code workers are refused until the user turns the sa
   setPlatform(t, 'linux');
   const launched = join(store.dataDir, 'launched');
   writeFileSync(bin, `#!/usr/bin/env node
+if (process.argv.includes('--input-format')) process.exit(); // Asked for its models, which starts no run.
 require('node:fs').writeFileSync(${JSON.stringify(launched)}, process.argv.slice(2).join(' '));
 console.log(JSON.stringify({type:'result',result:'OK'}));
 `, { mode: 0o755 });
@@ -3343,6 +3360,64 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
   assert.deepEqual(JSON.parse(next.summary), { earlier: '["Split it","Add two"]', first: null });
 });
 
+test('the planner sees usable efforts, and its suggestions never void the plan or undo a person', async t => {
+  const { goalId, taskId, store, bin, runner } = fixture(t);
+  mkdirSync(join(store.dataDir, '.codex'), { recursive: true });
+  writeFileSync(join(store.dataDir, '.codex/config.toml'), 'model = "model-a"\nmodel_reasoning_effort = "medium"');
+  writeFileSync(join(store.dataDir, '.codex/models_cache.json'), JSON.stringify({ models: [
+    { slug: 'model-a', supported_reasoning_levels: ['low', 'medium', 'high'].map(effort => ({ effort })) }] }));
+  const reply = join(store.dataDir, 'reply'), seen = join(store.dataDir, 'prompt');
+  writeFileSync(bin, `#!/usr/bin/env node
+const fs = require('node:fs');
+fs.writeFileSync(${JSON.stringify(seen)}, fs.readFileSync(0, 'utf8'));
+console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:fs.readFileSync(${JSON.stringify(reply)}, 'utf8')}}));
+`, { mode: 0o755 });
+  const add = (title: string, more: object = {}) => ({ op: 'create_point' as const, taskId, title, prompt: title, ...more });
+  const plan = async (ops: object[], previous?: GraphPatchOp[]) => {
+    writeFileSync(reply, JSON.stringify({ summary: 'ok', ops }));
+    return (await runner.planGraph({ goalId, instruction: 'x', harness: 'codex',
+      ...(previous && { previous: { instructions: ['x'], summary: 'ok', ops: previous } }) })).ops;
+  };
+  const why = { effortReason: 'Concurrent writes' };
+  const ops = await plan([
+    add('fits', { effort: 'max', ...why }), add('odd', { effort: 'ultra', ...why }), add('plain', why), add('bare', { effort: 'high', effortReason: ' ' }),
+    add('silent', { effort: 'high' }), add('same', { effort: 'medium', ...why }), add('lower', { effort: 'low', ...why }),
+  ]);
+  assert.deepEqual(ops, [add('fits', { effort: 'high', ...why }), add('odd'), add('plain'), add('bare'), add('silent'), add('same'), add('lower')],
+    'only a higher effort with a reason is kept');
+  assert.match(readFileSync(seen, 'utf8'), /"codex":\{"model":"model-a","effort":"medium","efforts":\["low","medium","high"\]\}/);
+
+  // The person set `low` on both. A follow-up may change it only when it says why.
+  const edited = [add('kept', { tempId: 'k', effort: 'low' }), add('asked', { effort: 'low' }), add('ai', { effort: 'high', ...why })];
+  assert.deepEqual(await plan([
+    add('kept, renamed', { tempId: 'k' }), add('asked', { effort: 'high', ...why }), add('ai'),
+  ], edited), [add('kept, renamed', { tempId: 'k', effort: 'low' }), add('asked', { effort: 'high', ...why }), add('ai')]);
+  assert.deepEqual(await plan([add('asked', { effort: 'high' })], edited), [add('asked', { effort: 'low' })]);
+
+  const { createdPointIds: [id] } = applyGraphPatch(store, goalId, [add('stored', { effort: 'high', ...why })]);
+  assert.equal(store.getPoint(id)!.effort, 'high');
+  assert.ok(!JSON.stringify(store.getPoint(id)).includes(why.effortReason));
+});
+
+test('a batch that waited for a tool starts only the Points it was asked for', async t => {
+  const { goalId, taskId, store, bin, runner, completed } = fixture(t, 'TRIFOLD_AGY_BIN');
+  const go = bin + '.go';
+  writeFileSync(bin, `#!/usr/bin/env node
+if (process.argv[2] === 'models') { const wait = () => require('node:fs').existsSync(${JSON.stringify(go)}) ? console.log('one-low One (Low)') : setTimeout(wait, 10); wait(); }
+else console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: 'ok' } }));
+`, { mode: 0o755 });
+  const add = (title: string) => store.createPoint({ goalId, taskId, title, prompt: title, harness: 'agy' }).point.id;
+  const [asked, switched] = [add('Asked'), add('Switched')];
+  const batch = runner.runReadyPoints({ goalId });
+  const late = add('Late');
+  store.updatePoint(switched, { harness: 'codex' });
+  writeFileSync(go, '');
+  const { startedRuns, skippedPointIds } = await batch;
+  assert.deepEqual([startedRuns.map(run => run.pointId), skippedPointIds], [[asked], [switched]]);
+  await completed;
+  assert.equal(store.listRunsForPoint(late).length, 0);
+});
+
 test('trimmed CODEX_HOME controls model discovery, native lookup, listing and SQLite metadata', async t => {
   const { store, runner } = fixture(t);
   isolateHome(t, store.dataDir);
@@ -3361,7 +3436,7 @@ test('trimmed CODEX_HOME controls model discovery, native lookup, listing and SQ
   const [session] = await runner.listNativeSessions({ harness: 'codex' });
   assert.equal(session.path, file);
   assert.equal(session.updatedAt, new Date(1000).toISOString());
-  assert.equal(discoverCodexModels().defaultModel, 'custom');
+  assert.equal(discoverCodexModels().currentModel, 'custom');
 });
 
 test('native discovery and import expose a card and full events without accepting unrelated files', async t => {
@@ -3993,31 +4068,22 @@ test('the default effort follows what each model supports', async t => {
     { slug: 'model-small', priority: 2, supported_reasoning_levels: levels('low', 'medium') },
     { slug: 'model-broken', priority: 3, supported_reasoning_levels: [null, {}] },
   ] }));
-  assert.equal(resolveEffort('codex', 'default', 'max'), 'max');
-  assert.equal(resolveEffort('codex', 'model-deep', 'xhigh'), 'high');
-  assert.equal(resolveEffort('codex', 'model-small', 'max'), 'medium');
-  assert.equal(resolveEffort('codex', 'model-broken', 'max'), 'xhigh');
-  assert.equal(resolveEffort('codex', 'unlisted', 'max'), 'xhigh');
-  assert.equal(resolveEffort('agy', 'model-low', 'high'), 'low');
-  assert.equal(resolveEffort('agy', 'model-max', 'high'), 'max');
-  assert.equal(resolveEffort('agy', 'default', 'max'), 'xhigh');
-  assert.equal(resolveEffort('agy', 'custom-agent', 'max'), 'xhigh');
-  assert.equal(resolveEffort('claude', 'default', 'max'), 'max');
-
   // Health reports what a run will really use.
-  writeFileSync(bin, '#!/bin/sh\nif [ "$1" = models ]; then echo model-high; else echo 1.0; fi\n', { mode: 0o755 });
+  writeFileSync(bin, '#!/bin/sh\nif [ "$1" = models ]; then printf "model-high Model (High)\\nmodel-low Model (Low)\\nplain Plain\\n"; else echo 1.0; fi\n', { mode: 0o755 });
   setEnv(t, 'TRIFOLD_AGY_BIN', bin);
   const status = async () => Object.fromEntries((await runner.detectHarnesses(store.getSettings())).map(h => [h.kind, h]));
   store.updateSettings({ defaultEffort: 'max', defaultModels: { codex: 'model-small', agy: 'model-low' } });
   let { codex, agy } = await status();
   assert.deepEqual([codex.defaultEffort, codex.efforts], ['medium', ['low', 'medium']]);
-  assert.deepEqual([agy.defaultEffort, agy.defaultModel], ['low', 'model-low']);
-  store.updateSettings({ defaultModels: { agy: 'model-none' } });
-  ({ agy } = await status());
+  assert.deepEqual([agy.models, agy.modelLabels], [['model', 'plain'], { model: 'Model', plain: 'Plain' }]);
+  assert.deepEqual([agy.defaultModel, agy.defaultEffort], ['model', 'high'], 'set for all harnesses, over the older name');
+  store.updateSettings({ defaultModels: { agy: 'plain', codex: 'model-broken' } });
+  ({ codex, agy } = await status());
   assert.deepEqual([agy.defaultEffort, agy.efforts], ['none', []]);
-  store.updateSettings({ defaultModels: { agy: null } });
+  assert.deepEqual([codex.defaultEffort, codex.modelEfforts!['model-broken']], ['xhigh', undefined], 'max only where it is known');
+  store.updateSettings({ defaultEfforts: { agy: null }, defaultModels: { agy: null, codex: 'model-small' } });
   ({ agy } = await status());
-  assert.deepEqual([agy.defaultEffort, agy.defaultModel], ['xhigh', '']);
+  assert.deepEqual([agy.defaultModel, agy.defaultEffort], ['model', 'high'], 'the first of the list is what AGY starts on');
 
   writeFileSync(bin, `#!/usr/bin/env node
 console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:process.argv.slice(2).join(' ')}}));
@@ -4103,22 +4169,29 @@ test('Claude Code models, names and efforts come from its CLI', async t => {
   isolateHome(t, store.dataDir);
   store.updateSettings({ permissionMode: 'full-access' });
   const models = [
-    { value: 'default', displayName: 'Default', supportedEffortLevels: ['low'] },
-    { value: 'alias', displayName: 'Model 2', supportedEffortLevels: ['low', 'high', 'max', 'other'] },
+    { value: 'default', resolvedModel: 'full-old', displayName: 'Default', supportedEffortLevels: ['low'] },
+    { value: 'alias', resolvedModel: 'full-alias', displayName: 'Model 2', supportedEffortLevels: ['low', 'high', 'max', 'other'] },
     { value: 'old', displayName: 'Model 1' },
     null,
   ];
   writeFileSync(bin, `#!/usr/bin/env node
 if (process.argv.includes('--version')) console.log('1.0');
-else process.stdin.once('data', data => {
-  if (JSON.parse(data).request.subtype !== 'initialize' || !process.argv.join(' ').includes('disableAllHooks')) process.exit(1);
-  console.log(JSON.stringify({ type: 'control_response', response: { subtype: 'success', response: { models: ${JSON.stringify(models)} } } }));
-});
+else {
+  if (!process.argv.join(' ').includes('disableAllHooks')) process.exit(1);
+  const settings = JSON.parse(require('node:fs').readFileSync(${JSON.stringify(join(store.dataDir, 'claude.json'))}, 'utf8'));
+  for (const line of require('node:fs').readFileSync(0, 'utf8').trim().split('\\n')) {
+    const response = JSON.parse(line).request.subtype === 'initialize' ? { models: ${JSON.stringify(models)} } : settings;
+    if (response) console.log(JSON.stringify({ type: 'control_response', response: { subtype: 'success', response } }));
+  }
+}
 `, { mode: 0o755 });
-  const claude = async (model: string | null) => {
-    store.updateSettings({ defaultEffort: 'xhigh', defaultModels: { claude: model } });
-    return (await runner.detectHarnesses(store.getSettings())).find(h => h.kind === 'claude')!;
+  const answer = (settings: object | null) => writeFileSync(join(store.dataDir, 'claude.json'), JSON.stringify(settings));
+  answer(null);
+  const claude = async (model: string | null, forceRefresh = false) => {
+    store.updateSettings({ defaultModels: { claude: model } });
+    return (await runner.detectHarnesses(store.getSettings(), { forceRefresh })).find(h => h.kind === 'claude')!;
   };
+  store.updateSettings({ defaultEfforts: { claude: 'xhigh' } });
   const auto = await claude(null);
   assert.deepEqual(auto.models, ['alias', 'old']);
   assert.deepEqual(auto.modelLabels, { alias: 'Model 2', old: 'Model 1' });
@@ -4127,12 +4200,136 @@ else process.stdin.once('data', data => {
   assert.deepEqual([alias.defaultEffort, alias.efforts], ['high', ['low', 'high', 'max']]);
   const old = await claude('old');
   assert.deepEqual([old.defaultEffort, old.efforts], ['none', []]);
-  // Runs use the same list.
-  assert.equal(resolveEffort('claude', 'alias', 'xhigh'), 'high');
+
+  // What the CLI itself is set to, with the effort it keeps for each model.
+  store.updateSettings({ defaultEfforts: { claude: null } });
+  const secret = 'not-for-anyone';
+  answer({ effective: { env: { KEY: secret }, model: 'alias', effortLevel: 'max', modelSettings: { 'full-alias': { effortLevel: 'low' } } },
+    applied: { model: 'full-alias', effort: 'low' } });
+  const own = await claude(null, true);
+  assert.deepEqual([own.currentModel, own.currentEffort, own.defaultModel, own.defaultEffort], ['alias', 'low', 'alias', 'low']);
+  assert.ok(!JSON.stringify(own).includes(secret));
+  answer({ effective: {}, applied: { model: 'full-alias', effort: 'high' } });
+  assert.deepEqual([(await claude(null, true)).currentModel, (await claude(null)).defaultEffort], ['alias', 'high'], 'nothing chosen: the name of what applies');
+  answer({ effective: { model: 'full-alias' }, applied: { model: 'full-alias' } });
+  const full = await claude(null, true);
+  assert.deepEqual([full.defaultModel, full.efforts], ['full-alias', ['low', 'high', 'max']], 'an unlisted name keeps the efforts of its model');
+  store.updateSettings({ defaultEfforts: { claude: 'xhigh' } });
 
   writeFileSync(bin, '#!/bin/sh\necho 1.0.1\n', { mode: 0o755 });
   const silent = await claude(null);
-  assert.deepEqual([silent.available, silent.models, silent.defaultEffort], [true, [], 'xhigh']);
+  assert.equal(silent.available, true);
+  assert.deepEqual(silent.models, ['alias', 'old'], 'a failed read keeps the last list');
+});
+
+test('AGY names are grouped by model, and its settings name the current one', () => {
+  const out = '\r⠋ Fetching available models...\rmodel-alpha-high   Alpha (High)\nmodel-alpha-low    Alpha (Low)\nbeta-xhigh\tBeta (XHigh)\nsolo Solo (Team)\n';
+  const known = parseAgyModels(out, null);
+  assert.deepEqual(known, {
+    models: ['model-alpha', 'beta', 'solo'], labels: { 'model-alpha': 'Alpha', beta: 'Beta', solo: 'Solo (Team)' },
+    efforts: { 'model-alpha': ['low', 'high'], beta: ['xhigh'], solo: [] }, currentModel: 'model-alpha', currentEffort: 'high',
+  });
+  const current = (model: string) => { const k = parseAgyModels(out, { model }); return [k.currentModel, k.currentEffort]; };
+  assert.deepEqual(current('Alpha (Low)'), ['model-alpha', 'low']);
+  assert.deepEqual(current('Solo (Team)'), ['solo', undefined]);
+  assert.deepEqual(current('Gone'), ['model-alpha', 'high']);
+  assert.deepEqual(parseAgyModels('', null), { models: [], labels: {}, efforts: {} });
+});
+
+const cursorNames = `Available models
+
+auto - Auto (current, default)
+one-low - One Low
+one-low-fast - One Low Fast
+one-high - One
+vendor-one-mini-low - One Mini 1M Low
+two - Two
+two-low - Two Low
+two-extra-high - Two Extra High
+three-thinking-high - Three 1M Thinking
+three-high - Three 1M
+three-thinking-low - Three 1M Low Thinking (NO ZDR)
+four-medium - Four 300K Medium
+five - Five
+five-low - Five Low
+`;
+const cursorOption = (id: string, currentValue: string, ...values: string[]) => ({ id, currentValue, options: values.map(value => ({ value })) });
+const cursorReply = [{ jsonrpc: '2.0', id: 1, result: {} }, { jsonrpc: '2.0', id: 2, result: { models: [
+  { value: 'default', name: 'Auto', configOptions: [] },
+  { value: 'one', name: 'One', configOptions: [cursorOption('effort', 'high', 'low', 'high', 'max')] },
+  { value: 'one-mini', name: 'One Mini', configOptions: [cursorOption('reasoning', 'low', 'low')] },
+  { value: 'two', name: 'Two', configOptions: [cursorOption('reasoning', 'medium', 'low', 'medium', 'extra-high')] },
+  { value: 'three', name: 'Three', configOptions: [cursorOption('thinking', 'true', 'false', 'true'), cursorOption('reasoning_effort', 'high', 'low', 'high')] },
+  { value: 'four', name: 'Four', configOptions: [] },
+  { value: 'five', name: 'Five', configOptions: [cursorOption('effort', 'low', 'low', 'medium', 'high')] },
+  { value: 'gone', name: 'Gone', configOptions: [] },
+] } }].map(row => JSON.stringify(row)).join('\n');
+
+test('Cursor offers only the models and efforts that have a full name', () => {
+  const known = parseCursorModels(cursorNames, cursorReply, { selectedModel: { modelId: 'two', parameters: [{ id: 'reasoning', value: 'extra-high' }] } });
+  assert.deepEqual(known.models, ['auto', 'one', 'one-mini', 'two', 'three', 'four', 'five']);
+  assert.deepEqual(known.cursorNames, {
+    auto: { '': 'auto' }, one: { low: 'one-low', high: 'one-high' }, 'one-mini': { low: 'vendor-one-mini-low' },
+    two: { low: 'two-low', medium: 'two', xhigh: 'two-extra-high' }, three: { low: 'three-thinking-low', high: 'three-thinking-high' },
+    four: { '': 'four-medium' }, five: { low: 'five-low' },
+  }, 'five without a suffix could be either of two levels, so neither is offered');
+  assert.deepEqual([known.efforts.two, known.efforts.four, known.defaultEfforts!.two], [['low', 'medium', 'xhigh'], [], 'medium']);
+  assert.deepEqual([known.currentModel, known.currentEffort], ['two', 'xhigh']);
+  const current = (names: string, config: unknown) => parseCursorModels(names, cursorReply, config).currentModel;
+  assert.equal(current(cursorNames, { selectedModel: { modelId: 'default' } }), 'auto');
+  assert.equal(current(cursorNames, null), 'auto');
+  assert.equal(current('', null), undefined);
+  const marked = parseCursorModels(cursorNames.replace(' (current, default)', '').replace('One Low\n', 'One Low (current)\n'), cursorReply, null);
+  assert.deepEqual([marked.currentModel, marked.currentEffort, marked.cursorNames!.one.low], ['one', 'low', 'one-low'], 'the mark in the list');
+  assert.equal(current(cursorNames, { selectedModel: { modelId: 'unlisted' } }), undefined);
+  assert.deepEqual(parseCursorModels('', 'not json "models"', null).models, ['auto']);
+});
+
+test('Cursor runs the full name of the chosen model and effort and records the choice', async t => {
+  const { goalId, taskId, store, bus, bin, runner } = fixture(t, 'TRIFOLD_CURSOR_BIN');
+  isolateHome(t, store.dataDir);
+  store.updateSettings({ permissionMode: 'full-access' });
+  const log = join(store.dataDir, 'cursor.log');
+  // A probe with this worker's environment would act on its server.
+  setEnv(t, 'TRIFOLD_API_URL', 'http://127.0.0.1:1');
+  writeFileSync(bin, `#!/usr/bin/env node
+const args = process.argv.slice(2), send = v => console.log(JSON.stringify(v));
+if ((args[0] === 'models' || args[0] === 'acp') && process.env.TRIFOLD_API_URL) require('node:fs').writeFileSync(${JSON.stringify(log + '.leak')}, args.join(' '));
+if (args[0] === '--help') console.log('Cursor Agent --print --output-format stream-json --sandbox --mode --resume');
+else if (args[0] === 'models') console.log(${JSON.stringify(cursorNames)});
+else if (args[0] === 'acp') console.log(${JSON.stringify(cursorReply)});
+else {
+  const name = args[args.indexOf('--model') + 1];
+  require('node:fs').appendFileSync(${JSON.stringify(log)}, name + '\\n');
+  if (name === 'one-low') { console.error('Cannot use this model: your plan does not include it'); process.exit(1); }
+  send({ type: 'system', subtype: 'init', session_id: 's', model: 'Shown' });
+  send({ type: 'assistant', session_id: 's', message: { content: [{ type: 'text', text: 'ok' }] } });
+  send({ type: 'result', subtype: 'success', session_id: 's', is_error: false, result: 'ok' });
+}
+`, { mode: 0o755 });
+  const run = async (model: string | null, effort: ReasoningEffort | null) => {
+    const { point } = store.createPoint({ goalId, taskId, title: 'C', prompt: 'Hi', harness: 'cursor', model, effort });
+    const done = new Promise<void>(resolve => {
+      const publish = bus.publish.bind(bus);
+      bus.publish = event => { publish(event); if (event.type === 'run.completed' && event.pointId === point.id) resolve(); };
+    });
+    const { run } = await runner.startPointRun({ pointId: point.id });
+    await done;
+    assert.deepEqual([store.getPoint(point.id)!.model, store.getPoint(point.id)!.effort], [model, effort], 'a run is not an override');
+    const saved = store.getRun(run.id)!;
+    return [readFileSync(log, 'utf8').trim().split('\n').at(-1), saved.model, saved.effort, saved.error];
+  };
+  assert.deepEqual(await run(null, null), ['auto', 'auto', null, null]);
+  assert.deepEqual(await run('two', 'max'), ['two-extra-high', 'two', 'xhigh', null]);
+  // The list cannot be read for a while. The names already known still work, and it is asked for again later.
+  const working = readFileSync(bin, 'utf8');
+  writeFileSync(bin, working.replace("args[0] === 'models'", "args[0] === 'models' && process.exit(1)"), { mode: 0o755 });
+  assert.deepEqual(await run('two', 'max'), ['two-extra-high', 'two', 'xhigh', null]);
+  writeFileSync(bin, working.replace('two-extra-high', 'two-top-extra-high'), { mode: 0o755 });
+  assert.deepEqual(await run('two', 'max'), ['two-top-extra-high', 'two', 'xhigh', null]);
+  assert.deepEqual(await run('two', null), ['two', 'two', 'medium', null]);
+  assert.match(String((await run('one', 'low'))[3]), /your plan does not include it/);
+  assert.ok(!existsSync(log + '.leak'));
 });
 
 test('every harness names the command or file in its tool call titles, and Codex notices are not errors', () => {
@@ -4199,7 +4396,7 @@ console.log(JSON.stringify(args[0] === 'exec' ? { type: 'item.completed', item: 
       for (const harness of HARNESSES) {
         if (harness === 'dsh' || harness === 'cursor') continue; // No separate effort switch.
         assert.equal(await run(harness), expected[harness], `${harness} default`);
-        assert.equal(await run(harness, 'high'), 'high', `${harness} explicit`);
+        assert.equal(await run(harness, 'high'), harness === 'codex' ? codex : 'high', `${harness} explicit, where the model has it`);
         await runner.planGraph({ goalId, instruction: 'x', harness });
         const args = lastArgs();
         assert.equal(effortOf(args), expected[harness], `${harness} planner`);
@@ -4250,19 +4447,6 @@ test('a cached Codex probe answers effort questions without reading its files ag
 });
 
 test('effort selection defaults to high and honors user settings and overrides', async t => {
-  assert.deepEqual(
-    parseAgyModelsOutput('\r⠋ Fetching available models...\rmodel-alpha-high   Alpha (High)\nmodel-alpha-low    Alpha (Low)\n'),
-    { models: ['model-alpha-high', 'model-alpha-low'], labels: { 'model-alpha-high': 'Alpha (High)', 'model-alpha-low': 'Alpha (Low)' } },
-  );
-  assert.equal(
-    pickDefaultModelForEffort(['model-alpha-low', 'model-alpha-medium', 'model-alpha-high'], 'high'),
-    'model-alpha-high',
-  );
-  assert.equal(
-    pickDefaultModelForEffort(['model-alpha-low', 'model-alpha-medium'], 'xhigh'),
-    'model-alpha-low',
-  );
-
   // Codex receives model_reasoning_effort="high" by default and updates when settings change
   {
     const { goalId, taskId, store, bin, runner, completed } = fixture(t, 'TRIFOLD_CODEX_BIN');
@@ -4745,12 +4929,91 @@ exec /bin/sh -c "$7"
   assert.doesNotMatch(error.error, /node -e|require\(|PRIVATE_TOOL_OUTPUT/);
 });
 
+test('a Cursor run cannot change the configuration of the user, and still finds its chats and settings', { skip: process.platform === 'win32' }, async t => {
+  const { bin, store, runner, goalId, taskId } = fixture(t, 'TRIFOLD_CURSOR_BIN');
+  const home = process.env.CURSOR_CONFIG_DIR!, config = join(home, 'cli-config.json');
+  mkdirSync(home);
+  const own = (extra = {}) => JSON.stringify({ approvalMode: 'allowlist', selectedModel: { modelId: 'default', parameters: [] }, ...extra });
+  writeFileSync(config, own());
+  writeFileSync(join(home, 'permissions.json'), '{"own":true}');
+  const seen = join(store.dataDir, 'seen');
+  // Like the real CLI: a run saves its model as the choice of the user, and keeps its chat beside it.
+  writeFileSync(bin, `#!/usr/bin/env node
+const fs = require('node:fs'), { join } = require('node:path'), args = process.argv.slice(2), dir = process.env.CURSOR_CONFIG_DIR;
+if (args[0] === '--help') { console.log('Cursor Agent --print --output-format stream-json --sandbox --mode --resume'); process.exit(); }
+if (args[0] === 'models' || args[0] === 'acp') process.exit();
+const file = join(dir, 'cli-config.json'), model = args[args.indexOf('--model') + 1];
+const config = JSON.parse(fs.readFileSync(file, 'utf8')), mode = fs.statSync(file).mode & 0o77;
+fs.writeFileSync(file + '.tmp', JSON.stringify({ ...config, selectedModel: { modelId: model } }));
+fs.renameSync(file + '.tmp', file);
+fs.writeFileSync(join(dir, 'chats', model), 'chat');
+fs.appendFileSync(${JSON.stringify(seen)}, JSON.stringify({ model, dir, before: config.selectedModel.modelId, mode,
+  dirMode: fs.statSync(dir).mode & 0o77, permissions: fs.readFileSync(join(dir, 'permissions.json'), 'utf8') }) + '\\n');
+const emit = row => console.log(JSON.stringify({ session_id: 'chat-1', ...row }));
+emit({ type: 'system', subtype: 'init' });
+if (model === 'hang') setInterval(() => {}, 1000);
+else {
+  if (model === 'edit') fs.writeFileSync(${JSON.stringify(config)}, ${JSON.stringify(own({ edited: true }))});
+  const text = fs.readFileSync(0, 'utf8').startsWith('Propose') ? '{"summary":"plan","ops":[]}' : 'ok';
+  emit({ type: 'result', subtype: 'success', is_error: false, result: text });
+}
+`, { mode: 0o755 });
+  const start = async (model: string) => {
+    const { point } = store.createPoint({ goalId, taskId, title: model, prompt: 'Hi', harness: 'cursor', model });
+    return (await runner.startPointRun({ pointId: point.id })).run;
+  };
+  const settled = async () => { while (runner.getLiveRunIds().length) await new Promise(resolve => setTimeout(resolve, 20)); };
+  const rows = () => readFileSync(seen, 'utf8').trim().split('\n').map(row => JSON.parse(row));
+  const left = () => fs.readdirSync(join(store.dataDir, 'cursor-config'));
+
+  const runs = await Promise.all(['one', 'two', 'three'].map(start));
+  await settled();
+  for (const run of runs) assert.equal(store.getRun(run.id)!.error, null);
+  assert.equal(readFileSync(config, 'utf8'), own());
+  assert.equal(new Set(rows().map(row => row.dir)).size, 3, 'runs at the same time do not share one');
+  for (const row of rows()) assert.deepEqual([row.before, row.mode, row.dirMode, row.permissions], ['default', 0, 0, '{"own":true}']);
+  assert.deepEqual(fs.readdirSync(join(home, 'chats')).sort(), ['one', 'three', 'two'], 'chats stay where a resume looks for them');
+  assert.deepEqual(left(), []);
+
+  store.updateSettings({ defaultModels: { cursor: 'planner' } });
+  assert.equal((await runner.planGraph({ goalId, instruction: 'x', harness: 'cursor' })).summary, 'plan');
+  assert.equal(readFileSync(config, 'utf8'), own());
+
+  await start('edit');
+  await settled();
+  assert.equal(readFileSync(config, 'utf8'), own({ edited: true }), 'what the user changes meanwhile stays');
+
+  const hung = await start('hang');
+  while (rows().at(-1).model !== 'hang') await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(left().length, 1);
+  // A second server start, as after a crash: the worker is still alive, so its directory must stay.
+  sweepCursorConfigs(store.dataDir);
+  assert.equal(left().length, 1);
+  await runner.stopPointRun(hung.pointId);
+  assert.deepEqual(left(), []);
+  assert.equal(readFileSync(config, 'utf8'), own({ edited: true }));
+
+  // Left behind by a worker that is gone, and by a launch that never got that far.
+  const dead = spawnSync(process.execPath, ['-e', '']).pid;
+  for (const name of ['run-dead', 'run-old', 'run-new']) {
+    const dir = join(store.dataDir, 'cursor-config', name);
+    mkdirSync(dir);
+    symlinkSync(join(home, 'chats'), join(dir, 'chats'));
+    if (name === 'run-dead') writeFileSync(join(dir, 'trifold.pid'), String(dead));
+    if (name === 'run-old') utimesSync(dir, 1, 1);
+  }
+  sweepCursorConfigs(store.dataDir);
+  assert.deepEqual(left(), ['run-new']);
+  assert.equal(fs.readdirSync(join(home, 'chats')).length, 6, 'only the links are removed');
+});
+
 test('Cursor runs and resumes the exact chat, preserves tool events and keeps planning read-only', async t => {
   const { bin, store, runner, bus, goalId, create, completed } = fixture(t, 'TRIFOLD_CURSOR_BIN');
   isolateHome(t, store.dataDir);
   writeFileSync(bin, `#!/usr/bin/env node
 const fs = require('node:fs'), args = process.argv.slice(2);
 if (args[0] === '--help') { console.log('Cursor Agent --print --output-format stream-json --sandbox --mode --resume'); process.exit(); }
+if (args[0] === 'models' || args[0] === 'acp') process.exit();
 const prompt = fs.readFileSync(0, 'utf8');
 fs.writeFileSync('launch', JSON.stringify({ args, prompt, point: process.env.TRIFOLD_POINT_ID }));
 const emit = row => console.log(JSON.stringify({ session_id: 'chat-1', ...row }));
@@ -4819,6 +5082,7 @@ for (const scenario of ['wrong CLI', 'truncated', 'mismatched ID', 'error result
     isolateHome(t, store.dataDir);
     writeFileSync(bin, `#!/bin/sh
 if [ "$1" = --help ]; then echo '${scenario === 'wrong CLI' ? 'Grok Build TUI --sandbox' : 'Cursor Agent --print --output-format stream-json --sandbox --mode --resume'}'; exit; fi
+case "$1" in models|acp) exit;; esac
 touch launched
 echo '{"type":"system","subtype":"init","session_id":"chat-1"}'
 echo '{"type":"assistant","message":{"content":[{"type":"text","text":"not finished"}]}}'
@@ -6007,6 +6271,7 @@ console.log(JSON.stringify({event:'result',conversation_id:${JSON.stringify(sess
   const run1 = await runner.startPointRun({ pointId: point.id, harness: 'agy' });
   await completed;
   const saved1 = store.getRun(run1.run.id)!;
+  assert.deepEqual([run1.run.model, saved1.model], ['default', 'test-model'], 'not known at launch, then reported');
   assert.equal(saved1.status, 'done', saved1.error ?? '');
   assert.equal(saved1.usage?.inputTokens, 43000);
   assert.equal(saved1.usage?.cachedInputTokens, 20000);
@@ -6025,6 +6290,7 @@ console.log(JSON.stringify({event:'result',conversation_id:${JSON.stringify(sess
     created_at: now, type: 'PLANNER_RESPONSE', input_tokens: 4000, cache_read_tokens: 23000, output_tokens: 100, content: 'Follow-up answer',
   }) + '\n';
   writeFileSync(bin, `#!/usr/bin/env node
+if (process.argv[2] === 'models') process.exit();
 require('node:fs').appendFileSync(${JSON.stringify(transcriptPath)}, ${JSON.stringify(thirdStep)});
 console.log(JSON.stringify({event:'init',conversation_id:${JSON.stringify(sessionId)},init:{model:'test-model'}}));
 console.log(JSON.stringify({event:'result',conversation_id:${JSON.stringify(sessionId)},result:{status:'SUCCESS',response:'Follow-up answer',usage:{input_tokens:27000,cached_input_tokens:43000,output_tokens:450}}}));

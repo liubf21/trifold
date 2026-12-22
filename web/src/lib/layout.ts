@@ -1,14 +1,14 @@
 import { tr } from './i18n.ts';
 import { isActiveHumanGate } from '../../../shared/human-gate.ts';
-import { HARNESS_NAMES } from '../../../shared/types.ts';
+import { agyModelEffort, CURSOR_AUTO, HARNESS_NAMES } from '../../../shared/types.ts';
 import type {
   CrossReadRecord,
   Edge,
   HarnessKind,
   HarnessStatus,
-  ReasoningEffort,
   Point,
   PointStatus,
+  Run,
   Task,
 } from '../../../shared/types.ts';
 
@@ -197,28 +197,30 @@ export function getHarnessDisplayName(harness: HarnessKind): string {
   return harness === 'agy' ? 'AGY' : HARNESS_NAMES[harness];
 }
 
-/** Names the model a Point without one will use, when the harness reports it, and says so when it does not. */
-export function defaultModelLabel(
-  kind: HarnessKind, info: HarnessStatus | undefined, effort: ReasoningEffort, preference: ReasoningEffort | null = null,
-) {
-  if (kind === 'dsh') return tr('由 dsh 配置');
-  const model = info?.defaultModel;
-  if (kind === 'cursor') return model || tr('自动（CLI 默认）');
-  const label = model && (info.modelLabels?.[model] ?? model);
-  // The level asked for may not be the one the model ends up using, so do not name it here.
-  if (preference) return label ? tr('{0}（默认）', label) : tr('默认模型');
-  const used = info?.defaultEffort ?? effort;
-  return label
-    ? tr('默认 · {0} ({1})', label, used)
-    : tr('默认 ({0}) · 模型由 {1} 决定', used, getHarnessShortName(kind));
+export function modelName(info: HarnessStatus | undefined, model: string): string {
+  return info?.modelLabels?.[model] ?? (info?.kind === 'cursor' && model === CURSOR_AUTO ? 'Auto' : model);
 }
 
-/** The short form for a card: never a guess. */
-export function pointModel(point: Point, info: HarnessStatus | undefined) {
-  const model = point.model || info?.defaultModel;
-  if (!model) return tr('默认模型');
-  const name = info?.modelLabels?.[model] ?? model;
-  return point.model ? name : tr('{0}（默认）', name);
+/** What a Run recorded about its model: null for what it did not, never what the settings say now. */
+export function runModel(run: Run, info: HarnessStatus | undefined) {
+  if (run.model === 'default' || run.model === 'native') return { model: null, effort: run.effort ?? null, fixed: false };
+  // Older AGY runs recorded the effort as the end of the model's name.
+  const inName = run.harness === 'agy' && !run.effort && !info?.modelEfforts?.[run.model] ? agyModelEffort(run.model) : null;
+  const base = inName ? run.model.slice(0, -inName.length - 1) : run.model;
+  const split = inName && info?.modelEfforts?.[base];
+  const model = split ? base : run.model;
+  return {
+    model: modelName(info, model),
+    effort: run.effort ?? inName,
+    /** The model has no effort setting, so there was nothing to record. */
+    fixed: info?.modelEfforts?.[model]?.length === 0,
+  };
+}
+
+export function runModelText(run: Run, info: HarnessStatus | undefined): string {
+  const { model, effort, fixed } = runModel(run, info);
+  if (!model && !effort) return tr('未记录');
+  return [model ?? tr('模型未记录'), effort ?? (fixed ? null : tr('强度未记录'))].filter(Boolean).join(' · ');
 }
 
 /**
