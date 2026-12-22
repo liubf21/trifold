@@ -51,9 +51,12 @@ runner.planJson = async (...args) => { assertStub(); return plan(...args); };
 runner.detectHarnesses = async () => HARNESSES.map(kind => ({
   kind, available: ['codex', 'agy'].includes(kind),
   detail: ['codex', 'agy'].includes(kind) ? undefined : '预览只模拟 Codex 和 AGY',
-  // Codex reports its default model, the others do not: the page must show one and not guess the rest.
   defaultModel: kind === 'codex' ? 'sample-a' : '', defaultEffort: 'high', efforts: ['low', 'medium', 'high'],
-  models: ['sample-a', 'sample-b'], binaryPath: stub,
+  // Codex reports the model it is set to, AGY does not: the page must show one and not guess the other.
+  ...(kind === 'codex' && { currentModel: 'sample-a', currentEffort: 'medium' }),
+  models: ['sample-a', 'sample-b', 'sample-plain'],
+  modelEfforts: { 'sample-a': ['low', 'medium', 'high', 'xhigh', 'max'], 'sample-b': ['low', 'medium', 'high'], 'sample-plain': [] },
+  binaryPath: stub,
   // A real CLI reports a version number here.
   version: ['codex', 'agy'].includes(kind) ? '合成执行器' : null,
 }));

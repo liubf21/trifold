@@ -1,6 +1,7 @@
 import { HarnessIcon } from './HarnessIcon.tsx';
 import { ArchiveTaskButton, ArchivedInputBadge } from './TaskArchive.tsx';
 import { language, tr } from '../lib/i18n.ts';
+import { resolveModelChoice } from '../../../shared/types.ts';
 import {
   Fragment,
   useCallback,
@@ -27,6 +28,7 @@ import type {
   GoalGraphSnapshot,
   Point,
   Task,
+  TrifoldSettings,
 } from '../../../shared/types.ts';
 import type { PlanPreviewGraph } from '../lib/plan-preview.ts';
 import {
@@ -38,7 +40,9 @@ import {
   type FocusLineage,
   computeGraphLayout,
   getHarnessShortName,
-  pointModel,
+  modelName,
+  runModel,
+  runModelText,
   getStatusPresentation,
   isFutureHumanGate,
   isPointLive,
@@ -58,6 +62,7 @@ export interface SavedViewport extends ViewportTransform {
 interface GraphCanvasProps {
   goalId: string;
   harnesses?: HarnessStatus[];
+  settings?: TrifoldSettings;
   viewports: React.RefObject<Map<string, SavedViewport>>;
   pointsById: Map<string, Point>;
   archivedInputs: Map<string, Point[]>;
@@ -218,6 +223,7 @@ function edgeHighlightStyle(
 export function GraphCanvas({
   goalId,
   harnesses,
+  settings,
   viewports,
   pointsById,
   archivedInputs,
@@ -275,6 +281,24 @@ export function GraphCanvas({
     () => new Map(harnesses?.map((h) => [h.kind, h])),
     [harnesses],
   );
+  // Worked out here, not per card in the render: hovering and panning render every card again.
+  const models = useMemo(() => new Map(layout.nodes.map(({ point }) => {
+    const info = harnessesByKind.get(point.harness);
+    const run = runsByPoint[point.id]?.[0];
+    if (run) {
+      const ranOn = harnessesByKind.get(run.harness);
+      const used = runModel(run, ranOn);
+      const text = runModelText(run, ranOn);
+      const effort = point.effort && used.effort;
+      return [point.id, { text, short: effort ? used.model : text, effort }];
+    }
+    if (!info || !settings) return [point.id, { text: point.model ?? '', short: point.model, effort: null }];
+    const choice = resolveModelChoice(point.harness, info, settings, point);
+    const name = choice.model ? modelName(info, choice.model) : tr('未读取到模型');
+    return [point.id, {
+      text: [name, choice.effort].filter(Boolean).join(' · '), short: name, effort: point.effort && choice.effort,
+    }];
+  })), [layout.nodes, runsByPoint, harnessesByKind, settings, language()]);
 
   // Map callerPointId -> count of distinct target points read
   const crossReadsByCaller = useMemo(() => {
@@ -1015,7 +1039,7 @@ export function GraphCanvas({
           const notDue = isFutureHumanGate(point, pointsById, edges);
           const statusMeta = getStatusPresentation(point.status, live, notDue);
           const selected = selectedPointId === point.id;
-          const model = pointModel(point, harnessesByKind.get(point.harness));
+          const model = models.get(point.id);
           const xReadCount = crossReadsByCaller.get(point.id)?.size ?? 0;
 
           const isActive = focusLineage?.activeId === point.id;
@@ -1102,8 +1126,9 @@ export function GraphCanvas({
                     {point.lockedByHuman && (
                       <span className="tf-node-lock" title={tr('人工已锁定：AI 规划不会改写标题和意图与要求，不影响运行')}><LockKeyhole size={15} role="img" aria-label={tr('人工已锁定')} /></span>
                     )}
-                    <span className="tf-node-harness" title={`${getHarnessShortName(point.harness)} / ${model}`}>
-                      <span className="tf-node-model tf-clamp-1">{model}</span>
+                    <span className="tf-node-harness" title={[getHarnessShortName(point.harness), model?.text].filter(Boolean).join(' / ')}>
+                      <span className="tf-node-model tf-clamp-1">{model?.short}</span>
+                      {model?.effort && <span className="tf-node-effort tf-mono">{model.effort}</span>}
                       <HarnessIcon kind={point.harness} />
                     </span>
                   </span>

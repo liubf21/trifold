@@ -451,7 +451,7 @@ export function parseAgyStreamLine(line: string, now = new Date().toISOString())
   }
   switch (row.event) {
     case 'init':
-      return { sessionId, events: [event(now, 'system', 'Antigravity', data.model)] };
+      return { sessionId, model: string(data.model) || undefined, events: [event(now, 'system', 'Antigravity', data.model)] };
     case 'step_update': {
       if (typeof data.step_index !== 'number') break;
       const done = data.state === 'DONE';
@@ -602,7 +602,7 @@ export function parseCursorStreamLine(line: string, now = new Date().toISOString
   const sessionId = string(row.session_id);
   switch (row.type) {
     case 'system':
-      if (row.subtype === 'init') return { sessionId, events: [event(now, 'system', 'Cursor', row.model)] };
+      if (row.subtype === 'init') return { sessionId, model: string(row.model) || undefined, events: [event(now, 'system', 'Cursor', row.model)] };
       if (isCompactBoundary(row)) return { events: [compactionEvent(now, 'cursor')] };
       break;
     case 'assistant': {

@@ -19,6 +19,7 @@ import type {
   PointDecision,
   PointQuestion,
   PointStatus,
+  BulkEffort,
   ReasoningEffort,
   Run,
   RunStatus,
@@ -140,6 +141,7 @@ export interface CreateRunInput {
   goalId: string;
   harness: HarnessKind;
   model: string;
+  effort?: ReasoningEffort | null;
   mode: 'fresh' | 'resume';
   sessionStrategy?: Run['sessionStrategy'];
   freshReason?: Run['freshReason'];
@@ -151,6 +153,9 @@ export interface CreateRunInput {
 }
 
 export interface UpdateRunInput {
+  /** What the CLI reports it used, when that was not known at launch. */
+  model?: string;
+  effort?: ReasoningEffort | null;
   status?: RunStatus;
   pid?: number | null;
   nativeSessionId?: string | null;
@@ -180,8 +185,11 @@ export interface EventBusLike {
 
 export interface UpdateSettingsInput {
   defaultHarness?: HarnessKind;
-  defaultEffort?: ReasoningEffort;
+  /** Sets the harnesses that older versions gave this level. The API sets every harness. */
+  defaultEffort?: BulkEffort;
   defaultModels?: Partial<Record<HarnessKind, string | null>>;
+  /** Null goes back to what the CLI uses. */
+  defaultEfforts?: Partial<Record<HarnessKind, ReasoningEffort | null>>;
   permissionMode?: PermissionMode;
 }
 

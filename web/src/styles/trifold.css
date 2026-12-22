@@ -2196,6 +2196,31 @@ pre {
   text-decoration: line-through;
 }
 
+.tf-plan-run {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  padding: 0 8px 10px 32px;
+  color: var(--color-muted);
+  font-size: var(--text-caption);
+}
+
+.tf-plan-run-name {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.tf-plan-run .tf-effort-select {
+  width: 104px;
+}
+
+.tf-plan-run .tf-plan-note {
+  flex-basis: 100%;
+  color: var(--color-body);
+}
+
 .tf-plan-detail {
   display: flex;
   flex-direction: column;
@@ -2390,7 +2415,13 @@ pre {
   display: none;
 }
 
-[data-far="true"] .tf-node-model {
+.tf-node-effort {
+  flex-shrink: 0;
+  font-size: var(--text-caption);
+  color: var(--color-body);
+}
+
+[data-far="true"] :is(.tf-node-model, .tf-node-effort) {
   font-size: 1rem;
 }
 
@@ -2736,6 +2767,33 @@ pre {
   background-color: transparent;
   font-weight: 500;
   text-align-last: right;
+}
+
+.tf-point-used > :last-child {
+  min-width: 0;
+  padding-right: 10px;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+.tf-model-reset {
+  align-self: flex-end;
+}
+
+.tf-create-model {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.tf-create-model > .tf-select {
+  flex: 1 1 130px;
+  width: auto;
+  min-width: 0;
+}
+
+.tf-create-model > .tf-model-select {
+  flex-grow: 2;
 }
 
 .tf-point-config .tf-select:hover:enabled {
@@ -4834,10 +4892,23 @@ button.tf-turn-head:hover strong { color: var(--color-link); }
 
 .tf-command-harness select {
   appearance: none;
+  /* As wide as the choice, not as the longest one. */
+  field-sizing: content;
+  height: 100%;
   background: transparent;
   color: inherit;
   font-size: 0.8125rem;
   cursor: pointer;
+}
+
+.tf-command-harness select:focus-visible {
+  outline: none;
+}
+
+.tf-command-harness:has(select:focus-visible) {
+  border-radius: var(--radius-tight);
+  background: var(--color-surface-soft);
+  color: var(--color-ink);
 }
 
 .tf-command-harness svg {
@@ -4846,7 +4917,7 @@ button.tf-turn-head:hover strong { color: var(--color-link); }
 }
 
 @container (max-width: 560px) {
-  .tf-command-harness > svg:first-child,
+  .tf-command-harness > :first-child,
   .tf-command-form .tf-btn span {
     display: none;
   }
@@ -4899,7 +4970,7 @@ button.tf-turn-head:hover strong { color: var(--color-link); }
 .tf-settings {
   flex-direction: row;
   max-width: 860px;
-  height: min(100dvh - 40px, 620px);
+  height: min(100dvh - 40px, 656px);
   max-height: none;
 }
 
@@ -5061,16 +5132,13 @@ button.tf-turn-head:hover strong { color: var(--color-link); }
   color: var(--color-body);
 }
 
-.tf-settings-harness > .tf-select {
-  width: 200px;
+.tf-settings-harness small + small {
+  display: block;
 }
 
-.tf-settings-effort {
-  flex-shrink: 0;
-  width: 48px;
-  text-align: right;
-  font-size: var(--text-caption);
-  color: var(--color-muted);
+.tf-settings-harness > .tf-effort-select {
+  width: 112px;
+  margin-left: -10px;
 }
 
 .tf-settings-group > .tf-path {
@@ -5169,15 +5237,25 @@ button.tf-turn-head:hover strong { color: var(--color-link); }
     flex-basis: calc(100% - 40px);
   }
 
-  .tf-settings-harness > .tf-select {
+  .tf-settings-row > .tf-segmented {
+    width: 100%;
+  }
+
+  .tf-settings-row > .tf-segmented .tf-segmented-item {
+    flex: 1 1 auto;
+    min-width: 0;
+    padding-inline: 4px;
+  }
+
+  .tf-settings-harness > .tf-model-select {
     flex: 1 1 0;
     width: auto;
     min-width: 0;
     margin-left: 28px;
   }
 
-  .tf-settings-effort {
-    width: auto;
+  .tf-settings-harness > .tf-effort-select {
+    margin-left: 0;
   }
 
   .tf-settings-options {

@@ -1,4 +1,6 @@
+import './clean-env.ts';
 import assert from 'node:assert/strict';
+import type { HarnessKind, HarnessStatus } from '../shared/types.ts';
 import { execFile } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -401,8 +403,7 @@ console.log(JSON.stringify({ type: 'item.completed', item: { id: '1', type: 'age
   assert.deepEqual([auto.code, auto.blocked, auto.points.length], [3, false, 1]);
   assert.match((await cli(['auto', goalId, 'on'])).stdout, /Would start now:[\s\S]*uses model quota[\s\S]*Add --yes/);
   for (const args of [['run', a, '--effort', 'huge'], ['run', a, '--mode', 'x'], ['run'], ['run-ready'],
-    ['run', a, '--mode', 'resume'], ['run', a, '--harness', 'dsh', '--effort', 'low'],
-    ['run', a, '--harness', 'cursor', '--effort', 'low'],
+    ['run', a, '--mode', 'resume'],
     ['run-ready', '--goal', goalId, '--max', '0'], ['run-ready', '--goal', goalId, '--max', '17'], ['auto', goalId], ['stop']]) {
     assert.equal((await cli(args)).code, 2, args.join(' '));
   }
@@ -415,9 +416,6 @@ console.log(JSON.stringify({ type: 'item.completed', item: { id: '1', type: 'age
   assert.equal((await json('run', branch)).sessionStrategy, 'fresh');
   assert.equal((await json('run', branch, '--mode', 'fork')).sessionStrategy, 'fork_upstream');
   for (const id of [branch, root, store.listPoints(goalId).at(-1)!.id]) store.deletePoint(id);
-  const dsh = store.createPoint({ goalId, taskId: store.getPoint(a)!.taskId, title: 'D', prompt: 'D', harness: 'dsh', model: 'm1' }).point.id;
-  assert.equal((await json('run', dsh, '--yes')).code, 2, 'DSH would fail with a saved model');
-  store.deletePoint(dsh);
   assert.equal((await json('run', gate, '--yes')).code, 4, 'running a gate would drop its question');
   assert.deepEqual([runs(), store.getGoal(goalId)?.autoAdvance], [0, false], 'nothing has started yet');
 
@@ -546,7 +544,7 @@ test('graph commands build and change a Goal without starting anything', async t
 });
 
 test('delete shows what would be lost and settings changes the defaults', async t => {
-  const { goalId, store, create, cli } = await serve(t);
+  const { goalId, store, create, cli, runner } = await serve(t);
   const a = create('A'), b = create('B', a), c = create('C', b);
   const json = async (...args: string[]) => {
     const { code, stdout, stderr } = await cli([...args, '--json']);
@@ -565,13 +563,53 @@ test('delete shows what would be lost and settings changes the defaults', async 
   assert.equal(store.getGoal(goalId), null);
 
   const { permissionMode } = store.getSettings();
+  // The CLIs of this machine must not decide what is set.
+  t.mock.method(runner(), 'detectHarnesses', async () => []);
   assert.deepEqual((await json('settings', '--effort', 'low', '--model', 'codex=m1', '--model', 'claude=m=2')).settings,
-    { defaultHarness: 'codex', maxAutoSpawns: 20, maxConcurrency: 3, defaultEffort: 'low', defaultModels: { codex: 'm1', claude: 'm=2' }, permissionMode });
+    { defaultHarness: 'codex', maxAutoSpawns: 20, maxConcurrency: 3, defaultEffort: 'low', defaultModels: { codex: 'm1', claude: 'm=2' },
+      defaultEfforts: { agy: 'low', claude: 'low', codex: 'low', cursor: 'low', dsh: 'low' }, permissionMode });
   await json('settings', '--model', 'codex=default');
   assert.deepEqual((await json('settings')).settings.defaultModels, { claude: 'm=2' });
-  for (const args of [['--effort', 'x'], ['--model', 'm1'], ['--model', 'x=m1'], ['--model', 'dsh=m1']]) {
+  for (const args of [['--effort', 'x'], ['--model', 'm1'], ['--model', 'x=m1']]) {
     assert.equal((await json('settings', ...args)).code, 2, args.join(' '));
   }
+});
+
+test('the CLI names the model and effort each harness will use, and sets them for one or all', async t => {
+  const { store, goalId, create, cli, runner } = await serve(t);
+  const status = (kind: HarnessKind, more: Partial<HarnessStatus>): HarnessStatus => ({
+    kind, available: true, binaryPath: null, version: null, defaultModel: '', defaultEffort: 'none', efforts: [], models: [], ...more });
+  t.mock.method(runner(), 'detectHarnesses', async () => [
+    status('codex', { currentModel: 'big', currentEffort: 'medium', modelEfforts: { big: ['low', 'medium', 'high'] } }),
+    status('cursor', { currentModel: 'auto', modelEfforts: { auto: [], one: ['none', 'low', 'high'] } }),
+    status('dsh', { currentModel: 'deep', modelEfforts: { deep: ['off', 'low', 'high', 'max'] } }),
+  ]);
+  const json = async (...args: string[]) => {
+    const { code, stdout } = await cli([...args, '--json']);
+    return { code, ...(stdout && JSON.parse(stdout)) };
+  };
+  const shown = (await cli(['settings'])).stdout;
+  assert.match(shown, /  codex: model big, effort medium \(low, medium, high\)\n  cursor: model auto, no effort setting\n  dsh: model deep, effort high/);
+  assert.match(shown, /  claude: model not known, effort high\n/);
+  assert.doesNotMatch(shown, /: default|model default/);
+
+  await json('settings', '--effort', 'max', '--effort', 'dsh=off', '--model', 'cursor=one');
+  assert.deepEqual(store.getSettings().defaultEfforts, { agy: 'max', claude: 'max', codex: 'max', cursor: 'max', dsh: 'off' });
+  const one = await json('settings', '--effort', 'cursor=none', '--effort', 'codex=default');
+  assert.deepEqual(one.harnesses.filter((h: { harness: string }) => ['codex', 'cursor'].includes(h.harness))
+    .map((h: { model: string; effort: string }) => [h.model, h.effort]), [['big', 'medium'], ['one', 'none']]);
+  assert.equal(store.getSettings().defaultEfforts.claude, 'max');
+  for (const value of ['off', 'codex=huge', 'x=low', 'codex=']) assert.equal((await json('settings', '--effort', value)).code, 2, value);
+
+  const point = create('A');
+  const preview = async (...args: string[]) => { const { code, points: [p] } = await json('run', point, ...args); return [code, p.model, p.effort]; };
+  assert.deepEqual(await preview('--effort', 'max'), [3, 'big', 'high'], 'the level it really runs at');
+  assert.deepEqual(await preview('--harness', 'dsh', '--effort', 'max'), [3, 'deep', 'max']);
+  assert.deepEqual(await preview('--harness', 'cursor', '--effort', 'low'), [3, 'one', 'low']);
+  assert.match((await cli(['run', point, '--harness', 'claude'])).stdout, /\[claude, model not known, effort max\]/);
+  assert.equal((await json('edit', point, '--harness', 'dsh', '--effort', 'off')).point.effort, 'off');
+  assert.equal((await json('fork', point, '--effort', 'low')).point.effort, 'low');
+  assert.equal(store.listRunsForGoal(goalId).length, 0);
 });
 
 test('delete refuses when a run starts after the CLI read the graph', async t => {

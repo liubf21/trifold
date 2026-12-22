@@ -121,7 +121,7 @@ Trifold 的设计建立在下面四个判断上：
 
 [自动推进](./docs/agent-playbook.md#13-operator-execution-pattern-parallel-waves--gates)**默认关闭**，开启时或开启后重启服务均可能产生费用。临时失败或中断后，支持的执行器最多可[自动续跑两次](./docs/agent-playbook.md#unattended-recovery)。归档任务和手动停止的探索点不会自动重启。它无需调用规划模型，每个目标默认最多同时运行三个就绪的 `pending` 探索点，可在目标设置里改成 1 到 16。未归档任务中有探索点执行失败时，整个目标暂停自动启动新步骤；人工决策关卡（`needs_human`）仅阻断其下游步骤，无关分支可继续推进；正在运行的步骤不受影响。
 
-可用 `trifold create-task`、`trifold archive-task "$task"` 与 `trifold restore-task "$task"` 新建、归档或恢复任务（运行中的 Agent 也可在当前目标内按授权调用）。归档会让任务退出规划和就绪调度，不停止已有运行，不删除历史，依赖仍然有效。`trifold edit "$point" --effort medium` 设置单个探索点的思考强度偏好，`--effort default` 恢复默认。Cursor 和 DSH 不支持单独设置强度。
+可用 `trifold create-task`、`trifold archive-task "$task"` 与 `trifold restore-task "$task"` 新建、归档或恢复任务（运行中的 Agent 也可在当前目标内按授权调用）。归档会让任务退出规划和就绪调度，不停止已有运行，不删除历史，依赖仍然有效。`trifold edit "$point" --effort medium` 设置单个探索点的思考强度偏好，`--effort default` 改回设置里的值。可选档位由模型决定，用 `trifold settings` 查看。
 
 [可移植 Skill](./skills/trifold/SKILL.md) 指导 Agent 按需取证、请求人工决策和提交结果。不同工具的安装目录见[各执行器的安装路径](./docs/agent-playbook.md#21-worker-skill-and-injected-environment-variables)。
 

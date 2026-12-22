@@ -5,7 +5,7 @@ import { hideImageLinks } from '../lib/attachments.ts';
 import { draftText, isDirty, madeAt, openDraft, reduceDraft, type Draft, type DraftEvent } from '../lib/draft.ts';
 import type { Navigation } from '../lib/navigation.ts';
 import { HarnessIcon } from './HarnessIcon.tsx';
-import { PointEffort } from './PointEffort.tsx';
+import { EffortSelect, ModelSelect, type ModelOverride } from './ModelEffort.tsx';
 import { decisionKey, DecisionForm, type AnswerPoint } from './DecisionForm.tsx';
 import { Clamped, PointDecisions } from './PointDecisions.tsx';
 import { diagnostic, EVENT_KIND_LABEL, SOURCE_LABEL, terminalResumeCommand } from '../lib/diagnostics.ts';
@@ -39,7 +39,7 @@ import {
   ArrowUp,
 } from 'lucide-react';
 import type { InheritStrategy } from '../../../shared/interfaces.ts';
-import { archivedTaskIds, HARNESSES, supportsSeparateEffort } from '../../../shared/types.ts';
+import { archivedTaskIds, HARNESSES } from '../../../shared/types.ts';
 import type {
   CrossReadRecord,
   Edge,
@@ -52,6 +52,7 @@ import type {
   PointConclusion,
   PointContextPlan,
   ReasoningEffort,
+  TrifoldSettings,
   Run,
   SessionEvent,
   SessionEventKind,
@@ -75,8 +76,9 @@ import { StatusLabel } from './StatusIcon.tsx';
 import {
   computeStaleBlastRadius,
   directInputs,
-  defaultModelLabel, getHarnessDisplayName,
+  getHarnessDisplayName,
   getHarnessShortName,
+  runModelText,
   getStatusPresentation,
   isFutureHumanGate,
   isPointLive,
@@ -105,7 +107,7 @@ interface PointDrawerProps {
   /** The Point, its Task, or its Goal is being deleted. */
   deleting?: boolean;
   harnesses: HarnessStatus[];
-  defaultEffort?: ReasoningEffort;
+  settings?: TrifoldSettings;
   tab: Navigation['tab'];
   setTab: (tab: Navigation['tab']) => void;
   timelineScope: TimelineScope;
@@ -186,7 +188,7 @@ export function PointDrawer({
   resuming,
   deleting = false,
   harnesses,
-  defaultEffort = 'high',
+  settings,
   tab, setTab, timelineScope, setTimelineScope,
   liveEventTick,
   liveStream,
@@ -431,10 +433,10 @@ export function PointDrawer({
     linkDirection === 'upstream' ? availableUpstreamPoints : availableDownstreamPoints;
   const effectivePeerId = linkCandidates.some((p) => p.id === selectedPeerId) ? selectedPeerId : '';
 
-  const harnessInfo = harnesses.find((h) => h.kind === point.harness);
-  const modelOptions = harnessInfo?.models ?? [];
-  const defaultModel = defaultModelLabel(point.harness, harnessInfo, defaultEffort, point.effort);
-  const modelLabel = (id: string) => harnessInfo?.modelLabels?.[id] ?? id;
+  const modelProps = {
+    harness: point.harness, info: harnesses.find((h) => h.kind === point.harness), settings, value: point, disabled: live,
+    onChange: (change: Partial<ModelOverride>) => void onUpdatePoint(point.id, change),
+  };
 
   const handleToggleLock = async () => {
     if (togglingLock) return;
@@ -1049,35 +1051,26 @@ export function PointDrawer({
               </div>
               <div className="tf-field">
                 <span>{tr('模型')}</span>
-                <select
-                  className="tf-select tf-mono tf-point-model"
-                  value={point.model ?? ''}
-                  title={point.model ? modelLabel(point.model) : defaultModel}
-                  disabled={live || (!modelOptions.length && !point.model)}
-                  onChange={(e) =>
-                    void onUpdatePoint(point.id, {
-                      model: e.target.value || null,
-                    })
-                  }
-                  aria-label={tr('选择模型')}
-                >
-                  <option value="">{defaultModel}</option>
-                  {modelOptions.map((m) => (
-                    <option key={m} value={m}>
-                      {modelLabel(m)}
-                    </option>
-                  ))}
-                  {point.model && !modelOptions.includes(point.model) && (
-                    <option value={point.model}>{modelLabel(point.model)}</option>
-                  )}
-                </select>
+                <ModelSelect {...modelProps} label={tr('选择模型')} className="tf-point-model" />
               </div>
-              {supportsSeparateEffort(point.harness) && (
-                <div className="tf-field">
-                  <span>{tr('思考强度')}</span>
-                  <PointEffort harness={point.harness} value={point.effort} disabled={live}
-                    onChange={effort => void onUpdatePoint(point.id, { effort })} />
+              <div className="tf-field">
+                <span>{tr('思考强度')}</span>
+                <EffortSelect {...modelProps} label={tr('探索点思考强度')} className="tf-point-effort" />
+              </div>
+              {latestRun && (
+                <div className="tf-field tf-point-used">
+                  <span>{latestRun.id === runningId ? tr('本次使用') : tr('上次使用')}</span>
+                  <span>
+                    {latestRun.harness !== point.harness && getHarnessShortName(latestRun.harness) + ' · '}
+                    {runModelText(latestRun, harnesses.find(h => h.kind === latestRun.harness))}
+                  </span>
                 </div>
+              )}
+              {(point.model || point.effort) && (
+                <button type="button" className="tf-btn tf-btn-sm tf-btn-ghost tf-model-reset" disabled={live}
+                  onClick={() => void onUpdatePoint(point.id, { model: null, effort: null })}>
+                  {tr('恢复默认')}
+                </button>
               )}
               {!live && (
                 <div className="tf-field">

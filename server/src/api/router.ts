@@ -12,7 +12,7 @@ import type {
   MoveTaskInput, UpdateGoalInput, UpdatePointInput, UpdateTaskInput,
 } from '../../../shared/interfaces.ts';
 import {
-  ATTACHMENT_NAME, IMAGE_FORMATS, MAX_IMAGE_BYTES, AUTO_SPAWNS, CONCURRENCY, isAutoSpawnLimit, isConcurrencyLimit, isHarness, isReasoningEffort, isStaleCode, PERMISSION_MODES, POINT_STATUSES, REASONING_EFFORTS, SESSION_EVENT_KINDS,
+  ATTACHMENT_NAME, IMAGE_FORMATS, MAX_IMAGE_BYTES, AUTO_SPAWNS, CONCURRENCY, EFFORT_LEVELS, HARNESSES, isAutoSpawnLimit, isBulkEffort, isConcurrencyLimit, isHarness, isReasoningEffort, isStaleCode, PERMISSION_MODES, POINT_STATUSES, REASONING_EFFORTS, resolveModelChoice, SESSION_EVENT_KINDS,
   type Edge, type GraphPatchOp, type Point, type PointConclusion, type PreviousPlan, type PointQuestion, type GoalRemoteConfig, type HarnessKind, type OrganizedGoalDraft, type PointStatus, type ReasoningEffort,
   type Run, type SessionEvent, type SessionEventKind, type SshHostEntry, type SshTestResult, type StaleCode,
 } from '../../../shared/types.ts';
@@ -37,7 +37,7 @@ import {
   ensureActiveTask, InvalidPointEffortError, InvalidEdgeEndpointError, InvalidRemoteConfigError, InvalidTargetTaskError, PointRunConflictError, TargetGoalNotFoundError,
   type TrifoldStore,
 } from '../core/store.ts';
-import { cachedAgyAcpForkSupport, checkAgyAcpFork } from '../harnesses/detect.ts';
+import { cachedAgyAcpForkSupport, checkAgyAcpFork, lastHarnessModels } from '../harnesses/detect.ts';
 import {
   type HarnessRunner, InvalidNativeSessionError, nativeSessionPoints, SessionPlannerError, SshPrecheckError, WorkerConflictError,
 } from '../harnesses/runner.ts';
@@ -810,7 +810,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
         }
         if (
           body.defaultEffort !== undefined &&
-          !isReasoningEffort(body.defaultEffort)
+          !isBulkEffort(body.defaultEffort)
         ) {
           return sendError(res, 400, `defaultEffort must be one of: ${REASONING_EFFORTS.join(', ')}`);
         }
@@ -832,6 +832,21 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
               return sendError(res, 400, `defaultModels.${k} must be a string or null`);
             }
           }
+        }
+        if (body.defaultEfforts !== undefined) {
+          if (!body.defaultEfforts || typeof body.defaultEfforts !== 'object' || Array.isArray(body.defaultEfforts)) {
+            return sendError(res, 400, 'defaultEfforts must be an object');
+          }
+          for (const [k, v] of Object.entries(body.defaultEfforts)) {
+            if (!isHarness(k)) return sendError(res, 400, `Invalid harness in defaultEfforts: ${k}`);
+            if (v !== null && !isReasoningEffort(v)) {
+              return sendError(res, 400, `defaultEfforts.${k} must be one of: ${EFFORT_LEVELS.join(', ')} or null`);
+            }
+          }
+        }
+        if (body.defaultEffort !== undefined) {
+          // Kept as asked, also for a model without this level: it is fitted when used, so a later change of model still gets it.
+          body.defaultEfforts = { ...Object.fromEntries(HARNESSES.map(kind => [kind, body.defaultEffort])), ...body.defaultEfforts };
         }
         const settings = store.updateSettings(body);
         const harnesses = await runner.detectHarnesses(settings);
@@ -1515,7 +1530,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           }
           if (body.effort !== undefined) {
             if (body.effort !== null && !isReasoningEffort(body.effort)) {
-              return sendError(res, 400, `effort must be one of: ${REASONING_EFFORTS.join(', ')} or null`);
+              return sendError(res, 400, `effort must be one of: ${EFFORT_LEVELS.join(', ')} or null`);
             }
             patch.effort = body.effort;
           }
@@ -1812,7 +1827,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             apiUrl: deps.apiUrl ?? 'http://127.0.0.1:4319',
             cliPath: deps.cliPath ?? path.resolve(import.meta.dirname, '../../../bin/trifold.mjs'),
             harness,
-            model: (existing.harness === harness && existing.model) || store.getSettings().defaultModels[harness] || 'default',
+            model: resolveModelChoice(harness, lastHarnessModels(harness), store.getSettings(), existing).model ?? undefined,
             mode,
             inheritFromPointId,
             inheritStrategy,
@@ -1847,7 +1862,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             body.effort !== undefined &&
             !isReasoningEffort(body.effort)
           ) {
-            return sendError(res, 400, `effort must be one of: ${REASONING_EFFORTS.join(', ')}`);
+            return sendError(res, 400, `effort must be one of: ${EFFORT_LEVELS.join(', ')}`);
           }
           const started = await runner.startPointRun({
             pointId,
