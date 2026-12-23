@@ -28,8 +28,9 @@ import { cursorWorkspaceSlug, extractNativeSessionDigest, findAgySessionFile, fi
 import { TrifoldStore } from '../server/src/core/store.ts';
 import { TrifoldEventBus } from '../server/src/core/events.ts';
 import {
-  cursorSandboxError, detectHarnesses, discoverCodexModels, harnessCommand, harnessPath, parseAgyModels, parseCursorModels,
-  resolveAgyBin, resolveCodexBin, resolveCursorBin, resolveDshBin, runCli, sweepCursorConfigs, withHarnessPath,
+  cursorSandboxError, detectHarnesses, discoverCodexModels, HARNESS_PROBE_TIMEOUT_MS, harnessCommand, harnessPath,
+  parseAgyModels, parseCursorModels, resolveAgyBin, resolveCodexBin, resolveCursorBin, resolveDshBin, runCli,
+  sweepCursorConfigs, withHarnessPath,
 } from '../server/src/harnesses/detect.ts';
 import {
   decodeZstdTranscript, extractJsonFromText, extractUsageFromEvents, parseAgyNativeTranscript, parseAgyStreamLine, parseClaudeNativeTranscript,
@@ -995,6 +996,133 @@ if [ "$1" = "--version" ]; then echo "test version 1.0.0"; else cat "$0.models";
   writeFileSync(models, 'gamma-high');
   assert.deepEqual((await read()).models, ['beta']);
   assert.equal(callCount(), afterRefreshCalls);
+});
+
+test('transient CLI probe failures recover once synchronously, back off on repeated failure, and never overwrite newer successes', async t => {
+  assert.equal(HARNESS_PROBE_TIMEOUT_MS, 8_000);
+
+  const { apiUrl, store } = await httpFixture(t);
+  isolateHome(t, store.dataDir);
+  const fastBin = join(store.dataDir, 'fast-stub');
+  writeFileSync(fastBin, '#!/bin/sh\necho 1.0.0\n', { mode: 0o755 });
+  for (const kind of HARNESSES) {
+    if (kind !== 'agy') setEnv(t, `TRIFOLD_${kind.toUpperCase()}_BIN`, fastBin);
+  }
+  const agyBin = join(store.dataDir, 'agy-stub');
+  setEnv(t, 'TRIFOLD_AGY_BIN', agyBin);
+  const modeFile = agyBin + '.mode';
+  const callsFile = agyBin + '.calls';
+  const slowStarted = agyBin + '.slow-started';
+  const slowRelease = agyBin + '.slow-release';
+  writeFileSync(agyBin, `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(callsFile)}, args[0] + '\\n');
+const mode = fs.readFileSync(${JSON.stringify(modeFile)}, 'utf8').trim();
+if (args[0] === '--version') {
+  if (mode === 'fail') process.exit(1);
+  if (mode === 'empty') process.exit(0);
+  if (mode === 'slow-fail') {
+    fs.writeFileSync(${JSON.stringify(slowStarted)}, '1');
+    const timer = setInterval(() => {
+      if (fs.existsSync(${JSON.stringify(slowRelease)})) {
+        clearInterval(timer);
+        process.exit(1);
+      }
+    }, 20);
+    return;
+  }
+  console.log('1.6.3');
+  return;
+}
+if (args[0] === 'models') console.log('alpha-high Alpha (High)');
+`, { mode: 0o755 });
+
+  const read = async (query = '') => {
+    const response = await fetch(apiUrl + '/api/health' + query);
+    assert.equal(response.status, 200);
+    const { harnesses } = await response.json() as { harnesses: HarnessStatus[] };
+    return harnesses.find(h => h.kind === 'agy')!;
+  };
+  const versionCalls = () => readFileSync(callsFile, 'utf8').trim().split('\n').filter(line => line === '--version').length;
+
+  t.mock.timers.enable({ apis: ['Date'] });
+
+  // 1. First transient failure is cached only briefly (15s), then recovers synchronously without refresh=true.
+  writeFileSync(modeFile, 'fail');
+  const failed = await read();
+  assert.equal(failed.available, false);
+  assert.match(failed.detail ?? '', /CLI probe failed/);
+  const callsAfterFail = versionCalls();
+
+  // Within the short negative TTL, rapid health checks reuse the cached failure without hammering the binary.
+  writeFileSync(modeFile, 'ok');
+  t.mock.timers.tick(14_000);
+  const stillCached = await read();
+  assert.equal(stillCached.available, false);
+  assert.equal(versionCalls(), callsAfterFail);
+
+  // Once the 15s negative TTL expires, the very next non-refresh health check re-probes synchronously and recovers.
+  t.mock.timers.tick(1_000);
+  const recovered = await read();
+  assert.equal(recovered.available, true);
+  assert.equal(recovered.version, '1.6.3');
+  assert.deepEqual(recovered.models, ['alpha']);
+  assert.equal(versionCalls(), callsAfterFail + 1);
+
+  // 2. Repeated consecutive failure on an unchanged binary backs off instead of blocking health every 15s.
+  writeFileSync(modeFile, 'fail');
+  const firstFail = await read('?refresh=true');
+  assert.equal(firstFail.available, false);
+  t.mock.timers.tick(15_000);
+  const secondFail = await read();
+  assert.equal(secondFail.available, false);
+  const callsAfterBackoff = versionCalls();
+
+  writeFileSync(modeFile, 'ok');
+  t.mock.timers.tick(15_000);
+  const backedOff = await read();
+  assert.equal(backedOff.available, false);
+  assert.equal(versionCalls(), callsAfterBackoff);
+
+  // Explicit refresh=true still bypasses the backed-off cache immediately.
+  const manualRecovery = await read('?refresh=true');
+  assert.equal(manualRecovery.available, true);
+  assert.equal(manualRecovery.version, '1.6.3');
+
+  // 3. Deterministic non-version output (clean exit 0) does not trigger 15s synchronous retries.
+  writeFileSync(modeFile, 'empty');
+  const unreadable = await read('?refresh=true');
+  assert.equal(unreadable.available, false);
+  assert.match(unreadable.detail ?? '', /Cannot verify --version/);
+  const callsAfterUnreadable = versionCalls();
+  writeFileSync(modeFile, 'ok');
+  t.mock.timers.tick(15_000);
+  const stillUnreadable = await read();
+  assert.equal(stillUnreadable.available, false);
+  assert.equal(versionCalls(), callsAfterUnreadable);
+
+  // 4. An older slow probe that finishes late with a failure must not overwrite a newer successful refresh.
+  writeFileSync(modeFile, 'slow-fail');
+  const slowProbe = read('?refresh=true');
+  for (let i = 0; i < 200 && !existsSync(slowStarted); i++) {
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  assert.ok(existsSync(slowStarted), 'slow probe did not start');
+
+  writeFileSync(modeFile, 'ok');
+  const newerSuccess = await read('?refresh=true');
+  assert.equal(newerSuccess.available, true);
+  assert.equal(newerSuccess.version, '1.6.3');
+
+  writeFileSync(slowRelease, '1');
+  const slowResult = await slowProbe;
+  assert.equal(slowResult.available, false);
+
+  // Cache must retain the newer successful probe, not the superseded slow failure.
+  const afterSlowSettled = await read();
+  assert.equal(afterSlowSettled.available, true);
+  assert.equal(afterSlowSettled.version, '1.6.3');
 });
 
 function stubSuccessfulWorker(bin: string) {
@@ -5764,6 +5892,7 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
 
 test('dropping a plan request stops the planner; a finished plan reports only the usage it has', { timeout: 15000 }, async t => {
   const { runner, apiUrl, goalId, bin } = await httpFixture(t);
+  t.mock.method(runner, 'detectHarnesses', async () => []);
   const gateDir = mkdtempSync(join(tmpdir(), 'trifold-plan-cancel-'));
   t.after(() => rmSync(gateDir, { recursive: true, force: true }));
   const ready = join(gateDir, 'ready');
@@ -5802,6 +5931,7 @@ else console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_m
 
 test('GET /api/health reports live planners and SSH pre-flight launches, and local workers strip stale SSH env', { timeout: 15000 }, async t => {
   const { store, runner, apiUrl, goalId, bin, create } = await httpFixture(t);
+  t.mock.method(runner, 'detectHarnesses', async () => []);
   const gateDir = mkdtempSync(join(tmpdir(), 'trifold-health-gate-'));
   t.after(() => rmSync(gateDir, { recursive: true, force: true }));
   const planReady = join(gateDir, 'plan-ready');

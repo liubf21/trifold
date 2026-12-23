@@ -807,15 +807,19 @@ export function runCli(
         forceTimer.unref();
       }, timeout);
     }
-    if (input === undefined) return;
     child.stdin?.on('error', () => { /* The CLI exited before it read its input. */ });
-    child.stdin?.end(input);
+    if (input === undefined) child.stdin?.end();
+    else child.stdin?.end(input);
   });
 }
 
+/** Cold-start CLIs under concurrent startup probes can briefly exceed a few seconds. */
+export const HARNESS_PROBE_TIMEOUT_MS = 8_000;
 const HARNESS_CACHE_TTL_MS = 10 * 60 * 1000;
 /** A model list that could not be read is asked for again sooner. */
 const HARNESS_RETRY_MS = 60 * 1000;
+/** A first transient probe failure expires quickly instead of sticking for 10 minutes. */
+const HARNESS_FAILURE_TTL_MS = 15 * 1000;
 
 interface RawHarnessProbe {
   kind: HarnessKind;
@@ -825,12 +829,16 @@ interface RawHarnessProbe {
   version: string | null;
   detail?: string;
   sandboxError?: string;
+  /** True when spawning or running the CLI probe failed (timeout or non-zero/exec error). */
+  probeFailed?: boolean;
 }
 
 interface CachedHarnessProbe {
   key: string;
   raw: RawHarnessProbe;
-  fetchedAt: number;
+  expiresAt: number;
+  /** True when an expired entry should re-probe synchronously once before backing off. */
+  retrySync?: boolean;
 }
 
 const detectCache = new Map<HarnessKind, CachedHarnessProbe>();
@@ -838,6 +846,8 @@ const detectCache = new Map<HarnessKind, CachedHarnessProbe>();
 const modelCache = new Map<HarnessKind, { key: string; bin: string | null; known: KnownModels; retryAt?: number }>();
 const inflightModels = new Map<HarnessKind, { key: string; promise: Promise<void> }>();
 const inflightProbes = new Map<HarnessKind, { key: string; promise: Promise<RawHarnessProbe> }>();
+const latestProbeSeq = new Map<HarnessKind, number>();
+let nextProbeSeq = 0;
 const agyForkCache = new Map<string, boolean>();
 const agyForkInflight = new Map<string, Promise<boolean>>();
 
@@ -1173,18 +1183,20 @@ async function probeHarness(kind: HarnessKind, bin: string | null): Promise<RawH
   const hint = `Check PATH or set TRIFOLD_${kind.toUpperCase()}_BIN to the ${kind === 'cursor' ? 'cursor-agent' : kind} executable.`;
   try {
     if (!bin) return { ...raw, detail: 'Executable not found. ' + hint };
-    const versionOut = await runCli(bin, ['--version'], 3000, { stdoutOnly: kind === 'claude' || kind === 'dsh' });
+    const versionOut = await runCli(bin, ['--version'], HARNESS_PROBE_TIMEOUT_MS, { stdoutOnly: kind === 'claude' || kind === 'dsh' });
     if (!cliVersion(versionOut)) return { ...raw, detail: 'Cannot verify --version. ' + hint };
     raw.version = versionOut.split('\n')[0];
     if (kind === 'cursor') {
-      raw.detail = cursorCliError(await runCli(bin, ['--help'], 5000, { stdoutOnly: true }));
+      raw.detail = cursorCliError(await runCli(bin, ['--help'], HARNESS_PROBE_TIMEOUT_MS, { stdoutOnly: true }));
       if (!raw.detail) raw.sandboxError = cursorSandboxError(process.cwd());
     } else if (kind === 'dsh') {
       raw.detail = dshVersionError(versionOut);
     } else if (kind === 'claude') raw.sandboxError = claudeSandboxError(versionOut);
     if (!raw.detail && kind !== 'codex') raw.known = await discoverModels(kind, bin);
-  } catch {
-    raw.detail = 'CLI probe failed. ' + hint;
+  } catch (err) {
+    const timedOut = err instanceof Error && err.message === 'CLI probe timed out';
+    raw.detail = (timedOut ? 'CLI probe timed out. ' : 'CLI probe failed. ') + hint;
+    raw.probeFailed = true;
   }
   return raw;
 }
@@ -1206,12 +1218,31 @@ function keepModels(kind: HarnessKind, bin: string | null, key: string, known: K
   return kept;
 }
 
-function runAndCacheProbe(kind: HarnessKind, bin: string | null, key: string): Promise<RawHarnessProbe> {
+function runAndCacheProbe(
+  kind: HarnessKind,
+  bin: string | null,
+  key: string,
+  { resetBackoff = false }: { resetBackoff?: boolean } = {},
+): Promise<RawHarnessProbe> {
+  const seq = ++nextProbeSeq;
+  latestProbeSeq.set(kind, seq);
   const promise = probeHarness(kind, bin).then((raw) => {
-    raw.known = keepModels(kind, bin, key, raw.known);
-    const unread = Boolean(raw.version) && (!raw.known.currentModel || modelCache.get(kind)?.retryAt !== undefined);
-    if (!detectCache.has(kind) || cacheKey(kind, resolveHarnessBin(kind)) === key) {
-      detectCache.set(kind, { key, raw, fetchedAt: Date.now() - (unread ? HARNESS_CACHE_TTL_MS - HARNESS_RETRY_MS : 0) });
+    const isLatest = latestProbeSeq.get(kind) === seq;
+    if (isLatest) raw.known = keepModels(kind, bin, key, raw.known);
+    if (isLatest && (!detectCache.has(kind) || cacheKey(kind, resolveHarnessBin(kind)) === key)) {
+      const prev = detectCache.get(kind);
+      const probeFailed = Boolean(raw.probeFailed);
+      const repeatedFailure = probeFailed && !resetBackoff && prev?.key === key && Boolean(prev.raw.probeFailed);
+      const unread = !probeFailed && Boolean(raw.version) && (!raw.known.currentModel || modelCache.get(kind)?.retryAt !== undefined);
+      const ttl = probeFailed
+        ? (repeatedFailure ? HARNESS_CACHE_TTL_MS : HARNESS_FAILURE_TTL_MS)
+        : (unread ? HARNESS_RETRY_MS : HARNESS_CACHE_TTL_MS);
+      detectCache.set(kind, {
+        key,
+        raw,
+        expiresAt: Date.now() + ttl,
+        ...(probeFailed && !repeatedFailure ? { retrySync: true } : {}),
+      });
     }
     return raw;
   }).finally(() => {
@@ -1289,10 +1320,15 @@ async function detect(kind: HarnessKind, settings?: TrifoldSettings, opts?: Harn
   const keyMatches = cached?.key === key;
 
   if (!opts?.forceRefresh && keyMatches && cached) {
-    if (Date.now() - cached.fetchedAt >= HARNESS_CACHE_TTL_MS && !inflightProbes.has(kind)) {
-      void runAndCacheProbe(kind, bin, key).catch(() => {});
+    if (Date.now() < cached.expiresAt) {
+      return applySettings(cached.raw, settings);
     }
-    return applySettings(cached.raw, settings);
+    if (!cached.retrySync) {
+      if (!inflightProbes.has(kind)) {
+        void runAndCacheProbe(kind, bin, key).catch(() => {});
+      }
+      return applySettings(cached.raw, settings);
+    }
   }
 
   if (!opts?.forceRefresh) {
@@ -1302,7 +1338,7 @@ async function detect(kind: HarnessKind, settings?: TrifoldSettings, opts?: Harn
     }
   }
 
-  return applySettings(await runAndCacheProbe(kind, bin, key), settings);
+  return applySettings(await runAndCacheProbe(kind, bin, key, { resetBackoff: Boolean(opts?.forceRefresh) }), settings);
 }
 
 export function detectHarnesses(settings?: TrifoldSettings, opts?: HarnessDetectionOptions): Promise<HarnessStatus[]> {
