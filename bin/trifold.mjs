@@ -187,7 +187,7 @@ export async function callTool(name, args = {}) {
 // Avoid model discovery (including 'agy models') and never print raw CLI diagnostics.
 async function checkHarness(kind, remote) {
   const {
-    resolveHarnessBin, runCli, cliVersion, claudeSandboxError, cursorCliError, cursorSandboxError, dshVersionError,
+    HARNESS_PROBE_TIMEOUT_MS, resolveHarnessBin, runCli, cliVersion, claudeSandboxError, cursorCliError, cursorSandboxError, dshVersionError,
   } = await import(`../server/src/harnesses/detect.${ext}`);
   const { isTrifoldSkillInstalled } = await import(`../server/src/core/context-compiler.${ext}`);
   const bin = resolveHarnessBin(kind);
@@ -196,7 +196,7 @@ async function checkHarness(kind, remote) {
     try {
       // The runner accepts version evidence only on stdout for Claude Code and DSH.
       const stdoutOnly = kind === 'claude' || kind === 'dsh' || (kind === 'cursor' && args[0] === '--help');
-      return await runCli(bin, args, 3000, { stdoutOnly, maxBuffer: 256 * 1024 });
+      return await runCli(bin, args, HARNESS_PROBE_TIMEOUT_MS, { stdoutOnly, maxBuffer: 256 * 1024 });
     } catch {
       return '';
     }
