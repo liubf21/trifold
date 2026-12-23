@@ -2326,6 +2326,9 @@ const { TRIFOLD_API_URL, TRIFOLD_POINT_ID, TRIFOLD_RUN_ID } = process.env;
   const result = (response: string) => ({ event: 'result', result: { status: 'SUCCESS', response } });
   for (const [name, harness, rows] of [
     ['AGY recap with changed whitespace', 'agy', [...refused.slice(0, -1), result('Reading  the diff.')]],
+    ['AGY recap of several messages', 'agy', [agyInit, say(1, 'Reading.'), say(2, 'Checking.'), ...refused.slice(5, -1), result('Reading. Checking.')]],
+    ['AGY recap across tool calls', 'agy', [agyInit, say(1, 'Reading.'), agyTool(2, 'ACTIVE'), agyTool(2, 'DONE'), say(3, 'Checking.'), ...refused.slice(5, -1),
+      result('Reading. Checking.')]],
     ['DSH completion without start', 'dsh', dshRows.filter((_, i) => i !== 2)],
     ['AGY refusal without ACTIVE', 'agy', [agyInit, refused[1], refused[6], refused[7]]],
     ['AGY completion without ACTIVE', 'agy', [agyInit, refused[1], refused[3], refused[7]]],
@@ -2340,6 +2343,18 @@ const { TRIFOLD_API_URL, TRIFOLD_POINT_ID, TRIFOLD_RUN_ID } = process.env;
     assert.equal((await runCase(harness, [...rows])).point.status, 'needs_human');
   });
 
+  await t.test('a recap keeps all its text for the person', async () => {
+    const { point, events } = await runCase('agy', [agyInit, say(1, 'Reading.'), say(2, 'Checking.'), ...refused.slice(5, -1), result('Reading. Checking.')]);
+    assert.equal(point.pendingQuestion?.unconfirmedReply, 'Reading. Checking.');
+    assert.deepEqual(events.filter(e => e.kind === 'message').map(e => e.text), ['Reading.', 'Checking.']);
+  });
+  await t.test('new final text completes the Point, streamed or only in the recap', async () => {
+    const steps = [agyInit, say(1, 'Reading.'), say(2, 'Checking.'), agyTool(3, 'ACTIVE'), agyTool(3, 'DONE')];
+    const streamed = await runCase('agy', [...steps, say(4, 'Approved.'), result('Reading. Checking. Approved.')]);
+    assert.deepEqual([streamed.point.status, streamed.point.conclusion?.summary], ['done', 'Approved.']);
+    const unstreamed = await runCase('agy', [...steps, result('Reading. Checking. Approved.')]);
+    assert.deepEqual([unstreamed.point.status, unstreamed.point.conclusion?.summary], ['done', 'Reading. Checking. Approved.']);
+  });
   await t.test('late tool results do not split an answer', async () => {
     const { point } = await runCase('agy', [agyInit, say(1, 'Checking.'), agyTool(2, 'ACTIVE'), say(3, 'Blocked.'),
       agyTool(2, 'DONE'), say(4, 'Tests passed.'), result('Checking.\nBlocked.\nTests passed.')]);
@@ -2427,9 +2442,19 @@ console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_messag
     assert.deepEqual(pending.conclusion, conclusion);
     assert.equal(pending.status, 'needs_human');
     if (concurrent) {
-      await answer(point.id, { answer: pending.pendingQuestion!.options[0] });
-      assert.equal(store.getPoint(point.id)?.status, 'stale');
-      assert.deepEqual(store.getPoint(point.id)?.conclusion, conclusion);
+      const next = store.createPoint({ goalId, taskId, title: 'Next', prompt: 'Next', dependsOn: [point.id] }).point;
+      const child = store.updatePoint(next.id, { status: 'done' })!;
+      const res = await answer(point.id, { answer: pending.pendingQuestion!.options[0] });
+      assert.equal(res.status, 200);
+      // The newer edit stays, so nothing was revised: no new version, and nothing after it is outdated again.
+      assert.deepEqual((await res.json()).staledPointIds, []);
+      const kept = store.getPoint(point.id)!;
+      assert.deepEqual([kept.status, kept.version, kept.pendingQuestion], ['stale', pending.version, null]);
+      assert.deepEqual(kept.conclusion, conclusion);
+      assert.deepEqual(store.getPoint(child.id), child);
+      // Work that has not started still waits for this Point.
+      const waiting = store.createPoint({ goalId, taskId, title: 'Later', prompt: 'Later', dependsOn: [point.id] }).point;
+      assert.ok(!getReadyPoints(store.listPoints(goalId), store.listEdges(goalId)).some(p => p.id === waiting.id));
     }
   });
   await t.test('planner rejects a progress-only draft', async () => {

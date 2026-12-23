@@ -505,6 +505,9 @@ function matchJoined(parts: string[], target: string): ((slice: string[]) => str
       return slice => slice.map(part => part.trim()).filter(Boolean).join(sep);
     }
   }
+  // Same words, other whitespace: a CLI may join its messages with spaces, or reflow them.
+  const words = (text: string) => text.replace(/\s+/g, '');
+  if (words(target) === words(raw.join(''))) return slice => slice.map(part => part.trim()).filter(Boolean).join('\n');
   return null;
 }
 

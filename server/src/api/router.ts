@@ -1897,10 +1897,14 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
               const patch = runConclusionPatch(store, existing, askingRun, {
                 summary: confirmation, artifacts: [], highlights: [], updatedAt: now, source: 'stream_extract',
               });
-              // Never overwrite a newer edit with an answer to an older version.
-              if (existing.version !== askingRun.pointVersion) delete patch.conclusion;
+              // Never overwrite a newer edit with an answer to an older version. Nothing is saved then, so nothing is revised.
+              const outdated = existing.version !== askingRun.pointVersion;
+              if (outdated) {
+                delete patch.conclusion;
+                patch.bumpVersion = false;
+              }
               const point = store.updatePointRuntime(pointId, patch)!;
-              staledPointIds = propagateStale(store, pointId, `Updated: ${point.title} (v${point.version})`);
+              if (!outdated) staledPointIds = propagateStale(store, pointId, `Updated: ${point.title} (v${point.version})`);
               return { point, answer: record };
             }
             // A decision about old inputs is kept but must not release later work.
