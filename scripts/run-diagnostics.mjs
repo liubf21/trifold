@@ -7,7 +7,7 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { sessionEvents } from '../server/src/core/events.ts';
 import { compressedRolloutLines, findAgySessionFile } from '../server/src/harnesses/native-sessions.ts';
-import { claudeMessage, decodeZstdTranscript } from '../server/src/harnesses/parsers.ts';
+import { claudeMessage, decodeZstdTranscript, extractUsageFromEvents } from '../server/src/harnesses/parsers.ts';
 import { FRESH_REASONS } from '../shared/types.ts';
 
 const HELP = `Usage: node scripts/run-diagnostics.mjs [--data-dir DIR] [--since TIME] [--until TIME] [--goal ID] [--json]
@@ -150,11 +150,22 @@ const facts = memo(run => {
 
 const sessionLines = path => (path.endsWith('.zst') ? compressedRolloutLines(path).toArray()
   : (path.endsWith('.zstd') ? decodeZstdTranscript(readFileSync(path), 256 * 1024 * 1024) : readFileSync(path, 'utf8')).split('\n'))
-  .filter(line => /"(?:usage|token_count|turn_context|input_tokens|cache_read_tokens|request\/header|assistant|assistant\/attempt|assistant\/message)"/.test(line) || (line && !line.trimEnd().endsWith('}')));
+  .filter(line => /"(?:usage|turn_context|request\/header|assistant|assistant\/attempt|assistant\/message|(?:PLANNER|AGENT)_RESPONSE|\w*(?:tokens|token_?count))"/i.test(line) ||
+    (line && !line.trimEnd().endsWith('}')));
 const codexCount = row => row.payload?.type === 'token_count' ? row.payload.info : null;
 
+const isCount = value => Number.isSafeInteger(value) && value >= 0;
+/** The counts of an AGY request under any name the server's own reader knows. null: the row is not a request. */
+function agyCounts(row) {
+  const named = Object.entries(row).filter(([key]) => /(?:tokens|token_?count|tokens_?details)$/i.test(key) && !/^(?:context|total)/i.test(key));
+  if (!named.length && row.type !== 'PLANNER_RESPONSE' && row.type !== 'AGENT_RESPONSE') return null;
+  // That reader skips a value it cannot use. Here such a value makes the request unknown.
+  if (!named.every(([, value]) => value && typeof value === 'object' ? Object.values(value).every(isCount) : isCount(value))) return {};
+  return extractUsageFromEvents([{ kind: 'usage', text: JSON.stringify({ usage: row }) }]) ?? {};
+}
+
 /**
- * Main-session requests a Run sent, oldest first. An entry is null when its record is incomplete.
+ * Main-session requests a Run sent, oldest first. An entry is null when its record is incomplete or may be missing.
  * null instead of a list: this harness or session leaves no record per request.
  */
 const requests = memo(run => {
@@ -165,7 +176,7 @@ const requests = memo(run => {
   const start = run.model === 'native' ? -Infinity : time(run.startedAt);
   const from = run.harness === 'agy' ? Math.floor(start / 1000) * 1000 : start;
   const found = [], counted = new Set();
-  let model = null, torn = false, lines;
+  let model = null, torn = false, over = false, lines;
   try {
     lines = sessionLines(path);
     // A Codex fork can copy the counts of the session it came from, under new times.
@@ -211,19 +222,28 @@ const requests = memo(run => {
       const usage = row.data?.usage ?? (Array.isArray(stream) ? stream.findLast(chunk => chunk?.type === 'usage')?.usage : null);
       ({ inputTokens: input, cacheReadTokens: cached, cacheWriteTokens: written = 0 } = usage ?? {});
     } else {
-      if (!Object.hasOwn(row, 'input_tokens') && !Object.hasOwn(row, 'cache_read_tokens')) continue;
-      ({ input_tokens: input, cache_read_tokens: cached, cache_write_tokens: written = 0, model = null } = row);
+      const usage = agyCounts(row);
+      if (!usage) continue;
+      ({ inputTokens: input, cachedInputTokens: cached, cacheWriteTokens: written = 0 } = usage);
+      model = row.model ?? null;
     }
     const at = time(row.timestamp ?? row.created_at ?? row.time);
     // Codex counts cached tokens as part of the input. The others count them apart from it.
-    const counts = [input, cached, written].every(n => Number.isSafeInteger(n) && n >= 0);
+    const counts = [input, cached, written].every(isCount);
     const context = counts ? (run.harness === 'codex' ? input : input + cached + written) : null;
     const valid = Number.isSafeInteger(context) && cached <= context;
-    if (at > time(run.endedAt) || (valid && context === 0)) continue;
+    if (at > time(run.endedAt)) {
+      // A torn line between the last request and this later one could have been the last request.
+      if (torn && !over) found.push(null);
+      over = true;
+      continue;
+    }
+    if (valid && context === 0) continue;
     // A torn or undated line right before the first request could have been the first one.
     if (at >= from) found.push(valid && !(ambiguous && at === from) && (!torn || found.length) ? { at, context, cached, model } : null);
     torn = Number.isNaN(at);
   }
+  if (torn && !over) found.push(null);
   return found.length ? found : null;
 });
 

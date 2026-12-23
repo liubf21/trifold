@@ -363,6 +363,34 @@ test('AGY ignores unrelated metadata and keeps an unambiguous start-second miss'
   assert.deepEqual(diagnose('--json').report.details.firstRequests.map((r: { hitRate: number }) => r.hitRate), [0.7, 0]);
 });
 
+test('AGY counts are read under every name the server knows, and a later request never stands in for the first', t => {
+  const { points: { up: pointId }, root, jsonl, run, diagnose } = fixture(t);
+  const later = { type: 'PLANNER_RESPONSE', created_at: at(1), model: 'm', input_tokens: 10, cache_read_tokens: 90 };
+  const firsts: [object, number | null][] = [
+    [{ inputTokens: 100, cachedInputTokens: 0 }, 0],
+    [{ type: undefined, inputTokens: 100, cachedInputTokens: 0 }, 0],
+    [{ promptTokenCount: 100, cachedContentTokenCount: 0, candidatesTokenCount: 5 }, 0],
+    [{ prompt_token_count: 100, cached_content_token_count: 0 }, 0],
+    [{ inputTokens: 50, input_tokens_details: { cached_tokens: 50 } }, 0.5],
+    // Nothing usable: missing, null, text, negative or fractional counts, output alone, or no counts at all.
+    [{ inputTokens: 100 }, null],
+    [{ inputTokens: 100, cachedInputTokens: null }, null],
+    [{ promptTokenCount: '100', cachedContentTokenCount: 0 }, null],
+    [{ inputTokens: 100, cachedInputTokens: -1 }, null],
+    [{ inputTokens: 100, cachedInputTokens: 0.5 }, null],
+    [{ inputTokens: 100, cachedInputTokens: 0, cacheWriteTokens: null }, null],
+    [{ inputTokens: 100, input_tokens_details: { cached_tokens: null } }, null],
+    [{ outputTokens: 5 }, null],
+    [{}, null],
+  ];
+  for (const [i, [counts]] of firsts.entries()) {
+    jsonl(join(root, `.gemini/antigravity-cli/brain/s${i}/transcript.jsonl`), [{ type: 'PLANNER_RESPONSE', created_at: at(0), model: 'm', ...counts }, later]);
+    run({ pointId, harness: 'agy', nativeSessionId: 's' + i });
+  }
+  const { firstRequests } = diagnose('--json').report.details;
+  assert.deepEqual(firstRequests.map((r: { hitRate: number }) => r.hitRate), firsts.map(([, rate]) => rate));
+});
+
 test('Codex forks compare actual totals only and tolerate an interrupted parent resume', t => {
   const { points: { up, down }, root, jsonl, run, diagnose } = fixture(t);
   const parent = jsonl(join(root, 'parent'), [codexModel(at(0), 'm'), codexCount(at(1), 100, 0, 100)]);
@@ -404,7 +432,36 @@ test('a dated torn line cannot mask the next run and missing end times do not ad
   run({ ...session, status: 'interrupted', endedAt: at(2) });
   run({ ...session, startedAt: at(4), endedAt: at(6), sessionStrategy: 'resume_self' });
   run({ ...session, startedAt: at(0), endedAt: null });
-  assert.deepEqual(diagnose('--json').report.details.firstRequests.map((r: { hitRate: number }) => r.hitRate), [null, 0.9]);
+  type First = { hitRate: number; model: string; idle: string; idleMinutes: number };
+  const { firstRequests } = diagnose('--json').report.details;
+  // The torn line could have been the last request before the resume, so nothing can be said about the time or model since.
+  assert.deepEqual(firstRequests.map((r: First) => [r.hitRate, r.model, r.idle, r.idleMinutes]),
+    [[null, 'new session', 'new session', null], [0.9, null, null, null]]);
+});
+
+test('a session that ends in a torn line has no certain last request, wherever it is continued', t => {
+  const { points: { up, down }, root, jsonl, run, diagnose } = fixture(t);
+  const launched = [{ kind: 'system', targetPointId: up }] as const;
+  const row = (minute: number, cached: number, total: number) => JSON.stringify(codexCount(at(minute), 100, cached, total)) + '\n';
+  const model = JSON.stringify(codexModel(at(0), 'm')) + '\n';
+  const fork = (parentText: string, name: string, fields: Partial<Run> = {}) => {
+    const parent = join(root, name);
+    writeFileSync(parent, parentText);
+    run({ pointId: up, nativeSessionId: name, nativeSessionPath: parent, status: 'interrupted', endedAt: at(10), ...fields });
+    const id = run({ pointId: down, sessionStrategy: 'fork_upstream', nativeSessionId: name + '-fork', startedAt: at(20), endedAt: at(90),
+      nativeSessionPath: jsonl(join(root, name + '-fork'), [codexModel(at(70), 'm'), codexCount(at(70), 100, 90, 900)]) }, [...launched]);
+    const { hitRate, model: same, idle, idleMinutes } = diagnose('--json').report.details.firstRequests.find((r: { runId: string }) => r.runId === id);
+    return [hitRate, same, idle, idleMinutes];
+  };
+  // The upstream's file is whole.
+  assert.deepEqual(fork(model + row(5, 0, 100), 'whole'), [0.9, 'same', 'over 1 hour', 65]);
+  // Its last line is torn, with and without a readable time. The request in it could be the one before the fork.
+  assert.deepEqual(fork(model + row(5, 0, 100) + '{"timestamp":"' + at(9) + '","type":"event', 'dated', { startedAt: at(1) }), [0.9, null, null, null]);
+  assert.deepEqual(fork(model + row(5, 0, 100) + '{"type":"event', 'undated', { startedAt: at(2) }), [0.9, null, null, null]);
+  // All it wrote is torn. An earlier Run in the session must not stand in for it.
+  assert.deepEqual(fork(model + '{"type":"event', 'all', { startedAt: at(3) }), [0.9, null, null, null]);
+  // A torn line of a later Run says nothing about this one.
+  assert.deepEqual(fork(model + row(5, 0, 100) + row(15, 0, 200) + '{"type":"event', 'later', { startedAt: at(4) }), [0.9, 'same', 'over 1 hour', 65]);
 });
 
 test('a malformed DSH stream cannot abort the report and the header config identifies the model', t => {
