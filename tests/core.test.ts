@@ -4819,9 +4819,12 @@ test('GET /api/native-sessions matches nativeSessionPoints across points, histor
 
   // Verify the covering/lookup index on runs(harness, nativeSessionId) was created.
   const db = new DatabaseSync(join(store.dataDir, 'trifold.sqlite'), { readOnly: true });
-  t.after(() => db.close());
-  const idx = db.prepare(`SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_runs_harness_native_session'`).get();
-  assert.ok(idx, 'idx_runs_harness_native_session index should exist');
+  try {
+    const idx = db.prepare(`SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_runs_harness_native_session'`).get();
+    assert.ok(idx, 'idx_runs_harness_native_session index should exist');
+  } finally {
+    db.close();
+  }
 
   // Create a pinned goal (sorts before activeGoal) and an archived goal (sorts after activeGoal).
   const pinnedGoal = store.createGoal({ title: 'Pinned goal', cwd: store.dataDir });
