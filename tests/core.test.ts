@@ -20,7 +20,7 @@ import type {
 } from '../shared/types.ts';
 import { createRequestHandler, FileManagerUnavailableError, PickerUnavailableError, type PickDirectoryResult } from '../server/src/api/router.ts';
 import { ensureStarterGoal } from '../server/src/api/seed.ts';
-import { HarnessRunner } from '../server/src/harnesses/runner.ts';
+import { HarnessRunner, nativeSessionPoints } from '../server/src/harnesses/runner.ts';
 import { listSshHosts } from '../server/src/harnesses/ssh.ts';
 import { InvalidEdgeEndpointError, TrifoldStore } from '../server/src/core/store.ts';
 import {
@@ -4813,3 +4813,135 @@ test('selectGlobalInboxPoints keeps recent unarchived completion frontiers and o
   assert.equal(isRecentDone(iso(120), now, RECENT_DONE_WINDOW_MS), true);
   assert.equal(isRecentDone(iso(120 + 1), now, RECENT_DONE_WINDOW_MS), false);
 });
+
+test('GET /api/native-sessions matches nativeSessionPoints across points, historical runs, path-derived cursor/dsh IDs, deduplication, and archived goals', async t => {
+  const { store, goal: activeGoal, task: activeTask, request, runner } = apiFixture(t);
+
+  // Verify the covering/lookup index on runs(harness, nativeSessionId) was created.
+  const db = new DatabaseSync(join(store.dataDir, 'trifold.sqlite'), { readOnly: true });
+  t.after(() => db.close());
+  const idx = db.prepare(`SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_runs_harness_native_session'`).get();
+  assert.ok(idx, 'idx_runs_harness_native_session index should exist');
+
+  // Create a pinned goal (sorts before activeGoal) and an archived goal (sorts after activeGoal).
+  const pinnedGoal = store.createGoal({ title: 'Pinned goal', cwd: store.dataDir });
+  store.updateGoal(pinnedGoal.id, { pinned: true });
+  const pinnedTask = store.createTask({ goalId: pinnedGoal.id, title: 'Pinned work' });
+
+  const archivedGoal = store.createGoal({ title: 'Archived goal', cwd: store.dataDir });
+  const archivedTask = store.createTask({ goalId: archivedGoal.id, title: 'Archived work' });
+  store.updateGoal(archivedGoal.id, { archived: true });
+
+  const cursorPointId = '11111111-1111-4111-8111-111111111111';
+  const cursorPointPath = join(store.dataDir, '.cursor', 'projects', 'proj', 'agent-transcripts', cursorPointId, `${cursorPointId}.jsonl`);
+  const cursorRunId = '22222222-2222-4222-8222-222222222222';
+  const cursorRunPath = join(store.dataDir, '.cursor', 'projects', 'proj', 'agent-transcripts', `${cursorRunId}.jsonl`);
+  const dshPointId = 'dsh-point-sess';
+  const dshPointPath = join(store.dataDir, '.dsh', 'sessions', 'proj', dshPointId, 'session.v3.jsonl');
+  const dshRunId = 'dsh-run-sess';
+  const dshRunPath = join(store.dataDir, '.dsh', 'sessions', 'proj', dshRunId, 'session.jsonl');
+
+  const mkPoint = (goalId: string, taskId: string, title: string, harness: HarnessKind) =>
+    store.createPoint({ goalId, taskId, title, prompt: title, harness }).point;
+
+  // 1. Direct nativeSessionId on point + duplicate across second point & multiple runs in the same goal + also imported into pinned & archived goals.
+  const pDirect1 = mkPoint(activeGoal.id, activeTask.id, 'Direct 1', 'codex');
+  store.updatePointRuntime(pDirect1.id, { nativeSessionId: 'codex-direct', nativeSessionPath: join(store.dataDir, 'codex-direct.jsonl') });
+  const pDirect2 = mkPoint(activeGoal.id, activeTask.id, 'Direct 2 (dup)', 'codex');
+  store.updatePointRuntime(pDirect2.id, { nativeSessionId: 'codex-direct', nativeSessionPath: join(store.dataDir, 'codex-direct.jsonl') });
+  store.createRun({
+    goalId: activeGoal.id, pointId: pDirect1.id, harness: 'codex', model: 'test', mode: 'fresh',
+    nativeSessionId: 'codex-direct', nativeSessionPath: join(store.dataDir, 'codex-direct.jsonl'),
+    eventsPath: join(store.runsDir, 'r-direct.jsonl'), compiledPrompt: 'prompt',
+  });
+  const pDirectPinned = mkPoint(pinnedGoal.id, pinnedTask.id, 'Pinned direct', 'codex');
+  store.updatePointRuntime(pDirectPinned.id, { nativeSessionId: 'codex-direct' });
+  const pDirectArchived = mkPoint(archivedGoal.id, archivedTask.id, 'Archived direct', 'codex');
+  store.updatePointRuntime(pDirectArchived.id, { nativeSessionId: 'codex-direct' });
+
+  // 2. Historical run nativeSessionId whose point was later rebound to a newer session.
+  const pRebound = mkPoint(activeGoal.id, activeTask.id, 'Rebound', 'claude');
+  store.createRun({
+    goalId: activeGoal.id, pointId: pRebound.id, harness: 'claude', model: 'test', mode: 'fresh',
+    nativeSessionId: 'claude-historical', nativeSessionPath: join(store.dataDir, 'claude-historical.jsonl'),
+    eventsPath: join(store.runsDir, 'r-hist.jsonl'), compiledPrompt: 'prompt',
+  });
+  store.updatePointRuntime(pRebound.id, { nativeSessionId: 'claude-current', nativeSessionPath: join(store.dataDir, 'claude-current.jsonl') });
+
+  // 3. Cursor path-derived ID on point (nativeSessionId is null) and on historical run (point later cleared).
+  const pCursor = mkPoint(activeGoal.id, activeTask.id, 'Cursor IDE', 'cursor');
+  store.updatePointRuntime(pCursor.id, { nativeSessionId: null, nativeSessionPath: cursorPointPath });
+  const pCursorRun = mkPoint(archivedGoal.id, archivedTask.id, 'Cursor hist', 'cursor');
+  store.createRun({
+    goalId: archivedGoal.id, pointId: pCursorRun.id, harness: 'cursor', model: 'test', mode: 'fresh',
+    nativeSessionId: null, nativeSessionPath: cursorRunPath,
+    eventsPath: join(store.runsDir, 'r-cursor.jsonl'), compiledPrompt: 'prompt',
+  });
+
+  // 4. DSH path-derived ID on point (nativeSessionId is null) and on historical run.
+  const pDsh = mkPoint(pinnedGoal.id, pinnedTask.id, 'DSH point', 'dsh');
+  store.updatePointRuntime(pDsh.id, { nativeSessionId: null, nativeSessionPath: dshPointPath });
+  const pDshRun = mkPoint(activeGoal.id, activeTask.id, 'DSH hist', 'dsh');
+  store.createRun({
+    goalId: activeGoal.id, pointId: pDshRun.id, harness: 'dsh', model: 'test', mode: 'fresh',
+    nativeSessionId: null, nativeSessionPath: dshRunPath,
+    eventsPath: join(store.runsDir, 'r-dsh.jsonl'), compiledPrompt: 'prompt',
+  });
+
+  // 5. Point & run with both nativeSessionId and nativeSessionPath null (must be ignored).
+  const pEmpty = mkPoint(activeGoal.id, activeTask.id, 'Unbound', 'codex');
+  store.createRun({
+    goalId: activeGoal.id, pointId: pEmpty.id, harness: 'codex', model: 'test', mode: 'fresh',
+    nativeSessionId: null, nativeSessionPath: null,
+    eventsPath: join(store.runsDir, 'r-empty.jsonl'), compiledPrompt: 'prompt',
+  });
+
+  const makeSummary = (harness: HarnessKind, sessionId: string, path: string): NativeSessionSummary => ({
+    harness, sessionId, path, title: sessionId, cwd: store.dataDir,
+    updatedAt: new Date().toISOString(), sizeBytes: 128,
+  });
+
+  const discovered: NativeSessionSummary[] = [
+    makeSummary('codex', 'codex-direct', join(store.dataDir, 'codex-direct.jsonl')),
+    makeSummary('claude', 'claude-historical', join(store.dataDir, 'claude-historical.jsonl')),
+    makeSummary('claude', 'claude-current', join(store.dataDir, 'claude-current.jsonl')),
+    makeSummary('cursor', cursorPointId, cursorPointPath),
+    makeSummary('cursor', cursorRunId, cursorRunPath),
+    makeSummary('dsh', dshPointId, dshPointPath),
+    makeSummary('dsh', dshRunId, dshRunPath),
+    makeSummary('codex', 'never-imported', join(store.dataDir, 'never-imported.jsonl')),
+  ];
+
+  t.mock.method(runner, 'listNativeSessions', async () => discovered.map(s => ({ ...s })));
+
+  const { sessions } = await request('GET', 'native-sessions?harness=all&limit=50') as { sessions: NativeSessionSummary[] };
+
+  // Compute reference result using the original store.listGoals() + nativeSessionPoints() loop.
+  const refImported = new Map(discovered.map(s => [s.sessionId, new Map<string, string>()]));
+  for (const g of store.listGoals()) {
+    for (const id of nativeSessionPoints(store, g.id).keys()) {
+      refImported.get(id)?.set(g.id, g.title);
+    }
+  }
+  for (const actual of sessions) {
+    const expectedGoals = refImported.get(actual.sessionId)!;
+    assert.equal(actual.alreadyImported, expectedGoals.size > 0, `alreadyImported mismatch for ${actual.sessionId}`);
+    assert.deepEqual(actual.importedGoalIds, [...expectedGoals.keys()], `importedGoalIds mismatch for ${actual.sessionId}`);
+    assert.deepEqual(actual.importedGoalTitles, [...expectedGoals.values()], `importedGoalTitles mismatch for ${actual.sessionId}`);
+  }
+
+  const byId = new Map(sessions.map(s => [s.sessionId, s]));
+  // Verify exact expected mappings & goal ordering (pinned -> active -> archived, deduplicated).
+  assert.deepEqual(byId.get('codex-direct')!.importedGoalIds, [pinnedGoal.id, activeGoal.id, archivedGoal.id]);
+  assert.deepEqual(byId.get('codex-direct')!.importedGoalTitles, ['Pinned goal', 'Market study', 'Archived goal']);
+  assert.deepEqual(byId.get('claude-historical')!.importedGoalIds, [activeGoal.id]);
+  assert.deepEqual(byId.get('claude-current')!.importedGoalIds, [activeGoal.id]);
+  assert.deepEqual(byId.get(cursorPointId)!.importedGoalIds, [activeGoal.id]);
+  assert.deepEqual(byId.get(cursorRunId)!.importedGoalIds, [archivedGoal.id]);
+  assert.deepEqual(byId.get(dshPointId)!.importedGoalIds, [pinnedGoal.id]);
+  assert.deepEqual(byId.get(dshRunId)!.importedGoalIds, [activeGoal.id]);
+  assert.equal(byId.get('never-imported')!.alreadyImported, false);
+  assert.deepEqual(byId.get('never-imported')!.importedGoalIds, []);
+  assert.deepEqual(byId.get('never-imported')!.importedGoalTitles, []);
+});
+

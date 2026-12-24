@@ -39,8 +39,9 @@ import {
   type TrifoldStore,
 } from '../core/store.ts';
 import { cachedAgyAcpForkSupport, checkAgyAcpFork } from '../harnesses/detect.ts';
+import { cursorSessionIdFromPath, dshSessionIdFromPath } from '../harnesses/native-sessions.ts';
 import {
-  type HarnessRunner, InvalidNativeSessionError, nativeSessionPoints, SessionPlannerError, SshPrecheckError, WorkerConflictError,
+  type HarnessRunner, InvalidNativeSessionError, SessionPlannerError, SshPrecheckError, WorkerConflictError,
 } from '../harnesses/runner.ts';
 import {
   listRemoteSessions, readRemoteSession, RemoteSessionChangedError, RemoteSessionTooLargeError,
@@ -232,7 +233,7 @@ async function defaultRevealFile(resolvedPath: string, info: { isDirectory: bool
 }
 
 interface RouterDeps {
-  store: TransactionalStore & Pick<TrifoldStore, 'getGoalUsage'>;
+  store: TransactionalStore & Pick<TrifoldStore, 'getGoalUsage' | 'listImportedNativeSessionRefs'>;
   eventBus: EventBusLike & {
     subscribe(goalId: string | null, res: http.ServerResponse): () => void;
   };
@@ -1001,10 +1002,11 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
         if (!Number.isFinite(limit)) return sendError(res, 400, 'Invalid limit');
         const sessions = await runner.listNativeSessions({ harness, limit });
         const imported = new Map(sessions.map(s => [s.sessionId, new Map<string, string>()]));
-        for (const goal of store.listGoals()) {
-          for (const id of nativeSessionPoints(store, goal.id).keys()) {
-            imported.get(id)?.set(goal.id, goal.title);
-          }
+        for (const row of store.listImportedNativeSessionRefs()) {
+          const id = row.nativeSessionId
+            || (row.harness === 'cursor' && row.nativeSessionPath ? cursorSessionIdFromPath(row.nativeSessionPath) : null)
+            || (row.harness === 'dsh' && row.nativeSessionPath ? dshSessionIdFromPath(row.nativeSessionPath) : null);
+          if (id) imported.get(id)?.set(row.goalId, row.goalTitle);
         }
         for (const session of sessions) {
           const goals = imported.get(session.sessionId)!;
