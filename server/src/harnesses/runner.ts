@@ -494,21 +494,20 @@ function command(args: Invocation, plain: boolean, noEphemeral = false) {
     '--skip-git-repo-check', '--json', '-C', cwd, '-'];
 }
 
-function matchJoined(parts: string[], target: string): ((slice: string[]) => string) | null {
-  if (!parts.length) return null;
-  if (target === parts.join('').trim()) return slice => slice.join('');
-  const raw = parts.filter(part => part.trim());
-  if (raw.length <= 1) return null;
-  for (const sep of ['\n', '\n\n'] as const) {
-    if (target === raw.join(sep).trim()) return slice => slice.filter(part => part.trim()).join(sep);
-    if (target === raw.map(part => part.trim()).join(sep)) {
-      return slice => slice.map(part => part.trim()).filter(Boolean).join(sep);
-    }
-  }
-  return null;
-}
-
 const unspaced = (text: string) => text.replace(/\s+/g, '');
+
+/** The end of `recap` that repeats these messages, or the messages themselves if the CLI changed their whitespace. */
+function repeated(messages: string[], recap: string): string {
+  // Indentation is part of the text. Only blank lines and spaces around a message separate it from the next one.
+  const parts = messages.map(part => part.trimEnd().replace(/^\s*\n/, '')).filter(Boolean);
+  let rest = recap;
+  for (let i = parts.length - 1; i >= 0; i--) {
+    rest = rest.trimEnd();
+    if (!rest.endsWith(parts[i])) return parts.join('\n');
+    rest = rest.slice(0, -parts[i].length);
+  }
+  return recap.slice(rest.length);
+}
 
 function stream(args: Invocation, markFirstEvent: () => void) {
   const pending = new Map<number, { event: Event; messageIndex?: number }>();
@@ -560,35 +559,32 @@ function stream(args: Invocation, markFirstEvent: () => void) {
     args.onEvent?.(e);
   }
 
+  /** A CLI may repeat its messages at the end, joined or reflowed. The same characters say nothing new. */
   function dedupeFinal(text: string): boolean {
-    if (!messages.length) return false;
-    const trimmed = text.trim();
-    if (!trimmed) return false;
-    if (text === result.message || trimmed === result.message.trim()) return true;
-    const turn = messages.slice(turnStart);
-    if (matchJoined(turn, trimmed) !== null) {
-      result.message = text;
-      return true;
-    }
-    const joiner = matchJoined(messages, trimmed);
-    if (joiner) {
-      if (args.planning) {
-        result.message = text;
-      } else if (turn.length) {
-        const joined = joiner(turn);
-        if (joined.trim()) result.message = joined;
-      }
-      return true;
-    }
-    // A CLI may also join its messages with spaces, or reflow them. The same characters say nothing new.
-    const target = unspaced(trimmed);
+    const target = unspaced(text);
     for (let i = messages.length - 1, tail = ''; i >= 0 && tail.length < target.length; i--) {
       tail = unspaced(messages[i]) + tail;
       if (tail !== target) continue;
       // Text from before this turn is progress, not part of the reply.
-      result.message = args.planning || i >= turnStart ? text : turn.map(part => part.trim()).filter(Boolean).join('\n');
+      result.message = repeated(messages.slice(args.planning ? i : Math.max(i, turnStart)), text);
       return true;
     }
+    return false;
+  }
+
+  /** Whether this event shows a tool call that started after the text so far. Calls without an ID pair up by count. */
+  function startsTool(kind: Event['kind'], id: string | number = ''): boolean {
+    if (kind === 'tool_call') {
+      const known = activeTools.has(id);
+      if (id === '') anonymousTools++;
+      else activeTools.add(id);
+      return !known;
+    }
+    if (kind !== 'tool_result') return false;
+    // A known call that ends late cannot split a reply. A result without its call is ambiguous, so it does.
+    if (id !== '') return !activeTools.delete(id);
+    if (!anonymousTools) return true;
+    anonymousTools--;
     return false;
   }
 
@@ -656,8 +652,10 @@ function stream(args: Invocation, markFirstEvent: () => void) {
     if (frame.step) {
       const { index, done } = frame.step;
       const e = frame.events[0];
+      // A result can share the step of its call.
+      if (e?.kind === 'tool_result' && pending.get(index)?.event.kind === 'tool_call') flush(index);
       let entry = pending.get(index);
-      if (!entry && e?.kind === 'tool_call') {
+      if (!entry && e && startsTool(e.kind)) {
         answered = false;
         turnEnded = true;
       }
@@ -676,7 +674,8 @@ function stream(args: Invocation, markFirstEvent: () => void) {
     }
     if (frame.finalMessage !== undefined || frame.failure) pending.forEach((_, index) => flush(index));
     const isFinal = frame.finalMessage !== undefined;
-    let startsTool = false;
+    let started = false;
+    let tools = 0;
     for (const e of frame.events) {
       if (trackMessages && isFinal && e.kind === 'message' && dedupeFinal(e.text)) continue;
       if (e.kind === 'message' && e.text.trim()) {
@@ -687,21 +686,12 @@ function stream(args: Invocation, markFirstEvent: () => void) {
         else if (restored) answered = false;
         truncated ||= Boolean(e.truncated);
       } else emit(e);
-      if (frame.subagent) continue;
-      const id = frame.toolId;
-      if (e.kind === 'tool_call') {
-        startsTool = id === undefined || id === '' || !activeTools.has(id);
-        if (id === '') anonymousTools++;
-        else if (id !== undefined) activeTools.add(id);
-      } else if (e.kind === 'tool_result' && id !== undefined) {
-        // A missing start is ambiguous. A known background completion cannot split a reply.
-        if (id === '' && anonymousTools) anonymousTools--;
-        else startsTool = !activeTools.delete(id);
-      }
+      if (frame.subagent || (e.kind !== 'tool_call' && e.kind !== 'tool_result')) continue;
+      if (startsTool(e.kind, frame.toolIds?.[tools++])) started = true;
     }
     // All blocks in a Claude assistant frame predate the tool's result, regardless of order.
-    if (startsTool) answered = false;
-    if (startsTool || isFinal) turnEnded = true;
+    if (started) answered = false;
+    if (started || isFinal) turnEnded = true;
   }
 
   return { line, finish() {

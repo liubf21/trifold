@@ -2430,6 +2430,11 @@ const { TRIFOLD_API_URL, TRIFOLD_POINT_ID, TRIFOLD_RUN_ID } = process.env;
     ...(last ? [{ type: 'assistant', message: { content: [{ type: 'text', text: last }] } }] : []),
     { type: 'result', subtype: 'success', is_error: false, result: last },
   ];
+  const claudeSay = (text: string) => ({ type: 'assistant', message: { content: [{ type: 'text', text }] } });
+  const claudeCall = (id: string) => ({ type: 'assistant', message: { content: [{ type: 'tool_use', id, name: 'Bash', input: {} }] } });
+  const claudeResults = (...ids: string[]) =>
+    ({ type: 'user', message: { content: ids.map(tool_use_id => ({ type: 'tool_result', tool_use_id, content: 'ok' })) } });
+  const claudeEnd = (text: string) => ({ type: 'result', subtype: 'success', is_error: false, result: text });
   const codexSay = (text: string, phase?: string) => ({ type: 'item.completed', item: { type: 'agent_message', text, phase } });
   const codexTool = ['started', 'completed'].map(state =>
     ({ type: 'item.' + state, item: { type: 'command_execution', command: 'npm test', aggregated_output: 'ok', status: state } }));
@@ -2470,8 +2475,36 @@ const { TRIFOLD_API_URL, TRIFOLD_POINT_ID, TRIFOLD_RUN_ID } = process.env;
       { type: 'item.started', item: { type: 'collab_tool_call', tool: 'spawn_agent' } }, codexEnd]],
     ['Claude tool and text in one turn', 'claude', [claudeRows('')[0],
       { type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Read' }, { type: 'text', text: 'Checking.' }] } }, claudeRows('')[3]]],
+    // A result whose call was never reported comes after the text, so the text is only progress.
+    ['AGY step result without a call', 'agy', [agyInit, say(1, 'Checking.'), agyStep(2, 'DONE', 'tool_result'), result('Checking.')]],
+    ['AGY second step result for one call', 'agy', [agyInit, agyStep(1, 'DONE', 'tool_call'), agyStep(2, 'DONE', 'tool_result'), say(3, 'Checking.'),
+      agyStep(4, 'DONE', 'tool_result'), result('Checking.')]],
+    ['AGY step result after a call that ended in its own step', 'agy', [agyInit, agyStep(1, 'ACTIVE', 'tool_call'), agyStep(1, 'DONE', 'tool_result'),
+      say(2, 'Checking.'), agyStep(3, 'DONE', 'tool_result'), result('Checking.')]],
+    ['Claude result without its call', 'claude', [claudeRows('')[0], claudeSay('Checking.'), claudeResults('t1'), claudeEnd('Checking.')]],
+    ['Claude results of which one has no call', 'claude', [claudeRows('')[0], claudeCall('t1'), claudeSay('Checking.'), claudeResults('t2', 't1'),
+      claudeEnd('Checking.')]],
   ] as const) await t.test(name, async () => {
-    assert.equal((await runCase(harness, [...rows])).point.status, 'needs_human');
+    const { point } = await runCase(harness, [...rows]);
+    assert.equal(point.status, 'needs_human');
+    assert.equal(point.conclusion, null);
+    const next = store.createPoint({ goalId, taskId, title: 'Next', prompt: 'Next', dependsOn: [point.id] }).point;
+    assert.ok(!getReadyPoints(store.listPoints(goalId), store.listEdges(goalId)).some(p => p.id === next.id));
+  });
+
+  await t.test('a reply keeps its indentation, however the recap joins it', async () => {
+    const code = 'def f():\n    return 42';
+    const steps = [agyInit, say(1, 'Checking.'), agyTool(2, 'ACTIVE'), agyTool(2, 'DONE')];
+    for (const [rows, recap] of [
+      [[...steps, say(3, 'def f():'), say(4, '    return 42')], 'Checking. ' + code],
+      [[...steps, say(3, 'def f():'), say(4, '    return 42')], 'Checking.\ndef f():\nreturn 42'],
+      [[...steps, say(3, 'def f():\n'), say(4, '    return 42')], 'Checking. def f(): return 42'],
+      [[agyInit, say(1, 'def f():'), say(2, '    return 42')], 'def f():\nreturn 42'],
+      [[agyInit, say(1, code)], 'def f(): return 42'],
+    ] as const) {
+      const { point } = await runCase('agy', [...rows, result(recap)]);
+      assert.deepEqual([point.status, point.conclusion?.summary], ['done', code], recap);
+    }
   });
 
   await t.test('a recap keeps all its text for the person', async () => {
@@ -2655,6 +2688,11 @@ console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_messag
     ['claude', claudeRows('LGTM')],
     // A background subagent can go on after the main agent has replied.
     ['claude', [...claudeRows('LGTM'), { type: 'assistant', parent_tool_use_id: 't1', message: { content: [{ type: 'tool_use', id: 't2', name: 'Bash', input: {} }] } }]],
+    ['claude', [...claudeRows('LGTM'), { ...claudeResults('t2'), parent_tool_use_id: 't1' }]],
+    ['claude', [claudeRows('')[0], claudeCall('t1'), claudeCall('t2'), claudeSay('LGTM'), claudeResults('t2', 't1'), claudeEnd('LGTM')]],
+    // Older AGY steps have no tool ID. The result has a step of its own, or shares the one of the call.
+    ['agy', [agyInit, agyStep(1, 'DONE', 'tool_call'), say(2, 'LGTM'), agyStep(3, 'ACTIVE', 'tool_result'), agyStep(3, 'DONE', 'tool_result'), result('LGTM')]],
+    ['agy', [agyInit, agyStep(1, 'ACTIVE', 'tool_call'), say(2, 'LGTM'), agyStep(1, 'ACTIVE', 'tool_result'), agyStep(1, 'DONE', 'tool_result'), result('LGTM')]],
     ['codex', [codexStart, codexTool[0], codexSay('LGTM', 'final_answer'), codexTool[1], codexEnd]],
     ['codex', [codexStart, ...codexTool, codexSay('LGTM'), codexEnd]],
   ] as const) {
