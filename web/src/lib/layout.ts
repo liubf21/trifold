@@ -61,8 +61,8 @@ export interface LayoutEdge {
   edge: Edge;
   path: string;
   crossReadCount: number;
-  /** Drawing endpoints stand in for hidden Points; not a direct dependency or read. */
-  proxied?: boolean;
+  /** The real dependency behind a projected link. Navigation must use its endpoints. */
+  proxyFor?: Edge;
   /** Cross-Task edge whose target lies in the same or an earlier column; collapsed into a badge until focused. */
   crossTaskReturn?: boolean;
 }
@@ -766,7 +766,7 @@ export function computeGraphLayout(
       proxyPairs.add(pair);
     }
     const edge = proxied ? { ...original, fromPointId, toPointId } : original;
-    return [{ id: edge.id, edge, from, to, proxied }];
+    return [{ id: edge.id, edge, from, to, proxyFor: proxied ? original : undefined }];
   });
   const badgedNodeIds = new Set<string>(archivedInputs.keys());
   for (const { from, to } of links) {
@@ -782,15 +782,15 @@ export function computeGraphLayout(
     columnX,
     badgedNodeIds.size ? badgedNodeIds : undefined,
   );
-  for (const { edge, from, to, proxied } of links) {
+  for (const { edge, from, to, proxyFor } of links) {
     const pairKey = `${edge.fromPointId}=>${edge.toPointId}`;
     const routed = routes.get(edge.id);
     const crossTaskReturn = !routed && from.taskId !== to.taskId;
     layoutEdges.push({
       edge,
       path: routed ?? (crossTaskReturn ? buildCrossTaskReturnArc(from, to) : buildEdgePath(from, to)),
-      crossReadCount: proxied ? 0 : crossByPair.get(pairKey)?.length ?? 0,
-      ...(proxied && { proxied }),
+      crossReadCount: proxyFor ? 0 : crossByPair.get(pairKey)?.length ?? 0,
+      ...(proxyFor && { proxyFor }),
       ...(crossTaskReturn ? { crossTaskReturn: true } : {}),
     });
   }

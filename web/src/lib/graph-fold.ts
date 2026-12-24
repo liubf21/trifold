@@ -38,8 +38,8 @@ export interface GraphFoldProjection {
   effectiveMode: GraphDefaultFold;
   treeCountByTask: ReadonlyMap<string, number>;
   rootPointIds: ReadonlySet<string>;
-  foldablePointIds: ReadonlySet<string>;
-  descendantCountByPoint: ReadonlyMap<string, number>;
+  /** Only Points with in-Task children. Count a branch on demand, not on every graph refresh. */
+  branches: ReadonlyMap<string, ReadonlySet<string>>;
   /** Propagation stops, including redundant cuts in diamonds. Render decks only for hiddenByNode. */
   collapsedPointIds: ReadonlySet<string>;
   collapsedTaskIds: ReadonlySet<string>;
@@ -158,7 +158,7 @@ export function expandNodeForChild(state: GoalFoldState, pointId: string, projec
 }
 
 export function toggleNodeFold(state: GoalFoldState, pointId: string, projection: GraphFoldProjection): GoalFoldState {
-  if (!projection.foldablePointIds.has(pointId)) return state;
+  if (!projection.branches.has(pointId)) return state;
   if (projection.collapsedPointIds.has(pointId)) return expandNodeForChild(state, pointId, projection);
   return {
     ...state,
@@ -175,38 +175,40 @@ export function expandAll(): GoalFoldState {
   return { ...emptyState(), baseMode: 'expanded' };
 }
 
-type Adjacency = Map<string, string[]>;
+type Adjacency = ReadonlyMap<string, Iterable<string>>;
 
 // Set iteration visits newly appended entries in BFS order, including on cyclic input.
 function walk(seeds: Iterable<string>, links: Adjacency, stops?: ReadonlySet<string>) {
   const reached = new Set(seeds);
   for (const id of reached) {
     if (stops?.has(id)) continue;
-    for (const next of links.get(id)!) reached.add(next);
+    for (const next of links.get(id) ?? []) reached.add(next);
   }
   return reached;
 }
 
+export function countDescendants(projection: GraphFoldProjection, pointId: string): number {
+  return walk([pointId], projection.branches).size - 1;
+}
+
 function indexGraph(points: readonly Point[], edges: readonly Edge[], state: GoalFoldState, defaultMode: GraphDefaultFold) {
   const byId = new Map([...points].sort(comparePointOrder).map(p => [p.id, p]));
-  const children: Adjacency = new Map();
-  const parents: Adjacency = new Map();
-  for (const id of byId.keys()) {
-    children.set(id, []);
-    parents.set(id, []);
-  }
+  const children = new Map<string, Set<string>>();
+  const parents = new Map<string, string[]>();
+  for (const id of byId.keys()) parents.set(id, []);
   for (const { fromPointId: from, toPointId: to } of edges) {
     const source = byId.get(from);
     if (!source || from === to || source.taskId !== byId.get(to)?.taskId) continue;
-    children.get(from)!.push(to);
+    const outputs = children.get(from) ?? new Set<string>();
+    if (outputs.has(to)) continue;
+    outputs.add(to);
+    children.set(from, outputs);
     parents.get(to)!.push(from);
   }
 
   const roots = new Set<string>();
-  const foldable = new Set<string>();
   for (const id of byId.keys()) {
     if (!parents.get(id)!.length) roots.add(id);
-    if (children.get(id)!.length) foldable.add(id);
   }
   // Do this before applying any folds. A cycle can also feed a join in a rooted component.
   const covered = walk(roots, children);
@@ -217,18 +219,19 @@ function indexGraph(points: readonly Point[], edges: readonly Edge[], state: Goa
   }
 
   const effectiveMode = state.baseMode ?? defaultMode;
-  const collapsed = new Set(state.collapsedPointIds.filter(id => foldable.has(id)));
+  const collapsed = new Set(state.collapsedPointIds.filter(id => children.has(id)));
   if (effectiveMode === 'trees') {
     const expanded = new Set(state.expandedPointIds);
-    for (const id of roots) if (foldable.has(id) && !expanded.has(id)) collapsed.add(id);
+    for (const id of roots) if (children.has(id) && !expanded.has(id)) collapsed.add(id);
   }
-  return { byId, children, parents, roots, foldable, collapsed, effectiveMode };
+  return { byId, children, parents, roots, collapsed, effectiveMode };
 }
 
 /** Persist one path with the fewest closed ancestors. Preview/selection overrides instead reveal every input path. */
 export function autoExpandForPoint(
   state: GoalFoldState, pointId: string, points: readonly Point[], edges: readonly Edge[], defaultMode: GraphDefaultFold,
 ): GoalFoldState {
+  if ((state.baseMode ?? defaultMode) === 'expanded' && !state.collapsedTaskIds.length && !state.collapsedPointIds.length) return state;
   const { byId, parents, roots, collapsed, effectiveMode } = indexGraph(points, edges, state, defaultMode);
   const point = byId.get(pointId);
   if (!point) return state;
@@ -263,29 +266,21 @@ export function autoExpandForPoint(
 function countComponents(tasks: readonly Task[], graph: ReturnType<typeof indexGraph>) {
   const { byId, roots, parents, children } = graph;
   const treeCountByTask = new Map(tasks.map(t => [t.id, 0]));
-  const descendantCountByPoint = new Map<string, number>();
+  const seen = new Set<string>();
   for (const root of roots) {
-    if (descendantCountByPoint.has(root)) continue;
+    if (seen.has(root)) continue;
     const taskId = byId.get(root)!.taskId;
-    treeCountByTask.set(taskId, (treeCountByTask.get(taskId) ?? 0) + 1);
+    const count = treeCountByTask.get(taskId);
+    if (count === undefined) continue;
+    treeCountByTask.set(taskId, count + 1);
     const component = new Set([root]);
-    let isTree = !parents.get(root)!.length;
     for (const id of component) {
-      const inputs = parents.get(id)!;
-      if (inputs.length > 1) isTree = false;
-      for (const next of children.get(id)!) component.add(next);
-      for (const prev of inputs) component.add(prev);
-    }
-    // In a tree, reverse BFS visits children first and their subtrees are disjoint.
-    // Joins and cycles need distinct reachability instead of summing the same Point twice.
-    for (const id of [...component].reverse()) {
-      const count = isTree
-        ? children.get(id)!.reduce((n, child) => n + 1 + descendantCountByPoint.get(child)!, 0)
-        : walk([id], children).size - 1;
-      descendantCountByPoint.set(id, count);
+      seen.add(id);
+      for (const next of children.get(id) ?? []) component.add(next);
+      for (const prev of parents.get(id)!) component.add(prev);
     }
   }
-  return { treeCountByTask, descendantCountByPoint };
+  return treeCountByTask;
 }
 
 function emptySummary(): FoldSummary {
@@ -297,20 +292,21 @@ export function resolveGraphFold(
   foldState: GoalFoldState, defaultMode: GraphDefaultFold, options: GraphFoldOptions = {},
 ): GraphFoldProjection {
   const graph = indexGraph(points, edges, foldState, defaultMode);
-  const { byId, children, parents, roots, foldable, collapsed, effectiveMode } = graph;
-  const { treeCountByTask, descendantCountByPoint } = countComponents(tasks, graph);
-  const allTreesFolded = foldable.size > 0 && [...roots].every(id => !foldable.has(id) || collapsed.has(id));
+  const { byId, children, parents, roots, collapsed, effectiveMode } = graph;
+  const treeCountByTask = countComponents(tasks, graph);
+  const allTreesFolded = children.size > 0 && [...roots].every(id => !children.has(id) || collapsed.has(id));
   const taskFoldSummaries = new Map(tasks.map(t => [t.id, emptySummary()]));
-  const collapsedTaskIds = new Set(foldState.collapsedTaskIds.filter(id => taskFoldSummaries.has(id)));
+  const collapsedTaskIds = new Set(foldState.collapsedTaskIds.filter(id => treeCountByTask.get(id)));
   for (const id of options.autoRevealTaskIds ?? []) collapsedTaskIds.delete(id);
+  const inputs = new Set<string>();
   for (const id of options.autoRevealPointIds ?? []) {
     const p = byId.get(id);
     if (!p) continue;
     collapsedTaskIds.delete(p.taskId);
-    if (collapsed.size) {
-      for (const ancestor of walk([id], parents)) if (ancestor !== id) collapsed.delete(ancestor);
-    }
+    if (collapsed.size) for (const parent of parents.get(id)!) inputs.add(parent);
   }
+  // A whole Task may be in the preview. Traverse shared paths just once.
+  for (const ancestor of walk(inputs, parents)) collapsed.delete(ancestor);
   const openRoots = [...roots].filter(id => !collapsedTaskIds.has(byId.get(id)!.taskId));
   const visiblePointIds = walk(openRoots, children, collapsed);
 
@@ -341,15 +337,15 @@ export function resolveGraphFold(
   const hiddenRepresentativeByPointId = new Map<string, string>();
   const queue = [...hiddenByNode.keys()];
   for (const id of queue) {
-    for (const next of children.get(id)!) {
+    for (const next of children.get(id) ?? []) {
       if (visiblePointIds.has(next) || hiddenRepresentativeByPointId.has(next)) continue;
       hiddenRepresentativeByPointId.set(next, hiddenRepresentativeByPointId.get(id) ?? id);
       queue.push(next);
     }
   }
   return {
-    effectiveMode, treeCountByTask, rootPointIds: roots, foldablePointIds: foldable, descendantCountByPoint,
+    effectiveMode, treeCountByTask, rootPointIds: roots, branches: children,
     collapsedPointIds: collapsed, collapsedTaskIds, visiblePointIds, hiddenByNode, hiddenRepresentativeByPointId,
-    nodeFoldSummaries, taskFoldSummaries, anyFoldable: foldable.size > 0, allTreesFolded,
+    nodeFoldSummaries, taskFoldSummaries, anyFoldable: children.size > 0, allTreesFolded,
   };
 }

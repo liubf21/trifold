@@ -388,7 +388,7 @@ test('fully expanded layout is unchanged; folded lanes and trees keep full count
   assert.deepEqual(layout.nodes.map(n => n.point.id), ['a', 'x']);
   assert.equal(layout.edges.length, 1);
   assert.equal(layout.edges[0].crossTaskReturn, true);
-  assert.equal(layout.edges[0].proxied, true);
+  assert.equal(layout.edges[0].proxyFor?.fromPointId, 'b');
   const closed = draw({ ...expandAll(), collapsedTaskIds: ['t0', 't1', 't2'] });
   assert.equal(closed.nodes.length, 0);
   assert.equal(closed.edges.length, 0);
@@ -398,7 +398,7 @@ test('fully expanded layout is unchanged; folded lanes and trees keep full count
 test('forward proxies use visible ports, clear unrelated cards and keep horizontal trunks out of folded headers', () => {
   const draw = foldFixture();
   const { edges, lanes, nodes, nodesById } = draw({ ...expandAll(), collapsedPointIds: ['a'], collapsedTaskIds: ['t1'] });
-  const forward = edges.find(l => l.proxied && !l.crossTaskReturn)!;
+  const forward = edges.find(l => l.proxyFor && !l.crossTaskReturn)!;
   assert.deepEqual([forward.edge.fromPointId, forward.edge.toPointId], ['a', 'q']);
   const source = nodesById.get('a')!;
   assert.ok(forward.path.startsWith('M ' + (source.x + source.width) + ' '));

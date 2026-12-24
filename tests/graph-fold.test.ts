@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import type { Edge, Point, Task } from '../shared/types.ts';
 import {
-  autoExpandForPoint, expandAll, expandNodeForChild, foldAllTrees, getDefaultGraphFold,
+  autoExpandForPoint, countDescendants, expandAll, expandNodeForChild, foldAllTrees, getDefaultGraphFold,
   loadGoalFoldState, resolveGraphFold, saveGoalFoldState, setDefaultGraphFold,
   subscribeDefaultGraphFold, toggleNodeFold, toggleTaskFold, type GoalFoldState,
 } from '../web/src/lib/graph-fold.ts';
@@ -24,9 +24,9 @@ test('global defaults fold only roots; an explicit Goal mode wins and nested fol
   const folded = project(state());
   assert.deepEqual(folded.rootPointIds, new Set(['a']));
   assert.deepEqual(folded.visiblePointIds, new Set(['a']));
-  assert.deepEqual(folded.foldablePointIds, new Set(['a', 'b', 'c']));
-  assert.equal(folded.descendantCountByPoint.get('a'), 3);
-  assert.equal(folded.descendantCountByPoint.get('d'), 0);
+  assert.deepEqual(new Set(folded.branches.keys()), new Set(['a', 'b', 'c']));
+  assert.equal(countDescendants(folded, 'a'), 3);
+  assert.equal(countDescendants(folded, 'd'), 0);
   assert.equal(folded.anyFoldable, true);
   assert.equal(folded.allTreesFolded, true);
 
@@ -54,9 +54,9 @@ test('branches, multiple roots and isolated Points count weak components, not so
   assert.deepEqual(fold.visiblePointIds, new Set(['a', 'b', 'f']));
   assert.deepEqual(fold.hiddenByNode.get('a'), new Set(['c', 'd', 'e']));
   assert.deepEqual(fold.hiddenByNode.get('b'), new Set(['c', 'e']));
-  assert.equal(fold.descendantCountByPoint.get('a'), 3);
+  assert.equal(countDescendants(fold, 'a'), 3);
   assert.equal(fold.nodeFoldSummaries.get('a')?.total, 3);
-  assert.equal(fold.foldablePointIds.has('f'), false);
+  assert.equal(fold.branches.has('f'), false);
   const single = resolveGraphFold(tasks, [point('f')], [], [], state(), 'trees');
   assert.equal(single.anyFoldable, false);
   assert.equal(single.allTreesFolded, false);
@@ -92,7 +92,7 @@ test('cycle fallback is deterministic and never drops Points in expanded mode, e
   const fold = resolveGraphFold(tasks, points, edges, [], state(), 'trees');
   assert.equal(fold.treeCountByTask.get('t'), 2);
   assert.deepEqual(fold.visiblePointIds, new Set(['b', 'c', 'x']));
-  assert.equal(fold.descendantCountByPoint.get('b'), 1);
+  assert.equal(countDescendants(fold, 'b'), 1);
   assert.deepEqual(fold.hiddenByNode.get('b'), new Set(['a']));
   const revealed = resolveGraphFold(tasks, points, edges, [], state(), 'trees', { autoRevealPointIds: new Set(['a']) });
   assert.ok(revealed.visiblePointIds.has('a'));
@@ -122,6 +122,11 @@ test('fold summaries use observed runs and full direct inputs, including archive
   assert.deepEqual(lane.visiblePointIds, new Set(['blocker']));
   assert.equal(lane.hiddenByNode.size, 0);
   assert.equal(lane.hiddenRepresentativeByPointId.size, 0);
+});
+
+test('a saved lane fold cannot strand an empty Task after its last Point moves away', () => {
+  const fold = resolveGraphFold(tasks, [point('x', { taskId: 'u' })], [], [], toggleTaskFold(state(), 't'), 'expanded');
+  assert.equal(fold.collapsedTaskIds.has('t'), false);
 });
 
 test('selection and plan preview temporarily open lanes and all strict ancestors, not the target or unrelated trees', () => {
@@ -167,7 +172,7 @@ test('cross-Task edges project both endpoints once, without mutating dependencie
   const layout = draw(edges, state());
   assert.equal(layout.edges.length, 1);
   const [proxy] = layout.edges;
-  assert.equal(proxy.proxied, true);
+  assert.equal(proxy.proxyFor, edges[3]);
   assert.deepEqual([proxy.edge.fromPointId, proxy.edge.toPointId], ['a', 'x']);
   assert.equal(proxy.crossReadCount, 0);
   assert.equal(layout.unlinkedCrossReadArcs.length, 1, 'reading the representative is not reading the hidden input');
@@ -175,7 +180,7 @@ test('cross-Task edges project both endpoints once, without mutating dependencie
   assert.equal(edges[3].toPointId, 'y');
   const direct = draw([...edges, edge('a', 'x')], state());
   assert.equal(direct.edges.length, 1);
-  assert.equal(direct.edges[0].proxied, undefined, 'a real link takes precedence over a proxy');
+  assert.equal(direct.edges[0].proxyFor, undefined, 'a real link takes precedence over a proxy');
   assert.equal(direct.edges[0].crossReadCount, 1);
   assert.equal(draw(edges, toggleTaskFold(state(), 't')).edges.length, 0);
   assert.deepEqual(draw(edges, expandAll()), computeGraphLayout(tasks, points, edges, reads, new Map()));
@@ -245,12 +250,13 @@ test('Goal storage survives malformed data and evicts the least recently saved o
   assert.deepEqual(loadGoalFoldState('g40'), saved);
 });
 
-test('deep trees count descendants without recursion or storing a transitive closure', () => {
+test('deep branches with a join count descendants on demand without recursion or a transitive closure', () => {
   const points = Array.from({ length: 12000 }, (_, i) => point(String(i)));
   const edges = points.slice(1).map((p, i) => edge(points[i].id, p.id));
+  edges.push(edge('0', '2'));
   const fold = resolveGraphFold(tasks, points, edges, [], state(), 'trees');
-  assert.equal(fold.descendantCountByPoint.get('0'), points.length - 1);
-  assert.equal(fold.descendantCountByPoint.get('5999'), 6000);
+  assert.equal(countDescendants(fold, '0'), points.length - 1);
+  assert.equal(countDescendants(fold, '5999'), 6000);
   assert.equal(fold.hiddenRepresentativeByPointId.get('11999'), '0');
   assert.equal(fold.nodeFoldSummaries.get('0')?.total, points.length - 1);
 });

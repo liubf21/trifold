@@ -210,13 +210,14 @@ export function App() {
       setGoalFoldEntry((prev) => {
         const base = prev?.goalId === goalId ? prev.state : loadGoalFoldState(goalId);
         const next = updater(base);
-        if (next === base) return prev?.goalId === goalId ? prev : { goalId, state: base };
-        saveGoalFoldState(goalId, next);
-        return { goalId, state: next };
+        return next === base ? prev : { goalId, state: next };
       });
     },
     [],
   );
+  useEffect(() => {
+    if (goalFoldEntry) saveGoalFoldState(goalFoldEntry.goalId, goalFoldEntry.state);
+  }, [goalFoldEntry]);
 
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [sidebarHidden, setSidebarHidden] = useState(false);
@@ -838,6 +839,17 @@ export function App() {
   const activeCreateDraft =
     createPointDraft && createPointDraft.goalId === selectedGoalId ? createPointDraft : null;
 
+  const revealCreateTarget = (goalId: string, taskId: string | null, parents: string[]) => {
+    if (!taskId && !parents.length) return;
+    updateFoldState(goalId, prev => {
+      let next = taskId && prev.collapsedTaskIds.includes(taskId) ? toggleTaskFold(prev, taskId) : prev;
+      if (!parents.length) return next;
+      const projection = resolveGraphFold(activeTasks, activePoints, edges, liveRunIds, next, defaultGraphFold, { pointsById });
+      for (const id of parents) next = expandNodeForChild(next, id, projection);
+      return next;
+    });
+  };
+
   const openCreatePoint = async (
     opts: { taskId?: string | null; continueFromPointId?: string | null } = {},
   ) => {
@@ -849,20 +861,6 @@ export function App() {
       ? (points.find((p) => p.id === nextContinueId) ?? null)
       : null;
     const nextTaskId = opts.taskId ?? nextContinuePoint?.taskId ?? null;
-    if (nextContinueId || nextTaskId) {
-      updateFoldState(goalId, (prev) => {
-        let next = nextTaskId && prev.collapsedTaskIds.includes(nextTaskId)
-          ? toggleTaskFold(prev, nextTaskId)
-          : prev;
-        if (nextContinueId) {
-          const proj = resolveGraphFold(
-            activeTasks, activePoints, edges, liveRunIds, next, defaultGraphFold, { pointsById },
-          );
-          next = expandNodeForChild(next, nextContinueId, proj);
-        }
-        return next;
-      });
-    }
     const current = createPointDraft && createPointDraft.goalId === goalId ? createPointDraft : null;
 
     if (current) {
@@ -894,6 +892,7 @@ export function App() {
       }
     }
 
+    revealCreateTarget(goalId, nextTaskId, nextContinueId ? [nextContinueId] : []);
     const focusToken = ++createFocusSeqRef.current;
     setCreatePointDraft(
       createInitialPointDraft({
@@ -950,20 +949,7 @@ export function App() {
           pushToast(tr('探索点已创建，但启动运行失败：{0}', getErrorMessage(runErr)), 'error');
         }
       }
-      updateFoldState(goalId, (prev) => {
-        let next = prev.collapsedTaskIds.includes(targetTaskId)
-          ? toggleTaskFold(prev, targetTaskId)
-          : prev;
-        if (data.dependsOn.length) {
-          const proj = resolveGraphFold(
-            activeTasks, activePoints, edges, liveRunIds, next, defaultGraphFold, { pointsById },
-          );
-          for (const parentId of data.dependsOn) {
-            next = expandNodeForChild(next, parentId, proj);
-          }
-        }
-        return next;
-      });
+      revealCreateTarget(goalId, targetTaskId, data.dependsOn);
       await refreshGraph(goalId, { silent: true });
       if (currentGoalId.current === goalId) {
         handleSelectPoint(res.point.id, started ? 'session' : 'overview');

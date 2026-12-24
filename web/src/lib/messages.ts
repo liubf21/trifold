@@ -887,6 +887,8 @@ export const english = {
   '折叠所有任务内的树，仅保留每棵树的起点': 'Fold every tree to its starting point',
   '展开所有折叠的树与任务泳道': 'Expand all folded trees and task lanes',
   '折叠后续 {0} 个探索点': 'Collapse {0} downstream points',
+  '折叠后续探索点': 'Collapse downstream points',
+  '展开后续探索点': 'Expand downstream points',
   '展开后续 {0} 个探索点': 'Expand {0} hidden points',
   '{0} 已完成': '{0} done',
   '{0} 运行中': '{0} running',

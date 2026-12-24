@@ -2530,7 +2530,8 @@ pre {
   border-color: var(--color-accent);
 }
 
-.tf-node-continue-btn {
+.tf-node-continue-btn,
+.tf-fold-collapse-btn {
   position: absolute;
   z-index: 6;
   width: 22px;
@@ -2553,7 +2554,10 @@ pre {
 
 .tf-node-continue-btn[data-visible="true"],
 .tf-node-continue-btn:hover,
-.tf-node-continue-btn:focus-visible {
+.tf-node-continue-btn:focus-visible,
+.tf-fold-collapse-btn[data-visible="true"],
+.tf-fold-collapse-btn:hover,
+.tf-fold-collapse-btn:focus-visible {
   opacity: 1;
   pointer-events: auto;
   transform: scale(1);
@@ -2732,32 +2736,7 @@ pre {
 }
 
 .tf-fold-collapse-btn {
-  position: absolute;
-  z-index: 6;
-  width: 22px;
-  height: 22px;
-  padding: 0;
-  border-radius: 999px;
-  border: 1px solid var(--color-border-strong);
-  background: var(--color-surface);
   color: var(--color-muted);
-  box-shadow: var(--shadow-float);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-  opacity: 0;
-  pointer-events: none;
-  transform: scale(0.88);
-  transition: opacity 0.14s ease, transform 0.14s ease, background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
-}
-
-.tf-fold-collapse-btn[data-visible="true"],
-.tf-fold-collapse-btn:hover,
-.tf-fold-collapse-btn:focus-visible {
-  opacity: 1;
-  pointer-events: auto;
-  transform: scale(1);
 }
 
 .tf-fold-collapse-btn:hover,
