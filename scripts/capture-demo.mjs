@@ -548,7 +548,7 @@ async function captureGettingStarted(locale) {
     process.env.HOME = home;
     process.env.TRIFOLD_DATA_DIR = './.trifold';
     const allHarnesses = ['codex', 'claude', 'agy', 'dsh', 'cursor'];
-    const { server, store, runner } = startServer({ host, port: 0, seed: true });
+    const { server, store, runner, eventBus } = startServer({ host, port: 0, seed: true });
     runner.detectHarnesses = async () => allHarnesses.map(kind => ({
       kind,
       available: !mobile && kind === 'codex',
@@ -623,6 +623,7 @@ async function captureGettingStarted(locale) {
       if (browser?.kill()) await once(browser, 'exit');
       server.close();
       server.closeAllConnections();
+      eventBus.close();
       store.close();
       process.chdir(root);
       rmSync(home, { recursive: true, force: true });
@@ -635,7 +636,7 @@ async function captureLocale(locale) {
   process.chdir(home);
   process.env.HOME = home;
   process.env.TRIFOLD_DATA_DIR = './.trifold';
-  const { server, store, runner } = startServer({ host, port: 0, seed: false });
+  const { server, store, runner, eventBus } = startServer({ host, port: 0, seed: false });
   // Keep health checks away from the host's binaries, model settings and sessions.
   runner.detectHarnesses = async () => ['codex', 'agy'].map(kind => ({
     kind, available: true, binaryPath: null, version: null, defaultModel: '', models: [], efforts: ['high'], defaultEffort: 'high',
@@ -664,6 +665,7 @@ async function captureLocale(locale) {
     if (browser?.kill()) await once(browser, 'exit');
     server.close();
     server.closeAllConnections();
+    eventBus.close();
     store.close();
     process.chdir(root);
     rmSync(home, { recursive: true, force: true });

@@ -6236,6 +6236,7 @@ fi
     await runner.shutdown();
     server.close();
     server.closeAllConnections();
+    app.eventBus.close();
     store.close();
   }
 }

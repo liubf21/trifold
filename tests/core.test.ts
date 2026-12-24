@@ -1160,9 +1160,10 @@ test('migration rolls back schema and data changes on malformed legacy input', t
 });
 
 test('starter turns a to-do feature choice into parallel design and test inputs for a development ticket', async t => {
+  const bus = new TrifoldEventBus();
+  t.after(() => bus.close());
   const { store, goalId, request } = apiFixture(t);
   store.deleteGoal(goalId);
-  const bus = new TrifoldEventBus();
   ensureStarterGoal(store, bus, store.dataDir, kind => kind === 'dsh' ? process.execPath : null);
   const [goal] = store.listGoals();
   assert.equal(goal.autoAdvance, false);
@@ -1196,9 +1197,10 @@ test('starter turns a to-do feature choice into parallel design and test inputs 
 });
 
 test('starter is browsable without a CLI and never replaces existing work', t => {
+  const bus = new TrifoldEventBus();
+  t.after(() => bus.close());
   const { store, goalId } = fixture(t);
   store.deleteGoal(goalId);
-  const bus = new TrifoldEventBus();
   ensureStarterGoal(store, bus, store.dataDir, () => null);
   const [goal] = store.listGoals();
   const points = store.listPoints(goal.id);
@@ -1382,8 +1384,9 @@ test('status CLI returns only the selected Goal summary with the measured cache 
 });
 
 test('API rejects cross-origin and DNS-rebinding requests but keeps local clients working', async t => {
-  const { store } = fixture(t);
   const eventBus = new TrifoldEventBus();
+  t.after(() => eventBus.close());
+  const { store } = fixture(t);
   const call = async (headers: Record<string, string>, method = 'GET', apiUrl = 'http://127.0.0.1:4319') => {
     const runner = new HarnessRunner({ store, eventBus, cliPath: 'trifold', apiUrl });
     const req = new IncomingMessage(new Socket());
@@ -3348,8 +3351,9 @@ test('default harness persists and applies only to new Points without an explici
 });
 
 test('settings default to high effort, persist updates, and validate API inputs', async t => {
-  const { store } = fixture(t);
   const eventBus = new TrifoldEventBus();
+  t.after(() => eventBus.close());
+  const { store } = fixture(t);
   const runner = new HarnessRunner({ store, eventBus, cliPath: 'trifold', apiUrl: 'http://localhost' });
   const handle = createRequestHandler({ store, eventBus, runner, staticDir: store.dataDir });
   async function request(method: string, path: string, body?: object, status = 200) {
@@ -4699,6 +4703,8 @@ test('Point reveal-file opens local files and directories in the OS file manager
 });
 
 test('static file serving enforces root containment, serves .ttf fonts, and handles read errors', async t => {
+  const eventBus = new TrifoldEventBus();
+  t.after(() => eventBus.close());
   const { store } = fixture(t);
   const root = mkdtempSync(join(tmpdir(), 'trifold-static-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -4715,7 +4721,6 @@ test('static file serving enforces root containment, serves .ttf fonts, and hand
     hasSymlink = true;
   } catch { /* Unprivileged Windows accounts may disallow symlink creation. */ }
 
-  const eventBus = new TrifoldEventBus();
   const runner = new HarnessRunner({ store, eventBus, cliPath: 'trifold', apiUrl: 'http://127.0.0.1:0' });
   const server = createServer(createRequestHandler({ store, eventBus, runner, staticDir }));
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));

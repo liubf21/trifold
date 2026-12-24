@@ -234,7 +234,9 @@ test('no new run starts once shutdown begins, including auto-advance and planner
   const previous = keys.map(key => process.env[key]);
   Object.assign(process.env, { TRIFOLD_CODEX_BIN: stub, TRIFOLD_AGY_BIN: stub, STUB_DIR: dir, STUB_MODE: 'graceful' });
   const store = new TrifoldStore(dir);
+  const eventBus = new TrifoldEventBus();
   t.after(() => {
+    eventBus.close();
     store.close();
     rmSync(dir, { recursive: true, force: true });
     keys.forEach((key, i) => { if (previous[i] === undefined) delete process.env[key]; else process.env[key] = previous[i]; });
@@ -243,7 +245,7 @@ test('no new run starts once shutdown begins, including auto-advance and planner
   const taskId = store.createTask({ goalId, title: 'T' }).id;
   const [a, b] = ['A', 'B'].map(title => store.createPoint({ goalId, taskId, title, prompt: title, dependsOn: [] }).point.id);
   store.updateGoal(goalId, { autoAdvance: true });
-  const runner = new HarnessRunner({ store, eventBus: new TrifoldEventBus(), apiUrl: 'http://127.0.0.1:1', cliPath: join(root, 'bin/trifold.mjs') });
+  const runner = new HarnessRunner({ store, eventBus, apiUrl: 'http://127.0.0.1:1', cliPath: join(root, 'bin/trifold.mjs') });
   await runner.startPointRun({ pointId: a });
   await until(() => existsSync(join(dir, `${a}.child.pid`)) && existsSync(join(dir, `${a}.leader.pid`)), 'stub worker');
   const [leader, child] = ['leader', 'child'].map(name => Number(readFileSync(join(dir, `${a}.${name}.pid`), 'utf8')));
@@ -282,7 +284,9 @@ setInterval(() => {
   const previous = Object.keys(stubs).map(key => [key, process.env[key]] as const);
   Object.assign(process.env, stubs);
   const store = new TrifoldStore(dir);
+  const eventBus = new TrifoldEventBus();
   t.after(() => {
+    eventBus.close();
     store.close();
     rmSync(dir, { recursive: true, force: true });
     for (const [key, value] of previous) if (value === undefined) delete process.env[key]; else process.env[key] = value;
@@ -293,7 +297,7 @@ setInterval(() => {
     return store.createPoint({ goalId, taskId, title: 'P', prompt: 'P' }).point.id;
   };
   const local = create(null), remote = create({ sshTarget: 'devbox', remoteCwd: '/srv/repo' });
-  const runner = new HarnessRunner({ store, eventBus: new TrifoldEventBus(), apiUrl: 'http://127.0.0.1:1', cliPath: join(root, 'bin/trifold.mjs') });
+  const runner = new HarnessRunner({ store, eventBus, apiUrl: 'http://127.0.0.1:1', cliPath: join(root, 'bin/trifold.mjs') });
   // A worker that ignores SIGTERM keeps the shutdown open while the check finishes.
   await runner.startPointRun({ pointId: local });
   await until(() => existsSync(join(dir, `${local}.leader.pid`)), 'stub worker');
