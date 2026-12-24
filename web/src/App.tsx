@@ -72,6 +72,17 @@ import { TaskArchive } from './components/TaskArchive.tsx';
 import { getReadyPoints, stoppedByPerson } from '../../shared/ready-points.ts';
 import { confirmAction } from './lib/confirm.ts';
 import { directInputs, projectTasks, getHarnessShortName, harnessStatusLabel, isPointLive } from './lib/layout.ts';
+import {
+  autoExpandForPoint,
+  expandNodeForChild,
+  getDefaultGraphFold,
+  loadGoalFoldState,
+  resolveGraphFold,
+  saveGoalFoldState,
+  subscribeDefaultGraphFold,
+  toggleTaskFold,
+  type GoalFoldState,
+} from './lib/graph-fold.ts';
 import { GoalModal } from './components/GoalModal.tsx';
 import { MoveTaskModal } from './components/MoveTaskModal.tsx';
 import { PathField } from './components/PathField.tsx';
@@ -186,6 +197,27 @@ export function App() {
     };
   }, []);
   const [focusedTaskId, setFocusedTaskId] = useState<string | null>(null);
+  const defaultGraphFold = useSyncExternalStore(subscribeDefaultGraphFold, getDefaultGraphFold);
+  const [goalFoldEntry, setGoalFoldEntry] = useState<{ goalId: string; state: GoalFoldState } | null>(null);
+  const foldState = useMemo<GoalFoldState>(
+    () => (selectedGoalId
+      ? (goalFoldEntry?.goalId === selectedGoalId ? goalFoldEntry.state : loadGoalFoldState(selectedGoalId))
+      : { expandedPointIds: [], collapsedPointIds: [], collapsedTaskIds: [] }),
+    [selectedGoalId, goalFoldEntry],
+  );
+  const updateFoldState = useCallback(
+    (goalId: string, updater: (prev: GoalFoldState) => GoalFoldState) => {
+      setGoalFoldEntry((prev) => {
+        const base = prev?.goalId === goalId ? prev.state : loadGoalFoldState(goalId);
+        const next = updater(base);
+        return next === base ? prev : { goalId, state: next };
+      });
+    },
+    [],
+  );
+  useEffect(() => {
+    if (goalFoldEntry) saveGoalFoldState(goalFoldEntry.goalId, goalFoldEntry.state);
+  }, [goalFoldEntry]);
 
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [sidebarHidden, setSidebarHidden] = useState(false);
@@ -578,6 +610,15 @@ export function App() {
     if (focusedTaskId && archivedTasks.some(g => g.task.id === focusedTaskId)) setFocusedTaskId(null);
   }, [focusedTaskId, archivedTasks]);
 
+  // Auto-expand the minimal ancestor chain and containing lane whenever a hidden point is selected
+  // (from Sidebar, Inbox, Overview, List, cross-task badge, drawer jump, or deep link).
+  useEffect(() => {
+    if (!selectedGoalId || !selectedPointId || planGraph || snapshot?.goal.id !== selectedGoalId) return;
+    updateFoldState(selectedGoalId, (prev) =>
+      autoExpandForPoint(prev, selectedPointId, activePoints, edges, defaultGraphFold),
+    );
+  }, [selectedGoalId, selectedPointId, planGraph, snapshot, activePoints, edges, defaultGraphFold, updateFoldState]);
+
   const attentionCount = useMemo(
     () =>
       activePoints.filter(
@@ -798,6 +839,17 @@ export function App() {
   const activeCreateDraft =
     createPointDraft && createPointDraft.goalId === selectedGoalId ? createPointDraft : null;
 
+  const revealCreateTarget = (goalId: string, taskId: string | null, parents: string[]) => {
+    if (!taskId && !parents.length) return;
+    updateFoldState(goalId, prev => {
+      let next = taskId && prev.collapsedTaskIds.includes(taskId) ? toggleTaskFold(prev, taskId) : prev;
+      if (!parents.length) return next;
+      const projection = resolveGraphFold(activeTasks, activePoints, edges, liveRunIds, next, defaultGraphFold, { pointsById });
+      for (const id of parents) next = expandNodeForChild(next, id, projection);
+      return next;
+    });
+  };
+
   const openCreatePoint = async (
     opts: { taskId?: string | null; continueFromPointId?: string | null } = {},
   ) => {
@@ -840,6 +892,7 @@ export function App() {
       }
     }
 
+    revealCreateTarget(goalId, nextTaskId, nextContinueId ? [nextContinueId] : []);
     const focusToken = ++createFocusSeqRef.current;
     setCreatePointDraft(
       createInitialPointDraft({
@@ -896,6 +949,7 @@ export function App() {
           pushToast(tr('探索点已创建，但启动运行失败：{0}', getErrorMessage(runErr)), 'error');
         }
       }
+      revealCreateTarget(goalId, targetTaskId, data.dependsOn);
       await refreshGraph(goalId, { silent: true });
       if (currentGoalId.current === goalId) {
         handleSelectPoint(res.point.id, started ? 'session' : 'overview');
@@ -1365,6 +1419,11 @@ export function App() {
         focusedTaskId={focusedTaskId}
         onFocusTask={(id) => {
           if (activeView === 'global') navigate({ view: 'graph' });
+          if (id && selectedGoalId) {
+            updateFoldState(selectedGoalId, (prev) =>
+              prev.collapsedTaskIds.includes(id) ? toggleTaskFold(prev, id) : prev,
+            );
+          }
           setFocusedTaskId(id);
         }}
         onCreateTask={handleCreateTask}
@@ -1643,6 +1702,9 @@ export function App() {
                   liveRunIds={liveRunIds}
                   selectedPointId={planGraph ? planFocus : selectedPointId}
                   focusedTaskId={focusedTaskId}
+                  foldState={foldState}
+                  defaultGraphFold={defaultGraphFold}
+                  onUpdateFoldState={(updater) => updateFoldState(snapshot.goal.id, updater)}
                   onSelectPoint={(id, tab) => planGraph ? (setPlanFocus(id), setPlanOpen(true)) : handleSelectPoint(id, tab)}
                   onClearSelection={() => planGraph ? setPlanFocus(null) : (navigate({ point: null }), setJumpBackStack([]))}
                   onOpenCreatePoint={(taskId) => void openCreatePoint({ taskId })}

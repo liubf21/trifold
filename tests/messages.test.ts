@@ -96,3 +96,31 @@ test('floating create point dock labels exist in English dictionary', () => {
     assert.ok(dict[key], `missing English translation for ${key}`);
   }
 });
+
+test('graph tree fold labels exist in English dictionary', () => {
+  for (const key of [
+    '折叠树',
+    '展开全部',
+    '折叠所有任务内的树，仅保留每棵树的起点',
+    '展开所有折叠的树与任务泳道',
+    '折叠后续 {0} 个探索点',
+    '折叠后续探索点',
+    '展开后续探索点',
+    '展开后续 {0} 个探索点',
+    '{0} 已完成',
+    '{0} 运行中',
+    '{0} 待拍板',
+    '{0} 失败',
+    '{0} 已过期',
+    '{0} 待执行',
+    '{0} 棵树',
+    '展开任务泳道「{0}」',
+    '折叠任务泳道「{0}」',
+    '图谱默认折叠',
+    '全部展开',
+    '折叠每棵树',
+    '打开目标图谱时的默认展开方式，可随时在画布中单独展开或折叠。',
+  ]) {
+    assert.ok(dict[key], `missing English translation for ${key}`);
+  }
+});

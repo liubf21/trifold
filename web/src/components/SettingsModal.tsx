@@ -2,8 +2,13 @@ import { HarnessIcon } from './HarnessIcon.tsx';
 import { EffortSelect, ModelSelect, type ModelOverride } from './ModelEffort.tsx';
 import { PathField } from './PathField.tsx';
 import { languagePreference, setLanguage, tr, type Message } from '../lib/i18n.ts';
-import { useEffect, useLayoutEffect, useRef, useState, type ChangeEvent, type KeyboardEvent, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ChangeEvent, type KeyboardEvent, type ReactNode } from 'react';
 import { Database, Palette, Play, RefreshCw, Terminal, X } from 'lucide-react';
+import {
+  getDefaultGraphFold,
+  setDefaultGraphFold,
+  subscribeDefaultGraphFold,
+} from '../lib/graph-fold.ts';
 import {
   AUTO_SPAWNS,
   CONCURRENCY,
@@ -136,6 +141,7 @@ export function SettingsModal({
   const open = tab !== null;
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const openerRef = useRef<HTMLElement | null>(null);
+  const defaultGraphFold = useSyncExternalStore(subscribeDefaultGraphFold, getDefaultGraphFold);
   const [savingSettings, setSavingSettings] = useState(false);
 
   useLayoutEffect(() => {
@@ -421,6 +427,30 @@ export function SettingsModal({
                   <option value="en" lang="en">English</option>
                   <option value="zh-CN" lang="zh-CN">简体中文</option>
                 </select>
+              </Row>
+              <Row
+                title={tr('图谱默认折叠')}
+                hint={tr('打开目标图谱时的默认展开方式，可随时在画布中单独展开或折叠。')}
+              >
+                <div className="tf-segmented" role="group" aria-label={tr('图谱默认折叠')}>
+                  {([
+                    ['expanded', '全部展开'],
+                    ['trees', '折叠每棵树'],
+                  ] as const).map(([value, label]) => (
+                    <button
+                      key={value}
+                      type="button"
+                      className="tf-segmented-item"
+                      data-active={defaultGraphFold === value}
+                      aria-pressed={defaultGraphFold === value}
+                      onClick={() => {
+                        if (defaultGraphFold !== value) setDefaultGraphFold(value);
+                      }}
+                    >
+                      {tr(label)}
+                    </button>
+                  ))}
+                </div>
               </Row>
             </div>
           </section>}

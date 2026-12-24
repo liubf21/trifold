@@ -1737,6 +1737,14 @@ pre {
   padding: 0;
 }
 
+.tf-canvas-tools-sep {
+  width: 1px;
+  height: 18px;
+  margin: 0 3px;
+  background: var(--color-border);
+  flex-shrink: 0;
+}
+
 .tf-zoom {
   min-width: 42px;
   text-align: center;
@@ -1809,6 +1817,78 @@ pre {
 
 .tf-lane-header .tf-icon-btn:hover:not(:disabled) {
   background: color-mix(in srgb, var(--color-ink) 7%, transparent);
+}
+
+.tf-lane-fold-btn {
+  width: 24px;
+  height: 24px;
+  margin-left: -6px;
+  margin-right: -4px;
+  flex-shrink: 0;
+  color: var(--color-muted);
+}
+
+.tf-lane-fold-btn:hover:not(:disabled) {
+  color: var(--color-ink);
+}
+
+.tf-lane[data-collapsed="true"] {
+  background: var(--lane-header-bg);
+}
+
+.tf-lane[data-collapsed="true"] .tf-lane-header {
+  border-bottom-color: transparent;
+  border-radius: calc(var(--radius-panel) - 1px);
+}
+
+.tf-lane[data-collapsed="true"]:not([data-focused="true"]):hover {
+  border-color: var(--color-border-strong);
+}
+
+.tf-lane-signals {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  flex-shrink: 0;
+  margin-left: 4px;
+}
+
+.tf-lane-signal {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--text-caption);
+  font-weight: 500;
+  line-height: 1;
+  color: var(--color-body);
+}
+
+.tf-lane-signal .tf-dot {
+  width: 6.5px;
+  height: 6.5px;
+}
+
+.tf-lane-signal .tf-dot-stale,
+.tf-fold-pill .tf-dot-stale {
+  background: var(--color-stale);
+  border: none;
+}
+
+.tf-lane-signal[data-tone="running"] {
+  color: var(--color-running);
+}
+
+.tf-lane-signal[data-tone="needs_human"],
+.tf-lane-signal[data-tone="stale"] {
+  color: var(--color-stale);
+}
+
+.tf-lane-signal[data-tone="failed"] {
+  color: var(--color-danger);
+}
+
+[data-far="true"] .tf-lane-signal {
+  font-size: 0.9375rem;
 }
 
 .tf-lane[data-focused="true"] {
@@ -2469,7 +2549,8 @@ pre {
   border-color: var(--color-accent);
 }
 
-.tf-node-continue-btn {
+.tf-node-continue-btn,
+.tf-fold-collapse-btn {
   position: absolute;
   z-index: 6;
   width: 24px;
@@ -2494,7 +2575,10 @@ pre {
 
 .tf-node-continue-btn[data-visible="true"],
 .tf-node-continue-btn:hover,
-.tf-node-continue-btn:focus-visible {
+.tf-node-continue-btn:focus-visible,
+.tf-fold-collapse-btn[data-visible="true"],
+.tf-fold-collapse-btn:hover,
+.tf-fold-collapse-btn:focus-visible {
   opacity: 1;
   pointer-events: auto;
   transform: scale(1);
@@ -2504,6 +2588,183 @@ pre {
   background: var(--color-ink);
   border-color: var(--color-ink);
   color: var(--color-surface);
+}
+
+/* Folded tree architectural card deck, right-edge expand pill, and quiet collapse trigger */
+.tf-fold-deck {
+  display: contents;
+}
+
+.tf-fold-sheet {
+  position: absolute;
+  z-index: 2;
+  pointer-events: none;
+  box-sizing: border-box;
+  transition: transform 200ms cubic-bezier(0.2, 0.8, 0.2, 1), border-color 160ms ease, opacity 150ms ease;
+}
+
+.tf-fold-sheet[data-layer="1"] {
+  border-radius: calc(var(--radius-card) - 1px);
+  border: 1px solid var(--color-card-border);
+  background: color-mix(in srgb, var(--color-card) 84%, var(--color-lane));
+  box-shadow: 0 1px 2px rgb(18 23 46 / 0.05);
+}
+
+.tf-fold-sheet[data-layer="2"] {
+  border-radius: calc(var(--radius-card) - 2px);
+  border: 1px solid color-mix(in srgb, var(--color-card-border) 86%, var(--color-lane-border));
+  background: color-mix(in srgb, var(--color-card) 60%, var(--color-lane));
+  box-shadow: 0 1px 2px rgb(18 23 46 / 0.03);
+}
+
+[data-theme="dark"] .tf-fold-sheet[data-layer="1"] {
+  background: #202129;
+  border-color: #454857;
+  box-shadow: 0 1px 4px rgb(0 0 0 / 0.36);
+}
+
+[data-theme="dark"] .tf-fold-sheet[data-layer="2"] {
+  background: #1b1c24;
+  border-color: #383a48;
+  box-shadow: 0 1px 3px rgb(0 0 0 / 0.24);
+}
+
+.tf-fold-deck[data-selected="true"] .tf-fold-sheet[data-layer="1"] {
+  border-color: color-mix(in srgb, var(--color-accent) 36%, var(--color-card-border));
+}
+
+.tf-fold-deck[data-hovered="true"] .tf-fold-sheet[data-layer="1"] {
+  transform: translateX(2px);
+  border-color: color-mix(in srgb, var(--color-accent) 44%, var(--color-card-border));
+}
+
+.tf-fold-deck[data-hovered="true"] .tf-fold-sheet[data-layer="2"] {
+  transform: translateX(4px);
+  border-color: color-mix(in srgb, var(--color-accent) 26%, var(--color-border-strong));
+}
+
+[data-theme="dark"] .tf-fold-deck[data-hovered="true"] .tf-fold-sheet[data-layer="1"] {
+  border-color: color-mix(in srgb, var(--color-accent) 56%, #454857);
+}
+
+[data-theme="dark"] .tf-fold-deck[data-hovered="true"] .tf-fold-sheet[data-layer="2"] {
+  border-color: color-mix(in srgb, var(--color-accent) 34%, #383a48);
+}
+
+.tf-fold-deck[data-dimmed="true"] .tf-fold-sheet {
+  opacity: 0.45;
+}
+
+.tf-fold-pill {
+  position: absolute;
+  z-index: 6;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 6px 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--color-card-border);
+  background: var(--color-surface);
+  color: var(--color-ink);
+  font-size: var(--text-caption);
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  box-shadow: 0 1px 3px rgb(18 23 46 / 0.08), 0 0 0 1px rgb(18 23 46 / 0.02);
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, opacity 150ms ease, box-shadow 140ms ease;
+}
+
+[data-theme="dark"] .tf-fold-pill {
+  background: #252630;
+  border-color: #444756;
+  box-shadow: 0 2px 6px rgb(0 0 0 / 0.38);
+}
+
+.tf-fold-pill .tf-dot {
+  width: 6px;
+  height: 6px;
+}
+
+.tf-fold-pill-count {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  letter-spacing: -0.02em;
+}
+
+.tf-fold-pill-chevron {
+  flex-shrink: 0;
+  margin-left: -1px;
+  color: var(--color-muted);
+  transition: transform 160ms cubic-bezier(0.2, 0.8, 0.2, 1), color 140ms ease;
+}
+
+.tf-fold-pill[data-tone="running"] {
+  border-color: color-mix(in srgb, var(--color-running) 45%, var(--color-card-border));
+}
+
+.tf-fold-pill[data-tone="needs_human"] {
+  border-color: color-mix(in srgb, var(--color-warning) 55%, var(--color-card-border));
+}
+
+.tf-fold-pill[data-tone="failed"] {
+  border-color: color-mix(in srgb, var(--color-danger) 50%, var(--color-card-border));
+}
+
+.tf-fold-pill[data-tone="stale"] {
+  border-color: color-mix(in srgb, var(--color-stale) 48%, var(--color-card-border));
+}
+
+.tf-fold-pill:hover,
+.tf-fold-pill:focus-visible {
+  border-color: var(--color-accent);
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+  box-shadow: 0 2px 8px rgb(81 87 215 / 0.14);
+}
+
+.tf-fold-pill:hover .tf-fold-pill-chevron,
+.tf-fold-pill:focus-visible .tf-fold-pill-chevron {
+  color: var(--color-accent);
+  transform: translateX(1.5px);
+}
+
+.tf-fold-pill[data-dimmed="true"] {
+  opacity: 0.4;
+}
+
+[data-far="true"] .tf-fold-pill {
+  height: 30px;
+  padding: 0 8px 0 10px;
+  gap: 5px;
+  font-size: 0.9375rem;
+}
+
+[data-far="true"] .tf-fold-pill-count {
+  font-size: 0.9375rem;
+}
+
+[data-far="true"] .tf-fold-pill .tf-dot {
+  width: 8px;
+  height: 8px;
+}
+
+[data-far="true"] .tf-fold-pill-chevron {
+  width: 15px;
+  height: 15px;
+}
+
+.tf-fold-collapse-btn {
+  color: var(--color-muted);
+}
+
+.tf-fold-collapse-btn:hover,
+.tf-fold-collapse-btn:focus-visible {
+  background: var(--color-accent-soft);
+  border-color: var(--color-accent);
+  color: var(--color-accent);
 }
 
 /* Right Microscope Drawer */
@@ -5644,5 +5905,11 @@ button.tf-file-card {
     animation-iteration-count: 1 !important;
     transition-duration: 0s !important;
     transition-delay: 0s !important;
+  }
+
+  .tf-fold-deck[data-hovered="true"] .tf-fold-sheet,
+  .tf-fold-pill:hover .tf-fold-pill-chevron,
+  .tf-fold-pill:focus-visible .tf-fold-pill-chevron {
+    transform: none;
   }
 }
