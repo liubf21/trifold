@@ -11,7 +11,7 @@ import { planPointContext } from '../server/src/core/context-compiler.ts';
 import { TrifoldEventBus } from '../server/src/core/events.ts';
 import { TrifoldStore } from '../server/src/core/store.ts';
 import { parseDshModels } from '../server/src/harnesses/detect.ts';
-import { HarnessRunner, nativeSessionPoints } from '../server/src/harnesses/runner.ts';
+import { HarnessRunner, nativeSessionKey, nativeSessionPoints } from '../server/src/harnesses/runner.ts';
 import { parseNativeTranscript } from '../server/src/harnesses/parsers.ts';
 import { getHarnessShortName } from '../web/src/lib/layout.ts';
 
@@ -482,8 +482,8 @@ test('DSH imports top-level v0-v4 transcripts and binds nativeSessionId only for
 
   // Non-resumable DSH imports still register as already imported and deduplicate in batch commits.
   const tracked = nativeSessionPoints(store, goal.id);
-  assert.deepEqual(tracked.get('session-preset'), { headPointId: presetImported.point.id, tailPointId: presetImported.point.id });
-  assert.deepEqual(tracked.get('session-legacy'), { headPointId: legacyImported.point.id, tailPointId: legacyImported.point.id });
+  assert.deepEqual(tracked.get(nativeSessionKey({ harness: 'dsh', sessionId: 'session-preset' })), { headPointId: presetImported.point.id, tailPointId: presetImported.point.id });
+  assert.deepEqual(tracked.get(nativeSessionKey({ harness: 'dsh', sessionId: 'session-legacy' })), { headPointId: legacyImported.point.id, tailPointId: legacyImported.point.id });
   const dedup = await runner.commitOrganizedGoals({
     sessions: [
       { harness: 'dsh', sessionId: 'session-preset', path: presetPath },

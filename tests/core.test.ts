@@ -889,10 +889,24 @@ test('Claude native turns and stream use only closed main-thread answers as anch
   writeFileSync(file, transcript);
   assert.equal(hasClaudeMainThreadMessage(file, 'first-end'), true);
   for (const row of excluded) {
-    assert.equal(parseClaudeStreamLine(jsonl(row)).anchorId, undefined);
+    assert.equal(parseClaudeStreamLine(jsonl(row)).anchorId, row === tool ? null : undefined);
     assert.equal(hasClaudeMainThreadMessage(file, row.uuid), false);
   }
   assert.equal(hasClaudeMainThreadMessage(file, 'absent'), false);
+});
+
+test('Claude incomplete stops cannot authorize a historical fork', t => {
+  const { store } = fixture(t);
+  const path = join(store.dataDir, 'claude.jsonl');
+  for (const stop_reason of ['max_tokens', 'pause_turn', 'tool_use']) {
+    const row = jsonl({ type: 'assistant', uuid: 'unfinished', message: {
+      stop_reason, content: [{ type: 'text', text: 'Partial' }],
+    } });
+    writeFileSync(path, row);
+    assert.equal(hasClaudeMainThreadMessage(path, 'unfinished'), false, stop_reason);
+    assert.equal(parseClaudeStreamLine(row).anchorId, null);
+    assert.throws(() => hasNativeCompactionBefore('claude', [row], 'unfinished'), /anchor/i);
+  }
 });
 
 test('AGY native turns strip metadata and control commands without losing checkpoints or multiplying usage', () => {
@@ -955,6 +969,7 @@ test('anchor compaction scans stop at completion, not start, and fail closed eve
   assert.equal(hasNativeCompactionBefore('codex', lines, 'end'), true);
   assert.equal(hasNativeCompactionBefore('codex', lines), true);
   assert.throws(() => hasNativeCompactionBefore('codex', lines, 'absent'), /anchor/i);
+  assert.throws(() => hasNativeCompactionBefore('codex', ['{"torn":', ...lines], 'start'));
   assert.throws(() => hasNativeCompactionBefore('codex', [jsonl(codexContext('pending'))], 'pending'), /anchor/i);
   const point = { harness: 'codex', nativeSessionPath: file } as const;
   assert.throws(() => nativeSessionCompacted(point, 'start'), /anchor/i);

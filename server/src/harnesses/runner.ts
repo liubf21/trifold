@@ -6,7 +6,7 @@ import { tmpdir, uptime } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { isDeepStrictEqual } from 'node:util';
-import type { EventBusLike, HarnessRunnerLike, UpdatePointRuntimeInput } from '../../../shared/interfaces.ts';
+import type { EventBusLike, HarnessRunnerLike, ImportGranularity, UpdatePointRuntimeInput } from '../../../shared/interfaces.ts';
 import { agyModelEffort, archivedTaskIds, EFFORT_LEVELS, HARNESSES, HARNESS_NAMES, isHarness, isReasoningEffort, resolveModelChoice } from '../../../shared/types.ts';
 import type {
   CommitOrganizedGoalsResult, Edge, Goal, GoalRemoteConfig, GraphPatchOp, HarnessKind, NativeSessionSummary, OrganizeSessionItem,
@@ -30,13 +30,13 @@ import {
 } from './detect.ts';
 import {
   cursorSessionIdFromPath, dshSessionCompacted, dshSessionIdFromPath, findCursorSessionFile, findDshSessionFile, hasCursorChatStore, readDshSession,
-  extractNativeSessionDigest, findAgySessionFile, findClaudeSessionFile, findCodexSessionFile, listNativeSessions,
+  codexRolloutId, extractNativeSessionDigest, findAgySessionFile, findClaudeSessionFile, findCodexSessionFile, listNativeSessions,
 } from './native-sessions.ts';
 import {
   addDshUsage, compactionEvent, extractJsonFromText, extractUsageFromEvents, hasClaudeMainThreadMessage,
   isTransientFailure, parseAgyStreamLine, parseClaudeStreamLine, parseCodexStreamLine, parseCursorStreamLine,
   parseDshStreamLine, parseNativeSessionTurns, readAgyTranscriptUsage, readCodexCumulativeUsage,
-  readCodexLastCompletedTurnId, readCodexRolloutUsage, RUN_TIMED_OUT, splitNativeEventsIntoTurns,
+  readCodexForkBaseline, readCodexLastCompletedTurnId, readCodexRolloutUsage, RUN_TIMED_OUT, splitNativeEventsIntoTurns,
   type ParsedNativeTurn, type CumulativeTokenCounts,
 } from './parsers.ts';
 import { readRemoteSession, RemoteSessionChangedError } from './remote-sessions.ts';
@@ -79,7 +79,6 @@ type RunnerOptions = {
 type ApplyAnswer = () => { point: Point; answer: NonNullable<Run['answer']> };
 type Args<K extends keyof HarnessRunnerLike> = Parameters<NonNullable<HarnessRunnerLike[K]>>[0];
 type Snapshot = Pick<OrganizeSessionItem, 'sessionId' | 'harness' | 'title'> & { path: null; events: SessionEvent[] };
-type Granularity = Args<'importNativeSession'>['granularity'];
 type PreparedTurn = Pick<ParsedNativeTurn, 'prompt' | 'summary' | 'usage' | 'nativeAnchorId'> & { eventsPath: string };
 type PreparedSession = Pick<OrganizeSessionItem, 'sessionId' | 'harness' | 'title'> & {
   path: string | null; dshCwd?: string; dshResumable?: boolean;
@@ -100,7 +99,7 @@ type Invocation = {
   /** Null: not known, so the CLI is left to its own. */
   model: string | null; effort: ReasoningEffort | null;
   cwd: string; prompt: string; resumeId?: string; forkId?: string; forkAnchorId?: string;
-  onCodexFork?: (id: string) => void;
+  onCodexFork?: (baseline: CumulativeTokenCounts) => void;
   env?: NodeJS.ProcessEnv; planning?: { timeoutMs: number }; timeoutMs?: number;
   stopped?: () => boolean;
   onSpawn?: (child: ChildProcess) => void;
@@ -203,7 +202,7 @@ async function forkSession(
   child.stdin.on('error', () => { /* Server exited before reading the request. */ });
   const closed = new Promise<number | null>(resolve => {
     child.once('close', resolve);
-    child.once('error', () => resolve(null));
+    child.once('error', error => { stderr = error.message; });
   });
   try {
     args.onSpawn?.(child);
@@ -287,12 +286,16 @@ async function forkSession(
   } finally {
     clearTimeout(timer);
     lines.close();
+    child.stdout.resume();
     child.stdin.end();
     const term = setTimeout(() => terminate(child, 'SIGTERM'), 3000);
     const kill = setTimeout(() => terminate(child, 'SIGKILL'), 4500);
     exitCode = await closed;
     clearTimeout(term);
     clearTimeout(kill);
+    // A helper with its own stdio can outlive the RPC leader. The worker
+    // replaces active.child, so sweep this group before handing off the PID.
+    terminate(child, 'SIGKILL');
   }
   if (args.stopped?.()) throw new Error('Stopped before launch');
   if (codex && exitCode !== 0) throw new Error(label + ' did not exit cleanly');
@@ -355,8 +358,8 @@ export class SessionPlannerError extends Error {}
 
 type SessionEndpoints = { headPointId: string; tailPointId: string };
 
-function codexRolloutId(path: string) {
-  return /^rollout-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-(.+)\.jsonl(?:\.zst)?$/.exec(basename(path))?.[1];
+export function nativeSessionKey({ harness, sessionId }: Pick<OrganizeSessionItem, 'harness' | 'sessionId'>) {
+  return harness + ':' + sessionId;
 }
 
 // A read-only intermediate slice has only a path. Even if its tail was deleted,
@@ -377,25 +380,22 @@ function nativeReference({ nativeSessionId, nativeSessionPath: path, harness }: 
 
 export function nativeSessionPoints(store: TransactionalStore, goalId: string): Map<string, SessionEndpoints> {
   const sessions = new Map<string, SessionEndpoints>();
+  const seen = new Set<string>();
   const record = (pointId: string, source: Point | Run) => {
-    const id = nativeReference(source);
-    if (!id) return;
+    const sessionId = nativeReference(source);
+    if (!sessionId) return;
+    const id = nativeSessionKey({ harness: source.harness, sessionId });
+    const binding = pointId + ':' + id;
+    if (seen.has(binding)) return;
+    seen.add(binding);
     const chain = sessions.get(id);
     if (chain) chain.tailPointId = pointId;
     else sessions.set(id, { headPointId: pointId, tailPointId: pointId });
   };
-  // Imports insert in chain order. Preserve that order even after a fresh run
-  // replaces a binding, and do not move the tail backwards on a later resume.
-  const history = new Map<string, Run[]>();
-  for (const run of store.listRunsForGoal(goalId)) {
-    const runs = history.get(run.pointId) ?? [];
-    runs.push(run);
-    history.set(run.pointId, runs);
-  }
-  for (const point of store.listPoints(goalId)) {
-    record(point.id, point);
-    for (const run of history.get(point.id) ?? []) record(point.id, run);
-  }
+  // A live chain's Points can predate its edges. Use the first Run of each
+  // binding, oldest first, then include legacy bindings without a Run.
+  for (const run of store.listRunsForGoal(goalId).reverse()) record(run.pointId, run);
+  for (const point of store.listPoints(goalId)) record(point.id, point);
   return sessions;
 }
 
@@ -651,7 +651,7 @@ function stream(args: Invocation, markFirstEvent: () => void) {
         (sessionId && frame.sessionId !== sessionId))) {
       throw new Error('Invalid session ID returned by anchor fork');
     }
-    if (args.harness === 'claude' && frame.anchorId) result.anchorId = frame.anchorId;
+    if (frame.anchorId !== undefined) result.anchorId = frame.anchorId ?? undefined;
     // Measure AGY deltas on arrival, before buffering them until the step is done.
     if (frame.delta !== undefined || frame.events.some(event => event.kind !== 'system')) markFirstEvent();
     const delta = frame.delta ?? (frame.step && frame.events[0]?.kind === 'message' ? frame.events[0].text : '');
@@ -744,7 +744,7 @@ function stream(args: Invocation, markFirstEvent: () => void) {
         emit({ kind: 'usage', title: 'DSH', timestamp: now(), text: JSON.stringify(result.usage) });
       }
     }
-    return { result, lastError, seen, missingFinal };
+    return { result, lastError, seen, missingFinal, sessionId };
   } };
 }
 
@@ -831,7 +831,10 @@ async function execute(
   let launchArgs = args;
   if (args.forkId && args.forkAnchorId && harness === 'codex') {
     const forkedId = await forkCodexSessionAt(bin, args, env, args.forkId, args.forkAnchorId);
-    args.onCodexFork?.(forkedId);
+    const path = findCodexSessionFile(forkedId);
+    if (!path || codexRolloutId(path) !== forkedId) throw new Error('Missing or mismatched Codex fork rollout');
+    const baseline = readCodexForkBaseline(path, forkedId, args.forkAnchorId);
+    args.onCodexFork?.(baseline);
     args.onSession?.(forkedId);
     launchArgs = { ...args, resumeId: forkedId, forkId: undefined };
   } else if (args.forkId && args.forkAnchorId && harness === 'claude') {
@@ -912,7 +915,7 @@ async function execute(
   }
 
   const code = await closed;
-  const { result, seen, lastError, missingFinal } = parser.finish();
+  const { result, seen, lastError, missingFinal, sessionId } = parser.finish();
   // Never replay a turn after a model/transport failure: only retry an argument parser rejection.
   if (code && harness === 'codex' && (args.resumeId || args.forkId) && !plain && !failure && !seen &&
       /(?:unexpected|unknown|unrecognized|unsupported)[^\n]*--json\b|--json\b[^\n]*not supported/i.test(stderr)) {
@@ -937,6 +940,8 @@ async function execute(
       || (missingFinal && harness === 'dsh'
         ? [missingFinalError, detail || lastError].filter(Boolean).join('\n')
         : detail || lastError || missingFinalError || `${harness} exited (${code ?? child.signalCode})`);
+  } else if (harness === 'claude' && args.forkAnchorId && !sessionId) {
+    result.error ||= 'Claude anchor fork did not confirm a distinct session ID';
   } else if (missingFinal) {
     result.error ||= [missingFinalError, detail || lastError].filter(Boolean).join('\n');
   }
@@ -1246,12 +1251,7 @@ export class HarnessRunner implements HarnessRunnerLike {
       harness, model, effort, settings, dataDir: store.dataDir, prompt: expandAttachments(compiledPrompt, join(store.dataDir, 'attachments'), !!goal.remote),
       resumeId: resumeId ?? undefined,
       forkId: forkId ?? undefined, forkAnchorId,
-      onCodexFork: id => {
-        const path = findCodexSessionFile(id);
-        const actual = path && codexRolloutId(path);
-        if (actual && actual !== id) throw new Error('Mismatched Codex fork rollout');
-        baseline = path ? readCodexCumulativeUsage(path) : null;
-      },
+      onCodexFork: counts => { baseline = counts; },
       cwd: goal.cwd,
       // Nobody watches an unattended Goal, so a hung worker must not hold it forever. Other Goals keep no limit.
       timeoutMs: goal.autoAdvance ? runTimeoutMs() : undefined,
@@ -1882,7 +1882,7 @@ export class HarnessRunner implements HarnessRunnerLike {
   }
 
   private withNativeImports<T>(
-    sessions: (OrganizeSessionItem | Snapshot)[], granularity: Granularity = 'turns', work: (prepared: Map<string, PreparedSession>) => T,
+    sessions: (OrganizeSessionItem | Snapshot)[], granularity: ImportGranularity = 'turns', work: (prepared: Map<string, PreparedSession>) => T,
   ): T {
     if (granularity !== 'turns' && granularity !== 'single') throw new InvalidNativeSessionError('Invalid import granularity');
     const prepared = new Map<string, PreparedSession>();
@@ -1987,17 +1987,22 @@ export class HarnessRunner implements HarnessRunnerLike {
     return result;
   }
 
-  async importNativeSession(item: Omit<Args<'importNativeSession'>, 'taskId'> & { taskId?: string }) {
+  async importNativeSession(item: Args<'importNativeSession'>) {
     verifyNativeSession(item);
+    const { store } = this.options;
+    if ((item.newTaskTitle !== undefined && typeof item.newTaskTitle !== 'string') ||
+        (item.taskId !== undefined && (typeof item.taskId !== 'string' || store.getTask(item.taskId)?.goalId !== item.goalId))) {
+      throw new InvalidNativeSessionError('Invalid import destination');
+    }
     const result = this.withNativeImports([item], item.granularity, prepared => {
-      const taskId = item.taskId || ensureActiveTask(this.options.store, item.goalId, '导入会话').id;
+      const taskId = item.taskId ?? ensureActiveTask(store, item.goalId, item.newTaskTitle?.trim() || '导入会话').id;
       return this.saveNativeSession(item.goalId, taskId, prepared.get(item.sessionId)!);
     });
     this.options.eventBus.publish({ type: 'graph.changed', goalId: item.goalId, pointId: result.point.id });
     return result;
   }
 
-  async commitOrganizedGoals({ sessions, plan, granularity }: Args<'commitOrganizedGoals'> & { granularity?: Granularity }) {
+  async commitOrganizedGoals({ sessions, plan, granularity }: Args<'commitOrganizedGoals'>) {
     if (!Array.isArray(plan?.goals) || !plan.goals.length || plan.goals.some(goal =>
       !Array.isArray(goal?.tasks) || (goal.targetGoalId !== undefined &&
         (typeof goal.targetGoalId !== 'string' || !goal.targetGoalId.trim())))) {
@@ -2015,7 +2020,8 @@ export class HarnessRunner implements HarnessRunnerLike {
         if (!goal) throw new TargetGoalNotFoundError('Target goal not found');
         if (goal.archived) throw new InvalidNativeSessionError('Cannot import into an archived goal');
         const goalId = goal.id;
-        const ids = targetGoalId ? nativeSessionPoints(store, goalId) : new Map<string, SessionEndpoints>();
+        const existing = targetGoalId ? nativeSessionPoints(store, goalId) : null;
+        const ids = new Map<string, SessionEndpoints>();
         const entry: CommitOrganizedGoalsResult['goals'][number] = {
           goal, created: !targetGoalId, createdTaskIds: [], createdPointIds: [], skippedSessionIds: [], createdEdgeCount: 0,
         };
@@ -2023,11 +2029,14 @@ export class HarnessRunner implements HarnessRunnerLike {
           const { id: taskId } = store.createTask({ goalId, title: task.title, description: task.description });
           entry.createdTaskIds.push(taskId);
           for (const sessionId of task.sessionIds) {
-            if (ids.has(sessionId)) {
+            const session = prepared.get(sessionId)!;
+            const prior = existing?.get(nativeSessionKey(session));
+            if (prior) {
+              ids.set(sessionId, prior);
               entry.skippedSessionIds.push(sessionId);
               continue;
             }
-            const { point, points, edges } = this.saveNativeSession(goalId, taskId, prepared.get(sessionId)!);
+            const { point, points, edges } = this.saveNativeSession(goalId, taskId, session);
             ids.set(sessionId, { headPointId: points[0].id, tailPointId: point.id });
             entry.createdPointIds.push(...points.map(p => p.id));
             entry.createdEdgeCount += edges.length;

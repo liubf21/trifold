@@ -19,8 +19,8 @@ import type {
 import { standingDecisions } from '../../../shared/human-gate.ts';
 import { formatSshExample } from '../harnesses/ssh.ts';
 import { dshSessionCompacted } from '../harnesses/native-sessions.ts';
-import { jsonlLines, readCodexLastCompletedTurnId, splitNativeTranscriptIntoTurns } from '../harnesses/parsers.ts';
-import { nativeSessionCompacted } from './events.ts';
+import { inspectNativeAnchor } from '../harnesses/parsers.ts';
+import { nativeSessionCompacted, nativeSessionLines } from './events.ts';
 import { GOAL_CWD_CHANGED, GOAL_DESCRIPTION_CHANGED, GOAL_REMOTE_CHANGED, TASK_DESCRIPTION_CHANGED } from './graph.ts';
 
 function hasStaleCode(point: Pick<Point, 'staleCodes'> | null | undefined, code: StaleCode): boolean {
@@ -79,28 +79,12 @@ function sessionConflict(source: Point, others: Point[], edges: Edge[]): string 
 
 // A deleted/rebound successor or an outside writer can leave the graph looking
 // like a tip when the native session has already moved past this Point.
-function atNativeTail(source: Point): boolean {
-  const { harness, nativeSessionPath: path, nativeAnchorId: anchor } = source;
-  if (!anchor) return true;
-  if (!path) return false;
+function anchorState(source: Point, checkTail = true) {
   try {
-    if (harness === 'codex') return readCodexLastCompletedTurnId(path) === anchor;
-    if (harness === 'claude') {
-      // Use the native parser, not the live stream format (content may be
-      // plain text). Skip unrelated history and stop on the next real query.
-      let found = false;
-      for (const line of jsonlLines(path)) {
-        if (!found && !line.includes(anchor)) continue;
-        const [turn] = splitNativeTranscriptIntoTurns('claude', line);
-        if (!found) found = turn?.nativeAnchorId === anchor;
-        else if (turn?.events.some(e => e.kind === 'user' || e.kind === 'message' || e.kind === 'tool_call')) return false;
-      }
-      return found;
-    }
+    return inspectNativeAnchor(source.harness, nativeSessionLines(source), source.nativeAnchorId!, checkTail);
   } catch {
-    // Never append on an unreadable history. The prefix check will explain the failure.
+    return null;
   }
-  return false;
 }
 
 type InheritanceBlock = {
@@ -108,25 +92,25 @@ type InheritanceBlock = {
   reason: string;
 };
 
-function autoInheritanceBlock(source: Point, anchorId?: string): InheritanceBlock | null {
-  // The session-wide flag can refer to a later turn. Only native evidence
-  // through the requested anchor proves what an anchored fork will inherit.
-  let compacted = !anchorId && source.sessionCompacted;
-  if (!compacted) {
-    try {
-      compacted = source.harness === 'dsh' && source.nativeSessionPath && source.nativeSessionId
-        ? dshSessionCompacted(source.nativeSessionPath, source.nativeSessionId)
-        : nativeSessionCompacted(source, anchorId);
-    } catch {
-      return {
-        code: 'compaction_unverifiable',
-        reason: `无法验证 ${source.harness.toUpperCase()} 原生会话的压缩状态`,
-      };
-    }
-  }
+function compactionBlock(source: Point, compacted: boolean | null): InheritanceBlock | null {
+  if (compacted === null) return {
+    code: 'compaction_unverifiable',
+    reason: `无法验证 ${source.harness.toUpperCase()} 原生会话的压缩状态`,
+  };
   return compacted
     ? { code: 'compaction_fallback', reason: `「${source.title}」的原生上下文已发生有损压缩` }
     : null;
+}
+
+function autoInheritanceBlock(source: Point): InheritanceBlock | null {
+  try {
+    const compacted = source.sessionCompacted || (source.harness === 'dsh' && source.nativeSessionPath && source.nativeSessionId
+      ? dshSessionCompacted(source.nativeSessionPath, source.nativeSessionId)
+      : nativeSessionCompacted(source));
+    return compactionBlock(source, compacted);
+  } catch {
+    return compactionBlock(source, null);
+  }
 }
 
 function freshToolHint(skillInstalled: boolean, upstreams: UpstreamContextItem[], harness: HarnessKind): string {
@@ -377,7 +361,7 @@ export function planPointContext(args: {
   if (requestedMode === 'resume') {
     if (canReuse(point)) {
       // A self-resume writes at the native tip; it cannot mean "rewind".
-      if (!atNativeTail(point)) {
+      if (point.nativeAnchorId && !anchorState(point)?.atTail) {
         freshReason = 'session_conflict';
         fallbackReason = '本节点的历史锚点不是可验证的会话末端，无法原地续跑';
       } else sessionStrategy = 'resume_self';
@@ -418,14 +402,21 @@ export function planPointContext(args: {
         blocked = { code: 'session_conflict', reason: `「${active.title}」仍在运行，可能继续写入「${chosen.title}」的会话` };
       } else if (conflict && !anchor) {
         blocked = { code: 'session_conflict', reason: conflict };
-      } else if (anchor && (conflict || !atNativeTail(chosen))) {
-        const supported = (harness === 'codex' && args.codexAnchorForkSupported !== false) ||
-          (harness === 'claude' && args.claudeAnchorForkSupported !== false);
-        if (!supported) {
-          blocked = { code: 'anchor_fork_unsupported', reason: `${harness.toUpperCase()} 不支持中间锚点分叉` };
-        } else {
-          blocked = autoInheritanceBlock(chosen, anchor);
-          if (!blocked) inheritNativeAnchorId = anchor;
+      } else if (anchor) {
+        // The session-wide flag may refer to later turns, not the inherited prefix.
+        const state = anchorState(chosen, !conflict);
+        if (!state) blocked = compactionBlock(chosen, null);
+        else if (!state.atTail) {
+          const supported = (harness === 'codex' && args.codexAnchorForkSupported === true) ||
+            (harness === 'claude' && args.claudeAnchorForkSupported === true);
+          if (!supported) {
+            blocked = { code: 'anchor_fork_unsupported', reason: `${harness.toUpperCase()} 不支持中间锚点分叉` };
+          } else {
+            blocked = compactionBlock(chosen, state.compacted);
+            if (!blocked) inheritNativeAnchorId = anchor;
+          }
+        } else if (inheritStrategy === 'auto') {
+          blocked = compactionBlock(chosen, state.compacted || !!chosen.sessionCompacted);
         }
       } else if (inheritStrategy === 'auto') {
         blocked = autoInheritanceBlock(chosen);

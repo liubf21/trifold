@@ -3,7 +3,7 @@ import { shortPath } from '../lib/path.ts';
 import { tr } from '../lib/i18n.ts';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { ArrowLeft, ChevronDown, ChevronRight, Download, Folder, Loader2, RefreshCw, Search, Sparkles, X } from 'lucide-react';
-import type { NativeImportResult } from '../../../shared/interfaces.ts';
+import type { ImportGranularity, NativeImportResult } from '../../../shared/interfaces.ts';
 import { HARNESSES, REMOTE_SESSION_MAX_BYTES } from '../../../shared/types.ts';
 import type {
   Goal, HarnessKind, HarnessStatus, NativeSessionSummary, OrganizedGoalDraft,
@@ -11,7 +11,7 @@ import type {
 } from '../../../shared/types.ts';
 import {
   fetchNativeSessions, fetchRemoteSessions, previewRemoteSession, formatBytes, formatRelativeTime, getErrorMessage, organizeNativeSessions,
-  type commitOrganizedGoals, type ImportGranularity,
+  type commitOrganizedGoals,
 } from '../lib/api.ts';
 import { getHarnessDisplayName, getHarnessShortName } from '../lib/layout.ts';
 import { diagnostic } from '../lib/diagnostics.ts';
@@ -329,7 +329,7 @@ export function ImportSessionModal({
       if ('key' in session) return onClose();
       setLastImport({
         title: session.title || session.sessionId,
-        count: imported?.points?.length ?? 1,
+        count: imported?.points.length ?? 1,
       });
       setLoading(true);
       setRefresh(n => n + 1);
@@ -404,7 +404,7 @@ export function ImportSessionModal({
             {remote && goal ? (
               <RemoteSessions key={JSON.stringify([refresh, filter, search])} goalId={goal.id} source={`${remote.sshTarget}:${remote.remoteCwd}`}
                 sessions={loading ? undefined : remoteRows} error={scanError} filter={filter} search={search}
-                granularity={granularity} busy={busy} run={run} onImport={goal.archived ? undefined : importOne} />
+                busy={busy} run={run} onImport={goal.archived ? undefined : importOne} />
             ) : <fieldset className="tf-import-scroll" key={mode + filter} disabled={!!busy || (!batch && (!goal || goal.archived))}>
               {loading ? (
                 <div className="tf-import-empty" role="status"><Loader2 size={16} className="animate-spin" />{tr('正在扫描本地会话…')}</div>
@@ -530,14 +530,13 @@ export function ImportSessionModal({
   );
 }
 
-function RemoteSessions({ goalId, source, sessions, error, filter, search, granularity, busy, run, onImport }: {
+function RemoteSessions({ goalId, source, sessions, error, filter, search, busy, run, onImport }: {
   sessions?: RemoteSessionSummary[];
   error: string;
   goalId: string;
   source: string;
   filter: HarnessKind | 'all';
   search: string;
-  granularity: ImportGranularity;
   busy: Action | null;
   run: (action: Action, work: () => Promise<void>) => Promise<void>;
   onImport?: (session: RemoteSessionSummary) => void;

@@ -1,7 +1,7 @@
 import { nextImageNumber } from './attachments.ts';
 import { tr } from './i18n.ts';
 import { useEffect, useRef, useState } from 'react';
-import type { MovePointInput, MovePointResult, MoveTaskInput, MoveTaskResult, NativeImportResult, RunReadyResult, UpdateGoalInput, UpdateSettingsInput, UpdateTaskInput } from '../../../shared/interfaces.ts';
+import type { ImportGranularity, MovePointInput, MovePointResult, MoveTaskInput, MoveTaskResult, NativeImportResult, RunReadyResult, UpdateGoalInput, UpdateSettingsInput, UpdateTaskInput } from '../../../shared/interfaces.ts';
 import type {
   CommitOrganizedGoalsResult,
   Edge,
@@ -524,8 +524,6 @@ export function previewRemoteSession(goalId: string, key: string, before?: numbe
   return requestJson(`${remoteSessionsUrl(goalId)}/${encodeURIComponent(key)}${before ? '?before=' + before : ''}`);
 }
 
-export type ImportGranularity = 'turns' | 'single';
-
 export function importRemoteSession(
   goalId: string,
   key: string,
@@ -562,7 +560,8 @@ export function commitOrganizedGoals(body: {
 export function importNativeSession(
   goalId: string,
   body: {
-    taskId: string;
+    taskId?: string;
+    newTaskTitle?: string;
     harness: HarnessKind;
     sessionId: string;
     path: string;

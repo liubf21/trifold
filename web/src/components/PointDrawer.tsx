@@ -1101,7 +1101,7 @@ export function PointDrawer({
                   {contextPlan.inheritNativeAnchorId && (
                     <div className="tf-context-anchor" role="note">
                       <p className="tf-context-reason" data-tone="accent">
-                        <strong>{tr('从上游历史锚点热分叉（复用 KV Cache）')}</strong>
+                        <strong>{tr('从上游历史锚点热分叉（尝试复用 KV Cache）')}</strong>
                         {' · '}
                         <span className="tf-mono" title={contextPlan.inheritNativeAnchorId}>
                           {contextPlan.inheritNativeAnchorId.slice(0, 12)}

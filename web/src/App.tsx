@@ -1347,14 +1347,14 @@ export function App() {
     const res = 'remoteKey' in data
       ? await importRemoteSession(selectedGoalId, data.remoteKey, { taskId, newTaskTitle, granularity })
       : await importNativeSession(selectedGoalId, {
-          taskId: taskId ?? (await createTask(selectedGoalId, { title: newTaskTitle || tr('导入的原生会话') })).task.id,
+          taskId, newTaskTitle,
           harness: data.harness, sessionId: data.sessionId, path: data.path, title: data.title, granularity,
         });
     if (currentGoalId.current !== selectedGoalId) return res;
     await refreshGraph(selectedGoalId, { silent: true });
     handleSelectPoint(res.point.id, 'session');
-    const importedCount = res.points?.length ?? 1;
-    const label = ('remoteKey' in data ? undefined : data.title?.trim()) || res.points?.[0]?.title || res.point.title;
+    const importedCount = res.points.length;
+    const label = ('remoteKey' in data ? undefined : data.title?.trim()) || res.points[0]?.title || res.point.title;
     pushToast(importedCount > 1
       ? tr('已导入「{0}」（共 {1} 个探索点）', label, importedCount)
       : tr('已导入原生 Session「{0}」', res.point.title));

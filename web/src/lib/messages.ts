@@ -700,7 +700,7 @@ export const english = {
   '。将重新注入目标和任务要求，使用上游 L0 卡片并按需跨读。': '. Goal and task instructions will be included again, with upstream cards and on-demand reads.',
   '下次降级为洁净新会话': 'Next run starts fresh',
   '锚点热分叉': 'Anchor fork',
-  '从上游历史锚点热分叉（复用 KV Cache）': 'Warm fork from upstream turn anchor (KV cache reuse)',
+  '从上游历史锚点热分叉（尝试复用 KV Cache）': 'Fork from an earlier upstream turn and try to reuse the KV cache',
   '原会话后续回合可能已改动工作区文件，运行时将自动注入工作区核对提示（[BRANCH NOTICE]）。': 'Later turns in the original session may have modified workspace files. A workspace verification notice ([BRANCH NOTICE]) will be injected automatically.',
   '上下文构成': 'Context',
   '点击下方「运行」，完成后在这里查看结果。': 'Click Run below. Results will appear here.',

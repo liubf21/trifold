@@ -81,13 +81,16 @@ export function hasCompactionEvent(path: string): boolean {
   return false;
 }
 
-export function nativeSessionCompacted(
-  { harness, nativeSessionPath }: Pick<Point, 'harness' | 'nativeSessionPath'>, anchorId?: string | null,
-): boolean {
-  const lines = harness === 'codex' && nativeSessionPath?.endsWith('.jsonl.zst')
+type NativeSessionFile = Pick<Point, 'harness' | 'nativeSessionPath'>;
+
+export function nativeSessionLines({ harness, nativeSessionPath }: NativeSessionFile) {
+  return harness === 'codex' && nativeSessionPath?.endsWith('.jsonl.zst')
     ? compressedRolloutLines(nativeSessionPath)
     : nativeSessionPath?.endsWith('.jsonl') ? jsonlLines(nativeSessionPath) : [];
-  return hasNativeCompactionBefore(harness, lines, anchorId);
+}
+
+export function nativeSessionCompacted(source: NativeSessionFile, anchorId?: string | null): boolean {
+  return hasNativeCompactionBefore(source.harness, nativeSessionLines(source), anchorId);
 }
 
 // Scan only the tail in the normal case. A torn record must not consume an index

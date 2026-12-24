@@ -9,7 +9,7 @@ import { promisify } from 'node:util';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath, pathToFileURL, URL } from 'node:url';
 import type {
-  CreateGoalInput, CreatePointInput, EventBusLike, HarnessRunnerLike, InheritStrategy, MovePointInput,
+  CreateGoalInput, CreatePointInput, EventBusLike, HarnessRunnerLike, ImportGranularity, InheritStrategy, MovePointInput,
   MoveTaskInput, UpdateGoalInput, UpdatePointInput, UpdateTaskInput,
 } from '../../../shared/interfaces.ts';
 import {
@@ -40,7 +40,7 @@ import {
 } from '../core/store.ts';
 import { cachedAgyAcpForkSupport, checkAgyAcpFork } from '../harnesses/detect.ts';
 import {
-  anchorForkSupport, type HarnessRunner, InvalidNativeSessionError, nativeSessionPoints, preparePointAnchorFork,
+  anchorForkSupport, type HarnessRunner, InvalidNativeSessionError, nativeSessionKey, nativeSessionPoints, preparePointAnchorFork,
   SessionPlannerError, SshPrecheckError, WorkerConflictError,
 } from '../harnesses/runner.ts';
 import {
@@ -250,8 +250,6 @@ interface RouterDeps {
   listSshHosts?: () => SshHostEntry[];
   testSsh?: (remote: GoalRemoteConfig) => Promise<SshTestResult>;
 }
-
-type ImportGranularity = Parameters<HarnessRunnerLike['importNativeSession']>[0]['granularity'];
 
 const MIME_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -1003,14 +1001,14 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
         const limit = Math.min(1000, Math.max(1, Number(url.searchParams.get('limit') || '50')));
         if (!Number.isFinite(limit)) return sendError(res, 400, 'Invalid limit');
         const sessions = await runner.listNativeSessions({ harness, limit });
-        const imported = new Map(sessions.map(s => [s.sessionId, new Map<string, string>()]));
+        const imported = new Map(sessions.map(s => [nativeSessionKey(s), new Map<string, string>()]));
         for (const goal of store.listGoals()) {
           for (const id of nativeSessionPoints(store, goal.id).keys()) {
             imported.get(id)?.set(goal.id, goal.title);
           }
         }
         for (const session of sessions) {
-          const goals = imported.get(session.sessionId)!;
+          const goals = imported.get(nativeSessionKey(session))!;
           session.importable = !session.path.endsWith('.db');
           session.alreadyImported = goals.size > 0;
           session.importedGoalIds = [...goals.keys()];
@@ -1476,6 +1474,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           if (!store.getGoal(goalId)) return sendError(res, 404, 'Goal not found');
           const body = await readJsonBody<{
             taskId?: string;
+            newTaskTitle?: string;
             harness?: HarnessKind;
             sessionId?: string;
             granularity?: ImportGranularity;
@@ -1488,6 +1487,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           const imported = await runner.importNativeSession({
             goalId,
             taskId: body.taskId,
+            newTaskTitle: body.newTaskTitle,
             granularity: body.granularity,
             harness: body.harness,
             sessionId: body.sessionId,

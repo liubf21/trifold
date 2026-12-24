@@ -23,7 +23,7 @@ import { HARNESSES } from '../shared/types.ts';
 import { createRequestHandler, removeStagedAttachments } from '../server/src/api/router.ts';
 import { expandAttachments, planPointContext } from '../server/src/core/context-compiler.ts';
 import { applyGraphPatch, getReadyPoints } from '../server/src/core/graph.ts';
-import { HarnessRunner, nativeSessionPoints } from '../server/src/harnesses/runner.ts';
+import { HarnessRunner, nativeSessionKey, nativeSessionPoints } from '../server/src/harnesses/runner.ts';
 import { cursorWorkspaceSlug, extractNativeSessionDigest, findAgySessionFile, findCodexSessionFile, findCursorSessionFile } from '../server/src/harnesses/native-sessions.ts';
 import { TrifoldStore } from '../server/src/core/store.ts';
 import { TrifoldEventBus } from '../server/src/core/events.ts';
@@ -2642,7 +2642,9 @@ if (args[0] === 'app-server') {
     if (method === 'initialize') return send({id, result:{userAgent:'stub'}});
     if (method !== 'thread/fork') return;
     log(params);
-    fs.writeFileSync(branch, ${JSON.stringify(codexTurn('A') + tokenCount({input_tokens: 100, cached_input_tokens: 40, output_tokens: 9}) + '\n')});
+    fs.writeFileSync(branch, ${JSON.stringify('{"type":"session_meta","payload":{"id":"branch"}}\n'
+      + '{"type":"session_meta","payload":{"id":"origin"}}\n'
+      + codexTurn('A') + tokenCount({input_tokens: 100, cached_input_tokens: 40, output_tokens: 9}) + '\n')});
     send({id, result:{thread:{id:'branch'}}});
   }).on('close', () => log('closed'));
   return;
@@ -2733,6 +2735,33 @@ test('anchor fork: only compaction through the anchor matters, and a missing anc
   assert.equal(plan(points[0].id, false).freshReason, 'anchor_fork_unsupported');
   store.updatePointRuntime(points[0].id, { nativeAnchorId: 'missing' });
   assert.equal(plan(points[0].id).freshReason, 'compaction_unverifiable');
+  assert.equal(plan(points[0].id, false).freshReason, 'compaction_unverifiable');
+});
+
+test('anchor fork: a later open turn or compaction invalidates a native tip even without a graph successor', async t => {
+  const { store, goalId, taskId, runner, create } = fixture(t);
+  const item = writeNative(store.dataDir, 'incomplete', store.dataDir);
+  writeFileSync(item.path, codexTurn('one'));
+  const { point: parent } = await runner.importNativeSession({ ...item, goalId, taskId });
+  const point = store.getPoint(create('branch', parent.id))!;
+  const plan = (supported?: boolean) => planPointContext({
+    goal: store.getGoal(goalId)!, task: store.getTask(taskId)!, point,
+    allPoints: store.listPoints(goalId), edges: store.listEdges(goalId), previousRuns: [], apiUrl: '', cliPath: '',
+    codexAnchorForkSupported: supported,
+  });
+  assert.equal(plan().sessionStrategy, 'append_upstream');
+  for (const later of [
+    { type: 'event_msg', payload: { type: 'task_started', turn_id: 'two' } },
+    { type: 'event_msg', payload: { type: 'user_message', message: 'new request' } },
+    { type: 'compacted' },
+  ]) {
+    writeFileSync(item.path, codexTurn('one') + JSON.stringify(later));
+    assert.equal(plan(true).inheritNativeAnchorId, 'one');
+    assert.equal(plan().freshReason, 'anchor_fork_unsupported');
+    await assert.rejects(runner.startPointRun({ pointId: parent.id, mode: 'resume' }), /historical anchor/i);
+  }
+  writeFileSync(item.path, '{"broken":\n' + codexTurn('one'));
+  assert.equal(plan(true).freshReason, 'compaction_unverifiable');
 });
 
 test('AGY two-step fork calls ACP session/fork, then runs print mode on the isolated forked conversation', async t => {
@@ -3238,6 +3267,10 @@ if (args[0] === '--resume-session-at') {
 if (!args.includes('-p') || args.includes('--no-session-persistence')) return;
 fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + '\\n');
 if (fs.existsSync(${JSON.stringify(log + '.reject')})) { console.error('anchor refused'); process.exit(1); }
+if (fs.existsSync(${JSON.stringify(log + '.no-init')})) {
+  console.log(JSON.stringify({type:'result',is_error:false,result:'Unverified fork'}));
+  return;
+}
 for (const row of [{type:'system',subtype:'init',session_id:'new-id'}, ${JSON.stringify(pair('child')[1])},
   {...${JSON.stringify(pair('side')[1])}, parent_tool_use_id:'tool'}, {type:'result',is_error:false,result:'Done'}]) console.log(JSON.stringify(row));
 `);
@@ -3264,6 +3297,9 @@ for (const row of [{type:'system',subtype:'init',session_id:'new-id'}, ${JSON.st
       return;
     }
     assert.deepEqual(args.slice(-5), ['--resume', 'original', '--fork-session', '--resume-session-at', 'first']);
+    writeFileSync(log + '.no-init', '');
+    assert.match((await start()).error ?? '', /session ID/i);
+    rmSync(log + '.no-init');
     writeFileSync(log + '.reject', '');
     assert.match((await start()).error ?? '', /anchor refused/);
     // The ID now resolves to a different file from the valid prefix recorded on the Point.
@@ -3272,7 +3308,7 @@ for (const row of [{type:'system',subtype:'init',session_id:'new-id'}, ${JSON.st
     store.updatePointRuntime(points[0].id, { nativeSessionPath: replacement });
     writeFileSync(path, JSON.stringify({ ...pair('first')[1], isSidechain: true }));
     assert.match((await start()).error ?? '', /anchor/i);
-    assert.equal(readFileSync(log, 'utf8').trim().split('\n').length, 2, 'no retries or unvalidated worker');
+    assert.equal(readFileSync(log, 'utf8').trim().split('\n').length, 3, 'no retries or unvalidated worker');
   });
 }
 
@@ -3882,6 +3918,52 @@ test('turn import: HTTP returns separate indexed slices and a compatible tail; s
   assert.equal(store.listRunsForGoal(goalId).length, 3);
 });
 
+test('turn import: creating the named first Task and saving every slice is one transaction', async t => {
+  const { store, apiUrl, sessions: [item] } = await nativeApi(t);
+  const goal = store.createGoal({ title: 'Empty' });
+  writeFileSync(item.path, codexTurn('A') + codexTurn('B'));
+  const post = () => fetch(apiUrl + '/api/goals/' + goal.id + '/import-native-session', {
+    method: 'POST', body: JSON.stringify({ ...item, newTaskTitle: 'Imported history' }),
+  });
+  const fail = t.mock.method(store, 'createEdge', () => { throw new Error('rollback'); });
+  assert.equal((await post()).status, 500);
+  fail.mock.restore();
+  assert.deepEqual(store.listTasks(goal.id), []);
+  assert.deepEqual(readdirSync(store.runsDir), []);
+  assert.equal((await post()).status, 201);
+  assert.deepEqual(store.listTasks(goal.id).map(task => task.title), ['Imported history']);
+});
+
+test('turn import: native IDs are scoped by harness in listings and batch dependencies', async t => {
+  const { store, request, goalId, taskId, runner, sessions: [a] } = await nativeApi(t);
+  const other = writeNative(store.dataDir, a.sessionId, store.dataDir, 'agy');
+  await runner.importNativeSession({ ...other, goalId, taskId });
+  const { sessions } = await request<{ sessions: NativeSessionSummary[] }>('');
+  assert.equal(sessions.find(s => s.path === a.path)?.alreadyImported, false);
+  assert.equal(sessions.find(s => s.path === other.path)?.alreadyImported, true);
+  const result = await request<CommitOrganizedGoalsResult>('/commit-goals', {
+    sessions: [a], goals: [{ targetGoalId: goalId, tasks: [{ sessionIds: [a.sessionId] }] }],
+  }, 201);
+  assert.equal(result.totalImportedPoints, 1);
+});
+
+test('turn import: dependencies on an existing live append chain follow Run order, not Point creation order', async t => {
+  const { store, request, goalId, create, sessions: [a, b] } = await nativeApi(t);
+  const tail = create('Tail'), head = create('Head');
+  store.createEdge({ goalId, fromPointId: head, toPointId: tail });
+  for (const pointId of [head, tail]) {
+    const native = { nativeSessionId: a.sessionId, nativeSessionPath: a.path };
+    const run = store.createRun({ goalId, pointId, ...native, harness: 'codex', model: 'default', mode: 'fresh',
+      compiledPrompt: pointId, eventsPath: join(store.runsDir, pointId, 'events.jsonl') });
+    store.updateRun(run.id, { status: 'done' });
+    store.updatePointRuntime(pointId, { status: 'done', lastRunId: run.id, ...native });
+  }
+  const task = { sessionIds: [a.sessionId, b.sessionId], edges: [{ from: a.sessionId, to: b.sessionId }] };
+  await request('/commit-goals', { sessions: [a, b], goals: [{ targetGoalId: goalId, tasks: [task] }] }, 201);
+  const imported = store.listPoints(goalId).find(p => p.nativeSessionId === b.sessionId)!;
+  assert.equal(store.listEdges(goalId).find(e => e.toPointId === imported.id)?.fromPointId, tail);
+});
+
 test('turn import: batch links tails to heads, skips retries and cleans up every slice on rollback', async t => {
   const { store, request, sessions: [a, , b], goalId } = await nativeApi(t);
   const meta = { type: 'session_meta', timestamp: now, payload: { id: a.sessionId, cwd: store.dataDir } };
@@ -3907,8 +3989,8 @@ test('turn import: batch links tails to heads, skips retries and cleans up every
     [[one.id, two.id], [first.id, second.id], [two.id, first.id], [second.id, follow.id]]);
   store.updatePointRuntime(one.id, { nativeSessionId: null });
   const tracked = nativeSessionPoints(store, goalId);
-  assert.deepEqual(tracked.get(a.sessionId), { headPointId: one.id, tailPointId: two.id });
-  assert.deepEqual(tracked.get(b.sessionId), { headPointId: first.id, tailPointId: second.id });
+  assert.deepEqual(tracked.get(nativeSessionKey(a)), { headPointId: one.id, tailPointId: two.id });
+  assert.deepEqual(tracked.get(nativeSessionKey(b)), { headPointId: first.id, tailPointId: second.id });
   const retry = await request<CommitOrganizedGoalsResult>('/commit-goals', body, 201);
   assert.deepEqual(retry.goals[0].skippedSessionIds, task.sessionIds);
   assert.equal(retry.totalImportedPoints, 0);

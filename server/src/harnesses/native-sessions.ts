@@ -28,8 +28,8 @@ function isCodexRolloutName(name: string): boolean {
   return name.startsWith('rollout-') && (name.endsWith('.jsonl') || name.endsWith('.jsonl.zst'));
 }
 
-function codexIdFromFilename(path: string): string {
-  return basename(path).replace(/\.jsonl(?:\.zst)?$/, '').replace(/^rollout-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-/, '');
+export function codexRolloutId(path: string) {
+  return /^rollout-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-(.+)\.jsonl(?:\.zst)?$/.exec(basename(path))?.[1];
 }
 
 function names(dir: string): string[] {
@@ -871,7 +871,7 @@ export async function listNativeSessions({ harness = 'all', limit = 50 }: {
     for (const path of rollouts()) {
       if (++scanned > Math.max(count * 6, 4000) || performance.now() >= deadline) break;
       if (!safeFile(codexRoot(), path)) continue;
-      const id = codexIdFromFilename(path);
+      const id = codexRolloutId(path) ?? basename(path).replace(/\.jsonl(?:\.zst)?$/, '');
       const meta = codexMetaById.get(id);
       // Skip Codex internal subagent/guardian threads and Trifold internal planner calls.
       if (meta?.isSubagent || meta?.internalPlanner) continue;
