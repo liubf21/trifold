@@ -111,19 +111,24 @@ const facts = memo(run => {
   const point = points.get(run.pointId);
   const asked = stored(point?.pendingQuestion, 'pendingQuestion')?.runId === run.id ||
     !!stored(point?.decisions, 'decisions')?.some(d => d?.runId === run.id);
-  const result = { conclusions: [], finals: [], reply: null, replyBeforeTool: false, committed: null, asked, active: false, inheritedFrom: null, reads: new Set() };
+  const result = { conclusions: [], finals: [], reply: null, beforeTool: () => false, committed: null, asked, active: false, inheritedFrom: null, reads: new Set() };
   const turn = [];
   const firstSaid = new Map();
-  let lastTool = -1;
+  let lastTool = -1, lastSaid = -1, answered = false;
   for (const e of events) {
     // Before its first request a Run logs nothing but its launch and an error. A turn that started may have sent one.
     if (e.kind !== 'error' && !(e.kind === 'system' && e.targetPointId)) result.active = true;
     if (e.kind === 'tool_call' || e.kind === 'tool_result') turn.length = 0;
     if (e.kind === 'tool_call') lastTool = e.index;
+    if (e.kind === 'usage') answered = true;
     if (e.kind === 'cross_read' && time(e.timestamp) >= time(run.startedAt) && time(e.timestamp) <= time(run.endedAt)) result.reads.add(e.targetPointId);
     // The runner writes this when it launches a Run in an upstream's session or a fork of it.
     if (e.kind === 'system' && e.targetPointId) result.inheritedFrom ??= e.targetPointId;
     if (e.kind === 'message' && e.text.trim()) {
+      // Claude Code logs its usage after each answer. It answers again when a background task ends.
+      if (answered) turn.length = 0;
+      answered = false;
+      lastSaid = e.index;
       turn.push(e.text);
       result.reply = { at: e.timestamp, text: flat(e.text) };
       if (!firstSaid.has(result.reply.text)) firstSaid.set(result.reply.text, e.index);
@@ -141,11 +146,12 @@ const facts = memo(run => {
   else if (result.reply) {
     const kept = stored(point?.conclusion, 'conclusion');
     result.finals = run.harness === 'codex' || turn.length < 2 ? [result.reply.text] : [...new Set([...turn, turn.join(''), turn.join(' ')].map(flat))];
-    if (kept?.updatedAt === run.endedAt && result.finals.includes(flat(String(kept.summary)))) result.finals = [flat(kept.summary)];
-    // It does so only when the Run ended well and had not committed or asked.
+    if (kept?.updatedAt === run.endedAt && typeof kept.summary === 'string' &&
+      (point.version === run.pointVersion + 1 || result.finals.includes(flat(kept.summary)))) result.finals = [flat(kept.summary)];
+    // The server stores a reply only when the Run ended well and had not committed or asked.
     if (run.status === 'done' && !result.asked && run.model !== 'native') result.conclusions.push(...result.finals.map(text => ({ at: result.reply.at, text })));
     // Some harnesses repeat the last text as the final reply, so compare the first time it was said.
-    result.replyBeforeTool = firstSaid.get(result.reply.text) < lastTool;
+    result.beforeTool = text => (firstSaid.get(text) ?? lastSaid) < lastTool;
   }
   return result;
 });
@@ -276,8 +282,10 @@ function firstRequest(run) {
   return list[i];
 }
 
-/** Whether a Run is known to have sent no request: an import, or one whose log holds only its launch and an error. */
-const silent = run => run.model === 'native' || (run.status !== 'done' && facts(run)?.active === false);
+/**
+ * Whether a Run is known to have sent no request: an import, or one whose log holds only its launch and an
+ * error. DSH does not log that a turn started. */
+const silent = run => run.model === 'native' || (run.status !== 'done' && run.harness !== 'dsh' && facts(run)?.active === false);
 
 /** The last request in the session before a Run continued or forked it, or null when it cannot be told. */
 function requestBefore(run) {
@@ -321,7 +329,7 @@ function held(card, text) {
   if (rest.startsWith(text) && closes(rest.slice(text.length))) return { delivered: text.length, end: text.length };
   // A plain cut ends before metadata. Only a spaced separator can introduce a retained tail. The text can have a "…" of its
   // own before the cut, so start from the last one.
-  for (let cut = rest.lastIndexOf('…'); cut >= 0; cut = cut && rest.lastIndexOf('…', cut - 1)) {
+  for (let cut = rest.lastIndexOf('…'); cut >= 0; cut = cut ? rest.lastIndexOf('…', cut - 1) : -1) {
     const after = rest.slice(cut + 1);
     if (cut < text.length && closes(after) && text.startsWith(rest.slice(0, cut))) return { delivered: cut, end: 0 };
     if (rest[cut - 1] !== ' ' || !after.startsWith(' ')) continue;
@@ -359,13 +367,15 @@ const cards = runs.flatMap(run => {
   // Only Runs from before strategies were recorded can have cards without upstream versions.
   if (!known && run.sessionStrategy) return [];
   // Cards have their own heading after the brief. The brief, a card or an error in the recovery note can quote another one.
-  const failed = runsOf.get(run.pointId).filter(r => r.status === 'failed' || r.status === 'interrupted').map(r => `\n\nRecovery: run ${r.id} `);
-  const recovery = Math.min(...failed.map(note => run.compiledPrompt.indexOf(note)).filter(i => i >= 0), run.compiledPrompt.length);
-  const prompt = run.compiledPrompt.slice(0, recovery);
+  // The real recovery note comes after the cards and names a failed Run of this Point.
   const heading = run.sessionStrategy === 'resume_self' ? /^(?:Updated\/new upstream points .*L0 cards \(evidence|Additional upstream points \()/gm
     : /^(?:(?:Upstream|Direct|Updated)[^|\n]*L0 cards \(evidence|Additional upstream points \()/gm;
-  const start = [...prompt.matchAll(heading)].at(-1)?.index;
+  const headings = [...run.compiledPrompt.matchAll(heading)].map(match => match.index);
+  const failed = new Set(runsOf.get(run.pointId).filter(r => r.status === 'failed' || r.status === 'interrupted').map(r => r.id));
+  const recovery = [...run.compiledPrompt.matchAll(/\n\nRecovery: run (r_\w+) /g)].find(match => match.index > headings[0] && failed.has(match[1]))?.index ?? Infinity;
+  const start = headings.findLast(index => index < recovery);
   if (start === undefined) return [];
+  const prompt = run.compiledPrompt.slice(0, recovery);
   const lines = new Map([...prompt.slice(start).matchAll(/^upstream \| (p_\w+) \| (.*)$/gm)].map(match => [match[1], match[2]]));
   // Resume only sends versions that changed since this Point last finished in the same session.
   const previous = run.sessionStrategy === 'resume_self' && run.nativeSessionId
@@ -401,10 +411,10 @@ const finished = runs.filter(r => r.status === 'done');
 const checked = finished.map(run => {
   const log = facts(run);
   if (!log) return null;
-  const texts = log.finals.length ? log.finals : [''], text = texts[0];
+  const texts = log.finals.length ? log.finals : [''], text = texts.length === 1 ? texts[0] : log.reply.text;
   const reasons = new Set(log.asked ? [null] : texts.map(t => !t ? 'no reply'
-    : !log.committed && log.replyBeforeTool ? 'written before last tool call' : t.length < 120 ? 'short' : null));
-  return reasons.size > 1 ? null : { runId: run.id, harness: run.harness, reason: [...reasons][0], length: text.length,
+    : !log.committed && log.beforeTool(t) ? 'written before last tool call' : t.length < 120 ? 'short' : null));
+  return reasons.size > 1 ? null : { runId: run.id, harness: run.harness, reason: [...reasons][0], length: texts.length === 1 ? text.length : null,
     point: points.get(run.pointId)?.title ?? run.pointId, text: text.slice(0, 120) };
 });
 const freshRuns = runs.filter(r => r.sessionStrategy === 'fresh');
@@ -457,8 +467,8 @@ if (values.json) {
   table('Length of the upstream conclusion, in characters', report.cards.originalLength);
   table('Read back in the same run', report.readBack);
   const { candidates, completedRuns, unknown } = report.emptyConclusions;
-  console.log(`\nPossibly empty conclusions, to check by hand (${completedRuns} completed runs, ${unknown} without a log)`);
-  for (const c of candidates) console.log(`  ${c.runId} ${c.harness}, ${c.reason}, ${c.length} characters | ${c.point} | ${c.text}`);
+  console.log(`\nPossibly empty conclusions, to check by hand (${completedRuns} completed runs, ${unknown} unknown)`);
+  for (const c of candidates) console.log(`  ${c.runId} ${c.harness}, ${c.reason}, ${c.length === null ? 'unknown length' : c.length + ' characters'} | ${c.point} | ${c.text}`);
   if (!candidates.length) console.log('none');
   table('Why sessions started fresh', [report.freshReasons]);
 }

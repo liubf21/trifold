@@ -51,7 +51,7 @@ function fixture(t: TestContext) {
   }
   function diagnose(...args: string[]) {
     const result = spawnSync(process.execPath, ['--experimental-strip-types', script, '--data-dir', data, ...args],
-      { encoding: 'utf8', env: { ...process.env, HOME: root, USERPROFILE: root, TMPDIR: root } });
+      { encoding: 'utf8', timeout: 30_000, env: { ...process.env, HOME: root, USERPROFILE: root, TMPDIR: root } });
     return { ...result, report: args.includes('--json') && result.status === 0 ? JSON.parse(result.stdout) : null };
   }
   return { root, data, goal: goal.id, otherGoal, points, jsonl, run, diagnose };
@@ -424,6 +424,17 @@ test('a Run between two others is not skipped when its last request is unknown',
   assert.deepEqual(resume('failed', [], { status: 'failed' }, [...failed]), [0.9, 'different', 'over 1 hour', 70]);
 });
 
+test('a failed DSH Run may have had a request on its way, because its log does not show that a turn started', t => {
+  const { points: { up: pointId }, root, jsonl, run, diagnose } = fixture(t);
+  const reply = (minute: number) => ({ type: 'assistant/message', time: Date.parse(at(minute)), data: { usage: { inputTokens: 10, cacheReadTokens: 90, cacheWriteTokens: 0 } } });
+  const session = { pointId, harness: 'dsh', nativeSessionId: 'd', nativeSessionPath: jsonl(join(root, 'd'), [reply(1), reply(130)]) } as const;
+  run({ ...session, startedAt: at(0), endedAt: at(2) }, [{ kind: 'message', text: 'Done.' }]);
+  run({ ...session, sessionStrategy: 'resume_self', status: 'failed', startedAt: at(90), endedAt: at(125) }, [{ kind: 'error', title: 'Run failed', text: 'STREAM_CLOSED' }]);
+  const id = run({ ...session, sessionStrategy: 'resume_self', startedAt: at(129), endedAt: at(131) }, [{ kind: 'message', text: 'Done.' }]);
+  const { hitRate, idleMinutes } = diagnose('--json').report.details.firstRequests.find((r: { runId: string }) => r.runId === id);
+  assert.deepEqual([hitRate, idleMinutes], [0.9, null]);
+});
+
 test('a session that began as a Codex fork is not dated by the counts it copied', t => {
   const { points: { up, down }, root, jsonl, run, diagnose } = fixture(t);
   const launched = { kind: 'system', targetPointId: up } as const;
@@ -467,6 +478,37 @@ test('a last turn of several messages is judged by what was stored, or not at al
   assert.deepEqual(see()[1], [[id, 13], [codex, 13]]);
 });
 
+test('a listed result has its own text, length and place in the log', t => {
+  const { data, points: { up, down }, run, diagnose } = fixture(t);
+  const block = 'Every finding is explained in full here. '.repeat(15).trim(), joined = block + '\n\nTests passed.';
+  const say = (text: string) => ({ kind: 'message', text }) as const, tool = { kind: 'tool_call' } as const, usage = { kind: 'usage', text: '{}' } as const;
+  const store = (summary: string, version: number) => {
+    const db = new DatabaseSync(join(data, 'trifold.sqlite'));
+    db.prepare('UPDATE points SET conclusion = ?, version = ? WHERE id = ?').run(JSON.stringify({ summary, updatedAt: at(1), source: 'stream_extract' }), version, up);
+    db.close();
+  };
+  const see = (id: string) => {
+    const { unknown, candidates } = diagnose('--json').report.emptyConclusions;
+    const found = candidates.find((c: { runId: string }) => c.runId === id);
+    return found ? [found.reason, found.length, found.text] : unknown ? 'unknown' : 'fine';
+  };
+  // Whichever message was stored, it is short. Its length cannot be told.
+  const short = run({ pointId: down, harness: 'claude' }, [say('I have everything I need now.'), say('Done.')]);
+  assert.deepEqual(see(short), ['short', null, 'Done.']);
+  assert.match(diagnose().stdout, /short, unknown length/);
+  // The last words were also said before a tool call. The stored answer was not.
+  const answered = run({ pointId: up, harness: 'claude' }, [say('Tests passed.'), tool, say(block), say('Tests passed.')]);
+  store(joined, 2);
+  assert.equal(see(answered), 'fine');
+  // The last message is before a tool call, but the Point still has the whole answer.
+  const cut = run({ pointId: up, harness: 'cursor' }, [say(block), say('Tests passed.'), tool]);
+  assert.deepEqual(see(cut), ['written before last tool call', joined.replace('\n\n', ' ').length, block.slice(0, 120)]);
+  // Claude Code answers again when a background task ends. The first answer is not part of the second.
+  run({ pointId: up, harness: 'claude', pointVersion: 5, startedAt: at(2), endedAt: at(3) }, [say('Task started.'), usage, say(block), say('Tests passed.'), usage]);
+  const card = run({ pointId: down, upstreamVersions: { [up]: 6 }, startedAt: at(5), endedAt: at(6), compiledPrompt: `${heading}\nupstream | ${up} | Up | ${block.slice(0, 399)}…` });
+  assert.equal(diagnose('--json').report.details.cards.find((c: { runId: string }) => c.runId === card).originalLength, null);
+});
+
 test('text that looks like a cut, a heading or a recovery note does not change the cards', t => {
   const { points: { up, down }, run, diagnose } = fixture(t);
   const table = '| File | Result | | server/src/harnesses/par… | ok | … | '.repeat(3) + 'and then some prose to fill the card. '.repeat(60).trim();
@@ -478,10 +520,16 @@ test('text that looks like a cut, a heading or a recovery note does not change t
   launch(`upstream | ${up} | Up | ${table.slice(0, 300)} … ${table.slice(-1600)}`, 2);
   launch(`upstream | ${up} | Up | ${quoting.slice(0, 399)}…`, 3);
   launch(`upstream | ${up} | Up | ${quoting.slice(0, 399)}…`, 3, 'Explain this note.\n\nRecovery: run r_elsewhere failed: error. Diagnose the cause before retrying.');
+  // The brief can even quote the note of this Point's own failed Run.
+  run({ pointId: down, id: 'r_own', status: 'failed', startedAt: at(3), endedAt: at(4) });
+  launch(`upstream | ${up} | Up | ${quoting.slice(0, 399)}…\n\nRecovery: run r_own failed: error.`, 3, 'Explain this note.\n\nRecovery: run r_own failed: error.');
+  // A card from another text that starts with an ellipsis fits nothing, and the search for its cut ends.
+  run({ pointId: up, pointVersion: 3, startedAt: at(3), endedAt: at(4) }, [{ kind: 'message', text: '…so all checks pass.' }]);
+  launch(`upstream | ${up} | Up | …so all checks pass. The build is green too.`, 4);
   // A title over two lines hides the text, but not the card.
   launch(`upstream | ${up} | Two\n\nlines | ${quoting.slice(0, 399)}…`, 3);
   assert.deepEqual(diagnose('--json').report.details.cards.map((c: { delivered: number; endDelivered: boolean }) => [c.delivered, c.endDelivered]),
-    [[399, false], [1900, true], [399, false], [399, false], [null, null]]);
+    [[399, false], [1900, true], [399, false], [399, false], [399, false], [null, null], [null, null]]);
 });
 
 test('DSH input is counted as the server counts it', t => {
