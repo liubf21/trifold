@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { closeSync, mkdirSync, mkdtempSync, openSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { blockedPointIds, SHUT_DOWN, stoppedByPerson } from '../../../shared/ready-points.ts';
 import { tmpdir, uptime } from 'node:os';
@@ -7,7 +8,7 @@ import { basename, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { isDeepStrictEqual } from 'node:util';
 import type { EventBusLike, HarnessRunnerLike, UpdatePointRuntimeInput } from '../../../shared/interfaces.ts';
-import { agyModelEffort, archivedTaskIds, EFFORT_LEVELS, HARNESSES, HARNESS_NAMES, isHarness, isReasoningEffort, resolveModelChoice } from '../../../shared/types.ts';
+import { agyModelEffort, archivedTaskIds, EFFORT_LEVELS, HARNESSES, HARNESS_NAMES, isHarness, isReasoningEffort, isValidModelId, resolveModelChoice } from '../../../shared/types.ts';
 import type {
   CommitOrganizedGoalsResult, Goal, GoalRemoteConfig, GraphPatchOp, HarnessKind, NativeSessionSummary, OrganizeSessionItem,
   Point, ReasoningEffort, Run, RunUsage, SessionEvent, TrifoldSettings,
@@ -42,6 +43,12 @@ import { sameGoalRemote, testSshWorkspace } from './ssh.ts';
 
 export class SshPrecheckError extends Error {}
 export class WorkerConflictError extends Error {}
+
+export interface WorkerTokenIdentity {
+  runId: string;
+  pointId: string;
+  goalId: string;
+}
 
 type Event = Omit<SessionEvent, 'index'>;
 type RunnerOptions = {
@@ -118,8 +125,11 @@ const AGY_LIMITS = JSON.stringify({
 
 function spawnHarness(bin: string, flags: string[], options: { cwd: string; env: NodeJS.ProcessEnv }) {
   const launch = harnessCommand(bin, flags, options.cwd);
+  // Never leak the operator bearer token into worker, planner, or probe child processes.
+  const env = { ...options.env };
+  delete env.TRIFOLD_OPERATOR_TOKEN;
   return spawn(launch.file, launch.args, {
-    ...options, detached: processGroups, windowsVerbatimArguments: launch.windowsVerbatimArguments,
+    ...options, env, detached: processGroups, windowsVerbatimArguments: launch.windowsVerbatimArguments,
   });
 }
 
@@ -259,6 +269,40 @@ async function forkAgySession(
   return forkedId;
 }
 
+export function unsafeClaudeWriteAllowRule(rule: unknown): string | null {
+  const trimmed = String(rule ?? '').trim();
+  const match = /^(Edit|Write|MultiEdit|NotebookEdit)\(([\s\S]*)\)$/.exec(trimmed);
+  if (!match) return null;
+  const [, tool, rawArg] = match;
+  const target = rawArg.trim();
+  const unsafe = !target
+    || /^[\\/]/.test(target)
+    || /^~/.test(target)
+    || /^[a-zA-Z]:/.test(target)
+    || target.split(/[\\/]/).some(segment => segment === '..')
+    || /^\*+(?:[\\/]\*+)*$/.test(target);
+  return unsafe ? `permissions.allow: ${tool}(...)` : null;
+}
+
+export function claudeWriteGrantsFromEffective(effective: {
+  permissions?: { additionalDirectories?: unknown[]; allow?: unknown };
+  sandbox?: { filesystem?: { allowWrite?: unknown[]; disabled?: boolean }; excludedCommands?: unknown[]; allowAppleEvents?: boolean };
+}): string[] {
+  const { permissions, sandbox } = effective;
+  const writeAllowGrants = Array.isArray(permissions?.allow)
+    ? [...new Set(permissions.allow.map(unsafeClaudeWriteAllowRule).filter((g: string | null): g is string => g !== null))]
+    : [];
+  return [
+    permissions?.additionalDirectories?.length && 'permissions.additionalDirectories',
+    // The sandbox also lets shell commands write to the paths of these rules.
+    ...writeAllowGrants,
+    sandbox?.filesystem?.allowWrite?.length && 'sandbox.filesystem.allowWrite',
+    sandbox?.filesystem?.disabled && 'sandbox.filesystem.disabled',
+    sandbox?.excludedCommands?.length && 'sandbox.excludedCommands',
+    sandbox?.allowAppleEvents && 'sandbox.allowAppleEvents',
+  ].filter((name): name is string => typeof name === 'string');
+}
+
 async function claudeWriteGrants(bin: string, args: Invocation, env: NodeJS.ProcessEnv): Promise<string[]> {
   const error = claudeSandboxError(await cliProbe(bin, args, env, ['--version']));
   if (error) throw new Error(error + ' Update Claude Code before running this Point.');
@@ -278,16 +322,7 @@ async function claudeWriteGrants(bin: string, args: Invocation, env: NodeJS.Proc
     throw new Error('Claude Code did not confirm its write limits, so this run was not started. Update Claude Code, ' +
       'or choose full access in Settings (permissionMode: full-access) to run it without write limits.');
   }
-  const { permissions, sandbox } = effective;
-  return [
-    permissions?.additionalDirectories?.length && 'permissions.additionalDirectories',
-    // The sandbox also lets shell commands write to the paths of these rules.
-    permissions?.allow?.some((rule: unknown) => /^Edit\(\s*(?:[/~]|.*\.\.)/.test(String(rule))) && 'permissions.allow: Edit(...)',
-    sandbox.filesystem?.allowWrite?.length && 'sandbox.filesystem.allowWrite',
-    sandbox.filesystem?.disabled && 'sandbox.filesystem.disabled',
-    sandbox.excludedCommands?.length && 'sandbox.excludedCommands',
-    sandbox.allowAppleEvents && 'sandbox.allowAppleEvents',
-  ].filter(name => typeof name === 'string');
+  return claudeWriteGrantsFromEffective(effective);
 }
 
 const tokenKeys = ['inputTokens', 'cachedInputTokens', 'cacheWriteTokens', 'outputTokens'] as const;
@@ -401,7 +436,14 @@ function spawnDsh(bin: string, args: Invocation, env: NodeJS.ProcessEnv) {
     ? 'danger-full-access' : 'workspace-write';
   // Override the profile's presets, not just their names. Session-log upload
   // and feedback telemetry are separate from the model's normal request.
-  const { model, provider } = args.model ? launchModel('dsh', args.model, args.effort) : {};
+  if (args.model != null && args.model !== '' && !isValidModelId(args.model)) {
+    throw new Error('Invalid model identifier');
+  }
+  const { model: rawModel, provider } = args.model ? launchModel('dsh', args.model.trim(), args.effort) : {};
+  const model = rawModel?.trim();
+  if (model && !isValidModelId(model)) {
+    throw new Error('Invalid model identifier');
+  }
   if (model && !provider) throw new Error('DSH did not report its model provider, so this run was not started. Check `dsh headless --dump-config`.');
   const dir = mkdtempSync(join(tmpdir(), 'trifold-dsh-'));
   const patch = join(dir, 'policy.yml');
@@ -445,7 +487,14 @@ ${args.effort ? `    reasoningEffort: ${JSON.stringify(args.effort)}\n` : ''}` :
 function command(args: Invocation, plain: boolean, noEphemeral = false) {
   const { harness, effort, prompt, resumeId, forkId, cwd, planning, settings } = args;
   const fullAccess = !planning && settings.permissionMode === 'full-access';
-  const model = args.model && launchModel(harness, args.model, effort).model;
+  if (args.model != null && args.model !== '' && !isValidModelId(args.model)) {
+    throw new Error('Invalid model identifier');
+  }
+  const resolvedModel = args.model ? launchModel(harness, args.model.trim(), effort).model : undefined;
+  const model = resolvedModel?.trim();
+  if (model && !isValidModelId(model)) {
+    throw new Error('Invalid model identifier');
+  }
   if (harness === 'cursor') {
     return ['--print', '--output-format', 'stream-json', '--sandbox', fullAccess ? 'disabled' : 'enabled',
       ...(planning ? ['--mode', 'ask'] : fullAccess ? ['--force'] : []),
@@ -928,11 +977,42 @@ export class HarnessRunner implements HarnessRunnerLike {
   /** Points waiting for an automatic resume. They stay `failed` meanwhile, so a lost timer only leaves a failed Point. */
   private readonly resumeTimers = new Map<string, ResumeTimer>();
   private readonly resumeDelays: number[];
+  /** Active per-run worker bearer tokens, keyed by SHA-256 hex digest. Revoked immediately on run exit. */
+  private readonly workerTokens = new Map<string, WorkerTokenIdentity>();
+  private readonly runTokenHashes = new Map<string, string>();
 
   constructor(options: RunnerOptions) {
     this.options = options;
     sweepCursorConfigs(options.store.dataDir);
     this.resumeDelays = options.autoResumeDelaysMs ?? [60_000, 300_000];
+  }
+
+  issueWorkerToken(identity: WorkerTokenIdentity): string {
+    const token = randomBytes(32).toString('hex');
+    const hash = createHash('sha256').update(token).digest('hex');
+    this.workerTokens.set(hash, identity);
+    this.runTokenHashes.set(identity.runId, hash);
+    return token;
+  }
+
+  revokeWorkerToken(runId: string): void {
+    const hash = this.runTokenHashes.get(runId);
+    if (!hash) return;
+    this.runTokenHashes.delete(runId);
+    this.workerTokens.delete(hash);
+  }
+
+  verifyWorkerToken(token: string): WorkerTokenIdentity | null {
+    if (!token || !this.workerTokens.size) return null;
+    const candidate = createHash('sha256').update(token).digest();
+    let matched: WorkerTokenIdentity | null = null;
+    for (const [storedHex, identity] of this.workerTokens) {
+      const stored = Buffer.from(storedHex, 'hex');
+      if (stored.length === candidate.length && timingSafeEqual(stored, candidate)) {
+        matched = identity;
+      }
+    }
+    return matched;
   }
 
   detectHarnesses: HarnessRunnerLike['detectHarnesses'] = (settings, opts) =>
@@ -1146,6 +1226,7 @@ export class HarnessRunner implements HarnessRunnerLike {
       pendingQuestion: null, staleReason: null, staleCodes: [],
     });
     const ids = { goalId, pointId, runId: run.id };
+    const workerToken = this.issueWorkerToken(ids);
     let active: Active | undefined;
     let liveText = '', liveTimer: NodeJS.Timeout | undefined;
     const clearLive = () => { clearTimeout(liveTimer); liveTimer = undefined; liveText = ''; };
@@ -1158,7 +1239,7 @@ export class HarnessRunner implements HarnessRunnerLike {
       timeoutMs: goal.autoAdvance ? runTimeoutMs() : undefined,
       env: {
         TRIFOLD_API_URL: apiUrl, TRIFOLD_POINT_ID: pointId, TRIFOLD_RUN_ID: run.id,
-        TRIFOLD_GOAL_ID: goalId, TRIFOLD_CLI: cliPath,
+        TRIFOLD_GOAL_ID: goalId, TRIFOLD_CLI: cliPath, TRIFOLD_WORKER_TOKEN: workerToken,
         ...(goal.remote ? {
           TRIFOLD_SSH_TARGET: goal.remote.sshTarget,
           TRIFOLD_REMOTE_CWD: goal.remote.remoteCwd,
@@ -1235,6 +1316,7 @@ export class HarnessRunner implements HarnessRunnerLike {
     const { store, eventBus } = this.options;
     const { goalId, pointId, id: runId } = run;
     const ids = { goalId, pointId, runId };
+    this.revokeWorkerToken(runId);
     this.activeProcesses.delete(pointId);
     let updated: Run | null = null;
     let advanceAfterExit = false;
@@ -1738,7 +1820,7 @@ export class HarnessRunner implements HarnessRunnerLike {
   }: Args<'organizeNativeSessions'> & { model?: string }) {
     if (mode !== 'deterministic' && mode !== 'ai') throw new InvalidNativeSessionError('Invalid organization mode');
     if (!isHarness(harness)) throw new InvalidNativeSessionError('Invalid planner harness');
-    if (model !== undefined && (typeof model !== 'string' || !model.trim() || /^-|[\0\r\n]/.test(model.trim()))) {
+    if (model !== undefined && !isValidModelId(model)) {
       throw new InvalidNativeSessionError('Invalid planner model');
     }
     const digests = sessionDigests(sessions);

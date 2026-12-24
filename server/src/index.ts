@@ -1,9 +1,11 @@
+import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdirSync } from 'node:fs';
 import http from 'node:http';
 import { isIPv6 } from 'node:net';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { removeOperatorToken, writeOperatorToken } from './cli/client.ts';
 import { TrifoldEventBus } from './core/events.ts';
 import { TrifoldStore } from './core/store.ts';
 import { killProbesNow } from './harnesses/detect.ts';
@@ -25,6 +27,8 @@ export type ReloadControl = {
 
 type ServerOptions = {
   port?: number | string; host?: string; dataDir?: string; seed?: boolean;
+  /** Operator bearer token for API authentication (random 32-byte hex generated if omitted). */
+  operatorToken?: string;
   /** Check unattended Goals on start (default true). */
   recover?: boolean;
   /** Supervisor hook for graceful drain-and-reload (`--supervised` / `--watch`). */
@@ -60,15 +64,23 @@ export function startServer(options: ServerOptions = {}) {
     ensureStarterGoal(store, eventBus, workspace);
   }
 
+  const operatorToken = options.operatorToken?.trim() || process.env.TRIFOLD_OPERATOR_TOKEN?.trim() || randomBytes(32).toString('hex');
   const app = {
     ...runtime, server, runner, staticDir: STATIC_DIR, port, host, reload: options.reload,
-    revealFile: options.revealFile,
+    revealFile: options.revealFile, operatorToken,
     get apiUrl() { return apiUrl(); },
   };
+  let boundApiUrl: string | null = null;
   server.on('request', createRequestHandler(app));
   // Only the instance that actually got the port may reconcile: a replacement that fails to bind must leave the
   // live runs of the server still holding it untouched.
   server.once('listening', () => {
+    boundApiUrl = apiUrl();
+    try {
+      writeOperatorToken(boundApiUrl, operatorToken);
+    } catch (error) {
+      console.warn('[trifold] failed to persist operator token file', error);
+    }
     const reconciled = store.reconcileOrphanedRuns();
     if (reconciled.length > 0) {
       console.log(`[trifold] reconciled ${reconciled.length} orphaned run(s) from prior crash`);
@@ -77,7 +89,14 @@ export function startServer(options: ServerOptions = {}) {
     // Unattended Goals carry on by themselves: resume what the last exit cut short, then dispatch what is ready.
     if (options.recover !== false) for (const goal of store.listGoals()) if (goal.autoAdvance) void runner.maybeAutoAdvance(goal.id);
   });
-  installShutdownHandlers({ server, store, runner });
+  server.once('close', () => {
+    if (boundApiUrl && !runner.isReloading()) {
+      removeOperatorToken(boundApiUrl, operatorToken);
+    }
+  });
+  installShutdownHandlers({ server, store, runner, onExit: () => {
+    if (boundApiUrl && !runner.isReloading()) removeOperatorToken(boundApiUrl, operatorToken);
+  } });
   return app;
 }
 
@@ -86,7 +105,7 @@ export function startServer(options: ServerOptions = {}) {
  * server cannot reconcile their still-live runs. Repeated signals are ignored: one Ctrl-C under `npm start` delivers
  * two, and killing a worker outright would leave the tools it runs in their own process groups.
  */
-function installShutdownHandlers({ server, store, runner }: { server: http.Server; store: TrifoldStore; runner: HarnessRunner }) {
+function installShutdownHandlers({ server, store, runner, onExit }: { server: http.Server; store: TrifoldStore; runner: HarnessRunner; onExit?: () => void }) {
   let shuttingDown = false;
   for (const signal of ['SIGTERM', 'SIGINT'] as const) {
     process.on(signal, () => {
@@ -96,6 +115,7 @@ function installShutdownHandlers({ server, store, runner }: { server: http.Serve
       setTimeout(() => process.exit(1), 10000).unref();
       console.log(`[trifold] ${signal} received; stopping live runs`);
       runner.shutdown().catch(error => console.error('[trifold] shutdown error', error)).finally(() => {
+        onExit?.();
         server.closeAllConnections();
         server.close();
         store.close();
@@ -105,6 +125,7 @@ function installShutdownHandlers({ server, store, runner }: { server: http.Serve
   }
   // Backstop for uncaught exceptions and other exits that bypass the handlers above.
   process.on('exit', () => {
+    onExit?.();
     runner.killAllNow();
     killProbesNow();
   });

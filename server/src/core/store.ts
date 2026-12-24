@@ -852,11 +852,12 @@ export class TrifoldStore implements StoreLike {
       }
       const timestamp = now();
       const harness = input.harness ?? this.getSettings().defaultHarness;
+      const model = typeof input.model === 'string' ? input.model.trim() || null : (input.model ?? null);
       const point = this.one<Point>(`
         INSERT INTO points (id, goalId, taskId, title, prompt, harness, model, effort, locked_by_human, createdAt, updatedAt,
           spawnedByRunId, decisions)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`, id('p'), input.goalId, input.taskId,
-        input.title, input.prompt, harness, input.model ?? null, pointEffort(harness, input.effort),
+        input.title, input.prompt, harness, model, pointEffort(harness, input.effort),
         Number(input.lockedByHuman ?? false), timestamp, timestamp, input.spawnedByRunId ?? null,
         JSON.stringify(input.decisions ?? []))!;
       const edges: Edge[] = [];
@@ -871,7 +872,10 @@ export class TrifoldStore implements StoreLike {
   }
 
   updatePoint(key: string, rawInput: UpdatePointInput): Point | null {
-    const input = normalizeStalePatch(rawInput);
+    const normalized = normalizeStalePatch(rawInput);
+    const input: UpdatePointInput = typeof normalized.model === 'string'
+      ? { ...normalized, model: normalized.model.trim() || null }
+      : normalized;
     const fields: (keyof Point)[] = [
       'title', 'prompt', 'harness', 'model', 'effort', 'lockedByHuman', 'taskId',
       'status', 'conclusion', 'pendingQuestion', 'decisions', 'staleReason', 'staleCodes',

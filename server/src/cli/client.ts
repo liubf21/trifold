@@ -1,3 +1,8 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+
 /** Exit codes of the operator commands. Older commands only use 0 and 1. */
 export const EXIT = { error: 1, usage: 2, preview: 3, conflict: 4, unreachable: 5, timeout: 124 } as const;
 
@@ -11,6 +16,71 @@ export class CliError extends Error {
 
 export const apiBase = () => (process.env.TRIFOLD_API_URL || 'http://127.0.0.1:4319').replace(/\/+$/, '');
 
+function operatorTokenDir(): string {
+  const explicit = process.env.TRIFOLD_TOKEN_DIR?.trim();
+  if (explicit) return resolve(explicit);
+  const runtimeDir = process.env.XDG_RUNTIME_DIR?.trim();
+  if (runtimeDir) return join(runtimeDir, 'trifold-auth');
+  const suffix = typeof process.getuid === 'function' ? String(process.getuid()) : 'local';
+  return join(tmpdir(), `trifold-auth-${suffix}`);
+}
+
+export function operatorTokenPath(url: string): string {
+  const normalized = url.replace(/\/+$/, '');
+  const hash = createHash('sha256').update(normalized).digest('hex').slice(0, 32);
+  return join(operatorTokenDir(), `${hash}.token`);
+}
+
+export function writeOperatorToken(url: string, token: string): string {
+  const target = operatorTokenPath(url);
+  const dir = dirname(target);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (process.platform !== 'win32') {
+    try { chmodSync(dir, 0o700); } catch { /* Best-effort permission tightening. */ }
+  }
+  const temp = join(dir, `.${randomUUID()}.tmp`);
+  writeFileSync(temp, token, { mode: 0o600 });
+  if (process.platform !== 'win32') {
+    try { chmodSync(temp, 0o600); } catch { /* Best-effort permission tightening. */ }
+  }
+  try {
+    renameSync(temp, target);
+  } catch (error) {
+    rmSync(temp, { force: true });
+    throw error;
+  }
+  return target;
+}
+
+export function readOperatorToken(url: string): string | null {
+  try {
+    return readFileSync(operatorTokenPath(url), 'utf8').trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+export function removeOperatorToken(url: string, expectedToken?: string): void {
+  const target = operatorTokenPath(url);
+  try {
+    if (expectedToken !== undefined) {
+      const current = readFileSync(target, 'utf8').trim();
+      if (current !== expectedToken) return;
+    }
+    rmSync(target, { force: true });
+  } catch { /* Already removed or inaccessible. */ }
+}
+
+export function resolveAuthToken(): string | null {
+  const workerToken = process.env.TRIFOLD_WORKER_TOKEN?.trim();
+  if (workerToken) return workerToken;
+  // Worker contexts must never fall back to the operator token.
+  if (process.env.TRIFOLD_POINT_ID || process.env.TRIFOLD_RUN_ID) return null;
+  const operatorToken = process.env.TRIFOLD_OPERATOR_TOKEN?.trim();
+  if (operatorToken) return operatorToken;
+  return readOperatorToken(apiBase());
+}
+
 function unreachable(error: unknown, init?: RequestInit): CliError {
   const { cause, message } = error as Error & { cause?: { code?: string } };
   const refused = cause?.code === 'ECONNREFUSED';
@@ -21,8 +91,13 @@ function unreachable(error: unknown, init?: RequestInit): CliError {
 }
 
 export async function connect(path: string, init?: RequestInit): Promise<Response> {
+  const headers = new Headers(init?.headers);
+  if (!headers.has('Authorization')) {
+    const token = resolveAuthToken();
+    if (token) headers.set('Authorization', `Bearer ${token}`);
+  }
   try {
-    return await fetch(apiBase() + '/api/' + path, init);
+    return await fetch(apiBase() + '/api/' + path, { ...init, headers });
   } catch (error) {
     throw unreachable(error, init);
   }

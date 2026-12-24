@@ -55,13 +55,14 @@ async function serve(t: TestContext) {
   let dropGraph = false;
   let runner: HarnessRunner;
   let beforeRequest: ((req: IncomingMessage) => void) | undefined;
+  const operatorToken = 'test-operator-token';
   const start = async (port = 0): Promise<Server> => {
     const server = createServer();
     server.listen(port, '127.0.0.1');
     await once(server, 'listening');
     const apiUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
     runner = new HarnessRunner({ store, eventBus, apiUrl, cliPath });
-    const handle = createRequestHandler({ store, eventBus, runner, apiUrl, staticDir: dir });
+    const handle = createRequestHandler({ store, eventBus, runner, apiUrl, staticDir: dir, operatorToken });
     server.on('request', (req, res) => {
       beforeRequest?.(req);
       if (req.url?.startsWith('/api/events')) streams.add(res.once('close', () => streams.delete(res)));
@@ -94,7 +95,7 @@ async function serve(t: TestContext) {
   const cli = (args: string[], env: NodeJS.ProcessEnv = {}, input = '') =>
     new Promise<{ code: number; stdout: string; stderr: string }>(resolve => {
       const child = execFile(process.execPath, [cliPath, ...args], {
-        env: { ...winEnv, PATH: process.env.PATH, HOME: dir, TRIFOLD_API_URL: `http://127.0.0.1:${port}`, ...env }, timeout: 30000,
+        env: { ...winEnv, PATH: process.env.PATH, HOME: dir, TRIFOLD_API_URL: `http://127.0.0.1:${port}`, TRIFOLD_OPERATOR_TOKEN: operatorToken, ...env }, timeout: 30000,
       }, (error, stdout, stderr) => resolve({ code: error ? Number(error.code) : 0, stdout, stderr }));
       child.stdin!.end(input);
     });
@@ -265,7 +266,9 @@ test('status and wait use distinct exit codes and say what to do next', { timeou
   const overview = JSON.parse((await cli(['status', '--json'])).stdout);
   assert.deepEqual(overview.goals.map((g: { id: string; phase: string; running: number }) => [g.id, g.phase, g.running]),
     [[goalId, 'active', 1]]);
-  assert.match((await cli(['status', '--goal', goalId], { TRIFOLD_POINT_ID: 'p_1' })).stdout, /active, 0\/1 done/);
+  const workerStatus = await cli(['status', '--goal', goalId], { TRIFOLD_POINT_ID: 'p_1' });
+  assert.equal(workerStatus.code, 2);
+  assert.match(workerStatus.stderr, /for operators/);
 });
 
 test('answer passes on one decision for the question that was read', async t => {

@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
+import { readOperatorToken } from '../server/src/cli/client.ts';
 import { TrifoldStore } from '../server/src/core/store.ts';
 import { HARNESSES } from '../shared/types.ts';
 
@@ -106,6 +107,7 @@ const timer = setInterval(() => {
 `, { mode: 0o755 });
     const child = spawn(process.execPath, ['bin/trifold.mjs', 'serve', '--watch'], {
       cwd, env: { HOME: cwd, PATH: process.env.PATH, TRIFOLD_DATA_DIR: env.TRIFOLD_DATA_DIR,
+        ...(process.env.XDG_RUNTIME_DIR ? { XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR } : {}),
         TRIFOLD_HOST: '127.0.0.1', TRIFOLD_PORT: '0',
         ...Object.fromEntries(HARNESSES.map(kind => ['TRIFOLD_' + kind.toUpperCase() + '_BIN', stub])) },
     });
@@ -122,13 +124,16 @@ const timer = setInterval(() => {
     try {
       await until(() => /listening on http:.*\n/.test(log));
       const url = log.match(/listening on (http:\/\/\S+)/)![1];
+      const token = readOperatorToken(url);
+      assert.ok(token, 'watch supervisor wrote operator token');
+      const authHeaders = { authorization: `Bearer ${token}` };
       // Only now: a first start checks every unattended Goal, and this test is about what a reload checks.
       for (const { id } of db.listGoals()) db.updateGoal(id, { autoAdvance: true });
-      const post = (path: string, body = {}) => fetch(url + '/api/' + path, { method: 'POST', body: JSON.stringify(body) });
+      const post = (path: string, body = {}) => fetch(url + '/api/' + path, { method: 'POST', headers: authHeaders, body: JSON.stringify(body) });
       assert.equal((await post('points/' + a + '/run')).status, 200);
       const plan = post('goals/' + goal.goalId + '/plan', { instruction: 'plan' });
       await until(() => existsSync(join(cwd, a)) && existsSync(join(cwd, 'planner')));
-      const events = await fetch(url + '/api/events');
+      const events = await fetch(url + '/api/events', { headers: authHeaders });
       const source = join(cwd, 'shared/types.ts');
       appendFileSync(source, '\n// change\n');
       await until(() => log.includes('draining'));
@@ -283,6 +288,7 @@ const timer = setInterval(() => {
 `, { mode: 0o755 });
     const baseEnv = {
       HOME: cwd, PATH: process.env.PATH, TRIFOLD_DATA_DIR: env.TRIFOLD_DATA_DIR,
+      ...(process.env.XDG_RUNTIME_DIR ? { XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR } : {}),
       TRIFOLD_HOST: '127.0.0.1', TRIFOLD_PORT: '0',
       ...Object.fromEntries(HARNESSES.map(kind => ['TRIFOLD_' + kind.toUpperCase() + '_BIN', stub])),
     };
@@ -323,17 +329,26 @@ const timer = setInterval(() => {
       assert.equal(previewJson.generation, 1);
       assert.equal((await (await fetch(url + '/api/health')).json()).reloading, false);
 
-      // Enable auto-advance on both Goals, then run Point A which calls `trifold reload --yes` before exiting.
+      // Enable auto-advance on both Goals, then run Point A which attempts `trifold reload --yes` (must be denied for workers).
       for (const { id } of db.listGoals()) db.updateGoal(id, { autoAdvance: true });
       writeFileSync(join(cwd, a + '.request-reload'), '');
-      const post = (path: string, body = {}) => fetch(url + '/api/' + path, { method: 'POST', body: JSON.stringify(body) });
+      const token = readOperatorToken(url);
+      assert.ok(token, 'supervised server wrote operator token');
+      const post = (path: string, body = {}) => fetch(url + '/api/' + path, {
+        method: 'POST', headers: { authorization: `Bearer ${token}` }, body: JSON.stringify(body),
+      });
       assert.equal((await post('points/' + a + '/run')).status, 200);
       await until(() => existsSync(join(cwd, a + '.reload-result')));
       const workerResult = JSON.parse(readFileSync(join(cwd, a + '.reload-result'), 'utf8'));
       assert.equal(workerResult.blockedStatus, 2);
-      assert.match(workerResult.blockedErr, /Cannot use --wait from inside a running Point/);
-      assert.equal(workerResult.status, 0, workerResult.stderr);
-      assert.equal(JSON.parse(workerResult.stdout).status, 'draining');
+      assert.match(workerResult.blockedErr, /reload is for operators/);
+      assert.equal(workerResult.status, 2);
+      assert.match(workerResult.stderr, /reload is for operators/);
+
+      // Operator triggers reload while Point A is running; drain starts synchronously before the 202 response.
+      const scheduled = cli('reload', '--yes', '--json');
+      assert.equal(scheduled.status, 0, scheduled.stderr);
+      assert.equal(JSON.parse(scheduled.stdout).status, 'draining');
 
       // Drain started synchronously before the 202 response: health reports reloading and new starts get 409.
       const draining = await (await fetch(url + '/api/health')).json();

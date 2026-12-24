@@ -23,7 +23,7 @@ import { HARNESSES } from '../shared/types.ts';
 import { createRequestHandler, removeStagedAttachments } from '../server/src/api/router.ts';
 import { expandAttachments, planPointContext } from '../server/src/core/context-compiler.ts';
 import { applyGraphPatch, getReadyPoints } from '../server/src/core/graph.ts';
-import { HarnessRunner } from '../server/src/harnesses/runner.ts';
+import { claudeWriteGrantsFromEffective, HarnessRunner, unsafeClaudeWriteAllowRule } from '../server/src/harnesses/runner.ts';
 import { cursorWorkspaceSlug, extractNativeSessionDigest, findAgySessionFile, findCodexSessionFile, findCursorSessionFile } from '../server/src/harnesses/native-sessions.ts';
 import { TrifoldStore } from '../server/src/core/store.ts';
 import { TrifoldEventBus } from '../server/src/core/events.ts';
@@ -947,14 +947,20 @@ async function httpFixture(t: TestContext) {
   const address = server.address();
   assert.ok(address && typeof address !== 'string');
   const apiUrl = 'http://127.0.0.1:' + address.port;
+  const operatorToken = 'test-operator-token';
   const setup = fixture(t, 'TRIFOLD_CODEX_BIN', apiUrl);
   const { store, runner, bus } = setup;
-  server.on('request', createRequestHandler({ store, runner, eventBus: bus, apiUrl, staticDir: store.dataDir }));
-  return { ...setup, apiUrl };
+  server.on('request', createRequestHandler({ store, runner, eventBus: bus, apiUrl, staticDir: store.dataDir, operatorToken }));
+  const authedFetch: typeof globalThis.fetch = (input, init) => {
+    const headers = new Headers(init?.headers);
+    if (!headers.has('authorization')) headers.set('authorization', `Bearer ${operatorToken}`);
+    return globalThis.fetch(input, { ...init, headers });
+  };
+  return { ...setup, apiUrl, operatorToken, fetch: authedFetch };
 }
 
 test('health caches version and model probes across refreshes and bypasses cache only on refresh=true', async t => {
-  const { apiUrl, bin, store } = await httpFixture(t);
+  const { apiUrl, bin, store, fetch } = await httpFixture(t);
   isolateHome(t, store.dataDir);
   setEnv(t, 'TRIFOLD_AGY_BIN', bin);
   const models = bin + '.models';
@@ -1139,7 +1145,7 @@ test('Zstd transcript frames share one UTF-8 stream and one decoded byte limit',
 });
 
 test('legacy Codex .jsonl.zst imports check native compaction before auto preview and launch', async t => {
-  const { store, apiUrl, goalId, taskId, bin, runner, completed, create } = await httpFixture(t);
+  const { store, apiUrl, goalId, taskId, bin, runner, completed, create, fetch } = await httpFixture(t);
   isolateHome(t, store.dataDir);
   const dir = join(store.dataDir, '.codex/sessions/2026/01/01');
   mkdirSync(dir, { recursive: true });
@@ -1196,7 +1202,7 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
 
 for (const streamMarker of [false, true]) {
   test(`Codex compaction (stream: ${streamMarker}) survives resume and changes both preview and launch`, async t => {
-    const { store, bus, apiUrl, goalId, taskId, bin, runner, completed, create } = await httpFixture(t);
+    const { store, bus, apiUrl, goalId, taskId, bin, runner, completed, create, fetch } = await httpFixture(t);
     const path = seedCodexRollout(t, store.dataDir);
     store.updateGoal(goalId, { description: 'Goal constraint' });
     store.updateTask(taskId, { description: 'Task constraint' });
@@ -1245,7 +1251,7 @@ send({type:'item.completed',item:{type:'agent_message',text:'Source answer'}});
 }
 
 test('PATCH autoAdvance starts A and each completion launches exactly the next ready Point', { timeout: 10000 }, async t => {
-  const { store, bus, bin, goalId, apiUrl, create } = await httpFixture(t);
+  const { store, bus, bin, goalId, apiUrl, create, fetch } = await httpFixture(t);
   const a = create('A'), b = create('B', a), c = create('C', b);
   const stale = create('Stale');
   store.updatePoint(stale, { status: 'stale' });
@@ -1271,7 +1277,7 @@ test('PATCH autoAdvance starts A and each completion launches exactly the next r
 
 test('bounded review: autoAdvance runs CLI-spawned Fix, DeltaReview and unrelated branches while holding gate downstream',
   { timeout: 10000 }, async t => {
-    const { store, runner, bus, bin, goalId, taskId, apiUrl, create } = await httpFixture(t);
+    const { store, runner, bus, bin, goalId, taskId, apiUrl, create, fetch } = await httpFixture(t);
     const p1 = create('P1'), review = create('Review', p1), gate = create('HumanGate', review);
     const ship = create('Ship', gate), release = create('Release', review);
     store.updatePoint(gate, { status: 'needs_human' });
@@ -1345,26 +1351,27 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
 
 async function graphWorkerFixture(t: TestContext) {
   const setup = await httpFixture(t);
-  const { store, goalId, apiUrl, create } = setup;
+  const { store, runner, goalId, apiUrl, create, fetch } = setup;
   const callerPointId = create('Worker');
   const run = store.createRun({
     goalId, pointId: callerPointId, model: 'default', harness: 'codex', mode: 'fresh',
     eventsPath: join(store.runsDir, 'worker.jsonl'), compiledPrompt: 'Review',
   });
   store.updatePointRuntime(callerPointId, { status: 'running', activeRunId: run.id });
+  const workerToken = runner.issueWorkerToken({ runId: run.id, pointId: callerPointId, goalId });
   const post = (route: 'points' | 'edges', body: object, headers?: Record<string, string>) =>
     fetch(`${apiUrl}/api/goals/${goalId}/${route}`, { method: 'POST', body: JSON.stringify(body), headers });
-  return { ...setup, run, callerPointId, post };
+  return { ...setup, run, callerPointId, workerToken, post };
 }
 
 test('spawn-point respects the server default harness and explicit overrides', async t => {
-  const { store, goalId, taskId, run, callerPointId, apiUrl } = await graphWorkerFixture(t);
+  const { store, goalId, taskId, run, callerPointId, workerToken, apiUrl } = await graphWorkerFixture(t);
   store.updateSettings({ defaultHarness: 'dsh' });
   async function spawn(...args: string[]) {
     const { stdout } = await promisify(execFile)(process.execPath, [
       'bin/trifold.mjs', 'spawn-point', '--task', taskId, '--title', 'Child', '--prompt', 'Test', ...args,
     ], { env: { ...process.env, TRIFOLD_API_URL: apiUrl, TRIFOLD_GOAL_ID: goalId,
-      TRIFOLD_POINT_ID: callerPointId, TRIFOLD_RUN_ID: run.id } });
+      TRIFOLD_POINT_ID: callerPointId, TRIFOLD_RUN_ID: run.id, TRIFOLD_WORKER_TOKEN: workerToken } });
     return JSON.parse(stdout).point.harness;
   }
   assert.equal(await spawn(), 'dsh');
@@ -1428,7 +1435,8 @@ const id = process.env.TRIFOLD_POINT_ID;
 if (id === '${a}') {
   console.log(JSON.stringify({type:'thread.started',thread_id:'parent-session'}));
   fetch(process.env.TRIFOLD_API_URL + '/api/points/' + id + '/agent/commit', {
-    method:'POST', body:JSON.stringify({summary:'early', runId: process.env.TRIFOLD_RUN_ID}),
+    method:'POST', headers: { authorization: 'Bearer ' + process.env.TRIFOLD_WORKER_TOKEN },
+    body:JSON.stringify({summary:'early', runId: process.env.TRIFOLD_RUN_ID}),
   }).then(async res => {
     if (!res.ok || (await res.json()).point.status !== 'done') process.exit(1);
     setTimeout(() => process.exit(0), 100);
@@ -1483,9 +1491,10 @@ test('autoAdvance refills slots when all three workers exit with open questions'
   const ids = ['A', 'B', 'C', 'D'].map(title => create(title));
   const blocked = create('Blocked', ids[0]);
   writeFileSync(bin, `#!/usr/bin/env node
-const { TRIFOLD_API_URL, TRIFOLD_POINT_ID, TRIFOLD_RUN_ID } = process.env;
+const { TRIFOLD_API_URL, TRIFOLD_POINT_ID, TRIFOLD_RUN_ID, TRIFOLD_WORKER_TOKEN } = process.env;
 fetch(TRIFOLD_API_URL + '/api/points/' + TRIFOLD_POINT_ID + '/agent/ask-human', {
-  method: 'POST', body: JSON.stringify({ question: 'Ready?', runId: TRIFOLD_RUN_ID }),
+  method: 'POST', headers: { authorization: 'Bearer ' + TRIFOLD_WORKER_TOKEN },
+  body: JSON.stringify({ question: 'Ready?', runId: TRIFOLD_RUN_ID }),
 }).then(res => { if (!res.ok) process.exitCode = 1; });
 `, { mode: 0o755 });
   store.updateGoal(goalId, { autoAdvance: true });
@@ -1522,7 +1531,7 @@ test('autoAdvance continues unrelated branches when an independent Point is need
 });
 
 test('answer-and-resume carries a revised Goal brief to the worker that asked', async t => {
-  const { goalId, store, bin, create, apiUrl, completed } = await httpFixture(t);
+  const { goalId, store, bin, create, apiUrl, completed, fetch } = await httpFixture(t);
   stubSuccessfulWorker(bin);
   const pointId = create('Confirm');
   const run = store.createRun({ goalId, pointId, harness: 'codex', mode: 'fresh', model: 'default',
@@ -1551,20 +1560,21 @@ test('answer-and-resume carries a revised Goal brief to the worker that asked', 
 });
 
 test('answer with rerunPoint waits for the exiting asking worker before resuming', { timeout: 10000 }, async t => {
-  const { goalId, store, bus, runner, bin, create, apiUrl } = await httpFixture(t);
+  const { goalId, store, bus, runner, bin, create, apiUrl, fetch } = await httpFixture(t);
   const pointId = create('AskLive');
   const release = join(store.dataDir, 'release-worker');
   const log = join(store.dataDir, 'runs.log');
   writeFileSync(bin, `#!/usr/bin/env node
 const fs = require('node:fs');
-const { TRIFOLD_API_URL, TRIFOLD_POINT_ID, TRIFOLD_RUN_ID } = process.env;
+const { TRIFOLD_API_URL, TRIFOLD_POINT_ID, TRIFOLD_RUN_ID, TRIFOLD_WORKER_TOKEN } = process.env;
 const send = obj => console.log(JSON.stringify(obj));
 const resume = process.argv.includes('resume');
 fs.appendFileSync(${JSON.stringify(log)}, (resume ? 'start:2\\n' : 'start:1\\n'));
 (async () => {
   if (!resume) {
     const res = await fetch(TRIFOLD_API_URL + '/api/points/' + TRIFOLD_POINT_ID + '/agent/ask-human', {
-      method: 'POST', body: JSON.stringify({ question: 'Continue?', runId: TRIFOLD_RUN_ID }),
+      method: 'POST', headers: { authorization: 'Bearer ' + TRIFOLD_WORKER_TOKEN },
+      body: JSON.stringify({ question: 'Continue?', runId: TRIFOLD_RUN_ID }),
     });
     if (!res.ok) process.exit(1);
     while (!fs.existsSync(${JSON.stringify(release)})) await new Promise(r => setTimeout(r, 15));
@@ -1611,19 +1621,20 @@ fs.appendFileSync(${JSON.stringify(log)}, (resume ? 'start:2\\n' : 'start:1\\n')
 });
 
 test('ask-human stops workers that stay alive and resumes only the one answered with rerunPoint', { timeout: 20000 }, async t => {
-  const { goalId, store, bus, runner, bin, create, apiUrl } = await httpFixture(t);
+  const { goalId, store, bus, runner, bin, create, apiUrl, fetch } = await httpFixture(t);
   const schedule = runner.scheduleAskHumanStop.bind(runner);
   t.mock.method(runner, 'scheduleAskHumanStop', (id: string, runId: string) => schedule(id, runId, 1000));
   const pointId = create('AskAndHang'), unanswered = create('StillWaiting');
   writeFileSync(bin, `#!/usr/bin/env node
-const { TRIFOLD_API_URL, TRIFOLD_POINT_ID, TRIFOLD_RUN_ID } = process.env;
+const { TRIFOLD_API_URL, TRIFOLD_POINT_ID, TRIFOLD_RUN_ID, TRIFOLD_WORKER_TOKEN } = process.env;
 if (process.argv.includes('resume')) {
   console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'Continued' } }));
 } else {
   console.log(JSON.stringify({ type: 'thread.started', thread_id: 'thread-' + TRIFOLD_POINT_ID }));
   if (TRIFOLD_POINT_ID === ${JSON.stringify(pointId)}) process.on('SIGTERM', () => {});
   fetch(TRIFOLD_API_URL + '/api/points/' + TRIFOLD_POINT_ID + '/agent/ask-human', {
-    method: 'POST', body: JSON.stringify({ question: 'Which zone?', runId: TRIFOLD_RUN_ID }),
+    method: 'POST', headers: { authorization: 'Bearer ' + TRIFOLD_WORKER_TOKEN },
+    body: JSON.stringify({ question: 'Which zone?', runId: TRIFOLD_RUN_ID }),
   }).then(res => {
     if (!res.ok) process.exit(1);
     setInterval(() => {}, 1000);
@@ -1667,15 +1678,16 @@ if (process.argv.includes('resume')) {
 });
 
 test('answer with rerunPoint rejects if gate changes while waiting for exit', { timeout: 10000 }, async t => {
-  const { goalId, store, runner, bin, create, apiUrl } = await httpFixture(t);
+  const { goalId, store, runner, bin, create, apiUrl, fetch } = await httpFixture(t);
   const pointId = create('AskStale');
   const release = join(store.dataDir, 'release-stale');
   writeFileSync(bin, `#!/usr/bin/env node
 const fs = require('node:fs');
-const { TRIFOLD_API_URL, TRIFOLD_POINT_ID, TRIFOLD_RUN_ID } = process.env;
+const { TRIFOLD_API_URL, TRIFOLD_POINT_ID, TRIFOLD_RUN_ID, TRIFOLD_WORKER_TOKEN } = process.env;
 (async () => {
   await fetch(TRIFOLD_API_URL + '/api/points/' + TRIFOLD_POINT_ID + '/agent/ask-human', {
-    method: 'POST', body: JSON.stringify({ question: 'Ship?', runId: TRIFOLD_RUN_ID }),
+    method: 'POST', headers: { authorization: 'Bearer ' + TRIFOLD_WORKER_TOKEN },
+    body: JSON.stringify({ question: 'Ship?', runId: TRIFOLD_RUN_ID }),
   });
   while (!fs.existsSync(${JSON.stringify(release)})) await new Promise(r => setTimeout(r, 15));
 })();
@@ -1710,7 +1722,7 @@ const { TRIFOLD_API_URL, TRIFOLD_POINT_ID, TRIFOLD_RUN_ID } = process.env;
 });
 
 test('a worker resumed by an answer learns that the Goal changed while it waited', { timeout: 10000 }, async t => {
-  const { store, bin, create, apiUrl, goalId, completed } = await httpFixture(t);
+  const { store, bin, create, apiUrl, goalId, completed, fetch } = await httpFixture(t);
   const id = create('Ask');
   store.updatePointRuntime(id, { nativeSessionId: 'thread', sessionVersion: 1 });
   store.updatePoint(id, { status: 'needs_human', pendingQuestion: { question: 'Ship?', options: [], askedAt: now, runId: 'r' } });
@@ -1727,7 +1739,7 @@ test('a worker resumed by an answer learns that the Goal changed while it waited
 });
 
 test('a worker cannot take over a human gate that is not due', { timeout: 10000 }, async t => {
-  const { store, bin, create, apiUrl, goalId } = await httpFixture(t);
+  const { store, bin, create, apiUrl, goalId, fetch } = await httpFixture(t);
   const review = create('Review'), gate = create('Approve', review);
   store.updatePoint(gate, { status: 'needs_human' });
   const before = store.getPoint(gate);
@@ -1743,7 +1755,7 @@ test('a worker cannot take over a human gate that is not due', { timeout: 10000 
 });
 
 test('a gate with earlier work blocks only its dependents while inputs are unfinished', { timeout: 10000 }, async t => {
-  const { goalId, store, bin, create, apiUrl, runner, completed } = await httpFixture(t);
+  const { goalId, store, bin, create, apiUrl, runner, completed, fetch } = await httpFixture(t);
   const input = create('Input'), gate = create('Gate', input), other = create('Other');
   const past = store.createRun({
     goalId, pointId: gate, harness: 'codex', model: 'm', mode: 'fresh',
@@ -1772,7 +1784,7 @@ test('a gate with earlier work blocks only its dependents while inputs are unfin
 });
 
 test('answering the last human gate without rerunning resumes autoAdvance', { timeout: 10000 }, async t => {
-  const { goalId, store, bin, create, apiUrl, completed } = await httpFixture(t);
+  const { goalId, store, bin, create, apiUrl, completed, fetch } = await httpFixture(t);
   const gate = create('Choose'), next = create('Apply', gate);
   store.updatePoint(gate, { status: 'needs_human' });
   store.updateGoal(goalId, { autoAdvance: true });
@@ -1798,7 +1810,7 @@ send({type:'thread.started',thread_id:'test-session'});
 async function finish() {
   if (${source === 'agent_commit'}) {
     const url = process.env.TRIFOLD_API_URL + '/api/points/' + process.env.TRIFOLD_POINT_ID + '/agent/commit';
-    const res = await fetch(url, {method:'POST',body:JSON.stringify({summary:'audit', runId: process.env.TRIFOLD_RUN_ID})});
+    const res = await fetch(url, {method:'POST',headers:{authorization:'Bearer '+process.env.TRIFOLD_WORKER_TOKEN},body:JSON.stringify({summary:'audit', runId: process.env.TRIFOLD_RUN_ID})});
     if (!res.ok || (await res.json()).point.status !== 'stale') process.exit(1);
   }
   send({type:'item.completed',item:{type:'agent_message',text:'stream'}});
@@ -1895,7 +1907,7 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
 
   for (const scope of ['goal', 'task'] as const) {
     test(`${source} marks A stale and blocks autoAdvance when ${scope} description changes mid-run`, { timeout: 10000 }, async t => {
-      const { goalId, taskId, store, bin, runner, completed, create, apiUrl } = await httpFixture(t);
+      const { goalId, taskId, store, bin, runner, completed, create, apiUrl, fetch } = await httpFixture(t);
       store.updateGoal(goalId, { description: 'SELECT_TEN', autoAdvance: true });
       store.updateTask(taskId, { description: 'TASK_TEN' });
       const a = create('Select'), b = create('Consume', a);
@@ -1910,6 +1922,7 @@ async function finish() {
     const url = process.env.TRIFOLD_API_URL + '/api/points/' + process.env.TRIFOLD_POINT_ID + '/agent/commit';
     const res = await fetch(url, {
       method: 'POST',
+      headers: { authorization: 'Bearer ' + process.env.TRIFOLD_WORKER_TOKEN },
       body: JSON.stringify({ summary: 'SELECTED_TEN', runId: process.env.TRIFOLD_RUN_ID }),
     });
     if (!res.ok || (await res.json()).point.status !== 'stale') process.exit(1);
@@ -1952,7 +1965,7 @@ finish();
 }
 
 test('delayed commits and ask-human without runId or from stopped, ended, or superseded runs are rejected without overwriting state', { timeout: 10000 }, async t => {
-  const { goalId, store, bin, runner, create, apiUrl } = await httpFixture(t);
+  const { goalId, store, bin, runner, create, apiUrl, fetch } = await httpFixture(t);
   store.updateGoal(goalId, { autoAdvance: true });
   const a = create('Producer'), b = create('Consumer', a);
   writeFileSync(bin, '#!/usr/bin/env node\nsetInterval(() => {}, 5000);', { mode: 0o755 });
@@ -2014,7 +2027,7 @@ test('delayed commits and ask-human without runId or from stopped, ended, or sup
       env: { ...process.env, TRIFOLD_API_URL: apiUrl, TRIFOLD_POINT_ID: a, TRIFOLD_RUN_ID: r1.id },
       encoding: 'utf8',
     }),
-    (err: { stderr?: string }) => /Active run is missing or no longer matches commit/.test(err.stderr ?? ''),
+    (err: { stderr?: string }) => /Active run is missing or no longer matches commit|Authentication required/.test(err.stderr ?? ''),
   );
   assert.equal(store.getPoint(a)?.status, 'running');
   assert.equal(store.getPoint(a)?.activeRunId, r2.id);
@@ -2044,7 +2057,7 @@ test('delayed commits and ask-human without runId or from stopped, ended, or sup
 });
 
 test('autoAdvance does not run downstream C early when a new prerequisite is added to completed B', { timeout: 10000 }, async t => {
-  const { goalId, store, bin, runner, create, apiUrl, bus } = await httpFixture(t);
+  const { goalId, store, bin, runner, create, apiUrl, bus, fetch } = await httpFixture(t);
   store.updateGoal(goalId, { autoAdvance: true });
   const a = create('A'), b = create('B', a), c = create('C', b), x = create('NewPrereq');
   store.updatePoint(a, { status: 'done' });
@@ -2078,13 +2091,14 @@ test('autoAdvance does not run downstream C early when a new prerequisite is add
 });
 
 test('late session binding after a stale agent_commit keeps sessionVersion at run.pointVersion', async t => {
-  const { goalId, taskId, store, bus, bin, runner, completed } = fixture(t);
-  const server = createServer(createRequestHandler({ store, eventBus: bus, runner, staticDir: store.dataDir }));
+  const { goalId, taskId, store, bus, bin, completed } = fixture(t);
+  const server = createServer();
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   t.after(() => server.close());
   const port = (server.address() as { port: number }).port;
   const localRunner = new HarnessRunner({ store, eventBus: bus, apiUrl: `http://127.0.0.1:${port}`, cliPath: 'trifold' });
+  server.on('request', createRequestHandler({ store, eventBus: bus, runner: localRunner, staticDir: store.dataDir, operatorToken: 'test-operator-token' }));
   const b = store.createPoint({ goalId, taskId, title: 'B', prompt: 'original B' }).point.id;
   // Stub commits BEFORE emitting thread.started (late session binding).
   writeFileSync(bin, `#!/usr/bin/env node
@@ -2092,7 +2106,7 @@ const send = v => console.log(JSON.stringify(v));
 async function run() {
   await new Promise(r => setTimeout(r, 40));
   const url = process.env.TRIFOLD_API_URL + '/api/points/' + process.env.TRIFOLD_POINT_ID + '/agent/commit';
-  await fetch(url, { method: 'POST', body: JSON.stringify({ summary: 'stale commit', runId: process.env.TRIFOLD_RUN_ID }) });
+  await fetch(url, { method: 'POST', headers: { authorization: 'Bearer ' + process.env.TRIFOLD_WORKER_TOKEN }, body: JSON.stringify({ summary: 'stale commit', runId: process.env.TRIFOLD_RUN_ID }) });
   send({ type: 'thread.started', thread_id: 'late-thread' });
   send({ type: 'item.completed', item: { type: 'agent_message', text: 'done' } });
 }
@@ -2745,7 +2759,7 @@ console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', respo
 });
 
 test('older AGY without ACP fork degrades automatic fan-out to fresh in preview and run, while explicit fork fails closed', async t => {
-  const { apiUrl, goalId, taskId, store, bus, bin, runner } = await httpFixture(t);
+  const { apiUrl, goalId, taskId, store, bus, bin, runner, fetch } = await httpFixture(t);
   setEnv(t, 'TRIFOLD_AGY_BIN', bin);
   const launched = join(store.dataDir, 'launched-fresh');
   writeFileSync(bin, `#!/usr/bin/env node
@@ -2883,7 +2897,7 @@ console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', respo
 });
 
 test('transient AGY ACP probe error degrades once without poisoning the per-binary cache', async t => {
-  const { apiUrl, goalId, taskId, store, bin } = await httpFixture(t);
+  const { apiUrl, goalId, taskId, store, bin, fetch } = await httpFixture(t);
   setEnv(t, 'TRIFOLD_AGY_BIN', bin);
   const stateFile = bin + '.state';
   writeFileSync(bin, `#!/usr/bin/env node
@@ -3636,7 +3650,7 @@ for (const harness of ['codex', 'agy'] as const) {
 
 async function nativeApi(t: TestContext) {
   const setup = await httpFixture(t);
-  const { apiUrl, store } = setup;
+  const { apiUrl, store, fetch } = setup;
   isolateHome(t, store.dataDir);
   const a = writeNative(store.dataDir, 'alpha-start', '/workspace/alpha');
   const b = writeNative(store.dataDir, 'alpha-end', '/workspace/alpha');
@@ -3659,7 +3673,7 @@ async function nativeApi(t: TestContext) {
 type SessionPreview = { plan: OrganizeSessionsPlan; digests: NativeSessionSummary[] };
 
 test('DELETE point removes all its run logs but keeps native history, workspace files and other imports', async t => {
-  const { apiUrl, goalId, taskId, runner, store, bus, request, sessions: [session] } = await nativeApi(t);
+  const { apiUrl, goalId, taskId, runner, store, bus, request, fetch, sessions: [session] } = await nativeApi(t);
   const source = readFileSync(session.path);
   const first = await runner.importNativeSession({ ...session, goalId, taskId });
   const other = await runner.importNativeSession({ ...session, goalId, taskId });
@@ -3685,7 +3699,7 @@ test('DELETE point removes all its run logs but keeps native history, workspace 
 
 for (const scope of ['tasks', 'goals'] as const) {
   test('DELETE ' + scope + ' stops workers and cleans cascaded run logs', async t => {
-    const { apiUrl, goalId, taskId, runner, store, bus, bin, create } = await httpFixture(t);
+    const { apiUrl, goalId, taskId, runner, store, bus, bin, create, fetch } = await httpFixture(t);
     writeFileSync(bin, '#!/usr/bin/env node\nsetInterval(() => {}, 5000);', { mode: 0o755 });
     const { run } = await runner.startPointRun({ pointId: create('Working') });
     try {
@@ -4736,7 +4750,7 @@ test('SSH stop during pre-flight cancels the launch without creating a Run', asy
 });
 
 test('SSH failure before answer and rerun leaves the human gate intact for retry', async t => {
-  const { apiUrl, bin, store, goalId, create, completed } = await httpFixture(t);
+  const { apiUrl, bin, store, goalId, create, completed, fetch } = await httpFixture(t);
   const ssh = join(store.dataDir, 'ssh');
   setEnv(t, 'TRIFOLD_SSH_BIN', ssh);
   writeFileSync(ssh, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
@@ -4902,7 +4916,7 @@ send({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringi
 });
 
 test('SSH sessions are scoped, read-only until import, and detached from local native sessions', async t => {
-  const { store, goalId, taskId, apiUrl, create } = await httpFixture(t);
+  const { store, goalId, taskId, apiUrl, create, fetch } = await httpFixture(t);
   const home = join(store.dataDir, 'remote');
   const cwd = join(home, "work 'tree");
   mkdirSync(cwd, { recursive: true });
@@ -5160,7 +5174,7 @@ ${scenario === 'truncated' ? '' : `echo '{"type":"result","subtype":"success","s
 }
 
 test('Cursor local transcripts list, resolve workspaces safely, and bind nativeSessionId only with a matching CLI store', async t => {
-  const { store, runner, apiUrl, goalId, taskId, create } = await httpFixture(t);
+  const { store, runner, apiUrl, goalId, taskId, create, fetch } = await httpFixture(t);
   const home = mkdtempSync(join(tmpdir(), 'trifold-cursor-import-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   isolateHome(t, home);
@@ -5391,7 +5405,7 @@ console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false
 });
 
 test('deleting a Goal or Task after an early commit suppresses auto-advance instead of starting downstream work', async t => {
-  const { store, runner, apiUrl, bin, goalId, taskId, create } = await httpFixture(t);
+  const { store, runner, apiUrl, bin, goalId, taskId, create, fetch } = await httpFixture(t);
   isolateHome(t, store.dataDir);
   const launched: string[] = [];
   const logFile = join(store.dataDir, 'launched.log');
@@ -5447,7 +5461,7 @@ setInterval(() => {}, 1000);
 });
 
 test('live upstream session guard blocks auto inheritance while allowing fresh mode in the same workspace', async t => {
-  const { store, runner, apiUrl, bin, goalId, taskId, create } = await httpFixture(t);
+  const { store, runner, apiUrl, bin, goalId, taskId, create, fetch } = await httpFixture(t);
   isolateHome(t, store.dataDir);
   const releaseFile = join(store.dataDir, 'release');
   writeFileSync(bin, `#!/usr/bin/env node
@@ -5512,7 +5526,7 @@ if (!isResume && process.env.HOLD_AFTER_COMMIT === pointId) {
 });
 
 test('active native session guard blocks resuming a Point while a downstream append is live, before applying answers', async t => {
-  const { store, runner, apiUrl, bin, goalId, taskId, create } = await httpFixture(t);
+  const { store, runner, apiUrl, bin, goalId, taskId, create, fetch } = await httpFixture(t);
   isolateHome(t, store.dataDir);
   const releaseFile = join(store.dataDir, 'release-append');
   writeFileSync(bin, `#!/usr/bin/env node
@@ -5602,10 +5616,10 @@ if (process.env.HOLD_BEFORE_SESSION === pointId) {
 });
 
 test('Task archive CLI sets and restores only the named task without a Goal or worker context', async t => {
-  const { store, apiUrl, taskId, goalId } = await httpFixture(t);
+  const { store, apiUrl, taskId, goalId, operatorToken } = await httpFixture(t);
   const other = store.createTask({ goalId, title: 'Other' });
   const cli = (...args: string[]) => promisify(execFile)(process.execPath, ['bin/trifold.mjs', ...args], {
-    env: { TRIFOLD_API_URL: apiUrl },
+    env: { TRIFOLD_API_URL: apiUrl, TRIFOLD_OPERATOR_TOKEN: operatorToken },
   });
   for (const archived of [true, true, false]) {
     const { stdout } = await cli(archived ? 'archive-task' : 'restore-task', taskId, '--json');
@@ -5621,7 +5635,7 @@ test('Task archive CLI sets and restores only the named task without a Goal or w
 });
 
 test('Workers can archive and restore tasks only within their active Goal with graph_op audit', async t => {
-  const { store, goalId, run, callerPointId, apiUrl, bus } = await graphWorkerFixture(t);
+  const { store, goalId, run, callerPointId, workerToken, operatorToken, apiUrl, bus, fetch } = await graphWorkerFixture(t);
   const target = store.createTask({ goalId, title: 'Merged PR #11' });
   const otherGoal = store.createGoal({ title: 'Other Goal', cwd: store.dataDir });
   const foreignTask = store.createTask({ goalId: otherGoal.id, title: 'Foreign' });
@@ -5630,6 +5644,7 @@ test('Workers can archive and restore tasks only within their active Goal with g
     TRIFOLD_GOAL_ID: goalId,
     TRIFOLD_POINT_ID: callerPointId,
     TRIFOLD_RUN_ID: run.id,
+    TRIFOLD_WORKER_TOKEN: workerToken,
   };
   const cli = (args: string[], env: NodeJS.ProcessEnv = workerEnv) =>
     promisify(execFile)(process.execPath, ['bin/trifold.mjs', ...args], { env });
@@ -5651,8 +5666,9 @@ test('Workers can archive and restore tasks only within their active Goal with g
     TRIFOLD_API_URL: process.env.TRIFOLD_API_URL,
     TRIFOLD_POINT_ID: process.env.TRIFOLD_POINT_ID,
     TRIFOLD_RUN_ID: process.env.TRIFOLD_RUN_ID,
+    TRIFOLD_WORKER_TOKEN: process.env.TRIFOLD_WORKER_TOKEN,
   };
-  Object.assign(process.env, { TRIFOLD_API_URL: apiUrl, TRIFOLD_POINT_ID: callerPointId, TRIFOLD_RUN_ID: run.id });
+  Object.assign(process.env, { TRIFOLD_API_URL: apiUrl, TRIFOLD_POINT_ID: callerPointId, TRIFOLD_RUN_ID: run.id, TRIFOLD_WORKER_TOKEN: workerToken });
   t.after(() => {
     for (const [k, v] of Object.entries(prevEnv)) {
       if (v === undefined) delete process.env[k];
@@ -5669,12 +5685,12 @@ test('Workers can archive and restore tasks only within their active Goal with g
     ['Agent 归档任务泳道 (archive-task)', `Merged PR #11 (${target.id})`],
   ]);
 
-  // Cross-goal task archive is rejected (409 -> exit code 4).
-  await assert.rejects(cli(['archive-task', foreignTask.id]), { code: 4 });
+  // Cross-goal task archive is rejected (403 -> exit code 1).
+  await assert.rejects(cli(['archive-task', foreignTask.id]), /Worker token is scoped to a different goal/);
   assert.equal(store.getTask(foreignTask.id)?.archived, false);
 
-  // Missing runId when callerPointId is set is rejected (400).
-  await assert.rejects(cli(['restore-task', target.id], { TRIFOLD_API_URL: apiUrl, TRIFOLD_POINT_ID: callerPointId }), /runId is required/);
+  // Missing runId / worker token when callerPointId is set is rejected.
+  await assert.rejects(cli(['restore-task', target.id], { TRIFOLD_API_URL: apiUrl, TRIFOLD_POINT_ID: callerPointId }), /runId is required|Authentication required/);
 
   // Workers cannot edit title or description via PATCH /api/tasks/:taskId.
   const editRes = await fetch(`${apiUrl}/api/tasks/${target.id}`, {
@@ -5702,7 +5718,7 @@ test('Workers can archive and restore tasks only within their active Goal with g
 
   // Even under autoAdvance, workers can still archive a Task with a superseded gate, and operators can archive the failed Task.
   assert.equal(JSON.parse((await cli(['archive-task', gatedTask.id, '--json'])).stdout).task.archived, true);
-  assert.equal(JSON.parse((await cli(['archive-task', failedTask.id, '--json'], { TRIFOLD_API_URL: apiUrl })).stdout).task.archived, true);
+  assert.equal(JSON.parse((await cli(['archive-task', failedTask.id, '--json'], { TRIFOLD_API_URL: apiUrl, TRIFOLD_OPERATOR_TOKEN: operatorToken })).stdout).task.archived, true);
   assert.equal(JSON.parse((await cli(['restore-task', failedTask.id, '--json'])).stdout).task.archived, false);
 
   // With autoAdvance off, workers can archive a failed Task too.
@@ -5716,13 +5732,14 @@ test('Workers can archive and restore tasks only within their active Goal with g
 });
 
 test('Workers can create tasks only within their active Goal with graph_op audit', async t => {
-  const { store, goalId, run, callerPointId, apiUrl, bus } = await graphWorkerFixture(t);
+  const { store, goalId, run, callerPointId, workerToken, operatorToken, apiUrl, bus, fetch } = await graphWorkerFixture(t);
   const otherGoal = store.createGoal({ title: 'Other Goal', cwd: store.dataDir });
   const workerEnv = {
     TRIFOLD_API_URL: apiUrl,
     TRIFOLD_GOAL_ID: goalId,
     TRIFOLD_POINT_ID: callerPointId,
     TRIFOLD_RUN_ID: run.id,
+    TRIFOLD_WORKER_TOKEN: workerToken,
   };
   const cli = (args: string[], env: NodeJS.ProcessEnv = workerEnv) =>
     promisify(execFile)(process.execPath, ['bin/trifold.mjs', ...args], { env });
@@ -5741,6 +5758,7 @@ test('Workers can create tasks only within their active Goal with graph_op audit
     TRIFOLD_GOAL_ID: process.env.TRIFOLD_GOAL_ID,
     TRIFOLD_POINT_ID: process.env.TRIFOLD_POINT_ID,
     TRIFOLD_RUN_ID: process.env.TRIFOLD_RUN_ID,
+    TRIFOLD_WORKER_TOKEN: process.env.TRIFOLD_WORKER_TOKEN,
   };
   Object.assign(process.env, workerEnv);
   t.after(() => {
@@ -5760,15 +5778,15 @@ test('Workers can create tasks only within their active Goal with graph_op audit
     ['Agent 新建任务泳道 (create-task)', `Follow-up (${mcpCreated.task.id})`],
   ]);
 
-  // Cross-goal task creation is rejected (409).
+  // Cross-goal task creation is rejected (403).
   const beforeOther = store.listTasks(otherGoal.id).length;
-  await assert.rejects(cli(['create-task', '--goal', otherGoal.id, '--title', 'Sneaky']), /Active run is missing|409/);
+  await assert.rejects(cli(['create-task', '--goal', otherGoal.id, '--title', 'Sneaky']), /Worker token is scoped to a different goal/);
   assert.equal(store.listTasks(otherGoal.id).length, beforeOther);
 
-  // Missing runId when callerPointId is set is rejected (400).
+  // Missing runId / worker token when callerPointId is set is rejected.
   await assert.rejects(
     cli(['create-task', '--title', 'No run'], { TRIFOLD_API_URL: apiUrl, TRIFOLD_GOAL_ID: goalId, TRIFOLD_POINT_ID: callerPointId }),
-    /runId is required/,
+    /runId is required|Authentication required/,
   );
 
   // Invalid title/description types return 400 rather than 500.
@@ -5788,7 +5806,7 @@ test('Workers can create tasks only within their active Goal with graph_op audit
   // Operators without --goal or TRIFOLD_GOAL_ID are rejected rather than silently picking the first Goal.
   const beforePrimary = store.listTasks(goalId).length;
   await assert.rejects(
-    cli(['create-task', '--title', 'Ambiguous'], { TRIFOLD_API_URL: apiUrl }),
+    cli(['create-task', '--title', 'Ambiguous'], { TRIFOLD_API_URL: apiUrl, TRIFOLD_OPERATOR_TOKEN: operatorToken }),
     /goalId is required/,
   );
   delete process.env.TRIFOLD_GOAL_ID;
@@ -5801,7 +5819,7 @@ test('Workers can create tasks only within their active Goal with graph_op audit
   // Operators without worker identity can still create tasks on any Goal without emitting graph_op.
   const manual = JSON.parse((await cli(
     ['create-task', '--goal', otherGoal.id, '--title', 'Operator Lane'],
-    { TRIFOLD_API_URL: apiUrl },
+    { TRIFOLD_API_URL: apiUrl, TRIFOLD_OPERATOR_TOKEN: operatorToken },
   )).stdout);
   assert.equal(manual.task.goalId, otherGoal.id);
   assert.equal(store.listTasks(otherGoal.id).length, beforeOther + 1);
@@ -5858,10 +5876,10 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
 });
 
 test('operator CLI dispatches only on confirmation, preserves Point effort and stops a live worker', { timeout: 15000 }, async t => {
-  const { store, runner, apiUrl, goalId, bin, create } = await httpFixture(t);
+  const { store, runner, apiUrl, goalId, bin, create, operatorToken } = await httpFixture(t);
   isolateHome(t, store.dataDir);
   const cli = async (...args: string[]) => JSON.parse((await promisify(execFile)(process.execPath, ['bin/trifold.mjs', ...args, '--json'], {
-    env: { TRIFOLD_API_URL: apiUrl, TRIFOLD_GOAL_ID: goalId },
+    env: { TRIFOLD_API_URL: apiUrl, TRIFOLD_GOAL_ID: goalId, TRIFOLD_OPERATOR_TOKEN: operatorToken },
   })).stdout);
   const p = create('Check effort');
   store.updatePoint(p, { effort: 'medium' });
@@ -5891,7 +5909,7 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
 });
 
 test('dropping a plan request stops the planner; a finished plan reports only the usage it has', { timeout: 15000 }, async t => {
-  const { runner, apiUrl, goalId, bin } = await httpFixture(t);
+  const { runner, apiUrl, goalId, bin, fetch } = await httpFixture(t);
   t.mock.method(runner, 'detectHarnesses', async () => []);
   const gateDir = mkdtempSync(join(tmpdir(), 'trifold-plan-cancel-'));
   t.after(() => rmSync(gateDir, { recursive: true, force: true }));
@@ -6018,7 +6036,7 @@ const timer = setInterval(() => {
 });
 
 test('attachment upload checks type, size, magic and origin, deduplicates and serves only regular files', async t => {
-  const { apiUrl, store } = await httpFixture(t);
+  const { apiUrl, store, operatorToken, fetch } = await httpFixture(t);
   const dir = join(store.dataDir, 'attachments');
   const post = (type: string, body: Buffer<ArrayBuffer>, site = 'same-origin') => fetch(apiUrl + '/api/attachments', {
     method: 'POST', headers: { 'Content-Type': type, 'Sec-Fetch-Site': site }, body,
@@ -6032,7 +6050,7 @@ test('attachment upload checks type, size, magic and origin, deduplicates and se
   }
   // No Content-Length and no end marker. Reject as soon as the stream exceeds the limit.
   const stream = httpRequest(apiUrl + '/api/attachments', {
-    method: 'POST', headers: { 'Content-Type': 'image/png' }, signal: AbortSignal.timeout(5000),
+    method: 'POST', headers: { 'Content-Type': 'image/png', authorization: `Bearer ${operatorToken}` }, signal: AbortSignal.timeout(5000),
   });
   const rejected = once(stream, 'response');
   stream.write(png);
@@ -6091,7 +6109,7 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
 });
 
 test('a rejected answer discards staged images, save-only publishes them without a run', async t => {
-  const { apiUrl, store, create } = await httpFixture(t);
+  const { apiUrl, store, create, fetch } = await httpFixture(t);
   const id = create('Review');
   const gate = store.updatePoint(id, {
     harness: 'cursor', status: 'needs_human', pendingQuestion: { question: 'Proceed?', options: [], askedAt: new Date().toISOString() },
@@ -6120,7 +6138,7 @@ test('a rejected answer discards staged images, save-only publishes them without
 });
 
 test('a rejected upload leaves no temp file and drops the images already staged in its batch', async t => {
-  const { apiUrl, store } = await httpFixture(t);
+  const { apiUrl, store, fetch } = await httpFixture(t);
   const dir = join(store.dataDir, 'attachments');
   const post = (type: string, body: string) => fetch(apiUrl + '/api/attachments', {
     method: 'POST', headers: { 'X-Trifold-Upload': 'b'.repeat(32), 'Content-Type': type }, body,
@@ -6388,3 +6406,86 @@ console.log(JSON.stringify({event:'result',conversation_id:${JSON.stringify(sess
     inputTokens: 225, cachedInputTokens: 100, outputTokens: 13, contextTokens: 125,
   });
 });
+
+test('worker process receives per-run TRIFOLD_WORKER_TOKEN, never inherits TRIFOLD_OPERATOR_TOKEN, and token is revoked on exit', async t => {
+  const { store, runner, apiUrl, goalId, bin, create, completed } = await httpFixture(t);
+  setEnv(t, 'TRIFOLD_OPERATOR_TOKEN', 'super-secret-operator-token');
+  const pointId = create('Isolated Worker');
+  const capturePath = join(store.dataDir, 'worker-env.json');
+  writeFileSync(bin, `#!/usr/bin/env node
+const fs = require('node:fs');
+fs.writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify({
+  hasOperator: Object.prototype.hasOwnProperty.call(process.env, 'TRIFOLD_OPERATOR_TOKEN'),
+  workerToken: process.env.TRIFOLD_WORKER_TOKEN || '',
+}));
+console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'done' } }));
+`, { mode: 0o755 });
+  await runner.startPointRun({ pointId });
+  await completed;
+  const captured = JSON.parse(readFileSync(capturePath, 'utf8')) as { hasOperator: boolean; workerToken: string };
+  assert.equal(captured.hasOperator, false, 'worker must never inherit TRIFOLD_OPERATOR_TOKEN');
+  assert.ok(captured.workerToken.length >= 32, 'worker must receive a per-run worker token');
+  const afterExit = await fetch(`${apiUrl}/api/goals/${goalId}/graph`, {
+    headers: { authorization: `Bearer ${captured.workerToken}` },
+  });
+  assert.equal(afterExit.status, 401, 'worker token must be revoked immediately on run exit');
+});
+
+test('claudeWriteGrants blocks outside-workspace and wildcard rules across Edit, Write, MultiEdit, and NotebookEdit', async t => {
+  for (const unsafe of [
+    'Write(/outside/**)',
+    'Edit(/etc/passwd)',
+    'MultiEdit(../outside/**)',
+    'NotebookEdit(~/outside/**)',
+    'Edit(*)',
+    'Write(**)',
+    'Write(**/*)',
+    '  Write( /outside/** )  ',
+    'Write(C:\\outside\\**)',
+    'MultiEdit(a/../../outside.ts)',
+  ]) {
+    assert.ok(unsafeClaudeWriteAllowRule(unsafe), `${unsafe} must be treated as unsafe`);
+  }
+  for (const safe of [
+    'Edit',
+    'Write',
+    'MultiEdit',
+    'NotebookEdit',
+    'Edit(src/**)',
+    'Write(src/index.ts)',
+    'MultiEdit(src/foo..bar.ts)',
+    'NotebookEdit(notebooks/demo.ipynb)',
+    'Read(/etc/passwd)',
+  ]) {
+    assert.equal(unsafeClaudeWriteAllowRule(safe), null, `${safe} must be allowed`);
+  }
+
+  for (const [allow, expected] of [
+    [['Write(/outside/**)'], ['permissions.allow: Write(...)']],
+    [['MultiEdit(../outside/**)'], ['permissions.allow: MultiEdit(...)']],
+    [['NotebookEdit(~/outside/**)'], ['permissions.allow: NotebookEdit(...)']],
+    [['Edit(*)'], ['permissions.allow: Edit(...)']],
+    [[123, null, 'Write(**)', 'Write(/etc/hosts)'], ['permissions.allow: Write(...)']],
+    [['Edit', 'Write(src/**)', 'MultiEdit(src/foo..bar.ts)', 'NotebookEdit(nb.ipynb)'], []],
+  ] as const) {
+    const grants = claudeWriteGrantsFromEffective({
+      sandbox: { filesystem: {}, excludedCommands: [], allowAppleEvents: false },
+      permissions: { allow: [...allow] },
+    });
+    assert.deepEqual(grants, expected, `unexpected grants for ${JSON.stringify(allow)}`);
+  }
+});
+
+test('HarnessRunner rejects tainted leading-dash or newline model IDs from SQLite before spawning CLI', async t => {
+  const { store, runner, bin, create } = fixture(t);
+  const spawned = join(store.dataDir, 'should-not-spawn');
+  writeFileSync(bin, `#!/usr/bin/env node\nrequire('node:fs').writeFileSync(${JSON.stringify(spawned)}, '1');\n`, { mode: 0o755 });
+  const pointId = create('Tainted Model');
+  // Persist a tainted model directly in the store bypassing API validation.
+  store.updatePoint(pointId, { model: '--marker-flag' });
+  const { run } = await runner.startPointRun({ pointId });
+  await t.waitFor(() => assert.equal(store.getRun(run.id)?.status, 'failed'), { timeout: 5000 });
+  assert.match(store.getRun(run.id)?.error ?? '', /Invalid model identifier/);
+  assert.equal(existsSync(spawned), false, 'CLI must not be spawned with an invalid model ID');
+});
+

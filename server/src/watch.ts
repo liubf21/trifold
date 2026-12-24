@@ -1,8 +1,10 @@
 import { fork, type ChildProcess } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { realpathSync, watch } from 'node:fs';
 import { extname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { removeOperatorToken } from './cli/client.ts';
 import { bind, startServer } from './index.ts';
 
 type Options = NonNullable<Parameters<typeof startServer>[0]>;
@@ -126,7 +128,12 @@ async function stopChild(child: ChildProcess) {
 }
 
 export async function listen(options: WatchOptions) {
-  const { reloadTimeoutMs = 10000, watch: watchFiles = true, ...serverOptions } = options;
+  const { reloadTimeoutMs = 10000, watch: watchFiles = true, ...rawServerOptions } = options;
+  // Keep one operator token across supervised reloads so Web UI cookies and CLI sessions stay valid.
+  const operatorToken = rawServerOptions.operatorToken?.trim()
+    || process.env.TRIFOLD_OPERATOR_TOKEN?.trim()
+    || randomBytes(32).toString('hex');
+  const serverOptions: Options = { ...rawServerOptions, operatorToken };
   // Watch before the first server starts: it announces its URL before the bind below returns, and a change made
   // after that must not be missed. A change seen before the bind returns reloads once it has.
   const watchers = watchFiles ? ['server/src', 'shared', 'bin'].map(directory =>
@@ -156,10 +163,14 @@ export async function listen(options: WatchOptions) {
     process.on(signal, () => {
       if (stopping) return;
       stopping = true;
+      if (url) removeOperatorToken(url, operatorToken);
       candidate?.kill();
       current.kill(signal);
     });
   }
+  process.on('exit', () => {
+    if (url) removeOperatorToken(url, operatorToken);
+  });
   if (process.platform !== 'win32') {
     process.on('SIGHUP', () => triggerReload('SIGHUP received', 25));
   }
