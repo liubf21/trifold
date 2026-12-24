@@ -8,7 +8,7 @@ import type {
   HarnessStatus,
   Point,
   PointStatus,
-  Run,
+  RunSummary,
   Task,
 } from '../../../shared/types.ts';
 
@@ -202,7 +202,7 @@ export function modelName(info: HarnessStatus | undefined, model: string): strin
 }
 
 /** What a Run recorded about its model: null for what it did not, never what the settings say now. */
-export function runModel(run: Run, info: HarnessStatus | undefined) {
+export function runModel(run: RunSummary, info: HarnessStatus | undefined) {
   if (run.model === 'default' || run.model === 'native') return { model: null, effort: run.effort ?? null, fixed: false };
   // Older AGY runs recorded the effort as the end of the model's name.
   const inName = run.harness === 'agy' && !run.effort && !info?.modelEfforts?.[run.model] ? agyModelEffort(run.model) : null;
@@ -217,7 +217,7 @@ export function runModel(run: Run, info: HarnessStatus | undefined) {
   };
 }
 
-export function runModelText(run: Run, info: HarnessStatus | undefined): string {
+export function runModelText(run: RunSummary, info: HarnessStatus | undefined): string {
   const { model, effort, fixed } = runModel(run, info);
   if (!model && !effort) return tr('未记录');
   return [model ?? tr('模型未记录'), effort ?? (fixed ? null : tr('强度未记录'))].filter(Boolean).join(' · ');

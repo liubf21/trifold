@@ -6,7 +6,7 @@ import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
 import 'katex/dist/katex.min.css';
-import type { Point, Run } from '../../../shared/types.ts';
+import type { Point, RunSummary } from '../../../shared/types.ts';
 import { diagnostic, failureMessage } from '../lib/diagnostics.ts';
 import { PointFile, fileUrl } from './PointFile.tsx';
 
@@ -98,7 +98,7 @@ export function markdownPreview(text: string, preserveLinks = false): string {
   return heading;
 }
 
-export function pointPreview(point: Point, latestRun?: Run): string {
+export function pointPreview(point: Point, latestRun?: RunSummary): string {
   if (point.status === 'needs_human' && point.pendingQuestion?.question) return point.pendingQuestion.question;
   if (point.status === 'stale' && point.staleReason) return diagnostic(point.staleReason);
   if (point.status === 'failed') return failureMessage(latestRun).split(/[\r\n]/, 1)[0];

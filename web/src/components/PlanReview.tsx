@@ -1,7 +1,7 @@
 import { ArrowRight, RotateCcw, X } from 'lucide-react';
 import { dropItem, restoreItem, type RemovedItems } from '../lib/plan-preview.ts';
 import type {
-  Edge, GraphPatchOp, HarnessKind, HarnessStatus, PlanResult, Point, ReasoningEffort, Run, Task, TrifoldSettings,
+  Edge, GraphPatchOp, HarnessKind, HarnessStatus, PlanResult, Point, ReasoningEffort, RunSummary, Task, TrifoldSettings,
 } from '../../../shared/types.ts';
 import { tr } from '../lib/i18n.ts';
 import { getHarnessShortName, modelName } from '../lib/layout.ts';
@@ -83,7 +83,7 @@ export function PlanReview({
   tasks: Task[];
   /** Edges and Runs as they are now, to say what a deletion takes with it. */
   edges: Edge[];
-  runsByPoint: Record<string, Run[]>;
+  runsByPoint: Record<string, RunSummary[]>;
   defaultHarness: HarnessKind;
   harnesses: HarnessStatus[];
   settings: TrifoldSettings | undefined;

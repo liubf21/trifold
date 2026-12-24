@@ -1081,6 +1081,21 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
         return;
       }
 
+      // GET /api/inbox
+      if (method === 'GET' && pathname === '/api/inbox') {
+        sendJson(res, 200, store.getInboxSummary(runner.getLiveRunIds()));
+        return;
+      }
+
+      // GET /api/runs/:runId
+      const runMatch = pathname.match(/^\/api\/runs\/([^/]+)$/);
+      if (runMatch && method === 'GET') {
+        const run = store.getRun(decodeURIComponent(runMatch[1]));
+        if (!run) return sendError(res, 404, 'Run not found');
+        sendJson(res, 200, { run });
+        return;
+      }
+
       // GET /api/goals
       if (method === 'GET' && pathname === '/api/goals') {
         sendJson(res, 200, { goals: store.listGoals() });

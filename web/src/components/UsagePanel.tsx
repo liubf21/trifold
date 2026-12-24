@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { FreshReason, GoalGraphSnapshot, GoalUsageLedger, Run, SessionStrategy, UsageSummary } from '../../../shared/types.ts';
+import type { FreshReason, GoalGraphSnapshot, GoalUsageLedger, RunSummary, SessionStrategy, UsageSummary } from '../../../shared/types.ts';
 import { fetchGoalUsage } from '../lib/api.ts';
 import { tr, type Message } from '../lib/i18n.ts';
 
@@ -82,13 +82,13 @@ const metrics = [
   ['outputTokens', '输出'], ['reasoningTokens', '推理'], ['costUsd', '费用'],
 ] as const;
 
-export function zeroOutput(run: Run) {
+export function zeroOutput(run: RunSummary) {
   return run.status !== 'running' && (run.usage?.inputTokens ?? 0) > 0 && run.usage?.outputTokens === 0;
 }
 
 export function UsagePanel({ usage, runs, point = false }: {
   usage: UsageSummary | null | undefined;
-  runs: Run[];
+  runs: RunSummary[];
   point?: boolean;
 }) {
   const zero = useMemo(() => runs.filter(zeroOutput).length, [runs]);

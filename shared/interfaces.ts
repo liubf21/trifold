@@ -3,6 +3,7 @@ import type {
   CommitOrganizedGoalsResult,
   CrossReadRecord,
   Edge,
+  GlobalInboxResponse,
   Goal,
   GoalGraphSnapshot,
   GoalRemoteConfig,
@@ -23,6 +24,7 @@ import type {
   ReasoningEffort,
   Run,
   RunStatus,
+  RunSummary,
   RunUsage,
   SessionEvent,
   SessionEventKind,
@@ -237,6 +239,7 @@ export interface StoreLike {
 
   listRunsForPoint(pointId: string): Run[];
   listRunsForGoal(goalId: string): Run[];
+  listRunSummariesForGoal(goalId: string): RunSummary[];
   getRun(id: string): Run | null;
   createRun(input: CreateRunInput): Run;
   updateRun(id: string, input: UpdateRunInput): Run | null;
@@ -251,6 +254,7 @@ export interface StoreLike {
   listCrossReadsForPoint(pointId: string): CrossReadRecord[];
 
   getGoalGraphSnapshot(goalId: string, liveRunIds: string[]): GoalGraphSnapshot | null;
+  getInboxSummary(liveRunIds: string[], nowMs?: number): GlobalInboxResponse;
 }
 
 export type InheritStrategy = 'auto' | 'append' | 'fork';

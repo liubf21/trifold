@@ -1,4 +1,4 @@
-import type { PointConclusion, Run, SessionEventKind } from '../../../shared/types.ts';
+import type { InboxRunSummary, PointConclusion, RunSummary, SessionEventKind } from '../../../shared/types.ts';
 import { language, tr, type Message } from './i18n.ts';
 
 export const EVENT_KIND_LABEL: Record<SessionEventKind, Message> = {
@@ -21,7 +21,7 @@ export const SOURCE_LABEL: Record<PointConclusion['source'], Message> = {
   native_import: '导入',
 };
 
-export function terminalResumeCommand(run?: Run): string | null {
+export function terminalResumeCommand(run?: RunSummary): string | null {
   const id = run?.nativeSessionId;
   // Imported IDs are untrusted. Only copy a single plain, non-option argument.
   if (!id || !/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(id)) return null;
@@ -34,7 +34,7 @@ export function terminalResumeCommand(run?: Run): string | null {
   }
 }
 
-export function failureMessage(latestRun?: Run): string {
+export function failureMessage(latestRun?: RunSummary | InboxRunSummary | null): string {
   if (latestRun?.status === 'interrupted') return tr('上次执行被意外中断，请先查看轨迹确认进度。');
   const error = latestRun?.status === 'failed' && latestRun.error?.trim();
   return error || tr('运行异常终止，请打开 Session 轨迹检查原始日志。');

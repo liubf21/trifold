@@ -167,7 +167,11 @@ test('CRUD round-trips structured data, hydrates snapshots and cascades deletion
   assert.deepEqual(snapshot.goal, goal);
   assert.deepEqual(snapshot.tasks, [updated]);
   assert.equal(snapshot.points.length, 2);
-  assert.deepEqual(snapshot.runsByPoint[a.id], [r2, finished]);
+  assert.deepEqual(
+    snapshot.runsByPoint[a.id],
+    [r2, finished].map(({ compiledPrompt: _, ...summary }) => summary),
+  );
+  assert.equal('compiledPrompt' in snapshot.runsByPoint[a.id][0], false);
   assert.deepEqual(snapshot.liveRunIds, [r2.id]);
   assert.deepEqual(store.listRunsForPoint(a.id), [r2, finished]);
   assert.deepEqual(snapshot.crossReads, [{ ...read, targetTitle: 'Renamed' }]);
@@ -1719,7 +1723,7 @@ test('cross-goal move keeps Point identity and Run history, removes incident lin
   assert.deepEqual(store.listRunsForGoal(goalId), []);
   const history = before.runsByPoint[moving.id];
   assert.deepEqual(target.runsByPoint[moving.id], history.map(r => ({ ...r, goalId: targetGoalId })));
-  assert.throws(() => store.createRun({ ...history[0], goalId }), /foreign key/i);
+  assert.throws(() => store.createRun({ ...history[0], compiledPrompt: 'p', goalId }), /foreign key/i);
   assert.deepEqual(source.edges, before.edges.filter(e => e.toPointId !== moving.id && e.fromPointId !== moving.id));
   assert.deepEqual(source.crossReads, before.crossReads.filter(r => r.callerPointId === end.id));
   assert.deepEqual(target.edges, []);
@@ -4813,3 +4817,122 @@ test('selectGlobalInboxPoints keeps recent unarchived completion frontiers and o
   assert.equal(isRecentDone(iso(120), now, RECENT_DONE_WINDOW_MS), true);
   assert.equal(isRecentDone(iso(120 + 1), now, RECENT_DONE_WINDOW_MS), false);
 });
+
+test('GET /api/goals/:id/graph omits compiledPrompt and GET /api/runs/:runId returns full run detail', async t => {
+  const { store, goalId, point, request } = apiFixture(t);
+  const p = point('Prompt check');
+  const fullPrompt = 'FULL COMPILED PROMPT BODY ' + 'x'.repeat(2048);
+  const created = store.createRun({
+    goalId, pointId: p.id, harness: 'codex', model: 'default', mode: 'fresh',
+    sessionStrategy: 'fresh', eventsPath: join(store.runsDir, 'r1.jsonl'), compiledPrompt: fullPrompt,
+  });
+
+  const graph = await request('GET', `goals/${goalId}/graph`);
+  const summary = graph.runsByPoint[p.id]?.[0];
+  assert.ok(summary);
+  assert.equal(summary.id, created.id);
+  assert.equal('compiledPrompt' in summary, false);
+
+  const detail = await request('GET', `runs/${created.id}`);
+  assert.equal(detail.run.id, created.id);
+  assert.equal(detail.run.compiledPrompt, fullPrompt);
+
+  await request('GET', 'runs/r_missing', {}, 404);
+});
+
+test('GET /api/inbox summarizes actionable and recent frontier items across unarchived goals in one read', async t => {
+  const { store, goalId, task, point, request } = apiFixture(t);
+  const now = Date.now();
+  const iso = (minutesAgo: number) => new Date(now - minutesAgo * 60_000).toISOString();
+
+  // Goal 1 (unarchived): active gate with upstream + downstream, future gate, failed point, superseded done, recent frontier done.
+  const upstream = point('Upstream done');
+  store.updatePoint(upstream.id, {
+    status: 'done',
+    conclusion: { summary: 'Done upstream', artifacts: [], highlights: [], updatedAt: iso(20), source: 'agent_commit' },
+  });
+  const dueGate = store.createPoint({
+    goalId, taskId: task.id, title: 'Due gate', prompt: 'Decide', harness: 'codex', dependsOn: [upstream.id],
+  }).point;
+  store.updatePoint(dueGate.id, {
+    status: 'needs_human',
+    pendingQuestion: { question: 'Approve?', options: ['Yes', 'No'], askedAt: iso(10) },
+  });
+  const downstream = store.createPoint({
+    goalId, taskId: task.id, title: 'After gate', prompt: 'Ship', harness: 'codex', dependsOn: [dueGate.id],
+  }).point;
+  const futureGate = store.createPoint({
+    goalId, taskId: task.id, title: 'Future gate', prompt: 'Later', harness: 'codex', dependsOn: [downstream.id],
+  }).point;
+  store.updatePoint(futureGate.id, {
+    status: 'needs_human',
+    pendingQuestion: { question: 'Later?', options: ['Ok'], askedAt: iso(9) },
+  });
+
+  const failedPoint = point('Failed task');
+  const failedRun = store.createRun({
+    goalId, pointId: failedPoint.id, harness: 'codex', model: 'default', mode: 'fresh',
+    eventsPath: join(store.runsDir, 'failed.jsonl'), compiledPrompt: 'HUGE PROMPT '.repeat(200),
+  });
+  store.updateRun(failedRun.id, { status: 'failed', error: 'Boom line 1\nline 2', endedAt: iso(5) });
+  store.updatePointRuntime(failedPoint.id, { status: 'failed', lastRunId: failedRun.id });
+
+  const frontierDone = point('Recent frontier');
+  store.updatePoint(frontierDone.id, {
+    status: 'done',
+    conclusion: { summary: 'Fresh summary', artifacts: [], highlights: [], updatedAt: iso(4), source: 'agent_commit' },
+  });
+
+  const oldDone = point('Old done');
+  store.updatePoint(oldDone.id, {
+    status: 'done',
+    conclusion: { summary: 'Old summary', artifacts: [], highlights: [], updatedAt: iso(180), source: 'agent_commit' },
+  });
+
+  // Goal 2 (archived): must be excluded from GET /api/inbox.
+  const archivedGoal = store.createGoal({ title: 'Archived goal', cwd: store.dataDir });
+  const archivedTask = store.createTask({ goalId: archivedGoal.id, title: 'Main' });
+  const archivedFailed = store.createPoint({
+    goalId: archivedGoal.id, taskId: archivedTask.id, title: 'Archived failed', prompt: 'p', harness: 'codex',
+  }).point;
+  store.updatePoint(archivedFailed.id, { status: 'failed' });
+  store.updateGoal(archivedGoal.id, { archived: true });
+
+  // Goal 3 (unarchived): single recent done point.
+  const secondGoal = store.createGoal({ title: 'Second active goal', cwd: store.dataDir });
+  const secondTask = store.createTask({ goalId: secondGoal.id, title: 'Main' });
+  const secondDone = store.createPoint({
+    goalId: secondGoal.id, taskId: secondTask.id, title: 'Second done', prompt: 'p', harness: 'codex',
+  }).point;
+  store.updatePoint(secondDone.id, {
+    status: 'done',
+    conclusion: { summary: 'Done in goal 2', artifacts: [], highlights: [], updatedAt: iso(2), source: 'agent_commit' },
+  });
+
+  const inbox = await request('GET', 'inbox');
+  const goalIds = inbox.goals.map((g: { goal: { id: string } }) => g.goal.id);
+  assert.equal(goalIds.includes(archivedGoal.id), false);
+  assert.equal(goalIds.includes(goalId), true);
+  assert.equal(goalIds.includes(secondGoal.id), true);
+
+  const g1 = inbox.goals.find((g: { goal: { id: string } }) => g.goal.id === goalId);
+  assert.deepEqual(
+    g1.items.map((item: { point: { status: string; title: string } }) => `${item.point.status}:${item.point.title}`),
+    ['needs_human:Due gate', 'failed:Failed task', 'done:Recent frontier'],
+  );
+  const gateItem = g1.items[0];
+  assert.ok(gateItem.point.questionId);
+  assert.deepEqual(gateItem.inputs.map((p: { id: string }) => p.id), [upstream.id]);
+  assert.equal(gateItem.downstreamCount, 2); // downstream + futureGate
+
+  const failedItem = g1.items[1];
+  assert.equal(failedItem.latestRun?.error, 'Boom line 1\nline 2');
+  assert.equal('compiledPrompt' in failedItem.latestRun, false);
+
+  const g2 = inbox.goals.find((g: { goal: { id: string } }) => g.goal.id === secondGoal.id);
+  assert.deepEqual(
+    g2.items.map((item: { point: { status: string; title: string } }) => `${item.point.status}:${item.point.title}`),
+    ['done:Second done'],
+  );
+});
+
