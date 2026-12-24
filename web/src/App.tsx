@@ -1021,7 +1021,9 @@ export function App() {
       } : prev);
       refreshInbox.current?.(goal.id);
       void refreshGraph(goal.id, { silent: true });
-      if (res.point.status === 'stale') {
+      if (res.replyOutdated) {
+        pushToast(tr('这段文字已过时，未采用。较新的修改已保留，请检查后重跑此探索点。'), 'warning');
+      } else if (res.point.status === 'stale') {
         pushToast(tr('决定已保存，但上游内容已变更，下游不会继续。请检查后重跑此探索点。'), 'warning');
       } else if (res.staledPointIds.length > 0) {
         pushToast(

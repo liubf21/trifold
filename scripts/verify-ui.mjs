@@ -2573,6 +2573,7 @@ function createPageChecks(fixture, width, height) {
     let live = false;
     let releaseAnswer = null;
     let reviewed;
+    let outdatedReply = false;
     let savedPrompt;
     let mockAutoAdvance;
     const goalUrl = '/api/goals/' + fixture.session.goalId;
@@ -2614,7 +2615,7 @@ function createPageChecks(fixture, width, height) {
         await new Promise(resolve => { releaseAnswer = resolve; });
         live = false;
       }
-      return Response.json({ point: reviewed ?? { status: 'done' }, staledPointIds: [] });
+      return Response.json({ point: reviewed ?? { status: 'done' }, staledPointIds: [], ...(outdatedReply && { replyOutdated: true }) });
     };
     try {
       setVal($('#drawer-prompt'), 'Unsaved changes');
@@ -2711,8 +2712,10 @@ function createPageChecks(fixture, width, height) {
       await audit('reply confirmation', () => !!find('.tf-decision-question', 'Draft text') && all(actions).length === 2);
       for (const [i, label] of ['采用这段文字', '继续执行并给出最终回复'].entries()) {
         const before = requests.length;
+        outdatedReply = i === 0;
         await click(actions, label);
         await wait(() => requests.length > before && !$(actions + ':disabled'), label);
+        if (outdatedReply) await wait(() => find('.tf-toast', '这段文字已过时，未采用'), 'say that the outdated text was not used');
         check(requests[before].answer === options[i] && requests[before].rerunPoint === Boolean(i), 'wrong confirmation action');
       }
     } finally { Object.assign(window, { fetch, confirm }); }

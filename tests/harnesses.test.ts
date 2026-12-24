@@ -2326,6 +2326,9 @@ const { TRIFOLD_API_URL, TRIFOLD_POINT_ID, TRIFOLD_RUN_ID } = process.env;
   const result = (response: string) => ({ event: 'result', result: { status: 'SUCCESS', response } });
   for (const [name, harness, rows] of [
     ['AGY recap with changed whitespace', 'agy', [...refused.slice(0, -1), result('Reading  the diff.')]],
+    ['AGY recap without the line break', 'agy', [agyInit, say(1, '正在检查\n代码'), ...refused.slice(5, -1), result('正在检查代码')]],
+    ['AGY recap of only the last messages, reflowed', 'agy', [agyInit, say(1, 'Reading.'), say(2, 'Checking\nthe code.'), say(3, 'Wait.'), ...refused.slice(5, -1),
+      result('Checking the code. Wait.')]],
     ['AGY recap of several messages', 'agy', [agyInit, say(1, 'Reading.'), say(2, 'Checking.'), ...refused.slice(5, -1), result('Reading. Checking.')]],
     ['AGY recap across tool calls', 'agy', [agyInit, say(1, 'Reading.'), agyTool(2, 'ACTIVE'), agyTool(2, 'DONE'), say(3, 'Checking.'), ...refused.slice(5, -1),
       result('Reading. Checking.')]],
@@ -2354,6 +2357,9 @@ const { TRIFOLD_API_URL, TRIFOLD_POINT_ID, TRIFOLD_RUN_ID } = process.env;
     assert.deepEqual([streamed.point.status, streamed.point.conclusion?.summary], ['done', 'Approved.']);
     const unstreamed = await runCase('agy', [...steps, result('Reading. Checking. Approved.')]);
     assert.deepEqual([unstreamed.point.status, unstreamed.point.conclusion?.summary], ['done', 'Reading. Checking. Approved.']);
+    // Every part of the reply is kept when the recap also reflows it.
+    const parts = await runCase('agy', [...steps, say(4, 'Approved,\nwith'), say(5, 'one note.'), result('Reading. Checking. Approved, with one note.')]);
+    assert.deepEqual([parts.point.status, parts.point.conclusion?.summary], ['done', 'Approved,\nwith\none note.']);
   });
   await t.test('late tool results do not split an answer', async () => {
     const { point } = await runCase('agy', [agyInit, say(1, 'Checking.'), agyTool(2, 'ACTIVE'), say(3, 'Blocked.'),
@@ -2387,11 +2393,22 @@ const { TRIFOLD_API_URL, TRIFOLD_POINT_ID, TRIFOLD_RUN_ID } = process.env;
     const { events } = await runCase('agy', refused);
     assert.ok(events.some(e => e.kind === 'graph_op' && e.title.endsWith('(ask-human)')));
   });
+  const trifold = async (...args: string[]) => (await promisify(execFile)(process.execPath, ['bin/trifold.mjs', ...args], {
+    env: { TRIFOLD_API_URL: apiUrl, TRIFOLD_GOAL_ID: goalId },
+  })).stdout;
+  const cli = async (...args: string[]) => JSON.parse(await trifold(...args, '--json'));
+  await t.test('CLI says when an outdated text was not used', async () => {
+    const { point } = await runCase('codex', progress);
+    store.updatePoint(point.id, { prompt: 'Newer brief', bumpVersion: true });
+    const status = await cli('status', '--goal', goalId);
+    const q = status.needsHuman.find((item: { id: string }) => item.id === point.id);
+    const said = await trifold('answer', point.id, '--question-id', q.questionId, '--text', q.options[0]);
+    assert.match(said, /was outdated, so it was not used\. The newer edit was kept/);
+    assert.doesNotMatch(said, /Recorded the answer/);
+    assert.equal(store.getPoint(point.id)?.conclusion, null);
+  });
   await t.test('CLI accept does not rerun', async () => {
     const { point } = await runCase('codex', progress);
-    const cli = async (...args: string[]) => JSON.parse((await promisify(execFile)(process.execPath, ['bin/trifold.mjs', ...args, '--json'], {
-      env: { TRIFOLD_API_URL: apiUrl, TRIFOLD_GOAL_ID: goalId },
-    })).stdout);
     const status = await cli('status', '--goal', goalId);
     const q = status.needsHuman.find((item: { id: string }) => item.id === point.id);
     await cli('answer', point.id, '--question-id', q.questionId, '--text', q.options[0]);
@@ -2447,7 +2464,8 @@ console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_messag
       const res = await answer(point.id, { answer: pending.pendingQuestion!.options[0] });
       assert.equal(res.status, 200);
       // The newer edit stays, so nothing was revised: no new version, and nothing after it is outdated again.
-      assert.deepEqual((await res.json()).staledPointIds, []);
+      const { staledPointIds, replyOutdated } = await res.json();
+      assert.deepEqual([staledPointIds, replyOutdated], [[], true]);
       const kept = store.getPoint(point.id)!;
       assert.deepEqual([kept.status, kept.version, kept.pendingQuestion], ['stale', pending.version, null]);
       assert.deepEqual(kept.conclusion, conclusion);

@@ -1875,6 +1875,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             }
           }
           let staledPointIds: string[] = [];
+          let replyOutdated = false;
           const applyAnswer = () => store.transaction(() => {
             // A decision can change during SSH preflight.
             const existing = openGate();
@@ -1898,13 +1899,13 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
                 summary: confirmation, artifacts: [], highlights: [], updatedAt: now, source: 'stream_extract',
               });
               // Never overwrite a newer edit with an answer to an older version. Nothing is saved then, so nothing is revised.
-              const outdated = existing.version !== askingRun.pointVersion;
-              if (outdated) {
+              replyOutdated = existing.version !== askingRun.pointVersion;
+              if (replyOutdated) {
                 delete patch.conclusion;
                 patch.bumpVersion = false;
               }
               const point = store.updatePointRuntime(pointId, patch)!;
-              if (!outdated) staledPointIds = propagateStale(store, pointId, `Updated: ${point.title} (v${point.version})`);
+              if (!replyOutdated) staledPointIds = propagateStale(store, pointId, `Updated: ${point.title} (v${point.version})`);
               return { point, answer: record };
             }
             // A decision about old inputs is kept but must not release later work.
@@ -1961,7 +1962,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           }
 
           eventBus.publish({ type: 'graph.changed', goalId: selected.goalId, pointId });
-          sendJson(res, 200, { point: store.getPoint(pointId), staledPointIds, run });
+          sendJson(res, 200, { point: store.getPoint(pointId), staledPointIds, run, replyOutdated: replyOutdated || undefined });
           return;
         }
 

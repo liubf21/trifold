@@ -140,6 +140,7 @@ export const english = {
   '已保存决定，本分支已结束': 'Decision saved. This branch has ended.',
   '已确认决定并继续执行': 'Decision saved and run started',
   '已确认决定，{0} 个下游探索点需要重跑': 'Decision saved · Downstream points to rerun: {0}',
+  '这段文字已过时，未采用。较新的修改已保留，请检查后重跑此探索点。': 'This text was outdated, so it was not used. Your newer edit was kept. Check it, then run this step again.',
   '决定已保存，但上游内容已变更，下游不会继续。请检查后重跑此探索点。': 'Decision saved, but the inputs of this step have changed, so later steps will not continue. Check it, then run this step again.',
   '上游尚未完成': 'Unfinished inputs',
   '仍要运行': 'Run anyway',

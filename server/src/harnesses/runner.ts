@@ -505,11 +505,10 @@ function matchJoined(parts: string[], target: string): ((slice: string[]) => str
       return slice => slice.map(part => part.trim()).filter(Boolean).join(sep);
     }
   }
-  // Same words, other whitespace: a CLI may join its messages with spaces, or reflow them.
-  const words = (text: string) => text.replace(/\s+/g, '');
-  if (words(target) === words(raw.join(''))) return slice => slice.map(part => part.trim()).filter(Boolean).join('\n');
   return null;
 }
+
+const unspaced = (text: string) => text.replace(/\s+/g, '');
 
 function stream(args: Invocation, markFirstEvent: () => void) {
   const pending = new Map<number, { event: Event; messageIndex?: number }>();
@@ -521,6 +520,7 @@ function stream(args: Invocation, markFirstEvent: () => void) {
   let turnEnded = false;
   // Only a tool call that starts after the text counts: one that started earlier can finish while the reply is written.
   let answered = false;
+  /** DSH shortened a block of this turn, so only its final frame has the full text. */
   let truncated = false;
   const activeTools = new Set<string | number>();
   let anonymousTools = 0;
@@ -539,7 +539,10 @@ function stream(args: Invocation, markFirstEvent: () => void) {
     if (text.trim()) {
       lastNonBlank = index;
       answered = true;
-      if (turnEnded) turnStart = index;
+      if (turnEnded) {
+        turnStart = index;
+        truncated = false;
+      }
       turnEnded = false;
     }
     return index;
@@ -575,6 +578,15 @@ function stream(args: Invocation, markFirstEvent: () => void) {
         const joined = joiner(turn);
         if (joined.trim()) result.message = joined;
       }
+      return true;
+    }
+    // A CLI may also join its messages with spaces, or reflow them. The same characters say nothing new.
+    const target = unspaced(trimmed);
+    for (let i = messages.length - 1, tail = ''; i >= 0 && tail.length < target.length; i--) {
+      tail = unspaced(messages[i]) + tail;
+      if (tail !== target) continue;
+      // Text from before this turn is progress, not part of the reply.
+      result.message = args.planning || i >= turnStart ? text : turn.map(part => part.trim()).filter(Boolean).join('\n');
       return true;
     }
     return false;
@@ -668,13 +680,12 @@ function stream(args: Invocation, markFirstEvent: () => void) {
     for (const e of frame.events) {
       if (trackMessages && isFinal && e.kind === 'message' && dedupeFinal(e.text)) continue;
       if (e.kind === 'message' && e.text.trim()) {
-        // A lossless DSH final or a reformatted recap can repeat pre-tool text.
-        const recap = trackMessages && isFinal && !answered && (truncated ||
-          result.message.trim().replace(/\s+/g, ' ') === e.text.trim().replace(/\s+/g, ' '));
+        // The full text of a shortened turn matches nothing said before, but it is no new reply either.
+        const restored = isFinal && !answered && truncated;
         emit(e);
         if (!trackMessages) answered = isFinal;
-        else if (recap) answered = false;
-        truncated = Boolean(e.truncated);
+        else if (restored) answered = false;
+        truncated ||= Boolean(e.truncated);
       } else emit(e);
       if (frame.subagent) continue;
       const id = frame.toolId;
