@@ -111,12 +111,13 @@ const facts = memo(run => {
   const point = points.get(run.pointId);
   const asked = stored(point?.pendingQuestion, 'pendingQuestion')?.runId === run.id ||
     !!stored(point?.decisions, 'decisions')?.some(d => d?.runId === run.id);
-  const result = { conclusions: [], reply: null, replyBeforeTool: false, committed: null, asked, active: false, inheritedFrom: null, reads: new Set() };
+  const result = { conclusions: [], finals: [], reply: null, replyBeforeTool: false, committed: null, asked, active: false, inheritedFrom: null, reads: new Set() };
   const turn = [];
   const firstSaid = new Map();
   let lastTool = -1;
   for (const e of events) {
-    if (['message', 'thinking', 'tool_call', 'tool_result', 'usage'].includes(e.kind)) result.active = true;
+    // Before its first request a Run logs nothing but its launch and an error. A turn that started may have sent one.
+    if (e.kind !== 'error' && !(e.kind === 'system' && e.targetPointId)) result.active = true;
     if (e.kind === 'tool_call' || e.kind === 'tool_result') turn.length = 0;
     if (e.kind === 'tool_call') lastTool = e.index;
     if (e.kind === 'cross_read' && time(e.timestamp) >= time(run.startedAt) && time(e.timestamp) <= time(run.endedAt)) result.reads.add(e.targetPointId);
@@ -134,15 +135,15 @@ const facts = memo(run => {
       result.conclusions.push(result.committed);
     }
   }
-  if (result.reply) {
-    // The server stores the reply as the conclusion only when the Run ended well and had not committed or asked.
-    if (run.status === 'done' && !result.committed && !result.asked && run.model !== 'native') {
-      result.conclusions.push(result.reply);
-      // A deduplicated final message can join multiple blocks. Only use it if the card matches.
-      if (run.harness !== 'codex' && turn.length > 1) {
-        for (const sep of ['', ' ']) result.conclusions.push({ at: result.reply.at, text: flat(turn.join(sep)) });
-      }
-    }
+  // What the server may have stored as the conclusion. Codex keeps its last message. The others can keep the last one or
+  // all of the last turn, which the log does not tell apart, unless the Point still has what this Run stored.
+  if (result.committed) result.finals = [result.committed.text];
+  else if (result.reply) {
+    const kept = stored(point?.conclusion, 'conclusion');
+    result.finals = run.harness === 'codex' || turn.length < 2 ? [result.reply.text] : [...new Set([...turn, turn.join(''), turn.join(' ')].map(flat))];
+    if (kept?.updatedAt === run.endedAt && result.finals.includes(flat(String(kept.summary)))) result.finals = [flat(kept.summary)];
+    // It does so only when the Run ended well and had not committed or asked.
+    if (run.status === 'done' && !result.asked && run.model !== 'native') result.conclusions.push(...result.finals.map(text => ({ at: result.reply.at, text })));
     // Some harnesses repeat the last text as the final reply, so compare the first time it was said.
     result.replyBeforeTool = firstSaid.get(result.reply.text) < lastTool;
   }
@@ -249,17 +250,24 @@ const earlierInSession = memo(run => {
   return earlier(runsIn.get(session));
 });
 
+/**
+ * The requests of a session itself. A Codex fork can copy the counts of the session it came from, under new times. A copy is
+ * known by its running total: without totals, none of the counts is certain. null: the source cannot be read.
+ */
+const ownRequests = memo(run => {
+  const list = sessionRequests(run);
+  const fork = run.harness === 'codex' && [run, ...(runsIn.get(run.nativeSessionId) ?? [])].find(r => r.harness === 'codex' && r.sessionStrategy === 'fork_upstream');
+  if (!list || !fork) return list;
+  const source = earlierInSession(fork).findLast(sessionPath), copied = source && sessionRequests(source)?.filter(r => r.at <= time(fork.startedAt));
+  if (!copied) return null;
+  const ids = new Set(copied.map(r => r.id).filter(Boolean)), nameless = copied.some(r => !r.id && r.context !== null);
+  return list.filter(r => !ids.has(r.id)).map(r => (nameless && !r.id ? { ...r, context: null } : r));
+});
+
 /** The first request of a Run, or null when it cannot be told. */
 function firstRequest(run) {
-  let list = sessionRequests(run);
+  const list = run.sessionStrategy === 'fork_upstream' ? ownRequests(run) : sessionRequests(run);
   if (!list || !Number.isFinite(time(run.endedAt))) return null;
-  if (run.harness === 'codex' && run.sessionStrategy === 'fork_upstream') {
-    // A Codex fork can copy the counts of the session it came from, under new times.
-    const source = earlierInSession(run).findLast(sessionPath), theirs = source && sessionRequests(source);
-    if (!theirs) return null;
-    const copied = new Set(theirs.filter(r => r.id && r.at <= time(run.startedAt)).map(r => r.id));
-    list = list.filter(r => !copied.has(r.id));
-  }
   const from = begins(run), i = list.findIndex(r => r.at >= from && r.at <= time(run.endedAt));
   // An undated line right before it could have been the first one.
   if (i < 0 || list[i].context === null || Number.isNaN(list[i - 1]?.at)) return null;
@@ -268,19 +276,19 @@ function firstRequest(run) {
   return list[i];
 }
 
-/** Whether a Run is known to have sent no request: an import, or one whose log shows that it failed before that. */
+/** Whether a Run is known to have sent no request: an import, or one whose log holds only its launch and an error. */
 const silent = run => run.model === 'native' || (run.status !== 'done' && facts(run)?.active === false);
 
 /** The last request in the session before a Run continued or forked it, or null when it cannot be told. */
 function requestBefore(run) {
   const forked = run.sessionStrategy === 'fork_upstream', earlier = earlierInSession(run);
-  const source = forked ? earlier.findLast(sessionPath) : run, list = source && sessionRequests(source);
+  const source = forked ? earlier.findLast(sessionPath) : run, list = source && ownRequests(source);
   if (!list) return null;
   const i = list.findLastIndex(r => forked ? r.at <= time(run.startedAt) : r.at < begins(run));
   // An undated line right after it could have been the last one.
   if (i < 0 || list[i].context === null || Number.isNaN(list[i + 1]?.at)) return null;
-  // A Run since then left no request in the file, but did not certainly send none.
-  return earlier.some(r => begins(r) > list[i].at && !silent(r)) ? null : list[i];
+  // A later Run can have sent a request that left no record, and so can one that was cut off after this request.
+  return earlier.some(r => !silent(r) && (begins(r) > list[i].at || (r.status !== 'done' && !(time(r.endedAt) < list[i].at)))) ? null : list[i];
 }
 
 const HOUR = 3_600_000;
@@ -311,8 +319,9 @@ function held(card, text) {
   if (start < 0) return null;
   const rest = body.slice(start + 3), closes = tail => !tail || tail.startsWith(' | ');
   if (rest.startsWith(text) && closes(rest.slice(text.length))) return { delivered: text.length, end: text.length };
-  // A plain cut ends before metadata. Only a spaced separator can introduce a retained tail.
-  for (let cut = rest.indexOf('…'); cut >= 0; cut = rest.indexOf('…', cut + 1)) {
+  // A plain cut ends before metadata. Only a spaced separator can introduce a retained tail. The text can have a "…" of its
+  // own before the cut, so start from the last one.
+  for (let cut = rest.lastIndexOf('…'); cut >= 0; cut = cut && rest.lastIndexOf('…', cut - 1)) {
     const after = rest.slice(cut + 1);
     if (cut < text.length && closes(after) && text.startsWith(rest.slice(0, cut))) return { delivered: cut, end: 0 };
     if (rest[cut - 1] !== ' ' || !after.startsWith(' ')) continue;
@@ -327,19 +336,21 @@ function held(card, text) {
 
 /**
  * The upstream conclusion a card was made from. The opening alone does not settle that: two versions can start alike. It is
- * the current conclusion if that is older than the Run, or the one that made the version the Run was given. Any other text
- * counts only when the card holds all of it.
+ * the conclusion that made the version the Run was given, or the current one if nothing has changed since. Any other text
+ * counts only when the card holds all of it. null: none of them, or more than one.
  */
 function originalOf(pointId, card, run, version) {
+  const point = points.get(pointId), current = stored(point?.conclusion, 'conclusion');
   const texts = (runsOf.get(pointId) ?? []).flatMap(r => (facts(r)?.conclusions ?? [])
-    .map(c => ({ ...c, certain: r.pointVersion > 0 && r.pointVersion + 1 === version })));
-  const current = stored(points.get(pointId)?.conclusion, 'conclusion');
-  if (typeof current?.summary === 'string') texts.push({ at: current.updatedAt, text: flat(current.summary), certain: true });
-  for (const { text, certain } of texts.filter(c => c.text && time(c.at) <= time(run.startedAt)).sort((a, b) => time(b.at) - time(a.at))) {
-    const part = held(card, text);
-    if (part && (certain || part.delivered === text.length)) return { ...part, length: text.length };
-  }
-  return null;
+    .map(c => ({ ...c, made: r.pointVersion > 0 && r.pointVersion + 1 === version }))).filter(c => c.text && time(c.at) <= time(run.startedAt));
+  const kept = typeof current?.summary === 'string' ? flat(current.summary) : '';
+  // The caller of the API can set the time of an edit, so a Run that made this very version outweighs it.
+  const sure = kept && point.version === version ? [kept] : texts.some(c => c.made) ? texts.filter(c => c.made).map(c => c.text)
+    : kept && time(current.updatedAt) <= time(run.startedAt) ? [kept] : [];
+  const fits = list => [...new Set(list)].map(text => ({ ...held(card, text), length: text.length })).filter(c => c.delivered !== undefined);
+  const found = fits(sure);
+  if (found.length) return found.length === 1 ? found[0] : null;
+  return fits([...texts.map(c => c.text), kept]).find(c => c.delivered === c.length) ?? null;
 }
 
 // "decision/inline" cards are left out: those upstreams have no session, so nothing could be read back.
@@ -347,14 +358,15 @@ const cards = runs.flatMap(run => {
   const upstreams = stored(run.upstreamVersions, 'upstreamVersions') ?? {}, known = Object.keys(upstreams).length > 0, inherited = inheritedPoint(run);
   // Only Runs from before strategies were recorded can have cards without upstream versions.
   if (!known && run.sessionStrategy) return [];
-  // Cards have their own heading after the brief, which can quote one.
-  const prompt = run.compiledPrompt.split(/\n\nRecovery: run r_\w+ /, 1)[0];
+  // Cards have their own heading after the brief. The brief, a card or an error in the recovery note can quote another one.
+  const failed = runsOf.get(run.pointId).filter(r => r.status === 'failed' || r.status === 'interrupted').map(r => `\n\nRecovery: run ${r.id} `);
+  const recovery = Math.min(...failed.map(note => run.compiledPrompt.indexOf(note)).filter(i => i >= 0), run.compiledPrompt.length);
+  const prompt = run.compiledPrompt.slice(0, recovery);
   const heading = run.sessionStrategy === 'resume_self' ? /^(?:Updated\/new upstream points .*L0 cards \(evidence|Additional upstream points \()/gm
-    : /^(?:.*L0 cards \(evidence|Additional upstream points \()/gm;
+    : /^(?:(?:Upstream|Direct|Updated)[^|\n]*L0 cards \(evidence|Additional upstream points \()/gm;
   const start = [...prompt.matchAll(heading)].at(-1)?.index;
   if (start === undefined) return [];
-  const section = prompt.slice(start).split('\n\n', 1)[0];
-  const lines = new Map([...section.matchAll(/^upstream \| (p_\w+) \| (.*)$/gm)].map(match => [match[1], match[2]]));
+  const lines = new Map([...prompt.slice(start).matchAll(/^upstream \| (p_\w+) \| (.*)$/gm)].map(match => [match[1], match[2]]));
   // Resume only sends versions that changed since this Point last finished in the same session.
   const previous = run.sessionStrategy === 'resume_self' && run.nativeSessionId
     ? runsOf.get(run.pointId).findLast(r => r.status === 'done' && r.nativeSessionId === run.nativeSessionId && time(r.startedAt) < time(run.startedAt))
@@ -385,6 +397,16 @@ const byStrategy = summary => [...groups(cards, ['strategy']), [{ strategy: 'all
 const cut = cards.filter(c => c.truncated), whole = cards.filter(c => c.truncated === false);
 
 const finished = runs.filter(r => r.status === 'done');
+/** Why a person should check the result of a completed Run. `reason` is null when nothing is wrong. null: it cannot be told. */
+const checked = finished.map(run => {
+  const log = facts(run);
+  if (!log) return null;
+  const texts = log.finals.length ? log.finals : [''], text = texts[0];
+  const reasons = new Set(log.asked ? [null] : texts.map(t => !t ? 'no reply'
+    : !log.committed && log.replyBeforeTool ? 'written before last tool call' : t.length < 120 ? 'short' : null));
+  return reasons.size > 1 ? null : { runId: run.id, harness: run.harness, reason: [...reasons][0], length: text.length,
+    point: points.get(run.pointId)?.title ?? run.pointId, text: text.slice(0, 120) };
+});
 const freshRuns = runs.filter(r => r.sessionStrategy === 'fresh');
 const report = {
   filter: { since: values.since ?? null, until: values.until ?? null, goal: values.goal ?? null },
@@ -414,15 +436,7 @@ const report = {
       complete: all.length, completeRead: count(all, c => c.readBack), unknown: rows.length - known.length };
   }),
   emptyConclusions: {
-    completedRuns: finished.length, unknown: count(finished, r => !facts(r)),
-    candidates: finished.flatMap(run => {
-      const log = facts(run);
-      if (!log || log.asked) return [];
-      const text = (log.committed ?? log.reply)?.text ?? '';
-      const reason = !text ? 'no reply' : !log.committed && log.replyBeforeTool ? 'written before last tool call' : text.length < 120 ? 'short' : null;
-      return reason ? [{ runId: run.id, harness: run.harness, reason, length: text.length,
-        point: points.get(run.pointId)?.title ?? run.pointId, text: text.slice(0, 120) }] : [];
-    }),
+    completedRuns: finished.length, unknown: count(checked, c => c === null), candidates: checked.filter(c => c?.reason),
   },
   freshReasons: { freshRuns: freshRuns.length, ...Object.fromEntries([...FRESH_REASONS, null].map(reason =>
     [reason ?? 'unknown', count(freshRuns, r => (FRESH_REASONS.includes(r.freshReason) ? r.freshReason : null) === reason)])) },
