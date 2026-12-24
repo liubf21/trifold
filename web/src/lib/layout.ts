@@ -13,6 +13,7 @@ import type {
 } from '../../../shared/types.ts';
 
 import { routeEdges } from './edges.ts';
+import type { FoldSummary, GraphFoldProjection } from './graph-fold.ts';
 
 export const NODE_WIDTH = 250;
 export const NODE_HEIGHT = 122;
@@ -21,6 +22,7 @@ export const ROW_GAP = 25;
 export const LANE_PADDING_X = 24;
 export const LANE_PADDING_TOP = 64;
 export const LANE_HEADER_HEIGHT = 44;
+export const COLLAPSED_LANE_WIDTH = 560;
 export const BADGE_CLEARANCE = 23;
 export const LANE_PADDING_BOTTOM = 24;
 export const LANE_GAP = 21;
@@ -28,6 +30,8 @@ export const CANVAS_PAD = 22;
 
 export interface LayoutNode {
   point: Point;
+  /** Present only on a deck, counting its hidden descendants, not the card itself. */
+  foldSummary?: FoldSummary;
   taskId: string;
   col: number;
   rowInCol: number;
@@ -48,12 +52,17 @@ export interface LayoutLane {
   height: number;
   pointCount: number;
   doneCount: number;
+  collapsed?: boolean;
+  treeCount?: number;
+  foldSummary?: FoldSummary;
 }
 
 export interface LayoutEdge {
   edge: Edge;
   path: string;
   crossReadCount: number;
+  /** Drawing endpoints stand in for hidden Points; not a direct dependency or read. */
+  proxied?: boolean;
   /** Cross-Task edge whose target lies in the same or an earlier column; collapsed into a badge until focused. */
   crossTaskReturn?: boolean;
 }
@@ -94,7 +103,7 @@ export interface FocusLineage {
  * Honest liveness from observation: a stored 'running' status without an
  * observed live run ID is never animated as active execution.
  */
-export function isPointLive(point: Point, liveRunIds: string[]): boolean {
+export function isPointLive(point: Point, liveRunIds: readonly string[]): boolean {
   return Boolean(point.activeRunId && liveRunIds.includes(point.activeRunId));
 }
 
@@ -449,6 +458,10 @@ function buildCrossReadArcPath(from: LayoutNode, to: LayoutNode): {
   };
 }
 
+export function comparePointOrder(a: Point, b: Point): number {
+  return a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id);
+}
+
 /**
  * Deterministic topological layered DAG layout grouped into Task swimlanes.
  */
@@ -458,25 +471,14 @@ export function computeGraphLayout(
   edges: Edge[],
   crossReads: CrossReadRecord[],
   archivedInputs: ReadonlyMap<string, Point[]>,
+  foldProjection?: GraphFoldProjection,
 ): GraphLayout {
   const sortedTasks = [...tasks].sort((a, b) => {
     if (a.position !== b.position) return a.position - b.position;
     return a.createdAt.localeCompare(b.createdAt);
   });
 
-  const taskRank = new Map<string, number>();
-  sortedTasks.forEach((t, idx) => taskRank.set(t.id, idx));
-
   const pointById = new Map(points.map((p) => [p.id, p]));
-  const deterministicCompare = (a: Point, b: Point): number => {
-    const ra = taskRank.get(a.taskId) ?? Number.MAX_SAFE_INTEGER;
-    const rb = taskRank.get(b.taskId) ?? Number.MAX_SAFE_INTEGER;
-    if (ra !== rb) return ra - rb;
-    const timeCmp = a.createdAt.localeCompare(b.createdAt);
-    if (timeCmp !== 0) return timeCmp;
-    return a.id.localeCompare(b.id);
-  };
-
   const seenEdgePairs = new Set<string>();
   const uniqueEdges: Edge[] = [];
   for (const e of edges) {
@@ -511,7 +513,7 @@ export function computeGraphLayout(
   const bucketByTaskId = new Map(laneBuckets.map((b) => [b.taskId, b]));
   const orphanPoints: Point[] = [];
 
-  for (const p of [...points].sort(deterministicCompare)) {
+  for (const p of points) {
     const bucket = bucketByTaskId.get(p.taskId);
     if (bucket) bucket.points.push(p);
     else orphanPoints.push(p);
@@ -527,9 +529,22 @@ export function computeGraphLayout(
     });
   }
 
+  // Keep full-lane totals (including the virtual bucket), but lay out only visible cards.
+  const visibleBuckets = laneBuckets.map(bucket => {
+    const summary = foldProjection?.taskFoldSummaries.get(bucket.taskId);
+    const visible = foldProjection ? bucket.points.filter(p => foldProjection.visiblePointIds.has(p.id)) : bucket.points;
+    return {
+      ...bucket,
+      points: visible.sort(comparePointOrder),
+      pointCount: summary?.total ?? bucket.points.length,
+      doneCount: summary?.done ?? bucket.points.filter(p => p.status === 'done').length,
+      summary,
+    };
+  });
+
   // Index each point's assigned bucket key so in-Task edges can be grouped in O(E).
   const bucketKeyByPointId = new Map<string, string>();
-  for (const bucket of laneBuckets) {
+  for (const bucket of visibleBuckets) {
     for (const p of bucket.points) {
       bucketKeyByPointId.set(p.id, bucket.taskId);
     }
@@ -547,7 +562,7 @@ export function computeGraphLayout(
   // Cross-Task edges do not push a lane right; backward/same-column cross-Task edges are allowed.
   const depth = new Map<string, number>();
   let maxCol = 0;
-  const lanePlans = laneBuckets.map((bucket) => {
+  const lanePlans = visibleBuckets.map((bucket) => {
     const inDegree = new Map<string, number>();
     const outgoing = new Map<string, string[]>();
     const incoming = new Map<string, string[]>();
@@ -562,7 +577,7 @@ export function computeGraphLayout(
       inDegree.set(e.toPointId, (inDegree.get(e.toPointId) ?? 0) + 1);
     }
 
-    // Kahn's topological order breaking ties by creation order (deterministicCompare),
+    // Kahn's topological order breaking ties by creation order (comparePointOrder),
     // so appending a newer node never shifts already-placed nodes' rows.
     const ready = bucket.points.filter((p) => (inDegree.get(p.id) ?? 0) === 0);
     for (const p of ready) depth.set(p.id, 0);
@@ -572,7 +587,7 @@ export function computeGraphLayout(
     while (ready.length > 0) {
       let bestIdx = 0;
       for (let i = 1; i < ready.length; i++) {
-        if (deterministicCompare(ready[i]!, ready[bestIdx]!) < 0) bestIdx = i;
+        if (comparePointOrder(ready[i]!, ready[bestIdx]!) < 0) bestIdx = i;
       }
       const cur = ready.splice(bestIdx, 1)[0]!;
       if (visited.has(cur.id)) continue;
@@ -673,8 +688,11 @@ export function computeGraphLayout(
       bucket.points.length === 0
         ? 64
         : rowCount * NODE_HEIGHT + Math.max(0, rowCount - 1) * ROW_GAP;
-    const laneHeight = LANE_PADDING_TOP + contentHeight + LANE_PADDING_BOTTOM;
-    const laneWidth = columnX[laneMaxCol]! - CANVAS_PAD + NODE_WIDTH + LANE_PADDING_X;
+    const collapsed = foldProjection?.collapsedTaskIds.has(bucket.taskId);
+    const laneHeight = collapsed ? LANE_HEADER_HEIGHT : LANE_PADDING_TOP + contentHeight + LANE_PADDING_BOTTOM;
+    const gridWidth = columnX[laneMaxCol]! - CANVAS_PAD + NODE_WIDTH + LANE_PADDING_X;
+    const laneWidth = collapsed ? Math.max(COLLAPSED_LANE_WIDTH, gridWidth) : gridWidth;
+    maxLaneWidth = Math.max(maxLaneWidth, laneWidth);
     const laneY = cursorY;
     cursorY += laneHeight + LANE_GAP;
 
@@ -687,8 +705,9 @@ export function computeGraphLayout(
       y: laneY,
       width: laneWidth,
       height: laneHeight,
-      pointCount: bucket.points.length,
-      doneCount: bucket.points.filter((p) => p.status === 'done').length,
+      pointCount: bucket.pointCount,
+      doneCount: bucket.doneCount,
+      ...(collapsed && { collapsed, treeCount: foldProjection?.treeCountByTask.get(bucket.taskId), foldSummary: bucket.summary }),
     });
 
     const orderedNodes = [...bucket.points].sort((a, b) => {
@@ -699,8 +718,10 @@ export function computeGraphLayout(
     for (const point of orderedNodes) {
       const col = depth.get(point.id) ?? 0;
       const row = rowByPoint.get(point.id) ?? 0;
+      const foldSummary = foldProjection?.nodeFoldSummaries.get(point.id);
       const node: LayoutNode = {
         point,
+        ...(foldSummary && { foldSummary }),
         taskId: bucket.taskId,
         col,
         rowInCol: row,
@@ -729,10 +750,23 @@ export function computeGraphLayout(
 
   // ONE crisp structural edge per linked (fromPointId, toPointId) pair
   const layoutEdges: LayoutEdge[] = [];
-  const links = uniqueEdges.flatMap(edge => {
-    const from = nodesById.get(edge.fromPointId);
-    const to = nodesById.get(edge.toPointId);
-    return from && to ? [{ id: edge.id, edge, from, to }] : [];
+  const representatives = foldProjection?.hiddenRepresentativeByPointId;
+  const proxyPairs = new Set<string>();
+  const links = uniqueEdges.flatMap(original => {
+    const fromPointId = representatives?.get(original.fromPointId) ?? original.fromPointId;
+    const toPointId = representatives?.get(original.toPointId) ?? original.toPointId;
+    const from = nodesById.get(fromPointId);
+    const to = nodesById.get(toPointId);
+    if (!from || !to) return [];
+    const proxied = fromPointId !== original.fromPointId || toPointId !== original.toPointId;
+    if (proxied) {
+      const pair = `${fromPointId}=>${toPointId}`;
+      // A real link always wins. Keep proxies out of seenEdgePairs: they cannot turn a read into a linked one.
+      if (from.taskId === to.taskId || seenEdgePairs.has(pair) || proxyPairs.has(pair)) return [];
+      proxyPairs.add(pair);
+    }
+    const edge = proxied ? { ...original, fromPointId, toPointId } : original;
+    return [{ id: edge.id, edge, from, to, proxied }];
   });
   const badgedNodeIds = new Set<string>(archivedInputs.keys());
   for (const { from, to } of links) {
@@ -748,14 +782,15 @@ export function computeGraphLayout(
     columnX,
     badgedNodeIds.size ? badgedNodeIds : undefined,
   );
-  for (const { edge, from, to } of links) {
+  for (const { edge, from, to, proxied } of links) {
     const pairKey = `${edge.fromPointId}=>${edge.toPointId}`;
     const routed = routes.get(edge.id);
     const crossTaskReturn = !routed && from.taskId !== to.taskId;
     layoutEdges.push({
       edge,
       path: routed ?? (crossTaskReturn ? buildCrossTaskReturnArc(from, to) : buildEdgePath(from, to)),
-      crossReadCount: crossByPair.get(pairKey)?.length ?? 0,
+      crossReadCount: proxied ? 0 : crossByPair.get(pairKey)?.length ?? 0,
+      ...(proxied && { proxied }),
       ...(crossTaskReturn ? { crossTaskReturn: true } : {}),
     });
   }
