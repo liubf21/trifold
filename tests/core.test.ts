@@ -752,9 +752,10 @@ function event(kind: SessionEvent['kind'], text: string): Omit<SessionEvent, 'in
 }
 
 test('session previews distinguish a prompt echo from a message with the same prefix and length', t => {
+  const bus = new TrifoldEventBus();
+  t.after(() => bus.close());
   const { point, run } = fixture(t);
   const p = point('A'), r = run(p);
-  const bus = new TrifoldEventBus();
   bus.appendSessionEvent(r.eventsPath, event('user', r.compiledPrompt));
   bus.appendSessionEvent(r.eventsPath, event('user', r.compiledPrompt.slice(0, -1) + '!'));
   const view = bus.buildSessionView({ point: p, run: r, crossReads: [], level: 'slice', previewChars: 3 });
@@ -762,9 +763,14 @@ test('session previews distinguish a prompt echo from a message with the same pr
 });
 
 test('views keep cards small, index only signals, slice full matches and recover torn JSONL', t => {
+  const bus = new TrifoldEventBus();
+  const secondBus = new TrifoldEventBus();
+  t.after(() => {
+    bus.close();
+    secondBus.close();
+  });
   const { point, run } = fixture(t);
   const p = point('A'), r = run(p);
-  const bus = new TrifoldEventBus();
   const args = { point: p, run: r, crossReads: [] };
   assert.deepEqual(bus.readSessionEvents(r.eventsPath), []);
   const first = bus.appendSessionEvent(r.eventsPath, event('thinking', 'internal'));
@@ -774,7 +780,7 @@ test('views keep cards small, index only signals, slice full matches and recover
   });
   appendFileSync(r.eventsPath, '{"index":2,"text":');
   assert.deepEqual(bus.readSessionEvents(r.eventsPath), [first, tool]);
-  const next = new TrifoldEventBus().appendSessionEvent(r.eventsPath, event('message', 'ReadFile done'));
+  const next = secondBus.appendSessionEvent(r.eventsPath, event('message', 'ReadFile done'));
   assert.equal(next.index, 2);
   assert.deepEqual(bus.readSessionEvents(r.eventsPath), [first, tool, next]);
   const card = bus.buildSessionView({ ...args, level: 'card' });
@@ -801,9 +807,10 @@ test('views keep cards small, index only signals, slice full matches and recover
 });
 
 test('large UTF-8 records survive chunk boundaries; preview search uses full text and paginates matches', t => {
+  const bus = new TrifoldEventBus();
+  t.after(() => bus.close());
   const { point, run } = fixture(t);
   const p = point('A'), r = run(p);
-  const bus = new TrifoldEventBus();
   const large = bus.appendSessionEvent(r.eventsPath, event('message', '测'.repeat(50000) + ' end'));
   const titleMatch = bus.appendSessionEvent(r.eventsPath, { ...event('usage', 'small'), title: 'END' });
   appendFileSync(r.eventsPath, '\nnull\n{}\n{invalid}\n');
@@ -823,7 +830,11 @@ test('concurrent writers allocate unique contiguous session indices', async t =>
     import { TrifoldEventBus } from '${moduleUrl}';
     import { workerData } from 'node:worker_threads';
     const bus = new TrifoldEventBus();
-    for (let i = 0; i < 30; i++) bus.appendSessionEvent(workerData.path, workerData.event);
+    try {
+      for (let i = 0; i < 30; i++) bus.appendSessionEvent(workerData.path, workerData.event);
+    } finally {
+      bus.close();
+    }
   `;
   await Promise.all([1, 2, 3].map(n => new Promise<void>((resolve, reject) => {
     const worker = new Worker(code, { eval: true, workerData: { path: eventsPath, event: event('message', String(n)) } });
@@ -832,6 +843,89 @@ test('concurrent writers allocate unique contiguous session indices', async t =>
   })));
   const events = new TrifoldEventBus().readSessionEvents(eventsPath);
   assert.deepEqual(events.map(e => e.index), Array.from({ length: 90 }, (_, i) => i));
+});
+
+test('pooled event bus allocates monotonic indices across single and two independent concurrent instances', async t => {
+  const busA = new TrifoldEventBus();
+  const busB = new TrifoldEventBus();
+  t.after(() => {
+    busA.close();
+    busB.close();
+  });
+  const { point, run } = fixture(t);
+  const singlePath = run(point('Single')).eventsPath;
+  const singleRecords = Array.from({ length: 20 }, (_, i) =>
+    busA.appendSessionEvent(singlePath, event('message', `single-${i}`)),
+  );
+  assert.deepEqual(singleRecords.map(e => e.index), Array.from({ length: 20 }, (_, i) => i));
+  assert.deepEqual(busA.readSessionEvents(singlePath).map(e => e.index), Array.from({ length: 20 }, (_, i) => i));
+
+  // Two independent TrifoldEventBus instances interleaved on the same events.jsonl invalidate cached sizes.
+  const sharedPath = run(point('Shared')).eventsPath;
+  const interleaved: number[] = [];
+  for (let i = 0; i < 10; i++) {
+    interleaved.push(busA.appendSessionEvent(sharedPath, event('message', `a-${i}`)).index);
+    interleaved.push(busB.appendSessionEvent(sharedPath, event('message', `b-${i}`)).index);
+  }
+  assert.deepEqual(interleaved, Array.from({ length: 20 }, (_, i) => i));
+
+  // Two independent TrifoldEventBus instances writing concurrently from separate worker threads.
+  const moduleUrl = new URL('../server/src/core/events.ts', import.meta.url);
+  const workerCode = `
+    import { TrifoldEventBus } from '${moduleUrl}';
+    import { workerData } from 'node:worker_threads';
+    const bus = new TrifoldEventBus();
+    try {
+      for (let i = 0; i < 40; i++) {
+        bus.appendSessionEvent(workerData.path, {
+          kind: 'message',
+          title: 'worker',
+          text: workerData.tag + '-' + i,
+          timestamp: new Date().toISOString(),
+        });
+      }
+    } finally {
+      bus.close();
+    }
+  `;
+  await Promise.all(['w1', 'w2'].map(tag => new Promise<void>((resolve, reject) => {
+    const worker = new Worker(workerCode, { eval: true, workerData: { path: sharedPath, tag } });
+    worker.once('error', reject);
+    worker.once('exit', code => code === 0 ? resolve() : reject(new Error('Worker exited ' + code)));
+  })));
+  const allShared = busA.readSessionEvents(sharedPath);
+  assert.deepEqual(allShared.map(e => e.index), Array.from({ length: 100 }, (_, i) => i));
+  // Further append on busA must detect external size growth and continue at 100.
+  assert.equal(busA.appendSessionEvent(sharedPath, event('message', 'after-workers')).index, 100);
+});
+
+test('pooled event bus recovers from deleted run directory, enforces LRU handle cap, and supports close()', t => {
+  const bus = new TrifoldEventBus();
+  t.after(() => bus.close());
+  const { store } = fixture(t);
+
+  // Deleted run directory: evict stale handle, recreate directory, and start cleanly at index 0.
+  const runDir = join(store.runsDir, 'deleted-run');
+  const eventsPath = join(runDir, 'events.jsonl');
+  assert.equal(bus.appendSessionEvent(eventsPath, event('message', 'before-delete-0')).index, 0);
+  assert.equal(bus.appendSessionEvent(eventsPath, event('message', 'before-delete-1')).index, 1);
+  if (process.platform === 'win32') bus.close();
+  rmSync(runDir, { recursive: true, force: true });
+  assert.equal(bus.appendSessionEvent(eventsPath, event('message', 'after-delete-0')).index, 0);
+  assert.equal(bus.appendSessionEvent(eventsPath, event('message', 'after-delete-1')).index, 1);
+  assert.deepEqual(bus.readSessionEvents(eventsPath).map(e => e.text), ['after-delete-0', 'after-delete-1']);
+
+  // LRU eviction across more than 32 run directories preserves monotonicity on evicted directories.
+  const paths = Array.from({ length: 40 }, (_, i) => join(store.runsDir, `lru-${i}`, 'events.jsonl'));
+  for (const p of paths) {
+    assert.equal(bus.appendSessionEvent(p, event('message', 'first')).index, 0);
+  }
+  assert.equal(bus.appendSessionEvent(paths[0], event('message', 'second-after-evict')).index, 1);
+
+  // close() releases pooled handles and allows subsequent appends to resume from disk state.
+  bus.close();
+  assert.equal(bus.appendSessionEvent(paths[0], event('message', 'third-after-close')).index, 2);
+  assert.deepEqual(bus.readSessionEvents(paths[0]).map(e => e.index), [0, 1, 2]);
 });
 
 test('SSE routes by goal, supports global subscribers and cleans up on close/error', () => {
@@ -1122,9 +1216,10 @@ function apiFixture(
     testSsh?: (remote: GoalRemoteConfig) => Promise<SshTestResult>;
   },
 ) {
+  const eventBus = new TrifoldEventBus();
+  t.after(() => eventBus.close());
   const setup = fixture(t);
   const { store } = setup;
-  const eventBus = new TrifoldEventBus();
   const runner = new HarnessRunner({ store, eventBus, cliPath: 'trifold', apiUrl: 'http://localhost' });
   const handle = createRequestHandler({
     store, eventBus, runner, staticDir: store.dataDir,

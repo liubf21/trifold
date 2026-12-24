@@ -742,6 +742,7 @@ function fixture(t: TestContext, key = 'TRIFOLD_CODEX_BIN', apiUrl = 'http://127
   const bin = join(dir, 'stub');
   setEnv(t, key, bin);
   t.after(() => {
+    bus.close();
     store.close();
     rmSync(dir, { recursive: true, force: true });
   });

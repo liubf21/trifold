@@ -1,5 +1,5 @@
 import {
-  appendFileSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, rmdirSync, unlinkSync,
+  appendFileSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, rmdirSync, statSync, unlinkSync,
 } from 'node:fs';
 import type { ServerResponse } from 'node:http';
 import { basename, dirname, join } from 'node:path';
@@ -12,6 +12,20 @@ import { compactionEvent, hasNativeCompaction } from '../harnesses/parsers.ts';
 
 const eventFile = 'events.jsonl';
 const eventLock = '.events-lock.sqlite';
+const MAX_LOCK_HANDLES = 32;
+const MAX_TAIL_CACHE = 128;
+
+// Base SQLite error codes (low 8 bits of extended errcode) that indicate a missing/unlinked/unusable handle.
+const STALE_SQLITE_CODES = new Set([8 /* SQLITE_READONLY */, 10 /* SQLITE_IOERR */, 14 /* SQLITE_CANTOPEN */]);
+
+function isStaleHandleError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const err = error as NodeJS.ErrnoException & { errcode?: number; errstr?: string };
+  if (err.code === 'ENOENT') return true;
+  if (typeof err.errcode === 'number' && STALE_SQLITE_CODES.has(err.errcode & 0xff)) return true;
+  const text = `${err.errstr ?? ''} ${err.message ?? ''}`;
+  return /SQLITE_(?:CANTOPEN|IOERR|READONLY)|unable to open database file/i.test(text);
+}
 
 export function newEventsPath(runsDir: string): string {
   return join(runsDir, crypto.randomUUID(), eventFile);
@@ -120,9 +134,9 @@ export function nativeSessionCompacted({ harness, nativeSessionPath }: Pick<Poin
 
 // Scan only the tail in the normal case. A torn record must not consume an index
 // or become the prefix of the next valid JSON line.
-function sessionTail(path: string): { next: number; separator: string } {
+function sessionTail(path: string): { next: number; separator: string; size: number } {
   const fd = openSession(path);
-  if (fd === null) return { next: 0, separator: '' };
+  if (fd === null) return { next: 0, separator: '', size: 0 };
   try {
     const size = fstatSync(fd).size;
     for (let length = 4096; ; length *= 2) {
@@ -134,19 +148,27 @@ function sessionTail(path: string): { next: number; separator: string } {
       const lines = tail.split('\n');
       for (let i = lines.length - 1; i >= (start ? 1 : 0); i--) {
         const event = parseEvent(lines[i]);
-        if (event) return { next: event.index + 1, separator };
+        if (event) return { next: event.index + 1, separator, size };
       }
-      if (!start) return { next: 0, separator };
+      if (!start) return { next: 0, separator, size };
     }
   } finally {
     closeSync(fd);
   }
 }
 
+type PooledLock = {
+  db: DatabaseSync;
+  begin: ReturnType<DatabaseSync['prepare']>;
+  rollback: ReturnType<DatabaseSync['prepare']>;
+};
+
 export class TrifoldEventBus implements EventBusLike {
   private readonly subscribers = new Set<{
     goalId: string | null; res: ServerResponse; unsubscribe: () => void;
   }>();
+  private readonly locks = new Map<string, PooledLock>();
+  private readonly tailCache = new Map<string, { nextIndex: number; expectedSize: number }>();
   private heartbeat?: NodeJS.Timeout;
 
   subscribe(goalId: string | null, res: ServerResponse): () => void {
@@ -208,21 +230,131 @@ export class TrifoldEventBus implements EventBusLike {
     }
   }
 
+  private acquireLock(dir: string): PooledLock {
+    const existing = this.locks.get(dir);
+    if (existing) {
+      // Refresh LRU order so the most recently active run directories stay pooled.
+      this.locks.delete(dir);
+      this.locks.set(dir, existing);
+      return existing;
+    }
+    mkdirSync(dir, { recursive: true });
+    if (this.locks.size >= MAX_LOCK_HANDLES) {
+      const oldest = this.locks.keys().next().value;
+      if (oldest !== undefined) this.evictLock(oldest);
+    }
+    const db = new DatabaseSync(join(dir, eventLock), { timeout: 5000 });
+    try {
+      // Lock DB holds no tables or rows; disabling rollback journaling avoids per-event journal stat checks
+      // while preserving OS-level RESERVED file locking across processes.
+      db.exec('PRAGMA journal_mode = OFF');
+      const lock: PooledLock = {
+        db,
+        begin: db.prepare('BEGIN IMMEDIATE'),
+        rollback: db.prepare('ROLLBACK'),
+      };
+      this.locks.set(dir, lock);
+      return lock;
+    } catch (error) {
+      try { db.close(); } catch { /* ignore */ }
+      throw error;
+    }
+  }
+
+  private evictLock(dir: string): void {
+    const lock = this.locks.get(dir);
+    if (!lock) return;
+    this.locks.delete(dir);
+    try {
+      lock.db.close();
+    } catch {
+      // Handle may already be closed or invalidated.
+    }
+  }
+
+  private setTailCache(eventsPath: string, entry: { nextIndex: number; expectedSize: number }): void {
+    if (this.tailCache.has(eventsPath)) {
+      this.tailCache.delete(eventsPath);
+    } else if (this.tailCache.size >= MAX_TAIL_CACHE) {
+      const oldest = this.tailCache.keys().next().value;
+      if (oldest !== undefined) this.tailCache.delete(oldest);
+    }
+    this.tailCache.set(eventsPath, entry);
+  }
+
+  close(): void {
+    for (const lock of this.locks.values()) {
+      try {
+        lock.db.close();
+      } catch {
+        // Ignore errors when closing handles during teardown.
+      }
+    }
+    this.locks.clear();
+    this.tailCache.clear();
+  }
+
   appendSessionEvent(eventsPath: string, event: Omit<SessionEvent, 'index'>): SessionEvent {
     const dir = dirname(eventsPath);
-    mkdirSync(dir, { recursive: true });
     // O_APPEND alone doesn't serialize index allocation across workers. SQLite's
     // file lock is released even on process death; the JSONL remains authoritative.
-    const lock = new DatabaseSync(join(dir, eventLock), { timeout: 5000 });
-    try {
-      lock.exec('BEGIN IMMEDIATE');
-      const { next, separator } = sessionTail(eventsPath);
-      const record = { ...event, index: next };
-      appendFileSync(eventsPath, separator + JSON.stringify(record) + '\n');
-      return record;
-    } finally {
-      lock.close();
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const lock = this.acquireLock(dir);
+      let inTx = false;
+      try {
+        lock.begin.run();
+        inTx = true;
+        const cached = this.tailCache.get(eventsPath);
+        const stat = statSync(eventsPath, { throwIfNoEntry: false });
+        if (cached && !stat && attempt === 0) {
+          // The file we previously wrote vanished (e.g. run directory deleted/recreated);
+          // evict the possibly unlinked lock handle and re-open cleanly.
+          try { lock.rollback.run(); } catch { /* evicted below */ }
+          inTx = false;
+          this.evictLock(dir);
+          this.tailCache.delete(eventsPath);
+          continue;
+        }
+        let next: number;
+        let separator: string;
+        let currentSize: number;
+        if (cached && stat && stat.size === cached.expectedSize) {
+          next = cached.nextIndex;
+          separator = '';
+          currentSize = stat.size;
+        } else {
+          const tail = sessionTail(eventsPath);
+          next = tail.next;
+          separator = tail.separator;
+          currentSize = tail.size;
+        }
+        const record = { ...event, index: next };
+        const payload = Buffer.from(separator + JSON.stringify(record) + '\n', 'utf8');
+        appendFileSync(eventsPath, payload);
+        this.setTailCache(eventsPath, { nextIndex: next + 1, expectedSize: currentSize + payload.length });
+        return record;
+      } catch (error) {
+        this.tailCache.delete(eventsPath);
+        if (attempt === 0 && isStaleHandleError(error)) {
+          if (inTx) {
+            try { lock.rollback.run(); } catch { /* evicted below */ }
+            inTx = false;
+          }
+          this.evictLock(dir);
+          continue;
+        }
+        throw error;
+      } finally {
+        if (inTx) {
+          try {
+            lock.rollback.run();
+          } catch {
+            this.evictLock(dir);
+          }
+        }
+      }
     }
+    throw new Error('Failed to append session event after retry');
   }
 
   readSessionEvents(eventsPath: string): SessionEvent[] {

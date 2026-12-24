@@ -77,7 +77,7 @@ export function startServer(options: ServerOptions = {}) {
     // Unattended Goals carry on by themselves: resume what the last exit cut short, then dispatch what is ready.
     if (options.recover !== false) for (const goal of store.listGoals()) if (goal.autoAdvance) void runner.maybeAutoAdvance(goal.id);
   });
-  installShutdownHandlers({ server, store, runner });
+  installShutdownHandlers({ server, store, runner, eventBus });
   return app;
 }
 
@@ -86,7 +86,9 @@ export function startServer(options: ServerOptions = {}) {
  * server cannot reconcile their still-live runs. Repeated signals are ignored: one Ctrl-C under `npm start` delivers
  * two, and killing a worker outright would leave the tools it runs in their own process groups.
  */
-function installShutdownHandlers({ server, store, runner }: { server: http.Server; store: TrifoldStore; runner: HarnessRunner }) {
+function installShutdownHandlers({ server, store, runner, eventBus }: {
+  server: http.Server; store: TrifoldStore; runner: HarnessRunner; eventBus: TrifoldEventBus;
+}) {
   let shuttingDown = false;
   for (const signal of ['SIGTERM', 'SIGINT'] as const) {
     process.on(signal, () => {
@@ -98,6 +100,7 @@ function installShutdownHandlers({ server, store, runner }: { server: http.Serve
       runner.shutdown().catch(error => console.error('[trifold] shutdown error', error)).finally(() => {
         server.closeAllConnections();
         server.close();
+        eventBus.close();
         store.close();
         process.exit(0);
       });
