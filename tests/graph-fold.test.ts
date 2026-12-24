@@ -80,8 +80,18 @@ test('a diamond has no +0 stack; shared descendants use the nearest visible fold
   const shortcut = resolveGraphFold(tasks, points, [...edges, edge('b', 'd')], [], both, 'expanded');
   assert.equal(shortcut.hiddenRepresentativeByPointId.get('e'), 'b');
   const nested = resolveGraphFold(tasks, points, edges, [], state({ collapsedPointIds: ['a', 'm'] }), 'expanded');
-  assert.deepEqual(nested.hiddenByNode.get('a'), new Set(['d', 'e']), 'hidden even through a visible join');
+  assert.equal(nested.hiddenByNode.has('a'), false, 'a visible join stops an upstream fold from claiming its hidden subtree');
+  assert.deepEqual(nested.hiddenByNode.get('m'), new Set(['d', 'e']));
   assert.equal(nested.hiddenRepresentativeByPointId.get('d'), 'm');
+
+  // With an exclusive hidden node before a visible folded join, each fold owns only its own hidden segment.
+  const crossPoints = ['a', 'b', 'x', 'y', 'm', 'd'].map(id => point(id));
+  const crossEdges = [edge('a', 'b'), edge('b', 'm'), edge('x', 'y'), edge('y', 'm'), edge('m', 'd')];
+  const segmented = resolveGraphFold(tasks, crossPoints, crossEdges, [], state({ collapsedPointIds: ['a', 'm'] }), 'expanded');
+  assert.deepEqual(segmented.hiddenByNode.get('a'), new Set(['b']));
+  assert.deepEqual(segmented.hiddenByNode.get('m'), new Set(['d']));
+  assert.equal(segmented.hiddenRepresentativeByPointId.get('b'), 'a');
+  assert.equal(segmented.hiddenRepresentativeByPointId.get('d'), 'm');
 });
 
 test('cycle fallback is deterministic and never drops Points in expanded mode, even with mixed components', () => {
