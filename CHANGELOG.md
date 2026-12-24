@@ -6,6 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- Fold all trees on the graph or fold one branch by hovering over a Point or focusing it with the keyboard. Click **+N** to expand the branch or the card to open details. Fold a Task with its arrow to keep progress and alerts in one row. **Settings → Appearance → Default graph folding** sets the browser default; choices saved for a Goal take precedence. Opening a hidden Point or previewing a plan reveals the affected paths.
+
 ### Changed
 - Overview's Recently done list now covers the last 2 hours instead of the last hour.
 

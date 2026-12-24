@@ -25,7 +25,8 @@ const desktop = [1440, 900];
 const viewports = values['desktop-only'] ? [desktop] : [desktop, [1080, 760], [390, 844]];
 const { names } = createPageChecks();
 const navigation = 'URL navigation';
-names.unshift(navigation);
+const folding = 'graph tree and lane folding';
+names.unshift(navigation, folding);
 if (values['list-scenarios']) {
   console.log(names.join('\n'));
   process.exit(0);
@@ -5366,6 +5367,141 @@ function createPageChecks(fixture, width, height) {
     for (const name of names) await scenario(name, scenarios.get(name));
     return { problems, states, layout };
   }
+  // Change the browser preference before any per-Goal override. The driver reloads the real page
+  // and sends native Tab/Enter events between steps, so neither storage nor keyboard handling is mocked.
+  async function checkFolding(step) {
+    const { rich, stale, blocked, gate, failed, research } = fixture;
+    const card = point => $(`.tf-node-card[data-point-id="${point.id}"]`);
+    const branch = (point, selector) => card(point)?.parentElement.querySelector(selector);
+    const pill = point => branch(point, '.tf-fold-pill');
+    const lane = title => find('.tf-lane', title);
+    const researchLane = () => lane(research.title);
+    const tools = '.tf-canvas-tools button';
+    const samePosition = (before, el) => {
+      const after = el.getBoundingClientRect();
+      check(Math.hypot(before.x - after.x, before.y - after.y) < 1 && Math.abs(before.width - after.width) < 1,
+        `lost anchor: ${describe(el)} moved from ${before.x},${before.y} to ${after.x},${after.y}`);
+    };
+    const changeDefault = async (from, to, theme) => {
+      await openSidebar();
+      await click(action('打开设置'));
+      await click(modal + ' [role="tab"]', '界面');
+      const options = modal + ' [aria-label="图谱默认折叠"] button';
+      check(find(options, from)?.ariaPressed === 'true', 'expected default: ' + from);
+      await click(options, to);
+      check(find(options, to)?.ariaPressed === 'true', 'did not select ' + to);
+      await click(modal + ' [aria-label="主题"] button', theme);
+      await click(modal + ' [aria-label="关闭窗口"]');
+      await closeSidebar();
+    };
+    const checkTrees = () => {
+      check(cards() === fixture.count - 9 && all('.tf-fold-deck').length === 2 &&
+        pill(rich)?.textContent === '+3' && pill(gate)?.textContent === '+6' &&
+        branch(rich, '.tf-fold-deck')?.childElementCount === 2 && !card(stale), 'wrong folded roots, sheets or counts');
+      check(!branch(failed, '.tf-fold-deck, .tf-fold-collapse-btn, .tf-fold-pill'), 'leaf has fold controls');
+    };
+    if (step === 'initial') {
+      await audit('folding: default graph', () => cards() === fixture.count);
+      check(!$('.tf-fold-deck, .tf-fold-pill, .tf-lane[data-collapsed="true"]'), 'not expanded by default');
+      await changeDefault('全部展开', '折叠每棵树', '深色');
+    } else if (step === 'reloaded') {
+      await audit('folding: saved preference', () => !!card(rich));
+      checkTrees();
+      check(document.documentElement.dataset.theme === 'dark' && visible(pill(rich)), 'dark folded graph missing');
+      await changeDefault('折叠每棵树', '全部展开', '浅色');
+      await audit('folding: expanded again', () => cards() === fixture.count && !$('.tf-fold-pill'));
+      await click(...fitAll);
+      await click(tools, '折叠树');
+      await settled();
+      checkTrees();
+      const button = pill(rich);
+      const { x, y, width, height } = button.getBoundingClientRect();
+      check(button.ariaExpanded === 'false' && button.ariaLabel?.includes('展开后续 3 个探索点') &&
+        button.contains(document.elementFromPoint(x + width / 2, y + height / 2)), 'expand pill covered or not labelled');
+      const before = card(rich).getBoundingClientRect();
+      button.click();
+      await audit('folding: expand one tree', () => !!card(stale));
+      samePosition(before, card(rich));
+      check(!$('.tf-drawer') && !!pill(gate) && !pill(rich), 'pill opened details or expanded another branch');
+      card(rich).dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+      await frame();
+      check(branch(rich, '.tf-fold-collapse-btn')?.dataset.visible === 'true', 'hover did not expose collapse');
+      branch(rich, '.tf-node-continue-btn').focus();
+    } else if (step === 'tab') {
+      const button = branch(rich, '.tf-fold-collapse-btn');
+      await audit('folding: keyboard collapse', () => visible(button));
+      check(document.activeElement === button && button.ariaExpanded === 'true' &&
+        button.ariaLabel?.includes('折叠后续 3 个探索点'), 'expected labelled collapse button, focused: ' + describe(document.activeElement));
+    } else if (step === 'collapsed') {
+      await audit('folding: one branch', () => !!pill(rich));
+      checkTrees();
+      check(document.activeElement === pill(rich) && !$('.tf-drawer'), 'keyboard toggle lost focus or opened details');
+      await click('.tf-node-card', rich.title);
+      await wait(() => drawerShows(rich) && pill(rich), 'stack body opens its own details');
+      await closeDrawer();
+      await settled();
+      const jump = branch(gate, '.tf-return-badge');
+      check(jump?.title.includes(blocked.title), 'proxy badge attributed a dependency to the root');
+      jump.click();
+      await wait(() => !!$('.tf-drawer'), 'cross-task jump');
+      check(drawerShows(blocked) && card(blocked), 'proxy badge did not reveal the real dependency');
+      await closeDrawer();
+      await click(tools, '折叠树');
+      await settled();
+      const toggle = title => lane(title).querySelector('.tf-lane-fold-btn');
+      const header = toggle(research.title);
+      const before = header.getBoundingClientRect();
+      header.click();
+      await audit('folding: lane summary', () => header.ariaExpanded === 'false');
+      samePosition(before, header);
+      check(researchLane().offsetHeight === 44 && !card(rich) && header.ariaLabel.includes(research.title) &&
+        find('.tf-lane[data-collapsed="true"] .tf-lane-count', '1/6') &&
+        researchLane().querySelector('[data-tone="stale"]')?.textContent === '2' &&
+        researchLane().querySelector('[data-tone="failed"]')?.textContent === '2', 'wrong lane height, progress or signals');
+      toggle(fixture.delivery.title).click();
+      await wait(() => !cards(), 'all lanes folded');
+      const closed = header.getBoundingClientRect();
+      header.click();
+      await audit('folding: reopen first lane', () => header.ariaExpanded === 'true' && !!pill(rich));
+      await settled();
+      samePosition(closed, header);
+      header.click();
+      await wait(() => !cards(), 'both lanes closed for preview');
+      const { fetch } = window;
+      window.fetch = (url, init) => url.endsWith('/plan') ? Promise.resolve(planned({ previewId: 'v_fold', ops: [
+        { op: 'add_edge', fromPointId: stale.id, toPointId: blocked.id },
+        { op: 'archive_task', taskId: fixture.delivery.id },
+      ] })) : fetch(url, init);
+      try {
+        setVal($('.tf-command-form textarea'), 'Review a dependency');
+        await click('.tf-command-form button', '生成改动预览');
+        await audit('folding: plan over closed lanes', () => !!$('.tf-plan-bar'));
+        check(card(stale) && card(blocked) && $('.tf-canvas-viewport [stroke-dasharray="6 4"]') &&
+          cards() === fixture.count, 'folds hid a proposed edge or an archived task’s points');
+        await click('.tf-plan-bar button', '取消');
+        await wait(() => !$('.tf-plan-bar') && !cards(), 'preview restored both folds');
+      } finally { window.fetch = fetch; }
+      await openSidebar();
+      await click(action(research.title + ' 的探索点'));
+      await click('.tf-nav-points button', stale.title);
+      await closeSidebar();
+      await audit('folding: sidebar reveal', () => drawerShows(stale) && card(stale)?.dataset.selected === 'true');
+      await closeDrawer();
+      await settled();
+      check(card(stale) && !card(gate) && header.ariaExpanded === 'true', 'sidebar did not persist just the selected path');
+      await click(tools, '折叠树');
+      history.replaceState(null, '', '#g=' + rich.goalId + '&p=' + blocked.id);
+    } else if (step === 'linked') {
+      await audit('folding: deep link', () => drawerShows(blocked) && card(blocked)?.dataset.selected === 'true');
+      check(!card(gate), 'deep link opened an unrelated lane');
+      await closeDrawer();
+      await click(tools, '折叠树');
+      await click(tools, '展开全部');
+      await wait(() => cards() === fixture.count, 'restore expanded graph');
+    }
+    return problems;
+  }
+
   // The driver reloads the document between steps, destroying this execution context.
   async function checkNavigation(step) {
     const { rich, session, target, spawned, archive } = fixture;
@@ -5470,7 +5606,7 @@ function createPageChecks(fixture, width, height) {
       if (writes !== 3) throw new Error('Unexpected history retries: ' + writes);
     }
   }
-  return { names: [...scenarios.keys()], run, checkNavigation };
+  return { names: [...scenarios.keys()], run, checkNavigation, checkFolding };
 }
 
 /** Drive one page across the layout breakpoints: what a fixed-size audit cannot see. Expects the fixture goal at 1440x900. */
@@ -6150,6 +6286,25 @@ fi
     // The remaining scenarios require the Chinese override to survive reload.
     await send('Emulation.setUserAgentOverride', { userAgent, acceptLanguage: 'en-US' });
     await navigate(url);
+    if (requested.has(folding)) {
+      for (const step of ['initial', 'reloaded', 'tab', 'collapsed', 'linked']) {
+        if (step === 'reloaded' || step === 'linked') await navigate();
+        if (step === 'tab' || step === 'collapsed') {
+          const key = step === 'tab' ? 'Tab' : 'Enter';
+          for (const type of ['keyDown', 'keyUp']) {
+            await send('Input.dispatchKeyEvent', { type, key, code: key, windowsVirtualKeyCode: key === 'Tab' ? 9 : 13,
+              ...(type === 'keyDown' && key === 'Enter' && { text: '\r' }) });
+          }
+        }
+        const { result, exceptionDetails } = await send('Runtime.evaluate', {
+          expression: `(${createPageChecks})(${JSON.stringify(fixture)}, ${width}, ${height}).checkFolding('${step}')`,
+          awaitPromise: true, returnByValue: true,
+        });
+        if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
+        for (const problem of result.value) report(problem);
+      }
+      await navigate(url);
+    }
     if (requested.has(navigation)) {
       await send('Page.resetNavigationHistory');
       const links = {
@@ -6181,7 +6336,7 @@ fi
       await navigate(url);
     }
     const { result, exceptionDetails } = await send('Runtime.evaluate', {
-      expression: `(${createPageChecks})(${JSON.stringify(fixture)}, ${width}, ${height}).run(${JSON.stringify(selected.filter(name => name !== navigation))})`,
+      expression: `(${createPageChecks})(${JSON.stringify(fixture)}, ${width}, ${height}).run(${JSON.stringify(selected.filter(name => name !== navigation && name !== folding))})`,
       awaitPromise: true, returnByValue: true,
     });
     if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
