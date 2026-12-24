@@ -3,6 +3,7 @@ import { shortPath } from '../lib/path.ts';
 import { tr } from '../lib/i18n.ts';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { ArrowLeft, ChevronDown, ChevronRight, Download, Folder, Loader2, RefreshCw, Search, Sparkles, X } from 'lucide-react';
+import type { NativeImportResult } from '../../../shared/interfaces.ts';
 import { HARNESSES, REMOTE_SESSION_MAX_BYTES } from '../../../shared/types.ts';
 import type {
   Goal, HarnessKind, HarnessStatus, NativeSessionSummary, OrganizedGoalDraft,
@@ -10,14 +11,18 @@ import type {
 } from '../../../shared/types.ts';
 import {
   fetchNativeSessions, fetchRemoteSessions, previewRemoteSession, formatBytes, formatRelativeTime, getErrorMessage, organizeNativeSessions,
-  type commitOrganizedGoals,
+  type commitOrganizedGoals, type ImportGranularity,
 } from '../lib/api.ts';
 import { getHarnessDisplayName, getHarnessShortName } from '../lib/layout.ts';
 import { diagnostic } from '../lib/diagnostics.ts';
 import { goalLabel } from '../lib/starter.ts';
 
 export type ImportMode = 'organize' | 'single' | 'remote';
-export type ImportSelection = (OrganizeSessionItem | { remoteKey: string }) & { taskId?: string; newTaskTitle?: string };
+export type ImportSelection = (OrganizeSessionItem | { remoteKey: string }) & {
+  taskId?: string;
+  newTaskTitle?: string;
+  granularity?: ImportGranularity;
+};
 type Action = OrganizeSessionsPlan['mode'] | 'commit' | 'read' | `import:${string}`;
 type Preview = Awaited<ReturnType<typeof organizeNativeSessions>>;
 type Commit = (body: Parameters<typeof commitOrganizedGoals>[0], omittedDuplicates: number) => Promise<void>;
@@ -31,7 +36,7 @@ interface ImportSessionModalProps {
   tasks: Task[];
   defaultTaskId?: string | null;
   onClose: () => void;
-  onImport: (data: ImportSelection) => Promise<void>;
+  onImport: (data: ImportSelection) => Promise<NativeImportResult | void>;
   onCommit: Commit;
 }
 
@@ -53,14 +58,63 @@ function normalizeCwd(cwd?: string): string {
   return trimmed.replace(/[\\/]+$/, '');
 }
 
+function GranularityControl({ value, onChange, disabled }: {
+  value: ImportGranularity;
+  onChange: (value: ImportGranularity) => void;
+  disabled?: boolean;
+}) {
+  return (
+    <div className="tf-import-granularity">
+      <span className="tf-import-granularity-label">{tr('导入粒度')}</span>
+      <div className="tf-segmented" role="radiogroup" aria-label={tr('导入粒度')}>
+        <button
+          type="button"
+          role="radio"
+          aria-checked={value === 'turns'}
+          className="tf-segmented-item"
+          data-active={value === 'turns'}
+          disabled={disabled}
+          onClick={() => onChange('turns')}
+        >
+          {tr('按轮次拆点')}
+        </button>
+        <button
+          type="button"
+          role="radio"
+          aria-checked={value === 'single'}
+          className="tf-segmented-item"
+          data-active={value === 'single'}
+          disabled={disabled}
+          onClick={() => onChange('single')}
+        >
+          {tr('单节点快照')}
+        </button>
+      </div>
+      <span className="tf-import-granularity-hint tf-clamp-1">
+        {value === 'turns'
+          ? tr('1 Query = 1 探索点，还原完整对话链')
+          : tr('整段会话收拢为 1 个探索点，适合超长碎聊')}
+      </span>
+    </div>
+  );
+}
+
 function SessionInfo({ session, single }: { session: NativeSessionSummary; single?: boolean }) {
-  const { title, lastSummary, sessionId, harness, updatedAt, sizeBytes, alreadyImported, importedGoalTitles } = session;
+  const { title, lastSummary, sessionId, harness, updatedAt, sizeBytes, turnCount, alreadyImported, importedGoalTitles } = session;
   const snippet = lastSummary && !title.startsWith(lastSummary.slice(0, 40)) ? lastSummary : '';
   return (
     <span className="tf-import-info">
       <span className="tf-import-line">
         <span className="tf-badge tf-mono"><HarnessIcon kind={harness} />{getHarnessShortName(harness)}</span>
         <span className="tf-clamp-1" title={title}>{title || sessionId}</span>
+        {turnCount != null && turnCount > 1 && (
+          <span
+            className="tf-import-pill tf-import-turns tf-tabular"
+            title={tr('共 {0} 轮对话，按轮次导入将拆为 {0} 个探索点', turnCount)}
+          >
+            {tr('{0} 轮', turnCount)}
+          </span>
+        )}
       </span>
       {snippet && (
         <span className="tf-clamp-1 tf-import-meta" title={lastSummary}>↳ {snippet}</span>
@@ -147,7 +201,8 @@ export function ImportSessionModal({
   const [loading, setLoading] = useState(true);
   const [scanError, setScanError] = useState('');
   const [error, setError] = useState('');
-  const [lastImport, setLastImport] = useState('');
+  const [granularity, setGranularity] = useState<ImportGranularity>('turns');
+  const [lastImport, setLastImport] = useState<{ title: string; count: number } | null>(null);
   const [taskId, setTaskId] = useState(defaultTaskId);
   const [newTaskTitle, setNewTaskTitle] = useState(tr('导入的原生会话'));
   const [planner, setPlanner] = useState<HarnessKind>();
@@ -265,13 +320,17 @@ export function ImportSessionModal({
 
   function importOne(session: NativeSessionSummary | RemoteSessionSummary) {
     return run(`import:${'key' in session ? session.key : session.path}`, async () => {
-      setLastImport('');
-      await onImport({
+      setLastImport(null);
+      const imported = await onImport({
         ...('key' in session ? { remoteKey: session.key } : sessionItem(session)), taskId: target?.id,
         newTaskTitle: target ? undefined : newTaskTitle.trim() || tr('导入的原生会话'),
+        granularity,
       });
       if ('key' in session) return onClose();
-      setLastImport(session.title || session.sessionId);
+      setLastImport({
+        title: session.title || session.sessionId,
+        count: imported?.points?.length ?? 1,
+      });
       setLoading(true);
       setRefresh(n => n + 1);
     });
@@ -340,11 +399,12 @@ export function ImportSessionModal({
                   )}
                 </label>
               )}
+              <GranularityControl value={granularity} onChange={setGranularity} disabled={!!busy} />
             </fieldset>
             {remote && goal ? (
               <RemoteSessions key={JSON.stringify([refresh, filter, search])} goalId={goal.id} source={`${remote.sshTarget}:${remote.remoteCwd}`}
                 sessions={loading ? undefined : remoteRows} error={scanError} filter={filter} search={search}
-                busy={busy} run={run} onImport={goal.archived ? undefined : importOne} />
+                granularity={granularity} busy={busy} run={run} onImport={goal.archived ? undefined : importOne} />
             ) : <fieldset className="tf-import-scroll" key={mode + filter} disabled={!!busy || (!batch && (!goal || goal.archived))}>
               {loading ? (
                 <div className="tf-import-empty" role="status"><Loader2 size={16} className="animate-spin" />{tr('正在扫描本地会话…')}</div>
@@ -415,7 +475,11 @@ export function ImportSessionModal({
         {mode === 'single' && (
           <footer className="tf-import-footer">
             <span className="tf-import-meta tf-clamp-1" role="status">
-              {lastImport ? tr('已导入原生 Session「{0}」', lastImport) : goal && goalLabel(goal)}
+              {lastImport
+                ? (lastImport.count > 1
+                  ? tr('已导入「{0}」（共 {1} 个探索点）', lastImport.title, lastImport.count)
+                  : tr('已导入原生 Session「{0}」', lastImport.title))
+                : goal && goalLabel(goal)}
             </span>
             <button className="tf-btn" disabled={writing} onClick={onClose}>{tr('完成')}</button>
           </footer>
@@ -453,6 +517,7 @@ export function ImportSessionModal({
         )}
         {preview && (
           <PreviewEditor preview={preview} active={editing} saving={busy === 'commit'} currentGoal={goal}
+            granularity={granularity} onGranularityChange={setGranularity}
             selected={selected} onRemove={id => {
               setSelected(prev => new Map([...prev].filter(([, s]) => s.sessionId !== id)));
               setError('');
@@ -465,13 +530,14 @@ export function ImportSessionModal({
   );
 }
 
-function RemoteSessions({ goalId, source, sessions, error, filter, search, busy, run, onImport }: {
+function RemoteSessions({ goalId, source, sessions, error, filter, search, granularity, busy, run, onImport }: {
   sessions?: RemoteSessionSummary[];
   error: string;
   goalId: string;
   source: string;
   filter: HarnessKind | 'all';
   search: string;
+  granularity: ImportGranularity;
   busy: Action | null;
   run: (action: Action, work: () => Promise<void>) => Promise<void>;
   onImport?: (session: RemoteSessionSummary) => void;
@@ -565,7 +631,7 @@ function historyDescription(sessions: NativeSessionSummary[]) {
 
 function projectPreview(
   { plan, digests }: Preview, draft: OrganizedGoalDraft[], selected: Map<string, NativeSessionSummary>,
-  unchecked: Set<string>, target?: Goal,
+  unchecked: Set<string>, granularity: ImportGranularity, target?: Goal,
 ) {
   const chosen = digests.filter(s => selected.has(s.path));
   const duplicates = new Set(chosen.filter(s => target && selected.get(s.path)?.importedGoalIds?.includes(target.id))
@@ -613,17 +679,26 @@ function projectPreview(
   const tasks = goals.flatMap(goal => goal.tasks);
   const retained = tasks.flatMap(task => task.sessionIds.map(id => sessionItem(sessions.get(id)!)));
   const omitted = chosen.length - retained.length;
-  const pointCount = chosen.length - duplicates.size + tasks.reduce((n, task) => n + task.followUps.length, 0);
+  const newSessions = chosen.filter(s => !duplicates.has(s.sessionId));
+  const followUpCount = tasks.reduce((n, task) => n + task.followUps.length, 0);
+  const allTurnCountsKnown = newSessions.every(s => typeof s.turnCount === 'number' && s.turnCount >= 1);
+  const pointCount = granularity === 'single'
+    ? newSessions.length + followUpCount
+    : allTurnCountsKnown
+      ? newSessions.reduce((sum, s) => sum + s.turnCount!, 0) + followUpCount
+      : null;
   const invalid = cards.some(({ count, output, validCwd }) => count &&
     ((!target && (!validCwd || !output.title)) || output.tasks.some(task => !task.title)));
-  return { cards, sessions, duplicates, goals, retained, omitted, pointCount, invalid };
+  return { cards, sessions, duplicates, goals, retained, omitted, importSessionCount: newSessions.length, followUpCount, pointCount, invalid };
 }
 
-function PreviewEditor({ preview, active, saving, currentGoal, selected, onRemove, onBack, onClose, onCommit }: {
+function PreviewEditor({ preview, active, saving, currentGoal, granularity, onGranularityChange, selected, onRemove, onBack, onClose, onCommit }: {
   preview: Preview;
   active: boolean;
   saving: boolean;
   currentGoal?: Goal;
+  granularity: ImportGranularity;
+  onGranularityChange: (value: ImportGranularity) => void;
   selected: Map<string, NativeSessionSummary>;
   onRemove: (id: string) => void;
   onBack: () => void;
@@ -653,11 +728,20 @@ function PreviewEditor({ preview, active, saving, currentGoal, selected, onRemov
 
   const canAppend = currentGoal && !currentGoal.archived;
   const target = append ? currentGoal : undefined;
-  const { cards, sessions, duplicates, goals, retained, omitted, pointCount, invalid } =
-    projectPreview(preview, draft, selected, unchecked, target);
+  const { cards, sessions, duplicates, goals, retained, omitted, importSessionCount, followUpCount, pointCount, invalid } =
+    projectPreview(preview, draft, selected, unchecked, granularity, target);
   const destinations = cards.flatMap(({ rows }, i) => rows.map(({ task, j }) => ({
     value: `${i}:${j}`, label: `${draft[i].title} / ${task.title}`,
   })));
+  const commitLabel = pointCount !== null
+    ? (append ? tr('确认追加（共 {0} 个新点）', pointCount) : tr('确认创建 {0} 个 Goal（共 {1} 个点）', goals.length, pointCount))
+    : followUpCount > 0
+      ? (append
+        ? tr('确认追加（{0} 条会话 + {1} 个待办）', importSessionCount, followUpCount)
+        : tr('确认创建 {0} 个 Goal（{1} 条会话 + {2} 个待办）', goals.length, importSessionCount, followUpCount))
+      : (append
+        ? tr('确认追加（{0} 条会话）', importSessionCount)
+        : tr('确认创建 {0} 个 Goal（{1} 条会话）', goals.length, importSessionCount));
 
   return (
     <>
@@ -682,6 +766,7 @@ function PreviewEditor({ preview, active, saving, currentGoal, selected, onRemov
               {target.autoAdvance && <p>{tr('已开启自动推进，待办可能自动运行并产生费用。')}</p>}
             </>
           )}
+          <GranularityControl value={granularity} onChange={onGranularityChange} disabled={saving} />
         </div>
         {plan.warnings.length > 0 && (
           <div className="tf-import-notice" role="status">
@@ -734,8 +819,17 @@ function PreviewEditor({ preview, active, saving, currentGoal, selected, onRemov
                     return (
                       <div className="tf-import-assignment" key={id}>
                         <span className="tf-badge tf-mono"><HarnessIcon kind={session.harness} />{getHarnessShortName(session.harness)}</span>
-                        <span className="tf-clamp-1" title={session.title}>
-                          {duplicates.has(id) && <span className="tf-import-pill">{tr('已导入')}</span>} {session.title}
+                        <span className="tf-import-line">
+                          {duplicates.has(id) && <span className="tf-import-pill">{tr('已导入')}</span>}
+                          <span className="tf-clamp-1" title={session.title}>{session.title}</span>
+                          {session.turnCount != null && session.turnCount > 1 && (
+                            <span
+                              className="tf-import-pill tf-import-turns tf-tabular"
+                              title={tr('共 {0} 轮对话，按轮次导入将拆为 {0} 个探索点', session.turnCount)}
+                            >
+                              {tr('{0} 轮', session.turnCount)}
+                            </span>
+                          )}
                         </span>
                         <button className="tf-icon-btn" aria-label={tr('移除会话：{0}', session.title)}
                           title={tr('移除会话：{0}', session.title)} onClick={() => onRemove(id)}><X size={15} /></button>
@@ -768,9 +862,9 @@ function PreviewEditor({ preview, active, saving, currentGoal, selected, onRemov
       <footer className="tf-import-footer">
         <button className="tf-btn" disabled={saving} onClick={onClose}>{tr('取消')}</button>
         <button className="tf-btn tf-btn-primary" disabled={invalid || saving || !goals.length || (append && !canAppend)}
-          onClick={() => onCommit({ goals, sessions: retained }, omitted)}>
+          onClick={() => onCommit({ goals, sessions: retained, granularity }, omitted)}>
           {saving && <Loader2 size={14} className="animate-spin" />}
-          {append ? tr('确认追加（共 {0} 个新点）', pointCount) : tr('确认创建 {0} 个 Goal（共 {1} 个点）', goals.length, pointCount)}
+          {commitLabel}
         </button>
       </footer>
     </>

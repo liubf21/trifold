@@ -3523,6 +3523,17 @@ button.tf-decisions-row:hover,
   color: var(--color-accent);
 }
 
+.tf-context-anchor {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 8px 10px;
+  border: 1px solid var(--color-border);
+  border-left: 2px solid var(--color-accent);
+  border-radius: var(--radius-tight);
+  background: var(--color-surface);
+}
+
 .tf-context-list {
   margin: 4px 0 0;
   padding: 0;
@@ -4746,6 +4757,55 @@ button.tf-turn-head:hover strong { color: var(--color-link); }
   background: var(--color-surface-soft);
   border-radius: var(--radius-tight);
   padding: 1px 6px;
+}
+
+.tf-import-turns {
+  flex-shrink: 0;
+  font-size: 0.75rem;
+  font-weight: 500;
+  color: var(--color-muted);
+  border: 1px solid var(--color-border);
+  padding: 0 6px;
+  line-height: 1.45;
+}
+
+.tf-import-granularity {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  flex: 1 0 100%;
+  padding-top: 2px;
+}
+
+.tf-import-granularity-label {
+  color: var(--color-body);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.tf-import-granularity .tf-segmented {
+  padding: 3px;
+  border-radius: 8px;
+}
+
+.tf-import-granularity .tf-segmented-item {
+  height: 26px;
+  padding: 0 10px;
+  font-size: var(--text-caption);
+  border-radius: 6px;
+}
+
+.tf-import-granularity-hint {
+  flex: 1 1 200px;
+  min-width: 0;
+  color: var(--color-muted);
+}
+
+.tf-import-notice .tf-import-granularity {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--color-border);
 }
 
 .tf-import-footer {
