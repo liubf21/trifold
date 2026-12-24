@@ -482,8 +482,8 @@ test('DSH imports top-level v0-v4 transcripts and binds nativeSessionId only for
 
   // Non-resumable DSH imports still register as already imported and deduplicate in batch commits.
   const tracked = nativeSessionPoints(store, goal.id);
-  assert.equal(tracked.get('session-preset'), presetImported.point.id);
-  assert.equal(tracked.get('session-legacy'), legacyImported.point.id);
+  assert.deepEqual(tracked.get('session-preset'), { headPointId: presetImported.point.id, tailPointId: presetImported.point.id });
+  assert.deepEqual(tracked.get('session-legacy'), { headPointId: legacyImported.point.id, tailPointId: legacyImported.point.id });
   const dedup = await runner.commitOrganizedGoals({
     sessions: [
       { harness: 'dsh', sessionId: 'session-preset', path: presetPath },

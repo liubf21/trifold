@@ -19,6 +19,7 @@ import type {
 import { standingDecisions } from '../../../shared/human-gate.ts';
 import { formatSshExample } from '../harnesses/ssh.ts';
 import { dshSessionCompacted } from '../harnesses/native-sessions.ts';
+import { jsonlLines, readCodexLastCompletedTurnId, splitNativeTranscriptIntoTurns } from '../harnesses/parsers.ts';
 import { nativeSessionCompacted } from './events.ts';
 import { GOAL_CWD_CHANGED, GOAL_DESCRIPTION_CHANGED, GOAL_REMOTE_CHANGED, TASK_DESCRIPTION_CHANGED } from './graph.ts';
 
@@ -53,22 +54,15 @@ export function isTrifoldSkillInstalled(
   });
 }
 
-function sessionConflict(source: Point, target: Point, points: Point[], edges: Edge[]): string | null {
-  const others = points.filter(p =>
-    p.id !== target.id && p.id !== source.id && p.nativeSessionId === source.nativeSessionId,
-  );
+function sessionConflict(source: Point, others: Point[], edges: Edge[]): string | null {
   if (!others.length) return null;
-
-  const active = others.find(p => p.activeRunId || p.status === 'running');
-  if (active) return `「${active.title}」仍在运行，可能继续写入「${source.title}」的会话`;
   const unfinished = source.status !== 'done' ? source : others.find(p => p.status !== 'done');
   if (unfinished) {
     const state = unfinished.status === 'stale' ? '已过期' : '尚未完成';
     return `「${unfinished.title}」${state}，无法确认共享会话的最新上下文`;
   }
 
-  // Append leaves earlier bindings intact. Only a single continuous chain ending
-  // at the source is safe: even a fork would copy turns from a sibling or later writer.
+  // Only a continuous chain ending here can inherit the whole session.
   const history = new Map(others.map(p => [p.id, p]));
   const previous = new Map<string, string>();
   for (const { fromPointId, toPointId } of edges) {
@@ -83,18 +77,46 @@ function sessionConflict(source: Point, target: Point, points: Point[], edges: E
   return other ? `「${source.title}」与「${other.title}」共享会话，但无法确认两者在同一条续接链上` : null;
 }
 
+// A deleted/rebound successor or an outside writer can leave the graph looking
+// like a tip when the native session has already moved past this Point.
+function atNativeTail(source: Point): boolean {
+  const { harness, nativeSessionPath: path, nativeAnchorId: anchor } = source;
+  if (!anchor) return true;
+  if (!path) return false;
+  try {
+    if (harness === 'codex') return readCodexLastCompletedTurnId(path) === anchor;
+    if (harness === 'claude') {
+      // Use the native parser, not the live stream format (content may be
+      // plain text). Skip unrelated history and stop on the next real query.
+      let found = false;
+      for (const line of jsonlLines(path)) {
+        if (!found && !line.includes(anchor)) continue;
+        const [turn] = splitNativeTranscriptIntoTurns('claude', line);
+        if (!found) found = turn?.nativeAnchorId === anchor;
+        else if (turn?.events.some(e => e.kind === 'user' || e.kind === 'message' || e.kind === 'tool_call')) return false;
+      }
+      return found;
+    }
+  } catch {
+    // Never append on an unreadable history. The prefix check will explain the failure.
+  }
+  return false;
+}
+
 type InheritanceBlock = {
-  code: Extract<FreshReason, 'compaction_fallback' | 'compaction_unverifiable' | 'session_conflict'>;
+  code: Extract<FreshReason, 'compaction_fallback' | 'compaction_unverifiable' | 'session_conflict' | 'anchor_fork_unsupported'>;
   reason: string;
 };
 
-function autoInheritanceBlock(source: Point): InheritanceBlock | null {
-  let compacted = source.sessionCompacted;
+function autoInheritanceBlock(source: Point, anchorId?: string): InheritanceBlock | null {
+  // The session-wide flag can refer to a later turn. Only native evidence
+  // through the requested anchor proves what an anchored fork will inherit.
+  let compacted = !anchorId && source.sessionCompacted;
   if (!compacted) {
     try {
       compacted = source.harness === 'dsh' && source.nativeSessionPath && source.nativeSessionId
         ? dshSessionCompacted(source.nativeSessionPath, source.nativeSessionId)
-        : nativeSessionCompacted(source);
+        : nativeSessionCompacted(source, anchorId);
     } catch {
       return {
         code: 'compaction_unverifiable',
@@ -320,6 +342,8 @@ export function planPointContext(args: {
   skillInstalled?: boolean;
   /** Cached AGY ACP session/fork probe result; false degrades automatic fan-out/cross-Task to fresh. */
   agyForkSupported?: boolean | null;
+  codexAnchorForkSupported?: boolean | null;
+  claudeAnchorForkSupported?: boolean | null;
   /** The run Trifold is resuming by itself after a temporary failure. */
   autoResumeOf?: Run;
 }): PointContextPlan {
@@ -345,13 +369,18 @@ export function planPointContext(args: {
   let sessionStrategy: SessionStrategy = 'fresh';
   let freshReason: FreshReason | null = null;
   let inheritBase: Point | null = null;
+  let inheritNativeAnchorId: string | null = null;
   let fallbackReason: string | null = null;
   let fallbackPointId: string | undefined;
 
   const canReuse = (p: Point) => p.harness === harness && /^\w[\w-]*$/.test(p.nativeSessionId ?? '');
   if (requestedMode === 'resume') {
     if (canReuse(point)) {
-      sessionStrategy = 'resume_self';
+      // A self-resume writes at the native tip; it cannot mean "rewind".
+      if (!atNativeTail(point)) {
+        freshReason = 'session_conflict';
+        fallbackReason = '本节点的历史锚点不是可验证的会话末端，无法原地续跑';
+      } else sessionStrategy = 'resume_self';
     }
   } else if (requestedMode === 'fresh') {
     freshReason = 'explicit_fresh';
@@ -374,14 +403,37 @@ export function planPointContext(args: {
     if (chosen) {
       const upstreamOutDegree = edges.filter((e) => e.fromPointId === chosen.id).length;
       const singleLine = chosen.taskId === point.taskId && upstreamOutDegree === 1;
-      const conflict = sessionConflict(chosen, point, allPoints, edges);
-      const blocked: InheritanceBlock | null =
-        (inheritStrategy === 'auto' ? autoInheritanceBlock(chosen) : null)
-        ?? (conflict ? { code: 'session_conflict', reason: conflict } : null);
+      // A read-only slice between two completed anchors is part of the same
+      // chain, even though it must never itself become an inheritance base.
+      const others = allPoints.filter(p => p.id !== chosen.id && p.id !== point.id &&
+        (p.nativeSessionId === chosen.nativeSessionId ||
+          (!p.nativeSessionId && chosen.nativeSessionPath && p.nativeSessionPath === chosen.nativeSessionPath &&
+            p.harness === harness && p.conclusion?.source === 'native_import')));
+      const active = others.length && (chosen.activeRunId || chosen.status === 'running')
+        ? chosen : others.find(p => p.activeRunId || p.status === 'running');
+      const conflict = sessionConflict(chosen, others, edges);
+      const anchor = chosen.nativeAnchorId;
+      let blocked: InheritanceBlock | null = null;
+      if (active) {
+        blocked = { code: 'session_conflict', reason: `「${active.title}」仍在运行，可能继续写入「${chosen.title}」的会话` };
+      } else if (conflict && !anchor) {
+        blocked = { code: 'session_conflict', reason: conflict };
+      } else if (anchor && (conflict || !atNativeTail(chosen))) {
+        const supported = (harness === 'codex' && args.codexAnchorForkSupported !== false) ||
+          (harness === 'claude' && args.claudeAnchorForkSupported !== false);
+        if (!supported) {
+          blocked = { code: 'anchor_fork_unsupported', reason: `${harness.toUpperCase()} 不支持中间锚点分叉` };
+        } else {
+          blocked = autoInheritanceBlock(chosen, anchor);
+          if (!blocked) inheritNativeAnchorId = anchor;
+        }
+      } else if (inheritStrategy === 'auto') {
+        blocked = autoInheritanceBlock(chosen);
+      }
       if (blocked) {
         fallbackReason = blocked.reason;
         freshReason = blocked.code;
-      } else if (inheritStrategy === 'append' || (inheritStrategy === 'auto' && singleLine)) {
+      } else if (!inheritNativeAnchorId && (inheritStrategy === 'append' || (inheritStrategy === 'auto' && singleLine))) {
         sessionStrategy = 'append_upstream';
         inheritBase = chosen;
       } else if (
@@ -417,7 +469,9 @@ export function planPointContext(args: {
     isResumeSelf ? detectSelfSyncDelta(point) : { hasSyncDelta: false };
   const inheritanceReason =
     sessionStrategy === 'fork_upstream'
-      ? '分叉继承上下文（隔离不污染上游，尝试在新线程内复用 KV Cache）'
+      ? inheritNativeAnchorId
+        ? '从上游历史锚点分叉（隔离后续回合，尝试复用 KV Cache）'
+        : '分叉继承上下文（隔离不污染上游，尝试在新线程内复用 KV Cache）'
       : '同线程续接（首轮尝试直接命中上游 KV Cache）';
 
   const upstreams: UpstreamContextItem[] = upstreamPoints.map((u) => {
@@ -522,6 +576,7 @@ export function planPointContext(args: {
     includeGoal && `Goal: ${goal.title} (${goal.id})`,
     includeGoal && (goal.description || '(no description)'),
     workspaceBlock,
+    inheritNativeAnchorId && '[BRANCH NOTICE] This session was forked from an earlier turn anchor. Later turns in the original session may have modified files in the workspace. Verify current workspace files before making assumptions from earlier turns.',
     inheritBase && `Continuing from upstream session "${inheritBase.title}" (${inheritBase.id}).`,
     isResumeSelf && `Resume point ${point.id}.${lock}`,
     syncDeltaBlock,
@@ -569,6 +624,7 @@ export function planPointContext(args: {
     fallbackReason,
     inheritFromPointId: inheritBase?.id ?? null,
     inheritFromTitle: inheritBase?.title ?? null,
+    inheritNativeAnchorId,
     inheritNativeSessionId:
       sessionStrategy === 'resume_self'
         ? point.nativeSessionId
