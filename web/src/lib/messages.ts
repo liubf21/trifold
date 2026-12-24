@@ -48,6 +48,7 @@ export const english = {
   '压缩状态未确认': 'Compaction unverifiable',
   '会话冲突': 'Session conflict',
   '执行器不支持分叉': 'Fork unsupported',
+  '不支持中间锚点分叉': 'Anchor fork unsupported',
   '原因未记录': 'Reason unrecorded',
   '有输入但输出为零：{0} 次': 'Runs with input but zero output: {0}',
   '有输入但输出为零': 'Input but zero output',
