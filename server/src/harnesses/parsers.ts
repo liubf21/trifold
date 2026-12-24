@@ -642,7 +642,7 @@ export function parseCursorStreamLine(line: string, now = new Date().toISOString
 }
 
 // Cursor and DSH report uncached input separately from cache reads and writes.
-function uncachedInputUsage(value: unknown): RunUsage {
+export function uncachedInputUsage(value: unknown): RunUsage {
   const u = object(value);
   const input = finiteNumber(u.inputTokens), output = finiteNumber(u.outputTokens);
   const total = finiteNumber(u.totalTokens);

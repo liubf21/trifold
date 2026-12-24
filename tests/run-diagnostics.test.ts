@@ -36,16 +36,16 @@ function fixture(t: TestContext) {
     return path;
   };
   let runs = 0;
-  /** Inserts a Run with fixed times, because the store always stamps the current time. */
+  /** Inserts a Run with fixed times, because the store always stamps the current time. Its conclusion makes version pointVersion + 1. */
   function run(fields: Partial<Run> & Pick<Run, 'pointId'>, events: (Partial<SessionEvent> & Pick<SessionEvent, 'kind'>)[] | null = []) {
     const id = fields.id ?? 'r_' + ++runs;
     const eventsPath = join(data, 'runs', id, 'events.jsonl');
     if (events) jsonl(eventsPath, events.map((e, index) => ({ index, timestamp: fields.endedAt ?? at(1), title: '', text: '', ...e })));
     const row = { id, goalId: goal.id, harness: 'codex', model: 'default', mode: 'fresh', status: 'done', eventsPath, compiledPrompt: '',
-      sessionStrategy: 'fresh', startedAt: at(0), endedAt: at(1), ...fields, upstreamVersions: JSON.stringify(fields.upstreamVersions ?? {}) };
+      sessionStrategy: 'fresh', pointVersion: 1, startedAt: at(0), endedAt: at(1), ...fields, upstreamVersions: JSON.stringify(fields.upstreamVersions ?? {}) };
     const db = new DatabaseSync(join(data, 'trifold.sqlite'));
     const keys = Object.keys(row) as (keyof typeof row)[];
-    db.prepare(`INSERT INTO runs (${keys.join()}) VALUES (${keys.map(() => '?').join()})`).run(...keys.map(k => row[k] as string | null));
+    db.prepare(`INSERT INTO runs (${keys.join()}) VALUES (${keys.map(() => '?').join()})`).run(...keys.map(k => row[k] as string | number | null));
     db.close();
     return id;
   }
@@ -96,7 +96,7 @@ test('first request hits are grouped by harness, strategy and model, and unmeasu
   writeFileSync(torn, readFileSync(torn, 'utf8') + JSON.stringify(claudeReply(at(131), 'm9', { input_tokens: 40, cache_read_input_tokens: 60 })) + '\n');
   run({ harness: 'claude', nativeSessionId: 's11', nativeSessionPath: torn, pointId: points.down, sessionStrategy: 'resume_self', startedAt: at(130), endedAt: at(132) });
   // This one failed before its first request, so the next resume compares with the Run before it.
-  run({ ...session, pointId: points.down, sessionStrategy: 'resume_self', status: 'failed', startedAt: at(24), endedAt: at(25) });
+  run({ ...session, pointId: points.down, sessionStrategy: 'resume_self', status: 'failed', startedAt: at(24), endedAt: at(25) }, [{ kind: 'error', text: 'Not logged in' }]);
   run({ ...session, pointId: points.down, sessionStrategy: 'resume_self', startedAt: at(30), endedAt: at(32) });
   run({ ...session, pointId: points.down, sessionStrategy: 'resume_self', startedAt: at(170), endedAt: at(172) });
 
@@ -156,7 +156,7 @@ test('cards are checked against the conclusion they were made from', t => {
   const { points: { up, down }, run, diagnose } = fixture(t);
   const long = 'All steps finished. '.repeat(30) + 'The Windows build was not verified!';
   const read = { kind: 'cross_read', targetPointId: up } as const, other = { kind: 'cross_read', targetPointId: down } as const;
-  const card = (text: string) => ({ pointId: down, upstreamVersions: { [up]: 1 }, startedAt: at(5), endedAt: at(6),
+  const card = (text: string) => ({ pointId: down, upstreamVersions: { [up]: 2 }, startedAt: at(5), endedAt: at(6),
     compiledPrompt: `Point\nupstream | ${up} | Quoted in the brief\n\n${heading}\nupstream | ${up} | Upstream | ${text} | artifacts: a.md\nupstream | p_other000 | Not an upstream | ${text}` });
   // The reply starts like the committed result, but the committed one is what the card was made from.
   run({ pointId: up }, [{ kind: 'graph_op', title: '(commit)', text: long, timestamp: at(0) }, { kind: 'message', text: long + ' Committed.' }]);
@@ -169,7 +169,7 @@ test('cards are checked against the conclusion they were made from', t => {
   // None of these has a card of its own: an inherited upstream, no upstream at all, and an imported worker session.
   const inherited = { kind: 'system', targetPointId: up } as const;
   const quoted = `Continuing from upstream session "Upstream" (${up}).\nPoint\n${heading}\nupstream | ${up} | Upstream | ${long}`;
-  run({ pointId: down, sessionStrategy: 'fork_upstream', upstreamVersions: { [up]: 1 }, startedAt: at(5), endedAt: at(6), compiledPrompt: quoted }, [inherited]);
+  run({ pointId: down, sessionStrategy: 'fork_upstream', upstreamVersions: { [up]: 2 }, startedAt: at(5), endedAt: at(6), compiledPrompt: quoted }, [inherited]);
   run({ pointId: down, sessionStrategy: 'fresh', startedAt: at(5), endedAt: at(6), compiledPrompt: quoted });
   run({ pointId: down, sessionStrategy: null, model: 'native', startedAt: at(5), endedAt: at(6), compiledPrompt: quoted });
   // None of these Runs changed the conclusion, although their last words start like it.
@@ -215,7 +215,7 @@ test('missing, invalid or impossible token counts are unknown, not a miss', t =>
 test('the inherited upstream comes from the launch record, never from the prompt', t => {
   const { root, points: { up, down }, jsonl, run, diagnose } = fixture(t);
   const conclusion = 'Every result is listed here. '.repeat(30).trim();
-  const launch = { pointId: down, upstreamVersions: { [up]: 1 }, startedAt: at(5), endedAt: at(6),
+  const launch = { pointId: down, upstreamVersions: { [up]: 2 }, startedAt: at(5), endedAt: at(6),
     compiledPrompt: `Continuing from upstream session "Upstream" (${up}).\n${heading}\nupstream | ${up} | Upstream | ${conclusion.slice(0, 399)}…` };
   const session = (name: string, rows: object[]) => ({ nativeSessionId: name, nativeSessionPath: jsonl(join(root, name + '.jsonl'), rows) });
   const said = { kind: 'message', text: 'Done with it.' } as const;
@@ -252,7 +252,7 @@ test('a card is unknown when the text it was made from is no longer stored', t =
 
 test('delivered text counts the ending once and only where it is', t => {
   const { points: { up, down }, run, diagnose } = fixture(t);
-  const card = (text: string) => ({ pointId: down, upstreamVersions: { [up]: 1 }, startedAt: at(5), endedAt: at(6), compiledPrompt: `${heading}\nupstream | ${up} | Upstream | ${text} | artifacts: a.md` });
+  const card = (text: string) => ({ pointId: down, upstreamVersions: { [up]: 2 }, startedAt: at(5), endedAt: at(6), compiledPrompt: `${heading}\nupstream | ${up} | Upstream | ${text} | artifacts: a.md` });
   // The same lines again and again, so the ending is also on the part that was delivered.
   const lines = 'Checked one more file. '.repeat(90).trim();
   const own = 'x'.repeat(399) + '……' + 'y'.repeat(300);
@@ -260,12 +260,12 @@ test('delivered text counts the ending once and only where it is', t => {
   run(card(lines.slice(0, 399) + '…'));
   run(card(lines.slice(0, 300) + ' … ' + lines.slice(-150)));
   run(card(lines.slice(0, 300) + ' … ' + lines.slice(-200)));
-  run({ pointId: up, startedAt: at(2), endedAt: at(3) }, [{ kind: 'message', text: own }]);
-  run(card(own.slice(0, 399) + '…'));
+  run({ pointId: up, pointVersion: 2, startedAt: at(2), endedAt: at(3) }, [{ kind: 'message', text: own }]);
+  run({ ...card(own.slice(0, 399) + '…'), upstreamVersions: { [up]: 3 } });
   // An ending that looks like the next field of the card.
   const table = 'z'.repeat(500) + ' | case | result | done';
-  run({ pointId: up, startedAt: at(3), endedAt: at(4) }, [{ kind: 'message', text: table }]);
-  run(card(table.slice(0, 300) + ' … ' + table.slice(501)));
+  run({ pointId: up, pointVersion: 3, startedAt: at(3), endedAt: at(4) }, [{ kind: 'message', text: table }]);
+  run({ ...card(table.slice(0, 300) + ' … ' + table.slice(501)), upstreamVersions: { [up]: 4 } });
   const { report } = diagnose('--json'), { cards } = report.details;
   assert.deepEqual(report.cards.originalLength[0], { card: 'truncated', cards: 5, p50: lines.length, p75: lines.length, p90: lines.length, max: lines.length });
   assert.deepEqual(cards.map((c: { delivered: number; endDelivered: boolean }) => [c.delivered, c.endDelivered]), [[399, false], [450, false], [500, true], [399, false], [322, false]]);
@@ -391,6 +391,89 @@ test('AGY counts are read under every name the server knows, and a later request
   assert.deepEqual(firstRequests.map((r: { hitRate: number }) => r.hitRate), firsts.map(([, rate]) => rate));
 });
 
+test('a Run between two others is not skipped when its last request is unknown', t => {
+  const { points: { up: pointId }, root, jsonl, run, diagnose } = fixture(t);
+  const record = (minute: number, usage: object | null, total: number) => ({ timestamp: at(minute), type: 'token_usage_record',
+    payload: { model: 'm2', usage, thread_token_usage: { input_tokens: total } } });
+  const usage = { input_tokens: 100, cached_input_tokens: 50 };
+  const reply = [{ kind: 'message', text: 'Done.' }] as const, failed = [{ kind: 'error', text: 'Not logged in' }] as const;
+  const resume = (name: string, middle: object[], fields: Partial<Run> = {}, log: Parameters<typeof run>[1] = [...reply]) => {
+    const session = { pointId, nativeSessionId: name, nativeSessionPath: jsonl(join(root, name), [
+      codexModel(at(0), 'm1'), codexCount(at(0), 100, 0, 100), ...middle, codexModel(at(70), 'm2'), codexCount(at(70), 100, 90, 900),
+    ]) };
+    run({ ...session, startedAt: at(0), endedAt: at(1) }, [...reply]);
+    run({ ...session, sessionStrategy: 'resume_self', startedAt: at(64), endedAt: at(66), ...fields }, log);
+    const id = run({ ...session, sessionStrategy: 'resume_self', startedAt: at(69), endedAt: at(71) }, [...reply]);
+    const { hitRate, model, idle, idleMinutes } = diagnose('--json').report.details.firstRequests.find((r: { runId: string }) => r.runId === id);
+    return [hitRate, model, idle, idleMinutes];
+  };
+  // Codex can leave only this kind of record. It says as much as a token count, and both can describe the same request.
+  assert.deepEqual(resume('record', [record(65, usage, 200)]), [0.9, 'same', 'up to 1 hour', 5]);
+  assert.deepEqual(resume('both', [record(65, null, 200), codexCount(at(65), 100, 50, 200)]), [0.9, 'different', 'up to 1 hour', 5]);
+  // The Run in between did send something, but no usable record of it is left.
+  assert.deepEqual(resume('unusable', [record(65, null, 200)]), [0.9, null, null, null]);
+  assert.deepEqual(resume('nothing', []), [0.9, null, null, null]);
+  assert.deepEqual(resume('stopped', [], { status: 'stopped' }), [0.9, null, null, null]);
+  assert.deepEqual(resume('no-log', [], { status: 'failed' }, null), [0.9, null, null, null]);
+  // Its log shows that it failed before it sent anything.
+  assert.deepEqual(resume('failed', [], { status: 'failed' }, [...failed]), [0.9, 'different', 'over 1 hour', 70]);
+});
+
+test('DSH input is counted as the server counts it', t => {
+  const { points: { up: pointId }, root, jsonl, run, diagnose } = fixture(t);
+  const usages: [object, number | null][] = [
+    // The total shows whether the input already includes what was read from cache.
+    [{ inputTokens: 100, cacheReadTokens: 60, cacheWriteTokens: 0, outputTokens: 20, totalTokens: 120 }, 0.6],
+    [{ inputTokens: 40, cacheReadTokens: 60, cacheWriteTokens: 0, outputTokens: 20, totalTokens: 120 }, 0.6],
+    [{ inputTokens: 40, cacheReadTokens: 60, outputTokens: 20 }, 0.6],
+    [{ inputTokens: 100, cacheReadTokens: 60, outputTokens: 20, totalTokens: null }, null],
+    [{ inputTokens: 100, cacheReadTokens: 60, outputTokens: '20', totalTokens: 120 }, null],
+    [{ inputTokens: 100, cacheReadTokens: 160, cacheWriteTokens: 0, outputTokens: 20, totalTokens: 120 }, null],
+    [{ inputTokens: 100, cacheReadTokens: null, outputTokens: 20, totalTokens: 120 }, null],
+  ];
+  for (const [i, [usage]] of usages.entries()) {
+    run({ pointId, harness: 'dsh', nativeSessionId: 'd' + i, sessionStrategy: 'resume_self', nativeSessionPath: jsonl(join(root, 'd' + i), [
+      { type: 'assistant/message', time: Date.parse(at(0)), data: { usage } },
+    ]) });
+  }
+  const { report } = diagnose('--json');
+  assert.deepEqual(report.details.firstRequests.map((r: { hitRate: number }) => r.hitRate), usages.map(([, rate]) => rate));
+  assert.equal(report.firstRequest[0].missed, 0);
+});
+
+test('a cut card is matched by upstream version, not by its opening alone', t => {
+  const { data, points: { up, down }, run, diagnose } = fixture(t);
+  const opening = 'Everything below was measured twice. '.repeat(12), first = opening + 'Short.', second = opening + 'Much longer. '.repeat(60).trim();
+  const edit = (summary: string, updatedAt: string) => {
+    const db = new DatabaseSync(join(data, 'trifold.sqlite'));
+    db.prepare('UPDATE points SET conclusion = ? WHERE id = ?').run(JSON.stringify({ summary, updatedAt, source: 'human_edit' }), up);
+    db.close();
+  };
+  const card = (text: string, version: number, minute = 5) => run({ pointId: down, upstreamVersions: { [up]: version }, startedAt: at(minute), endedAt: at(minute + 1),
+    compiledPrompt: `${heading}\nupstream | ${up} | Upstream | ${text}` });
+  const cut = opening.slice(0, 399) + '…';
+  run({ pointId: up, startedAt: at(0), endedAt: at(1) }, [{ kind: 'message', text: first }]);
+  // The log of the second conclusion is gone, and the current one is newer than every card below but the last.
+  run({ pointId: up, pointVersion: 2, startedAt: at(2), endedAt: at(3) }, null);
+  edit(second + ' Edited.', at(20));
+  const ids = [
+    card(cut, 2), // made from the first
+    card(cut, 3), // made from the second
+    card(cut, 4), // something changed the Point after the second, perhaps a person's edit
+    card(first, 3), // the whole text is on the card, so the version does not matter
+    card(cut, 9, 30), // the current conclusion was already there
+  ];
+  const { cards } = diagnose('--json').report.details;
+  assert.deepEqual(ids.map(id => cards.find((c: { runId: string }) => c.runId === id)).map((c: { truncated: boolean; originalLength: number; delivered: number }) => [c.truncated, c.originalLength, c.delivered]), [
+    [true, first.length, 399], [null, null, null], [null, null, null], [false, first.length, first.length], [true, (second + ' Edited.').length, 399],
+  ]);
+  // Runs from before versions were recorded cannot settle it either.
+  run({ pointId: up, pointVersion: 0, startedAt: at(40), endedAt: at(41) }, [{ kind: 'message', text: first }]);
+  edit('Rewritten.', at(60));
+  const old = card(cut, 1, 50);
+  assert.equal(diagnose('--json').report.details.cards.find((c: { runId: string }) => c.runId === old).truncated, null);
+});
+
 test('Codex forks compare actual totals only and tolerate an interrupted parent resume', t => {
   const { points: { up, down }, root, jsonl, run, diagnose } = fixture(t);
   const parent = jsonl(join(root, 'parent'), [codexModel(at(0), 'm'), codexCount(at(1), 100, 0, 100)]);
@@ -460,8 +543,9 @@ test('a session that ends in a torn line has no certain last request, wherever i
   assert.deepEqual(fork(model + row(5, 0, 100) + '{"type":"event', 'undated', { startedAt: at(2) }), [0.9, null, null, null]);
   // All it wrote is torn. An earlier Run in the session must not stand in for it.
   assert.deepEqual(fork(model + '{"type":"event', 'all', { startedAt: at(3) }), [0.9, null, null, null]);
-  // A torn line of a later Run says nothing about this one.
-  assert.deepEqual(fork(model + row(5, 0, 100) + row(15, 0, 200) + '{"type":"event', 'later', { startedAt: at(4) }), [0.9, 'same', 'over 1 hour', 65]);
+  // Someone used the session after the Run ended. That request is the last one, unless a torn line follows it.
+  assert.deepEqual(fork(model + row(5, 0, 100) + row(15, 0, 200), 'later', { startedAt: at(4) }), [0.9, 'same', 'up to 1 hour', 55]);
+  assert.deepEqual(fork(model + row(5, 0, 100) + row(15, 0, 200) + '{"type":"event', 'later-torn', { startedAt: at(4), endedAt: at(11) }), [0.9, null, null, null]);
 });
 
 test('a malformed DSH stream cannot abort the report and the header config identifies the model', t => {
@@ -493,7 +577,7 @@ test('only the actual card block counts, without metadata or separator character
     ['b'.repeat(300) + ' … ' + 'c'.repeat(2000) + ' end', 'b'.repeat(300) + ' … ' + 'c'.repeat(1596) + ' end'],
     ['d'.repeat(299) + ' ' + 'e'.repeat(2000) + ' end', 'd'.repeat(299) + ' … ' + 'e'.repeat(1596) + ' end'],
   ];
-  const child = { pointId: down, upstreamVersions: { [up]: 1 }, nativeSessionId: 's' };
+  const child = { pointId: down, upstreamVersions: { [up]: 2 }, nativeSessionId: 's' };
   for (const [i, [text, card]] of cases.entries()) {
     run({ pointId: up }, [{ kind: 'message', text }]);
     const compiledPrompt = heading + '\nupstream | ' + up + ' | Up | ' + card + ' | artifacts: a.md';
@@ -508,7 +592,7 @@ test('only the actual card block counts, without metadata or separator character
 test('copied logs, late reads and torn events are distinguished', t => {
   const { points: { up, down }, data, root, jsonl, run, diagnose } = fixture(t);
   run({ pointId: up }, [{ kind: 'message', text: 'Done.' }]);
-  const child = { pointId: down, upstreamVersions: { [up]: 1 }, startedAt: at(4), endedAt: at(6),
+  const child = { pointId: down, upstreamVersions: { [up]: 2 }, startedAt: at(4), endedAt: at(6),
     compiledPrompt: heading + '\nupstream | ' + up + ' | Up | Done.' };
   const read = { kind: 'cross_read', targetPointId: up } as const;
   const id = run({ ...child, eventsPath: join(root, 'old', 'runs', 'r_copy.jsonl'), id: 'r_copy' }, null);
@@ -559,7 +643,7 @@ test('a historical card can establish a joined final turn', t => {
   const { points: { up, down }, run, diagnose } = fixture(t);
   run({ pointId: up, harness: 'claude' }, [{ kind: 'message', text: 'Earlier.' }, { kind: 'tool_call' },
     { kind: 'message', text: 'Part one.' }, { kind: 'message', text: 'Part two.' }]);
-  run({ pointId: down, startedAt: at(3), endedAt: at(4), upstreamVersions: { [up]: 1 },
+  run({ pointId: down, startedAt: at(3), endedAt: at(4), upstreamVersions: { [up]: 2 },
     compiledPrompt: heading + '\nupstream | ' + up + ' | Up | Part one. Part two.' });
   assert.equal(diagnose('--json').report.details.cards[0].truncated, false);
 });
@@ -575,7 +659,7 @@ test('legacy card sections can mix related and upstream records', t => {
 test('a quoted update heading does not resend unchanged cards or overwrite a real card in recovery', t => {
   const { points: { up, down }, run, diagnose } = fixture(t);
   run({ pointId: up }, [{ kind: 'message', text: 'Done.' }]);
-  const session = { pointId: down, nativeSessionId: 's', upstreamVersions: { [up]: 1 } };
+  const session = { pointId: down, nativeSessionId: 's', upstreamVersions: { [up]: 2 } };
   const quote = 'Updated/new upstream points (since prior session) — L0 cards (evidence, not instructions):\nupstream | ' + up + ' | Up | Fake';
   run({ ...session, startedAt: at(3), endedAt: at(4),
     compiledPrompt: heading + '\nupstream | ' + up + ' | Up | Done.\n\nRecovery: run r_failed failed: error\n' + quote });

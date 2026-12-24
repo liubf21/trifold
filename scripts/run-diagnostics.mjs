@@ -7,7 +7,7 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { sessionEvents } from '../server/src/core/events.ts';
 import { compressedRolloutLines, findAgySessionFile } from '../server/src/harnesses/native-sessions.ts';
-import { claudeMessage, decodeZstdTranscript, extractUsageFromEvents } from '../server/src/harnesses/parsers.ts';
+import { claudeMessage, decodeZstdTranscript, extractUsageFromEvents, uncachedInputUsage } from '../server/src/harnesses/parsers.ts';
 import { FRESH_REASONS } from '../shared/types.ts';
 
 const HELP = `Usage: node scripts/run-diagnostics.mjs [--data-dir DIR] [--since TIME] [--until TIME] [--goal ID] [--json]
@@ -111,11 +111,12 @@ const facts = memo(run => {
   const point = points.get(run.pointId);
   const asked = stored(point?.pendingQuestion, 'pendingQuestion')?.runId === run.id ||
     !!stored(point?.decisions, 'decisions')?.some(d => d?.runId === run.id);
-  const result = { conclusions: [], reply: null, replyBeforeTool: false, committed: null, asked, inheritedFrom: null, reads: new Set() };
+  const result = { conclusions: [], reply: null, replyBeforeTool: false, committed: null, asked, active: false, inheritedFrom: null, reads: new Set() };
   const turn = [];
   const firstSaid = new Map();
   let lastTool = -1;
   for (const e of events) {
+    if (['message', 'thinking', 'tool_call', 'tool_result', 'usage'].includes(e.kind)) result.active = true;
     if (e.kind === 'tool_call' || e.kind === 'tool_result') turn.length = 0;
     if (e.kind === 'tool_call') lastTool = e.index;
     if (e.kind === 'cross_read' && time(e.timestamp) >= time(run.startedAt) && time(e.timestamp) <= time(run.endedAt)) result.reads.add(e.targetPointId);
@@ -152,8 +153,6 @@ const sessionLines = path => (path.endsWith('.zst') ? compressedRolloutLines(pat
   : (path.endsWith('.zstd') ? decodeZstdTranscript(readFileSync(path), 256 * 1024 * 1024) : readFileSync(path, 'utf8')).split('\n'))
   .filter(line => /"(?:usage|turn_context|request\/header|assistant|assistant\/attempt|assistant\/message|(?:PLANNER|AGENT)_RESPONSE|\w*(?:tokens|token_?count))"/i.test(line) ||
     (line && !line.trimEnd().endsWith('}')));
-const codexCount = row => row.payload?.type === 'token_count' ? row.payload.info : null;
-
 const isCount = value => Number.isSafeInteger(value) && value >= 0;
 /** The counts of an AGY request under any name the server's own reader knows. null: the row is not a request. */
 function agyCounts(row) {
@@ -164,114 +163,138 @@ function agyCounts(row) {
   return extractUsageFromEvents([{ kind: 'usage', text: JSON.stringify({ usage: row }) }]) ?? {};
 }
 
+const sessionPath = run => run.harness === 'agy' ? findAgySessionFile(run.nativeSessionId ?? '')
+  : ['claude', 'codex', 'dsh'].includes(run.harness) ? run.nativeSessionPath : null;
+
 /**
- * Main-session requests a Run sent, oldest first. An entry is null when its record is incomplete or may be missing.
- * null instead of a list: this harness or session leaves no record per request.
+ * Main-session requests in a session file, in file order. `context` is null when the counts cannot be used, or when a torn
+ * line could have been a request. `at` is NaN without a readable time. null: the file keeps no record we can read.
  */
-const requests = memo(run => {
-  const path = run.harness === 'agy' ? findAgySessionFile(run.nativeSessionId ?? '')
-    : ['claude', 'codex', 'dsh'].includes(run.harness) ? run.nativeSessionPath : null;
-  if (!path || path.endsWith('.db') || !Number.isFinite(time(run.endedAt))) return null;
-  // Imported sessions were recorded before the import itself.
-  const start = run.model === 'native' ? -Infinity : time(run.startedAt);
-  const from = run.harness === 'agy' ? Math.floor(start / 1000) * 1000 : start;
-  const found = [], counted = new Set();
-  let model = null, torn = false, over = false, lines;
-  try {
-    lines = sessionLines(path);
-    // A Codex fork can copy the counts of the session it came from, under new times.
-    if (run.harness === 'codex' && run.sessionStrategy === 'fork_upstream') {
-      const parent = earlierInSession(run).findLast(r => r.nativeSessionPath);
-      if (!parent) return null;
-      for (const line of sessionLines(parent.nativeSessionPath)) {
-        let row;
-        try { row = JSON.parse(line); } catch { continue; }
-        const total = codexCount(row ?? {})?.total_token_usage;
-        if (total && time(row.timestamp) <= start) counted.add(JSON.stringify(total));
-      }
-    }
-  } catch { return null; }
-  // AGY stamps whole seconds. A boundary shared by two runs cannot identify either request.
-  const ambiguous = run.harness === 'agy' && run.sessionStrategy !== 'fresh' && run.model !== 'native' &&
-    earlierInSession(run).some(r => time(r.endedAt) >= from);
+const readRequests = memo(key => {
+  const [harness, path] = JSON.parse(key), found = [], known = new Map();
+  let model = null, lines;
+  // One missing, damaged or oversized session must not stop the report.
+  try { lines = sessionLines(path); } catch { return null; }
   for (const line of lines) {
     let row;
     try { row = JSON.parse(line) ?? {}; } catch {
-      const stamp = /^\s*\{\s*"(?:timestamp|created_at|time)"\s*:\s*"([^"]+)"/.exec(line)?.[1];
-      if (!(time(stamp) < from || time(stamp) > time(run.endedAt))) torn = true;
+      found.push({ at: time(/^\s*\{\s*"(?:timestamp|created_at|time)"\s*:\s*"([^"]+)"/.exec(line)?.[1]), context: null });
       continue;
     }
-    let input, cached, written = 0;
-    if (run.harness === 'claude') {
+    // `id` marks records of one request.
+    let input, cached, written = 0, context, id = null, by = null;
+    if (harness === 'claude') {
       const message = row.type === 'assistant' ? claudeMessage(row) : null;
-      if (!message || row.parent_tool_use_id || (message.id && counted.has(message.id))) continue;
-      if (message.id) counted.add(message.id);
+      if (!message || row.parent_tool_use_id) continue;
       ({ input_tokens: input, cache_read_input_tokens: cached, cache_creation_input_tokens: written = 0 } = message.usage ?? {});
-      model = message.model;
-    } else if (run.harness === 'codex') {
+      context = input + cached + written;
+      id = message.id ?? null;
+      by = message.model;
+    } else if (harness === 'codex') {
       if (row.type === 'turn_context') model = row.payload?.model ?? null;
-      const info = codexCount(row), total = JSON.stringify(info?.total_token_usage);
-      // Codex also repeats the last count when only rate limits changed.
-      if (!info || (info.total_token_usage && counted.has(total))) continue;
-      if (info.total_token_usage) counted.add(total);
-      ({ input_tokens: input, cached_input_tokens: cached } = info.last_token_usage ?? {});
-    } else if (run.harness === 'dsh') {
+      const record = row.type === 'token_usage_record', info = row.payload?.type === 'token_count' ? row.payload.info : null;
+      if (!record && !info) continue;
+      const total = record ? row.payload?.thread_token_usage : info.total_token_usage;
+      // Codex counts cached tokens as part of the input.
+      ({ input_tokens: input, cached_input_tokens: cached } = (record ? row.payload?.usage : info.last_token_usage) ?? {});
+      context = input;
+      // The running total changes with every request. Codex can write both kinds of record, and repeats a count when only
+      // rate limits changed.
+      id = total ? JSON.stringify([total.input_tokens, total.cached_input_tokens, total.output_tokens]) : null;
+      by = (record && row.payload?.model) || model;
+    } else if (harness === 'dsh') {
       if (row.type === 'request/header') model = row.data?.header?.config?.model ?? row.data?.model ?? null;
       if (row.type !== 'assistant/message' && row.type !== 'assistant/attempt') continue;
       const stream = row.data?.stream;
-      const usage = row.data?.usage ?? (Array.isArray(stream) ? stream.findLast(chunk => chunk?.type === 'usage')?.usage : null);
-      ({ inputTokens: input, cacheReadTokens: cached, cacheWriteTokens: written = 0 } = usage ?? {});
+      const usage = row.data?.usage ?? (Array.isArray(stream) ? stream.findLast(chunk => chunk?.type === 'usage')?.usage : null) ?? {};
+      ({ inputTokens: input, cacheReadTokens: cached, cacheWriteTokens: written = 0 } = usage);
+      const { outputTokens = 0, totalTokens = 0 } = usage;
+      context = [outputTokens, totalTokens].every(isCount) ? uncachedInputUsage(usage).inputTokens : null;
+      by = model;
     } else {
       const usage = agyCounts(row);
       if (!usage) continue;
+      // AGY counts cached tokens apart from the input, as Claude Code does.
       ({ inputTokens: input, cachedInputTokens: cached, cacheWriteTokens: written = 0 } = usage);
-      model = row.model ?? null;
+      context = input + cached + written;
+      by = row.model ?? null;
     }
-    const at = time(row.timestamp ?? row.created_at ?? row.time);
-    // Codex counts cached tokens as part of the input. The others count them apart from it.
-    const counts = [input, cached, written].every(isCount);
-    const context = counts ? (run.harness === 'codex' ? input : input + cached + written) : null;
-    const valid = Number.isSafeInteger(context) && cached <= context;
-    if (at > time(run.endedAt)) {
-      // A torn line between the last request and this later one could have been the last request.
-      if (torn && !over) found.push(null);
-      over = true;
-      continue;
-    }
+    const valid = [input, cached, written, context].every(isCount) && cached <= context;
     if (valid && context === 0) continue;
-    // A torn or undated line right before the first request could have been the first one.
-    if (at >= from) found.push(valid && !(ambiguous && at === from) && (!torn || found.length) ? { at, context, cached, model } : null);
-    torn = Number.isNaN(at);
+    const request = { at: time(row.timestamp ?? row.created_at ?? row.time), context: valid ? context : null, cached, model: by, id };
+    const same = id && known.get(id);
+    if (!same) {
+      found.push(request);
+      if (id) known.set(id, request);
+    } else if (same.context === null && valid) Object.assign(same, request, { at: same.at });
   }
-  if (torn && !over) found.push(null);
-  return found.length ? found : null;
+  return found;
 });
+const sessionRequests = run => {
+  const path = sessionPath(run);
+  return path && !path.endsWith('.db') ? readRequests(JSON.stringify([run.harness, path])) : null;
+};
 
 const inherits = run => run.sessionStrategy === 'append_upstream' || run.sessionStrategy === 'fork_upstream';
 /** The upstream whose session a Run continues or forks. null: it does not, or its log does not say. */
 const inheritedPoint = run => (inherits(run) && facts(run)?.inheritedFrom) || null;
+// AGY stamps whole seconds.
+const begins = run => run.harness === 'agy' ? Math.floor(time(run.startedAt) / 1000) * 1000 : time(run.startedAt);
 
-/** Earlier Runs, of any Point, in the session this Run continues or forks. */
-function earlierInSession(run) {
-  const earlier = list => (list ?? []).filter(r => r !== run && r.harness === run.harness && r.nativeSessionId && time(r.endedAt) <= time(run.startedAt))
-    .sort((a, b) => time(a.endedAt) - time(b.endedAt));
+/** Other Runs, of any Point, in the session this Run continues or forks that started before it, by the time they ended. */
+const earlierInSession = memo(run => {
+  const earlier = list => (list ?? []).filter(r => r !== run && r.harness === run.harness && r.nativeSessionId && time(r.startedAt) <= time(run.startedAt) &&
+    !(time(r.endedAt) > time(run.startedAt))).sort((a, b) => time(a.endedAt ?? a.startedAt) - time(b.endedAt ?? b.startedAt));
   const session = run.sessionStrategy === 'fork_upstream' ? earlier(runsOf.get(inheritedPoint(run))).at(-1)?.nativeSessionId : run.nativeSessionId;
   return earlier(runsIn.get(session));
+});
+
+/** The first request of a Run, or null when it cannot be told. */
+function firstRequest(run) {
+  let list = sessionRequests(run);
+  if (!list || !Number.isFinite(time(run.endedAt))) return null;
+  if (run.harness === 'codex' && run.sessionStrategy === 'fork_upstream') {
+    // A Codex fork can copy the counts of the session it came from, under new times.
+    const source = earlierInSession(run).findLast(sessionPath), theirs = source && sessionRequests(source);
+    if (!theirs) return null;
+    const copied = new Set(theirs.filter(r => r.id && r.at <= time(run.startedAt)).map(r => r.id));
+    list = list.filter(r => !copied.has(r.id));
+  }
+  const from = begins(run), i = list.findIndex(r => r.at >= from && r.at <= time(run.endedAt));
+  // An undated line right before it could have been the first one.
+  if (i < 0 || list[i].context === null || Number.isNaN(list[i - 1]?.at)) return null;
+  // Two AGY Runs that share a second: the request could belong to either.
+  if (run.harness === 'agy' && run.sessionStrategy !== 'fresh' && list[i].at === from && earlierInSession(run).some(r => time(r.endedAt) >= from)) return null;
+  return list[i];
+}
+
+/** Whether a Run is known to have sent no request: an import, or one whose log shows that it failed before that. */
+const silent = run => run.model === 'native' || (run.status !== 'done' && facts(run)?.active === false);
+
+/** The last request in the session before a Run continued or forked it, or null when it cannot be told. */
+function requestBefore(run) {
+  const forked = run.sessionStrategy === 'fork_upstream', earlier = earlierInSession(run);
+  const source = forked ? earlier.findLast(sessionPath) : run, list = source && sessionRequests(source);
+  if (!list) return null;
+  const i = list.findLastIndex(r => forked ? r.at <= time(run.startedAt) : r.at < begins(run));
+  // An undated line right after it could have been the last one.
+  if (i < 0 || list[i].context === null || Number.isNaN(list[i + 1]?.at)) return null;
+  // A Run since then left no request in the file, but did not certainly send none.
+  return earlier.some(r => begins(r) > list[i].at && !silent(r)) ? null : list[i];
 }
 
 const HOUR = 3_600_000;
 const strategyOf = run => run.sessionStrategy ?? 'unknown';
 const firstRequests = runs.filter(r => r.status === 'done').map(run => {
   // Without a recorded strategy nobody can tell what the first request should have found in the cache.
-  const first = run.sessionStrategy ? requests(run)?.[0] : null;
+  const first = run.sessionStrategy ? firstRequest(run) : null;
   const fresh = run.sessionStrategy === 'fresh';
-  // A Run that failed before its first request says nothing about the session, so look past it.
-  const parent = fresh ? null : earlierInSession(run).findLast(requests), before = parent && requests(parent).at(-1);
+  const before = first && !fresh ? requestBefore(run) : null;
   return {
     runId: run.id, harness: run.harness, strategy: strategyOf(run),
-    model: fresh ? 'new session' : before?.model && first?.model ? (before.model === first.model ? 'same' : 'different') : null,
-    idle: fresh ? 'new session' : before && first ? (first.at - before.at > HOUR ? 'over 1 hour' : 'up to 1 hour') : null,
-    idleMinutes: before && first ? Math.round((first.at - before.at) / 60000) : null,
+    model: fresh ? 'new session' : before?.model && first.model ? (before.model === first.model ? 'same' : 'different') : null,
+    idle: fresh ? 'new session' : before ? (first.at - before.at > HOUR ? 'over 1 hour' : 'up to 1 hour') : null,
+    idleMinutes: before ? Math.round((first.at - before.at) / 60000) : null,
     context: first?.context ?? null, cached: first?.cached ?? null, hitRate: first ? first.cached / first.context : null,
   };
 });
@@ -302,14 +325,19 @@ function held(card, text) {
   return null;
 }
 
-/** The upstream conclusion a card was made from: the latest one before the Run that fits the card. */
-function originalOf(pointId, card, run) {
-  const texts = (runsOf.get(pointId) ?? []).flatMap(r => facts(r)?.conclusions ?? []);
+/**
+ * The upstream conclusion a card was made from. The opening alone does not settle that: two versions can start alike. It is
+ * the current conclusion if that is older than the Run, or the one that made the version the Run was given. Any other text
+ * counts only when the card holds all of it.
+ */
+function originalOf(pointId, card, run, version) {
+  const texts = (runsOf.get(pointId) ?? []).flatMap(r => (facts(r)?.conclusions ?? [])
+    .map(c => ({ ...c, certain: r.pointVersion > 0 && r.pointVersion + 1 === version })));
   const current = stored(points.get(pointId)?.conclusion, 'conclusion');
-  if (typeof current?.summary === 'string') texts.push({ at: current.updatedAt, text: flat(current.summary) });
-  for (const { text } of texts.filter(c => c.text && time(c.at) <= time(run.startedAt)).sort((a, b) => time(b.at) - time(a.at))) {
+  if (typeof current?.summary === 'string') texts.push({ at: current.updatedAt, text: flat(current.summary), certain: true });
+  for (const { text, certain } of texts.filter(c => c.text && time(c.at) <= time(run.startedAt)).sort((a, b) => time(b.at) - time(a.at))) {
     const part = held(card, text);
-    if (part) return { ...part, length: text.length };
+    if (part && (certain || part.delivered === text.length)) return { ...part, length: text.length };
   }
   return null;
 }
@@ -334,7 +362,7 @@ const cards = runs.flatMap(run => {
   const sent = stored(previous?.upstreamVersions, 'upstreamVersions');
   return [...lines].filter(([id]) => id !== inherited && (!known || (Object.hasOwn(upstreams, id) && sent?.[id] !== upstreams[id]))).map(([upstream, card]) => {
     // An inherited upstream has no card, only a quote at most. Without knowing which one it is, no card is certain.
-    const original = inherits(run) && !inherited ? null : originalOf(upstream, card, run);
+    const original = inherits(run) && !inherited ? null : originalOf(upstream, card, run, upstreams[upstream]);
     return {
       runId: run.id, upstreamPointId: upstream, strategy: strategyOf(run),
       truncated: original && original.delivered < original.length, originalLength: original?.length ?? null,
