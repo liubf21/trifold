@@ -1678,6 +1678,10 @@ export class HarnessRunner implements HarnessRunnerLike {
         return [kind, { model: model ?? 'not known', effort, efforts: efforts ?? 'not known' }];
       }))),
       'Leave effort out by default. Only for a new Point that is really hard, such as concurrency, crash recovery or data migration, suggest a higher effort than its harness uses, and say why in one sentence in effortReason, in the language of the instruction. Never give effortReason without effort.',
+      ...!previous && !points.length ? [
+        'For a small change one worker can finish, use one Point. Include investigation, implementation, tests and verification in its prompt.',
+        'Split for separate deliverables, independent review, human decisions or work too large for one session. Always respect explicit requests about how to split the work.',
+      ] : [],
       'Each edge means toPoint builds on fromPoint. No duplicates or cycles, including dependsOn.',
       'Use existing IDs or earlier tempIds. Never change title or prompt when lockedByHuman is true.',
       'Use remove_edge, delete_point, archive_task or delete_task only when an instruction asks to remove something. Never delete a Point that has lockedByHuman true or a live run, nor a Task that holds one.',
