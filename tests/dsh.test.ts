@@ -60,6 +60,7 @@ function fixture(t: TestContext) {
   const runner = new HarnessRunner({ store, eventBus: bus, apiUrl: 'http://127.0.0.1:1', cliPath: join(home, 'cli') });
   t.after(async () => {
     await runner.shutdown();
+    bus.close();
     store.close();
     process.env = env;
     rmSync(home, { recursive: true, force: true });

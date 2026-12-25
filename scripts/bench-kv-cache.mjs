@@ -89,7 +89,7 @@ async function benchmark(root) {
     if (key.startsWith('TRIFOLD_') && !['TRIFOLD_CODEX_BIN', 'TRIFOLD_AGY_BIN', 'TRIFOLD_CLAUDE_BIN'].includes(key)) delete process.env[key];
   }
   Object.assign(process.env, { TRIFOLD_PORT: String(port), TRIFOLD_HOST: host, TRIFOLD_DATA_DIR: dataDir });
-  const { server, store, runner, apiUrl } = startServer({ host, port, dataDir, seed: false });
+  const { server, store, runner, eventBus, apiUrl } = startServer({ host, port, dataDir, seed: false });
   if (values['full-access']) store.updateSettings({ permissionMode: 'full-access' });
   const warmups = [], samples = [];
   let activePoint;
@@ -181,6 +181,7 @@ async function benchmark(root) {
   } finally {
     if (activePoint) await runner.stopPointRun(activePoint);
     await new Promise(resolve => server.close(resolve));
+    eventBus.close();
     store.close();
     process.off('SIGINT', stop);
     process.off('SIGTERM', stop);

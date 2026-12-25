@@ -47,9 +47,10 @@ function setEnv(t: TestContext, name: string, value: string) {
 }
 
 async function serve(t: TestContext) {
+  const eventBus = new TrifoldEventBus();
+  t.after(() => eventBus.close());
   const setup = fixture(t);
   const { store, dir } = setup;
-  const eventBus = new TrifoldEventBus();
   const streams = new Set<ServerResponse>();
   let graphReads = 0;
   let dropGraph = false;

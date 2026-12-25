@@ -103,6 +103,7 @@ function fixture(t: TestContext, delays = [40, 80]) {
   t.after(async () => {
     await Promise.all(runners.map(runner => runner.shutdown()));
     for (const pid of spare) try { process.kill(-pid, 'SIGKILL'); } catch { /* gone */ }
+    bus.close();
     store.close();
     rmSync(dir, { recursive: true, force: true });
     for (const [key, value] of previous) if (value === undefined) delete process.env[key]; else process.env[key] = value;
