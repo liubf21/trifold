@@ -9,6 +9,7 @@ import test from 'node:test';
 import type { TestContext } from 'node:test';
 import { TrifoldEventBus } from '../server/src/core/events.ts';
 import { TrifoldStore } from '../server/src/core/store.ts';
+import { readOperatorToken } from '../server/src/cli/client.ts';
 import { HarnessRunner } from '../server/src/harnesses/runner.ts';
 import { HARNESSES } from '../shared/types.ts';
 
@@ -112,8 +113,10 @@ async function realServer(t: TestContext, mode: string, entry: string[], points 
   await until(() => log().includes('listening on'), 'server to listen\n' + log());
   const apiUrl = `http://127.0.0.1:${port}`;
   const run = async (pointId: string) => {
+    const token = readOperatorToken(apiUrl);
+    assert.ok(token, 'operator token file written');
     const response = await fetch(`${apiUrl}/api/points/${pointId}/run`, {
-      method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
+      method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` }, body: '{}',
     });
     assert.equal(response.status, 200, await response.text());
   };

@@ -856,15 +856,15 @@ const commands: Record<string, (argv: string[]) => Promise<void>> = {
   'create-goal': createGoal, apply, edit, unlink, move, fork, delete: remove, settings,
 };
 
-const WORKER_ALLOWED = new Set(['status', 'reload', 'archive-task', 'restore-task']);
+const WORKER_ALLOWED = new Set(['archive-task', 'restore-task']);
 
 /** Runs a command meant for the person or agent operating Trifold. Returns false for any other command. */
 export async function runOperatorCommand(name: string, argv: string[]): Promise<boolean> {
   if (!Object.hasOwn(commands, name)) return false;
   try {
-    if ((process.env.TRIFOLD_POINT_ID || process.env.TRIFOLD_RUN_ID) && !WORKER_ALLOWED.has(name)) {
+    if ((process.env.TRIFOLD_POINT_ID || process.env.TRIFOLD_RUN_ID || process.env.TRIFOLD_WORKER_TOKEN) && !WORKER_ALLOWED.has(name)) {
       throw new CliError(
-        `${name} is for operators. Workers use status, reload, create-task, spawn-point, link, archive-task, restore-task, ask-human and commit.`,
+        `${name} is for operators. Workers use graph, read-session, create-task, spawn-point, link, archive-task, restore-task, ask-human and commit.`,
         EXIT.usage,
       );
     }

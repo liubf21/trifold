@@ -204,10 +204,11 @@ test('DSH runs the model and effort shown, through its temporary patch', async t
   const own = await run(create().id);
   assert.deepEqual([own.model, own.effort], ['model-a', 'high']);
   assert.match(launch().patch, /- id: agent-default-model\n  config:\n    provider: "deepseek-x"\n    model: "model-a"\n    reasoningEffort: "high"\n$/);
-  const odd = 'b"\n- id: permission #';
+  const odd = 'b" #';
   const chosen = await run(create().id, { model: odd, effort: 'off' });
   assert.deepEqual([chosen.model, chosen.effort], [odd, 'off']);
   assert.ok(launch().patch.endsWith(`    model: ${JSON.stringify(odd)}\n    reasoningEffort: "off"\n`), 'a value cannot add entries');
+  assert.match((await run(create().id, { model: 'b"\n- id: permission #', effort: 'off' })).error!, /Invalid model identifier/);
   store.updateSettings({ defaultModels: { dsh: 'model-b' }, defaultEfforts: { dsh: 'low' } });
   await runner.planGraph({ goalId: store.listGoals()[0].id, instruction: 'x', harness: 'dsh' });
   assert.match(launch().patch, /model: "model-b"\n    reasoningEffort: "low"/);

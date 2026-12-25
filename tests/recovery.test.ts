@@ -665,10 +665,15 @@ test('archiving the Goal cancels a waiting resume', { timeout: 20000 }, async t 
   const address = server.address();
   assert.ok(address && typeof address !== 'string');
   const apiUrl = 'http://127.0.0.1:' + address.port;
-  server.on('request', createRequestHandler({ store, runner, eventBus: bus, apiUrl, staticDir: store.dataDir }));
+  const operatorToken = 'test-operator-token';
+  server.on('request', createRequestHandler({ store, runner, eventBus: bus, apiUrl, staticDir: store.dataDir, operatorToken }));
   let archived: Promise<Response> | undefined;
   afterRun(a, () => {
-    archived = fetch(apiUrl + '/api/goals/' + goalId, { method: 'PATCH', body: JSON.stringify({ archived: true }) });
+    archived = fetch(apiUrl + '/api/goals/' + goalId, {
+      method: 'PATCH',
+      headers: { Authorization: `Bearer ${operatorToken}` },
+      body: JSON.stringify({ archived: true }),
+    });
   });
   await runner.maybeAutoAdvance(goalId);
   await until(() => Boolean(archived), 'the archive request');

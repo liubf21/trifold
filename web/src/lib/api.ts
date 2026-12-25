@@ -64,8 +64,18 @@ export class ApiError extends Error {
   }
 }
 
+function getOperatorToken(): string | null {
+  if (typeof document === 'undefined') return null;
+  const meta = document.querySelector<HTMLMetaElement>('meta[name="trifold-operator-token"]');
+  return meta?.content?.trim() || null;
+}
+
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   const headers = new Headers(init?.headers);
+  const operatorToken = getOperatorToken();
+  if (operatorToken && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${operatorToken}`);
+  }
   if (init?.body !== undefined && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }

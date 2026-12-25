@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { isActiveHumanGate } from '../../../shared/human-gate.ts';
 import type { StoreLike, UpdatePointRuntimeInput } from '../../../shared/interfaces.ts';
-import { archivedTaskIds, EFFORT_LEVELS, HARNESSES, isArchivedConclusion, isHarness, isReasoningEffort } from '../../../shared/types.ts';
+import { archivedTaskIds, EFFORT_LEVELS, HARNESSES, isArchivedConclusion, isHarness, isReasoningEffort, isValidModelId } from '../../../shared/types.ts';
 import type { Edge, Goal, GraphPatchOp, Point, PointConclusion, Run, StaleCode } from '../../../shared/types.ts';
 
 export { getReadyPoints } from '../../../shared/ready-points.ts';
@@ -307,6 +307,10 @@ export function forkPoint(
   sourcePointId: string,
   overrides: Partial<Pick<Point, 'title' | 'prompt' | 'harness' | 'model' | 'effort'>> = {},
 ): { point: Point; edges: Edge[] } {
+  if (overrides.model !== undefined && overrides.model !== null && !isValidModelId(overrides.model)) {
+    throw new InvalidPatchError('Invalid model');
+  }
+  const normalizedModel = typeof overrides.model === 'string' ? overrides.model.trim() : overrides.model;
   return atomic(store, () => {
     const source = requirePoint(store, sourcePointId);
     const { goalId, taskId } = source;
@@ -316,7 +320,7 @@ export function forkPoint(
       goalId, taskId, dependsOn, lockedByHuman: source.lockedByHuman, decisions: source.decisions,
       title: overrides.title ?? `${source.title} (alternative)`,
       prompt: overrides.prompt ?? source.prompt, harness,
-      model: overrides.model === undefined && harness === source.harness ? source.model : overrides.model,
+      model: normalizedModel === undefined && harness === source.harness ? source.model : normalizedModel,
       effort: overrides.effort === undefined && harness === source.harness
         ? source.effort : overrides.effort,
     });
@@ -354,6 +358,8 @@ function opProblem(value: unknown): string | null {
       if (field !== null && !isReasoningEffort(field)) return `effort must be one of ${EFFORT_LEVELS.join(', ')}, or null`;
     } else if (key === 'harness') {
       if (!isHarness(field)) return `harness must be one of ${HARNESSES.join(', ')}`;
+    } else if (key === 'model') {
+      if (!isValidModelId(field)) return 'model must be a valid model ID';
     } else if (typeof field !== 'string' || (!field.trim() && key !== 'description')) return `${key} must be a non-empty string`;
   }
   return null;

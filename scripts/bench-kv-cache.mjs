@@ -89,7 +89,7 @@ async function benchmark(root) {
     if (key.startsWith('TRIFOLD_') && !['TRIFOLD_CODEX_BIN', 'TRIFOLD_AGY_BIN', 'TRIFOLD_CLAUDE_BIN'].includes(key)) delete process.env[key];
   }
   Object.assign(process.env, { TRIFOLD_PORT: String(port), TRIFOLD_HOST: host, TRIFOLD_DATA_DIR: dataDir });
-  const { server, store, runner, apiUrl } = startServer({ host, port, dataDir, seed: false });
+  const { server, store, runner, apiUrl, operatorToken } = startServer({ host, port, dataDir, seed: false });
   if (values['full-access']) store.updateSettings({ permissionMode: 'full-access' });
   const warmups = [], samples = [];
   let activePoint;
@@ -101,7 +101,7 @@ async function benchmark(root) {
   async function api(path, body) {
     const response = await fetch(apiUrl + '/api/' + path, {
       method: body ? 'POST' : 'GET', body: JSON.stringify(body),
-      headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(10_000),
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${operatorToken}` }, signal: AbortSignal.timeout(10_000),
     });
     if (!response.ok) throw new BenchmarkError(`Trifold HTTP ${response.status} on ${path}`);
     return response.json();
