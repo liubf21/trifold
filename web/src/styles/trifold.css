@@ -3817,17 +3817,135 @@ button.tf-decisions-row:hover,
 
 .tf-link-form {
   display: flex;
-  align-items: center;
+  flex-direction: column;
   gap: 8px;
-  padding: 8px 0;
+  padding: 10px 0 8px;
   border-top: 1px solid var(--color-border);
 }
 
-.tf-link-form .tf-select {
+.tf-link-search {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.tf-link-search > svg {
+  position: absolute;
+  left: 10px;
+  color: var(--color-muted);
+  pointer-events: none;
+}
+
+.tf-link-search .tf-input {
+  width: 100%;
+  height: 34px;
+  padding-left: 30px;
+  padding-right: 30px;
+  font-size: var(--text-caption);
+}
+
+.tf-link-search-clear {
+  position: absolute;
+  right: 3px;
+  width: 26px;
+  height: 26px;
+  color: var(--color-muted);
+}
+
+.tf-link-options {
+  max-height: 200px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-tight);
+  background: var(--color-surface);
+}
+
+.tf-link-option {
+  width: 100%;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-ink);
+  font-size: var(--text-caption);
+  line-height: 1.3;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.tf-link-option:hover {
+  background: var(--color-surface-soft);
+}
+
+.tf-link-option[data-selected="true"] {
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+  font-weight: 500;
+}
+
+.tf-link-option-check {
+  width: 14px;
+  height: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--color-accent);
+}
+
+.tf-link-option-title {
   flex: 1;
   min-width: 0;
-  height: 38px;
-  text-overflow: ellipsis;
+}
+
+.tf-link-option-task {
+  flex-shrink: 0;
+  max-width: 40%;
+  color: var(--color-muted);
+  font-weight: 400;
+}
+
+.tf-link-empty {
+  padding: 14px 10px;
+  text-align: center;
+  font-size: var(--text-caption);
+  color: var(--color-muted);
+}
+
+.tf-link-form-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.tf-link-selected,
+.tf-link-count {
+  min-width: 0;
+  flex: 1;
+  font-size: var(--text-caption);
+  color: var(--color-muted);
+}
+
+.tf-link-selected {
+  color: var(--color-body);
+}
+
+.tf-link-form-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
 }
 
 /* Session timeline */
@@ -4624,6 +4742,33 @@ button.tf-turn-head:hover strong { color: var(--color-link); }
   display: flex;
   flex-direction: column;
   gap: 2px;
+}
+
+.tf-create-dock-link {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+  min-width: 0;
+}
+
+.tf-create-dock-link:hover,
+.tf-create-dock-link[data-checked="true"] {
+  background: var(--color-surface-soft);
+}
+
+.tf-create-dock-link-title {
+  flex: 1;
+  min-width: 0;
+}
+
+.tf-create-dock-link-meta {
+  font-size: var(--text-caption);
+  color: var(--color-muted);
+  flex-shrink: 0;
+  max-width: 40%;
 }
 
 .tf-create-dock-footer {

@@ -1026,7 +1026,17 @@ function createPageChecks(fixture, width, height) {
     setVal($(cp + ' #cp-prompt'), 'Temporary check\nVerify temporary task lifecycle.');
     check(!$(cp + ' button[type="submit"]')?.disabled, 'prompt-only should enable creating a Point without requiring title');
     await click(cp + ' [role="tab"]', '下游');
-    const downstream = all(cp + ' label').find(el => el.textContent.includes(fixture.spawned.title));
+    const cpLinkSearch = $(cp + ' input[aria-label="搜索下游探索点"]');
+    check(!!cpLinkSearch, 'create point modal should render downstream search input');
+    setVal(cpLinkSearch, 'no-such-point-xyz');
+    await wait(() => !!find(cp + ' .tf-create-dock-links', '没有匹配的探索点'), 'create point modal empty link search');
+    await click(cp + ' button[aria-label="清空搜索"]');
+    await wait(() => all(cp + ' .tf-create-dock-link').length > 1, 'create point modal clear link search');
+    setVal($(cp + ' input[aria-label="搜索下游探索点"]'), fixture.spawned.title);
+    await wait(() => all(cp + ' .tf-create-dock-link').length === 1 &&
+      all(cp + ' .tf-create-dock-link')[0].textContent.includes(fixture.spawned.title),
+      'create point modal filtered downstream list');
+    const downstream = all(cp + ' .tf-create-dock-link').find(el => el.textContent.includes(fixture.spawned.title));
     check(!!downstream, 'create point modal should allow choosing a downstream Point');
     downstream.click();
     await audit('downstream selected in modal', () => !!find(cp + ' [role="tab"]', '下游 (1)'));
@@ -1038,8 +1048,20 @@ function createPageChecks(fixture, width, height) {
       $('.tf-drawer [aria-label="选择模型"]:enabled')?.value === 'sample' && !find('.tf-drawer button', '恢复默认'),
       'an untouched Point should follow the settings, not store them');
     await click('.tf-drawer button[aria-label="添加下游探索点"]');
-    await audit('drawer downstream picker', () => !!$('.tf-drawer select[aria-label="选择下游探索点"]'));
-    choose('.tf-drawer select[aria-label="选择下游探索点"]', fixture.interrupted.id);
+    await audit('drawer downstream picker', () => !!$('.tf-drawer input[aria-label="搜索下游探索点"]') &&
+      !!$('.tf-drawer [role="listbox"][aria-label="选择下游探索点"]'));
+    setVal($('.tf-drawer input[aria-label="搜索下游探索点"]'), 'no-such-point-xyz');
+    await wait(() => !!find('.tf-drawer .tf-link-options', '没有匹配的探索点'), 'drawer empty link search');
+    $('.tf-drawer input[aria-label="搜索下游探索点"]').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    await wait(() => $('.tf-drawer input[aria-label="搜索下游探索点"]')?.value === '' && !!$('.tf-drawer'),
+      'Escape clears drawer link search without closing drawer');
+    setVal($('.tf-drawer input[aria-label="搜索下游探索点"]'), fixture.interrupted.title);
+    await wait(() => all('.tf-drawer [role="listbox"][aria-label="选择下游探索点"] [role="option"]').length === 1 &&
+      !!$(`.tf-drawer [role="option"][data-point-id="${fixture.interrupted.id}"]`),
+      'drawer filtered downstream option');
+    await click(`.tf-drawer [role="option"][data-point-id="${fixture.interrupted.id}"]`);
+    await wait(() => $(`.tf-drawer [role="option"][data-point-id="${fixture.interrupted.id}"]`)?.getAttribute('aria-selected') === 'true',
+      'drawer downstream option selected');
     await click('.tf-drawer form button[type="submit"]', '关联');
     await audit('drawer downstream added', () => !!find('.tf-drawer', fixture.interrupted.title));
     await click('.tf-point-actions button', '续接');
@@ -3479,14 +3501,14 @@ function createPageChecks(fixture, width, height) {
       await click('button', badge);
       await audit('archived input', () => drawerShows(fixture.gate));
       await click('.tf-drawer button[aria-label="添加上游探索点"]');
-      await wait(() => !!$('.tf-drawer select[aria-label="选择上游探索点"]'), 'drawer upstream picker');
-      const upOpts = all('.tf-drawer select[aria-label="选择上游探索点"] option').map(o => o.textContent);
-      check(upOpts.includes(fixture.rich.title) && !upOpts.includes(fixture.session.title),
+      await wait(() => !!$('.tf-drawer [role="listbox"][aria-label="选择上游探索点"]'), 'drawer upstream picker');
+      const upOpts = all('.tf-drawer [role="listbox"][aria-label="选择上游探索点"] [role="option"]').map(o => o.textContent);
+      check(upOpts.some(t => t.includes(fixture.rich.title)) && !upOpts.some(t => t.includes(fixture.session.title)),
         'drawer upstream picker showed archived point: ' + JSON.stringify(upOpts));
       await click('.tf-drawer button[aria-label="添加下游探索点"]');
-      await wait(() => !!$('.tf-drawer select[aria-label="选择下游探索点"]'), 'drawer downstream picker');
-      const downOpts = all('.tf-drawer select[aria-label="选择下游探索点"] option').map(o => o.textContent);
-      check(downOpts.includes(fixture.rich.title) && !downOpts.includes(fixture.session.title),
+      await wait(() => !!$('.tf-drawer [role="listbox"][aria-label="选择下游探索点"]'), 'drawer downstream picker');
+      const downOpts = all('.tf-drawer [role="listbox"][aria-label="选择下游探索点"] [role="option"]').map(o => o.textContent);
+      check(downOpts.some(t => t.includes(fixture.rich.title)) && !downOpts.some(t => t.includes(fixture.session.title)),
         'drawer downstream picker showed archived point: ' + JSON.stringify(downOpts));
       await click('.tf-point-actions button', '续接');
       const contModal = '[role="dialog"][aria-label="续接探索点"]';

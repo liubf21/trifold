@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronUp, GripHorizontal, Loader2, Minus, Play, X } from 'lucide-react';
+import { ChevronUp, GripHorizontal, Loader2, Minus, Play, Search, X } from 'lucide-react';
 import {
   type HarnessKind,
   type HarnessStatus,
@@ -11,6 +11,7 @@ import {
 import { confirmAction } from '../lib/confirm.ts';
 import { tr } from '../lib/i18n.ts';
 import { getHarnessDisplayName } from '../lib/layout.ts';
+import { filterLinkCandidates } from '../lib/point-search.ts';
 import { usePastedImages } from './PastedImages.tsx';
 import { EffortSelect, ModelSelect } from './ModelEffort.tsx';
 
@@ -247,6 +248,21 @@ export function CreatePointModal({
     if (!continueFromPoint) return points;
     return [continueFromPoint, ...points.filter((p) => p.id !== continueFromPoint.id)];
   }, [points, continueFromPoint]);
+
+  const tasksById = useMemo(
+    () => new Map(tasks.map((t) => [t.id, t])),
+    [tasks],
+  );
+  const [linkQuery, setLinkQuery] = useState('');
+  const linkSearchRef = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    setLinkQuery('');
+  }, [draft.goalId]);
+
+  const filteredLinkPoints = useMemo(
+    () => filterLinkCandidates(orderedPoints, tasksById, linkQuery),
+    [orderedPoints, tasksById, linkQuery],
+  );
 
   const pointsById = useMemo(
     () => new Map(orderedPoints.map((p) => [p.id, p])),
@@ -644,61 +660,78 @@ export function CreatePointModal({
                     {tr('下游')}{insertBefore.length > 0 ? ` (${insertBefore.length})` : ''}
                   </button>
                 </div>
+                <div className="tf-link-search">
+                  <Search size={14} aria-hidden="true" />
+                  <input
+                    ref={linkSearchRef}
+                    type="text"
+                    className="tf-input"
+                    value={linkQuery}
+                    onChange={(e) => setLinkQuery(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                      if (e.key === 'Escape' && linkQuery) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setLinkQuery('');
+                      } else if (e.key === 'Enter' && !e.metaKey && !e.ctrlKey) {
+                        e.preventDefault();
+                      }
+                    }}
+                    placeholder={linkTab === 'dependsOn' ? tr('搜索上游探索点…') : tr('搜索下游探索点…')}
+                    aria-label={linkTab === 'dependsOn' ? tr('搜索上游探索点') : tr('搜索下游探索点')}
+                  />
+                  {linkQuery && (
+                    <button
+                      type="button"
+                      className="tf-icon-btn tf-link-search-clear"
+                      aria-label={tr('清空搜索')}
+                      onClick={() => {
+                        setLinkQuery('');
+                        linkSearchRef.current?.focus();
+                      }}
+                    >
+                      <X size={13} />
+                    </button>
+                  )}
+                </div>
                 <div className="tf-create-dock-links">
-                  {orderedPoints.map((p) => {
-                    const activeList = linkTab === 'dependsOn' ? dependsOn : insertBefore;
-                    const oppositeList = linkTab === 'dependsOn' ? insertBefore : dependsOn;
-                    const checked = activeList.includes(p.id);
-                    const onOpposite = oppositeList.includes(p.id);
-                    const taskName =
-                      tasks.find((t) => t.id === p.taskId)?.title ?? '';
-                    return (
-                      <label
-                        key={p.id}
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: 8,
-                          padding: '7px 10px',
-                          borderRadius: 6,
-                          cursor: 'pointer',
-                          background: checked
-                            ? 'var(--color-surface-soft)'
-                            : 'transparent',
-                        }}
-                      >
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={() => toggleLink(p.id)}
-                        />
-                        <span className="tf-clamp-1" style={{ flex: 1 }}>
-                          {p.title}
-                        </span>
-                        {onOpposite ? (
-                          <span
-                            style={{
-                              fontSize: 'var(--text-caption)',
-                              color: 'var(--color-muted)',
-                              flexShrink: 0,
-                            }}
-                          >
-                            {linkTab === 'dependsOn' ? tr('已选下游') : tr('已选上游')}
+                  {filteredLinkPoints.length === 0 ? (
+                    <div className="tf-link-empty">{tr('没有匹配的探索点')}</div>
+                  ) : (
+                    filteredLinkPoints.map((p) => {
+                      const activeList = linkTab === 'dependsOn' ? dependsOn : insertBefore;
+                      const oppositeList = linkTab === 'dependsOn' ? insertBefore : dependsOn;
+                      const checked = activeList.includes(p.id);
+                      const onOpposite = oppositeList.includes(p.id);
+                      const taskName = tasksById.get(p.taskId)?.title ?? '';
+                      return (
+                        <label
+                          key={p.id}
+                          className="tf-create-dock-link"
+                          data-checked={checked ? 'true' : undefined}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => toggleLink(p.id)}
+                          />
+                          <span className="tf-clamp-1 tf-create-dock-link-title">
+                            {p.title}
                           </span>
-                        ) : taskName ? (
-                          <span
-                            style={{
-                              fontSize: 'var(--text-caption)',
-                              color: 'var(--color-muted)',
-                              flexShrink: 0,
-                            }}
-                          >
-                            {taskName}
-                          </span>
-                        ) : null}
-                      </label>
-                    );
-                  })}
+                          {onOpposite ? (
+                            <span className="tf-create-dock-link-meta">
+                              {linkTab === 'dependsOn' ? tr('已选下游') : tr('已选上游')}
+                            </span>
+                          ) : taskName ? (
+                            <span className="tf-create-dock-link-meta tf-clamp-1">
+                              {taskName}
+                            </span>
+                          ) : null}
+                        </label>
+                      );
+                    })
+                  )}
                 </div>
               </div>
             )}

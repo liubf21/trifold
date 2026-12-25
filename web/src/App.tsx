@@ -519,8 +519,8 @@ export function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
       if (document.querySelector(':popover-open')) return;
-      // Escape while rewriting an item or composing a Point must not close the drawer or plan underneath.
-      if (e.target instanceof Element && e.target.closest('.tf-plan-review, .tf-create-dock')) return;
+      // Escape while rewriting an item, composing a Point, or picking a link must not close the drawer or plan underneath.
+      if (e.target instanceof Element && e.target.closest('.tf-plan-review, .tf-create-dock, .tf-link-form')) return;
       if (importMode || goalModal) return; // The native dialog handles Escape and guards in-flight writes.
       if (settingsTab) {
         setSettingsTab(null);
