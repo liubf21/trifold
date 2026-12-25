@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import { tr } from '../lib/i18n.ts';
 
 /** Drag the inner edge of a side panel. Arrow keys work too, and a double click goes back to the standard width. */
@@ -12,12 +12,25 @@ export function ResizeHandle({ name, edge, min, max, label }: {
 }) {
   const ref = useRef<HTMLDivElement | null>(null);
   const key = `trifold-${name}-width`;
+  const [currentWidth, setCurrentWidth] = useState(min);
+
+  const clamp = (width: number) => Math.round(Math.min(max, Math.max(min, width)));
+  const measure = () => {
+    const width = ref.current?.parentElement?.getBoundingClientRect().width;
+    return width ? clamp(width) : min;
+  };
 
   const apply = (width: number | null) => {
     const target = ref.current?.parentElement?.style;
     if (!target) return;
-    if (width === null) target.removeProperty(`--${name}-width`);
-    else target.setProperty(`--${name}-width`, `${Math.round(Math.min(max, Math.max(min, width)))}px`);
+    if (width === null) {
+      target.removeProperty(`--${name}-width`);
+      setCurrentWidth(measure());
+    } else {
+      const clamped = clamp(width);
+      target.setProperty(`--${name}-width`, `${clamped}px`);
+      setCurrentWidth(clamped);
+    }
   };
   const save = () => {
     try {
@@ -31,10 +44,14 @@ export function ResizeHandle({ name, edge, min, max, label }: {
   useLayoutEffect(() => {
     try {
       const saved = Number(localStorage.getItem(key));
-      if (saved) apply(saved);
+      if (saved) {
+        apply(saved);
+        return;
+      }
     } catch {
       // Private browsing may deny storage access.
     }
+    setCurrentWidth(measure());
   }, []);
 
   const panel = () => ref.current!.parentElement!.getBoundingClientRect();
@@ -44,6 +61,9 @@ export function ResizeHandle({ name, edge, min, max, label }: {
       role="separator"
       aria-orientation="vertical"
       aria-label={label}
+      aria-valuemin={min}
+      aria-valuemax={max}
+      aria-valuenow={currentWidth}
       title={tr('拖动调整宽度，双击恢复默认')}
       tabIndex={0}
       className="tf-resize"

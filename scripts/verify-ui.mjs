@@ -933,6 +933,11 @@ function createPageChecks(fixture, width, height) {
       'select rich point for canvas continue');
     const canvasContinueBtn = `.tf-node-continue-btn[aria-label="在「${fixture.rich.title}」后续接探索点"]`;
     await wait(() => visible($(canvasContinueBtn)), 'canvas continue + handle should appear for selected node');
+    {
+      const cs = getComputedStyle($(canvasContinueBtn));
+      check(parseFloat(cs.width) >= 24 && parseFloat(cs.height) >= 24,
+        `canvas continue button should be >= 24x24 CSS px, got ${cs.width} x ${cs.height}`);
+    }
     await click(canvasContinueBtn);
     await audit('continue modal from canvas', () => !!$(contModal + ' .tf-create-dock-card') &&
       !!find(contModal, `上游 · ${fixture.rich.title}`) && !!find(contModal + ' [role="tab"]', '上游 (1)') &&
@@ -1449,10 +1454,19 @@ function createPageChecks(fixture, width, height) {
     };
     await openSidebar();
     const summaryBar = nav + ' button.tf-harness-summary[aria-haspopup="dialog"]';
-    check(visible($(summaryBar)) && !!find(summaryBar, '执行器') && !!find(summaryBar, '1/5 就绪') && $(summaryBar).title.includes('Codex'),
-      `expected a harness row saying 1/5 ready, with names on hover, got ${$(summaryBar)?.textContent}`);
+    check(visible($(summaryBar)) && !$(summaryBar).hasAttribute('aria-label') &&
+      !!find(summaryBar, '执行器') && !!find(summaryBar, '1/5 就绪') && $(summaryBar).title.includes('Codex'),
+      `expected a harness row without overriding aria-label saying 1/5 ready, with names on hover, got ${$(summaryBar)?.textContent}`);
+    {
+      const settingsBtn = $('.tf-sidebar button[aria-label="打开设置"]');
+      check(settingsBtn?.getAttribute('aria-label')?.toLowerCase().includes(settingsBtn.textContent.trim().toLowerCase()),
+        'settings button aria-label should contain its visible label');
+    }
+    $(summaryBar).focus();
     await click(summaryBar);
     await audit('local harness diagnostics', () => visible($(refresh)) && !!find(section, 'Codex'));
+    check($(dialog)?.tagName === 'DIALOG' && $(dialog).open === true && $(dialog).contains(document.activeElement),
+      'settings modal should open as a native <dialog> and move focus inside');
     checkDiagnostics();
     check($(section).innerText.includes('2.1.314'), 'Claude sandbox restriction is not visible without hover');
     check(!!find(section, 'Codex') && !!find(section, '1.0') && !!find(section, '就绪') &&
@@ -1486,10 +1500,39 @@ function createPageChecks(fixture, width, height) {
       await wait(() => $('.tf-language').value === value, 'sidebar language should follow Settings: ' + value);
     };
     const savedLanguage = $('.tf-language').value;
-    for (const value of ['en', 'auto', savedLanguage]) await pickLanguage(value);
+    for (const value of ['en', 'auto', savedLanguage]) {
+      await pickLanguage(value);
+      if (value === 'en') {
+        const enSettings = $('.tf-sidebar .tf-nav-settings > button:first-child');
+        const enSummary = $(summaryBar);
+        check(enSettings?.getAttribute('aria-label')?.toLowerCase().includes(enSettings.textContent.trim().toLowerCase()),
+          `English settings button label mismatch: aria-label="${enSettings?.getAttribute('aria-label')}", text="${enSettings?.textContent}"`);
+        check(!enSummary?.hasAttribute('aria-label') && enSummary?.textContent.includes('Harness'),
+          `English harness summary should derive name from visible text, got "${enSummary?.textContent}"`);
+      }
+    }
     await wait(() => !!find(dialog + ' [role="tab"]', '界面'), 'language restored');
+    const checkFaintContrast = (mode) => {
+      const parseHex = (hex) => {
+        const clean = hex.trim().replace(/^#/, '');
+        const full = clean.length === 3 ? clean.split('').map(c => c + c).join('') : clean;
+        return [0, 2, 4].map(i => parseInt(full.slice(i, i + 2), 16) / 255)
+          .map(c => (c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4));
+      };
+      const lum = (hex) => { const [r, g, b] = parseHex(hex); return 0.2126 * r + 0.7152 * g + 0.0722 * b; };
+      const ratio = (a, b) => { const [l1, l2] = [lum(a), lum(b)].sort((x, y) => y - x); return (l1 + 0.05) / (l2 + 0.05); };
+      const cs = getComputedStyle(document.documentElement);
+      const faint = cs.getPropertyValue('--color-faint').trim();
+      for (const token of ['--color-surface', '--color-canvas', '--color-surface-soft', '--color-card']) {
+        const bg = cs.getPropertyValue(token).trim();
+        const r = ratio(faint, bg);
+        check(r >= 4.5, `${mode} --color-faint (${faint}) vs ${token} (${bg}) contrast ${r.toFixed(2)} < 4.5`);
+      }
+    };
+    checkFaintContrast('light');
     await click(dialog + ' [aria-label="主题"] button', '深色');
     await audit('dark from settings', () => document.documentElement.dataset.theme === 'dark');
+    checkFaintContrast('dark');
     await click(dialog + ' [aria-label="主题"] button', '浅色');
     await audit('light from settings', () => !document.documentElement.dataset.theme && !!$(dialog + ' [aria-label="界面语言"]'));
     await click(dialog + ' [role="tab"]', '服务与数据');
@@ -1638,18 +1681,39 @@ function createPageChecks(fixture, width, height) {
     const handle = $(nav + ' .tf-resize');
     if (visible(handle)) {
       const before = $(nav).offsetWidth;
+      check(handle.getAttribute('aria-valuemin') === '180' && handle.getAttribute('aria-valuemax') === '420' &&
+        Number(handle.getAttribute('aria-valuenow')) === before,
+        `resize handle ARIA attrs should reflect [180, 420] and ${before}, got min=${handle.getAttribute('aria-valuemin')} max=${handle.getAttribute('aria-valuemax')} now=${handle.getAttribute('aria-valuenow')}`);
       const drag = (type, x) => handle.dispatchEvent(new PointerEvent(type, { bubbles: true, button: 0, pointerId: 1, clientX: x }));
       handle.setPointerCapture = () => {};
       handle.hasPointerCapture = () => true;
       drag('pointerdown', before);
       drag('pointermove', before + 80);
-      await audit('wider sidebar', () => $(nav).offsetWidth === before + 80);
+      await audit('wider sidebar', () => $(nav).offsetWidth === before + 80 && Number(handle.getAttribute('aria-valuenow')) === before + 80);
       drag('pointermove', 5000);
-      await audit('widest sidebar', () => $(nav).offsetWidth === 420);
+      await audit('widest sidebar', () => $(nav).offsetWidth === 420 && Number(handle.getAttribute('aria-valuenow')) === 420);
       drag('pointermove', 0);
-      await audit('narrowest sidebar', () => $(nav).offsetWidth === 180);
+      await audit('narrowest sidebar', () => $(nav).offsetWidth === 180 && Number(handle.getAttribute('aria-valuenow')) === 180);
+      // At 180px minimum sidebar width, footer icon buttons and task row action buttons must stay >= 24x24 without clipping.
+      {
+        const footerBox = $(nav + ' .tf-nav-footer').getBoundingClientRect();
+        for (const el of all(nav + ' .tf-nav-settings > button, ' + nav + ' .tf-nav-settings > .tf-language-icon')) {
+          const r = el.getBoundingClientRect();
+          check(r.width >= 24 && r.height >= 24 && r.right <= footerBox.right + 1,
+            `180px sidebar footer control ${describe(el)} rect=${JSON.stringify(r)} footerRight=${footerBox.right}`);
+        }
+        for (const el of all(tasks + ' .tf-nav-task .tf-nav-actions button')) {
+          const r = el.getBoundingClientRect();
+          check(r.width >= 24 && r.height >= 24,
+            `sidebar task action button ${describe(el)} should be >= 24x24, got ${r.width}x${r.height}`);
+        }
+      }
+      handle.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+      await audit('arrow wider sidebar', () => $(nav).offsetWidth === 196 && Number(handle.getAttribute('aria-valuenow')) === 196);
+      handle.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }));
+      await audit('arrow narrower sidebar', () => $(nav).offsetWidth === 180 && Number(handle.getAttribute('aria-valuenow')) === 180);
       handle.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
-      await audit('standard sidebar', () => $(nav).offsetWidth === before);
+      await audit('standard sidebar', () => $(nav).offsetWidth === before && Number(handle.getAttribute('aria-valuenow')) === before);
     }
     await closeSidebar();
   });
@@ -5867,6 +5931,38 @@ async function verifyResize(send, report, { rich, stale }) {
   // Showing the sidebar again must not cover a first column that sits at the left edge.
   const toggle = selector => evaluate(`document.querySelector('${selector}').click(); await new Promise(r => setTimeout(r, 250))`);
   await size(1440);
+
+  // SettingsModal native <dialog> traps Tab/Shift+Tab inside and restores focus to the trigger on Escape.
+  const settingsOpened = await evaluate(`
+    const btn = document.querySelector('.tf-sidebar .tf-nav-settings > button:first-child');
+    btn.focus();
+    btn.click();
+    await new Promise(r => setTimeout(r, 80));
+    const dlg = document.querySelector('dialog.tf-dialog[aria-label="设置"]');
+    return Boolean(dlg && dlg.open && dlg.contains(document.activeElement));
+  `);
+  if (!settingsOpened) report('SettingsModal did not open as a native <dialog> with focus inside');
+  else {
+    for (const [modifiers, name] of [[8, 'Shift+Tab'], [0, 'Tab'], [0, 'Tab'], [8, 'Shift+Tab']]) {
+      await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Tab', code: 'Tab', modifiers, windowsVirtualKeyCode: 9 });
+      await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Tab', code: 'Tab', modifiers, windowsVirtualKeyCode: 9 });
+      await sleep(40);
+      const insideDialog = await evaluate(`
+        const dlg = document.querySelector('dialog.tf-dialog[aria-label="设置"]');
+        return Boolean(dlg && dlg.contains(document.activeElement));
+      `);
+      if (!insideDialog) { report(`${name} escaped SettingsModal native <dialog>`); break; }
+    }
+    await key('Escape', 27);
+    await sleep(60);
+    const settingsRestored = await evaluate(`
+      const dlg = document.querySelector('dialog.tf-dialog[aria-label="设置"]');
+      const btn = document.querySelector('.tf-sidebar .tf-nav-settings > button:first-child');
+      return !dlg && document.activeElement === btn;
+    `);
+    if (!settingsRestored) report('Escape did not close SettingsModal and restore focus to the settings trigger');
+  }
+
   await toggle('.tf-sidebar-toggle');
   // The keyboard walk above can end with this card above or below the pane.
   await evaluate(`[...document.querySelectorAll('.tf-canvas-tools button')].find(b => /重置|Reset/.test(b.textContent)).click(); await new Promise(r => setTimeout(r, 300))`);

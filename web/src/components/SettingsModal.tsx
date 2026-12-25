@@ -2,7 +2,7 @@ import { HarnessIcon } from './HarnessIcon.tsx';
 import { EffortSelect, ModelSelect, type ModelOverride } from './ModelEffort.tsx';
 import { PathField } from './PathField.tsx';
 import { languagePreference, setLanguage, tr, type Message } from '../lib/i18n.ts';
-import { useEffect, useRef, useState, useSyncExternalStore, type ChangeEvent, type KeyboardEvent, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ChangeEvent, type KeyboardEvent, type ReactNode } from 'react';
 import { Database, Palette, Play, RefreshCw, Terminal, X } from 'lucide-react';
 import {
   getDefaultGraphFold,
@@ -139,8 +139,28 @@ export function SettingsModal({
   onUpdateSettings,
 }: SettingsModalProps) {
   const open = tab !== null;
+  const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const openerRef = useRef<HTMLElement | null>(null);
   const defaultGraphFold = useSyncExternalStore(subscribeDefaultGraphFold, getDefaultGraphFold);
   const [savingSettings, setSavingSettings] = useState(false);
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    const el = dialogRef.current;
+    if (!el) return;
+    openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    if (!el.open) el.showModal();
+    const initialFocus = el.querySelector<HTMLElement>(
+      '[role="tab"][aria-selected="true"], button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])',
+    );
+    initialFocus?.focus();
+    return () => {
+      if (el.open) el.close();
+      const opener = openerRef.current;
+      openerRef.current = null;
+      if (opener?.isConnected) opener.focus();
+    };
+  }, [open]);
   const spawnLimit = useLimitField(open, health?.settings?.maxAutoSpawns, parseAutoSpawnLimit,
     maxAutoSpawns => onUpdateSettings({ maxAutoSpawns }));
   const runLimit = useLimitField(open, health?.settings?.maxConcurrency, parseConcurrencyLimit,
@@ -225,11 +245,39 @@ export function SettingsModal({
   };
 
   return (
-    <div
-      className="tf-modal-backdrop"
-      role="dialog"
-      aria-modal="true"
+    <dialog
+      ref={dialogRef}
+      className="tf-modal-backdrop tf-dialog"
       aria-label={tr('设置')}
+      onKeyDown={(e) => {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          onClose();
+          return;
+        }
+        if (e.key === 'Tab') {
+          const focusable = Array.from(
+            e.currentTarget.querySelectorAll<HTMLElement>(
+              'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])',
+            ),
+          ).filter((el) => el.offsetParent !== null);
+          if (focusable.length === 0) return;
+          const first = focusable[0];
+          const last = focusable[focusable.length - 1];
+          if (e.shiftKey && (document.activeElement === first || !e.currentTarget.contains(document.activeElement))) {
+            e.preventDefault();
+            last.focus();
+          } else if (!e.shiftKey && document.activeElement === last) {
+            e.preventDefault();
+            first.focus();
+          }
+        }
+      }}
+      onCancel={(e) => {
+        e.preventDefault();
+        onClose();
+      }}
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -420,6 +468,6 @@ export function SettingsModal({
           </section>}
         </div>
       </div>
-    </div>
+    </dialog>
   );
 }

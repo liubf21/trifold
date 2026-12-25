@@ -1864,7 +1864,6 @@ export function App() {
       {activeCreateDraft && activeView !== 'global' && (
         <CreatePointModal
           draft={activeCreateDraft}
-          inert={settingsTab !== null}
           checking={refreshingHealth}
           checkFailed={Boolean(healthError)}
           onOpenHarnesses={() => setSettingsTab('harnesses')}

@@ -603,8 +603,7 @@ export function Sidebar({
                           <div className="tf-nav-actions">
                             <button
                               type="button"
-                              className="tf-icon-btn"
-                              style={{ width: 22, height: 22 }}
+                              className="tf-icon-btn tf-icon-btn-sm"
                               onClick={() => onOpenCreatePoint(t.id)}
                               aria-label={tr('在 {0} 下新建探索点', t.title)}
                               title={tr('在此任务下新建探索点')}
@@ -613,8 +612,7 @@ export function Sidebar({
                             </button>
                             <button
                               type="button"
-                              className="tf-icon-btn"
-                              style={{ width: 22, height: 22 }}
+                              className="tf-icon-btn tf-icon-btn-sm"
                               onClick={() => beginEditTask(t)}
                               aria-label={tr('编辑任务 {0}', t.title)}
                               title={tr('编辑任务')}
@@ -623,8 +621,7 @@ export function Sidebar({
                             </button>
                             <button
                               type="button"
-                              className="tf-icon-btn"
-                              style={{ width: 22, height: 22 }}
+                              className="tf-icon-btn tf-icon-btn-sm"
                               onClick={() => setConfirmDeleteTaskId(t.id)}
                               aria-label={tr('删除任务 {0}', t.title)}
                               title={taskPoints.length > 0 ? tr('删除任务（含 {0} 个探索点）', taskPoints.length) : tr('删除任务')}
@@ -772,7 +769,6 @@ function HarnessSummaryBar({
       type="button"
       className="tf-harness-summary"
       title={titleText}
-      aria-label={tr('查看本地执行器状态')}
       aria-haspopup="dialog"
       onClick={onOpenSettings}
       data-tone={hasError || (loaded && ready.length === 0) ? 'danger' : undefined}
