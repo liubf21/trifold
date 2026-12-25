@@ -364,7 +364,7 @@ export function nativeSessionKey({ harness, sessionId }: Pick<OrganizeSessionIte
 
 // A read-only intermediate slice has only a path. Even if its tail was deleted,
 // it is still evidence of an import, never a grant to resume that session.
-function nativeReference({ nativeSessionId, nativeSessionPath: path, harness }: Pick<Run, 'nativeSessionId' | 'nativeSessionPath' | 'harness'>) {
+export function nativeReference({ nativeSessionId, nativeSessionPath: path, harness }: Pick<Run, 'nativeSessionId' | 'nativeSessionPath' | 'harness'>) {
   if (nativeSessionId || !path) return nativeSessionId;
   switch (harness) {
     case 'cursor': return cursorSessionIdFromPath(path);

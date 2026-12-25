@@ -36,6 +36,14 @@ function pointEffort(harness: HarnessKind, effort?: ReasoningEffort | null) {
 
 export class PointRunConflictError extends Error {}
 
+export interface ImportedNativeSessionRef {
+  goalId: string;
+  goalTitle: string;
+  harness: HarnessKind;
+  nativeSessionId: string | null;
+  nativeSessionPath: string | null;
+}
+
 const id = (prefix: string) => prefix + '_' + randomBytes(4).toString('hex');
 const now = () => new Date().toISOString();
 const jsonColumns = new Set(['conclusion', 'pendingQuestion', 'decisions', 'answer', 'usage', 'upstreamVersions', 'remote', 'staleCodes']);
@@ -243,6 +251,11 @@ export class TrifoldStore implements StoreLike {
       CREATE INDEX IF NOT EXISTS runs_by_point ON runs(pointId, startedAt);
       CREATE INDEX IF NOT EXISTS runs_by_goal ON runs(goalId, startedAt);
       CREATE INDEX IF NOT EXISTS runs_by_events_path ON runs(eventsPath);
+      CREATE INDEX IF NOT EXISTS idx_runs_harness_native_session ON runs(harness, nativeSessionId);
+      CREATE INDEX IF NOT EXISTS idx_points_native_sessions ON points(goalId, harness, nativeSessionId, nativeSessionPath)
+        WHERE nativeSessionId IS NOT NULL OR nativeSessionPath IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_runs_native_sessions ON runs(goalId, harness, nativeSessionId, nativeSessionPath)
+        WHERE nativeSessionId IS NOT NULL OR nativeSessionPath IS NOT NULL;
       CREATE TABLE IF NOT EXISTS cross_reads (
         id TEXT PRIMARY KEY, callerPointId TEXT NOT NULL REFERENCES points ON DELETE CASCADE,
         targetPointId TEXT NOT NULL REFERENCES points ON DELETE CASCADE,
@@ -999,6 +1012,23 @@ export class TrifoldStore implements StoreLike {
 
   listRunsForGoal(goalId: string): Run[] {
     return this.all('SELECT * FROM runs WHERE goalId = ? ORDER BY startedAt DESC, rowid DESC', goalId);
+  }
+
+  listImportedNativeSessionRefs(): ImportedNativeSessionRef[] {
+    return this.db.prepare(`
+      SELECT g.id AS goalId, g.title AS goalTitle, ref.harness, ref.nativeSessionId, ref.nativeSessionPath
+      FROM (
+        SELECT goalId, harness, nativeSessionId, nativeSessionPath
+        FROM points
+        WHERE nativeSessionId IS NOT NULL OR nativeSessionPath IS NOT NULL
+        UNION
+        SELECT goalId, harness, nativeSessionId, nativeSessionPath
+        FROM runs
+        WHERE nativeSessionId IS NOT NULL OR nativeSessionPath IS NOT NULL
+      ) ref
+      JOIN goals g ON g.id = ref.goalId
+      ORDER BY g.archived ASC, (g.pinned > 0) DESC, g.pinned ASC, g.updatedAt DESC, g.rowid DESC
+    `).all() as unknown as ImportedNativeSessionRef[];
   }
 
   getRun(key: string): Run | null {
