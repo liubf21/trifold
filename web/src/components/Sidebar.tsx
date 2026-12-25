@@ -324,9 +324,24 @@ export function Sidebar({
                   return (
                     <div
                       key={g.id}
-                      className="tf-nav-row"
+                      className="tf-nav-row tf-nav-goal"
                       data-current={selected}
+                      data-pinned={g.pinned || undefined}
                     >
+                      <FolderClosed size={16} className="tf-nav-goal-icon" aria-hidden="true" />
+                      {g.pinned && (
+                        <button
+                          type="button"
+                          className="tf-icon-btn tf-nav-pin-btn"
+                          aria-label={tr('取消置顶')}
+                          title={tr('取消置顶')}
+                          disabled={savingGoal}
+                          onClick={() => void changeGoalFlags(g.id, { pinned: false })}
+                        >
+                          <Pin size={12} className="tf-nav-pin-icon" aria-hidden="true" />
+                          <PinOff size={13} className="tf-nav-unpin-icon" aria-hidden="true" />
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => selectGoal(g.id)}
@@ -337,8 +352,6 @@ export function Sidebar({
                         }
                         aria-current={selected}
                       >
-                        <FolderClosed size={16} aria-hidden="true" />
-                        {g.pinned && <Pin size={12} aria-label={tr('已置顶')} style={{ flexShrink: 0, color: 'var(--color-muted)' }} />}
                         {g.remote && <Terminal size={12} aria-label={tr('远端 SSH 目标')} style={{ flexShrink: 0, color: 'var(--color-muted)' }} />}
                         <span className="tf-clamp-1">
                           {goalLabel(g)}
@@ -347,8 +360,10 @@ export function Sidebar({
 
                       {selected && !isConfirmingDel && (
                         <div className="tf-nav-actions">
-                          <GoalAction icon={g.pinned ? PinOff : Pin} label={g.pinned ? tr('取消置顶') : tr('置顶')}
-                            disabled={savingGoal} onClick={() => void changeGoalFlags(g.id, { pinned: !g.pinned })} />
+                          {!g.pinned && (
+                            <GoalAction icon={Pin} label={tr('置顶')}
+                              disabled={savingGoal} onClick={() => void changeGoalFlags(g.id, { pinned: true })} />
+                          )}
                           <GoalAction icon={Archive} label={tr('归档')} disabled={savingGoal}
                             onClick={() => void changeGoalFlags(g.id, { archived: true })} />
                           <GoalAction icon={Pencil} label={tr('编辑目标')} onClick={() => { setConfirmDeleteGoalId(null); onEditGoal(g); }} />
@@ -357,7 +372,7 @@ export function Sidebar({
                       )}
 
                       {isConfirmingDel && (
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                        <div className="tf-nav-confirm" style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
                           <button
                             type="button"
                             className="tf-btn tf-btn-sm tf-btn-danger"

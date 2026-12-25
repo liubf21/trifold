@@ -357,6 +357,86 @@ pre {
   color: var(--color-accent);
 }
 
+.tf-nav-goal {
+  padding-left: 11px;
+}
+
+.tf-nav-goal > .tf-nav-goal-icon {
+  flex-shrink: 0;
+  color: var(--color-muted);
+  pointer-events: none;
+}
+
+.tf-nav-goal[data-current="true"] > .tf-nav-goal-icon {
+  color: var(--color-accent);
+}
+
+.tf-nav-goal > button:not(.tf-icon-btn) {
+  padding-left: 8px;
+}
+
+.tf-nav-goal[data-pinned="true"] > button:not(.tf-icon-btn) {
+  padding-left: 2px;
+}
+
+.tf-nav-goal > button:not(.tf-icon-btn)::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+}
+
+.tf-nav-goal > button:not(.tf-icon-btn):focus-visible {
+  outline: none;
+}
+
+.tf-nav-goal:has(> button:not(.tf-icon-btn):focus-visible) {
+  outline: 2px solid var(--color-link);
+  outline-offset: 2px;
+}
+
+.tf-nav-row.tf-nav-goal > .tf-nav-pin-btn {
+  position: relative;
+  z-index: 1;
+  flex-shrink: 0;
+  width: 24px;
+  height: 24px;
+  margin-left: 2px;
+  color: var(--color-muted);
+}
+
+.tf-nav-row.tf-nav-goal > .tf-nav-pin-btn > svg {
+  position: absolute;
+  color: currentColor;
+  pointer-events: none;
+  transition: opacity 140ms ease, transform 140ms ease;
+}
+
+.tf-nav-row.tf-nav-goal > .tf-nav-pin-btn > .tf-nav-unpin-icon {
+  opacity: 0;
+  transform: scale(0.82);
+}
+
+.tf-nav-row.tf-nav-goal > .tf-nav-pin-btn:is(:hover:not(:disabled), :focus-visible) {
+  background: color-mix(in srgb, var(--color-ink) 8%, transparent);
+  color: var(--color-ink);
+}
+
+.tf-nav-row.tf-nav-goal > .tf-nav-pin-btn:is(:hover:not(:disabled), :focus-visible) > .tf-nav-pin-icon {
+  opacity: 0;
+  transform: scale(0.82);
+}
+
+.tf-nav-row.tf-nav-goal > .tf-nav-pin-btn:is(:hover:not(:disabled), :focus-visible) > .tf-nav-unpin-icon {
+  opacity: 1;
+  transform: scale(1);
+}
+
+.tf-nav-confirm {
+  position: relative;
+  z-index: 1;
+}
+
 .tf-nav-list:not([hidden]) {
   display: flex;
   flex-direction: column;
@@ -451,6 +531,8 @@ pre {
 
 /* Row actions wait for the pointer or the keyboard, so names keep the whole row. */
 .tf-nav-actions {
+  position: relative;
+  z-index: 1;
   display: flex;
   align-items: center;
   flex-shrink: 0;

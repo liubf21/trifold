@@ -858,16 +858,57 @@ function createPageChecks(fixture, width, height) {
         asked = 0;
       }
     } finally { window.confirm = confirm; }
-    await click(action('取消置顶'));
-    await audit('unpinned', () => !!$(action('置顶')));
+    const currentGoalRow = '.tf-nav-goal[data-current="true"]';
+    const currentLeftUnpin = () => $(currentGoalRow + ' > button.tf-nav-pin-btn[aria-label="取消置顶"]');
+    const currentRightPin = () => $(currentGoalRow + ' .tf-nav-actions button[aria-label="置顶"]');
+    const currentRightUnpin = () => $(currentGoalRow + ' .tf-nav-actions button[aria-label="取消置顶"]');
+    const checkPinnedRowLayout = () => {
+      const btn = currentLeftUnpin();
+      const folder = $(currentGoalRow + ' > .tf-nav-goal-icon');
+      const titleBtn = $(currentGoalRow + ' > button:not(.tf-icon-btn)');
+      const pinIcon = btn?.querySelector('.tf-nav-pin-icon');
+      const unpinIcon = btn?.querySelector('.tf-nav-unpin-icon');
+      check(visible(btn) && !btn.closest('.tf-nav-actions'), 'pinned goal should render left inline unpin button');
+      check(!currentRightUnpin() && !currentRightPin(), 'pinned goal should not show a duplicate pin/unpin action on the right');
+      const folderRect = folder.getBoundingClientRect();
+      const pinRect = btn.getBoundingClientRect();
+      const titleRect = titleBtn.getBoundingClientRect();
+      check(folderRect.right <= pinRect.left + 1 && pinRect.right <= titleRect.left + 1,
+        `left pin button should sit between folder icon and title: folder=${JSON.stringify(folderRect)}, pin=${JSON.stringify(pinRect)}, title=${JSON.stringify(titleRect)}`);
+      check(Number(getComputedStyle(pinIcon).opacity) > 0.9 && Number(getComputedStyle(unpinIcon).opacity) < 0.1,
+        'idle left pin button should show Pin and hide PinOff until hovered/focused');
+    };
+    checkPinnedRowLayout();
+    const mainTitle = $(currentGoalRow + ' > button:not(.tf-icon-btn)').title;
+    await click(currentGoalRow + ' > button.tf-nav-pin-btn[aria-label="取消置顶"]');
+    await audit('unpinned', () => !currentLeftUnpin() && !!currentRightPin());
     await click(action('置顶'));
-    await audit('pinned', () => !!$(action('取消置顶')));
+    await audit('pinned', () => !!currentLeftUnpin() && !currentRightUnpin() && !currentRightPin());
+    checkPinnedRowLayout();
     const target = `.tf-sidebar button[title="${fixture.target.title}"]`;
+    const targetFolder = $(target).closest('.tf-nav-goal')?.querySelector('.tf-nav-goal-icon');
+    const targetFolderRect = targetFolder.getBoundingClientRect();
+    check($(target).contains(document.elementFromPoint(
+      targetFolderRect.x + targetFolderRect.width / 2,
+      targetFolderRect.y + targetFolderRect.height / 2,
+    )), 'clicking the folder icon should hit the goal selection button');
     await click(target);
     await closeSidebar();
     await audit('target goal', () => $(target)?.getAttribute('aria-current') === 'true' && cards() === 0 &&
       !!find('.tf-workspace-body', 'Backlog'));
     await openSidebar();
+    // Unpinning an unselected pinned goal via its left pin icon keeps the current selection intact.
+    await click(action('取消置顶'));
+    await wait(() => !$(action('取消置顶')), 'unselected pinned goal unpinned via left pin icon');
+    check($(target)?.getAttribute('aria-current') === 'true', 'unpinning another goal must not switch selection');
+    await click(`.tf-sidebar button[title="${mainTitle}"]`);
+    await openSidebar();
+    await wait(() => $(`.tf-sidebar button[title="${mainTitle}"]`)?.getAttribute('aria-current') === 'true', 'selected main to restore pin');
+    await click(action('置顶'));
+    await wait(() => !!currentLeftUnpin(), 'restored main pin');
+    await click(target);
+    await openSidebar();
+    await wait(() => $(target)?.getAttribute('aria-current') === 'true', 'reselected target before archive');
     await click(action('归档'));
     await audit('archived', () => !!find('.tf-sidebar button', '已归档 (2)') && cards() === fixture.count);
     await click('.tf-sidebar button', '已归档 (2)');
