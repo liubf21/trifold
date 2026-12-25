@@ -833,7 +833,7 @@ async function execute(
     const forkedId = await forkCodexSessionAt(bin, args, env, args.forkId, args.forkAnchorId);
     const path = findCodexSessionFile(forkedId);
     if (!path || codexRolloutId(path) !== forkedId) throw new Error('Missing or mismatched Codex fork rollout');
-    const baseline = readCodexForkBaseline(path, forkedId, args.forkAnchorId);
+    const baseline = readCodexForkBaseline(path, forkedId, args.forkAnchorId, findCodexSessionFile);
     args.onCodexFork?.(baseline);
     args.onSession?.(forkedId);
     launchArgs = { ...args, resumeId: forkedId, forkId: undefined };
@@ -1903,7 +1903,7 @@ export class HarnessRunner implements HarnessRunnerLike {
           } catch {
             throw new InvalidNativeSessionError('Not an importable DSH session');
           }
-        } else turns = parseNativeSessionTurns(harness, item.path);
+        } else turns = parseNativeSessionTurns(harness, item.path, harness === 'codex' ? findCodexSessionFile : undefined);
         if (!turns.length) throw new InvalidNativeSessionError('Empty native session');
         if (granularity === 'single' && turns.length > 1) {
           const events = turns.flatMap(turn => turn.events);

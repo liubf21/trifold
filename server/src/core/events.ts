@@ -7,8 +7,8 @@ import { DatabaseSync } from 'node:sqlite';
 import type { EventBusLike } from '../../../shared/interfaces.ts';
 import { SESSION_EVENT_KINDS } from '../../../shared/types.ts';
 import type { Point, Run, SessionEvent, SessionEventKind, SessionView, TrifoldSseEvent } from '../../../shared/types.ts';
-import { compressedRolloutLines } from '../harnesses/native-sessions.ts';
-import { compactionEvent, hasNativeCompactionBefore, jsonlLines, openSession } from '../harnesses/parsers.ts';
+import { findCodexSessionFile } from '../harnesses/native-sessions.ts';
+import { codexRolloutLines, compactionEvent, hasNativeCompactionBefore, jsonlLines, openSession } from '../harnesses/parsers.ts';
 
 const eventFile = 'events.jsonl';
 const eventLock = '.events-lock.sqlite';
@@ -84,9 +84,10 @@ export function hasCompactionEvent(path: string): boolean {
 type NativeSessionFile = Pick<Point, 'harness' | 'nativeSessionPath'>;
 
 export function nativeSessionLines({ harness, nativeSessionPath }: NativeSessionFile) {
-  return harness === 'codex' && nativeSessionPath?.endsWith('.jsonl.zst')
-    ? compressedRolloutLines(nativeSessionPath)
-    : nativeSessionPath?.endsWith('.jsonl') ? jsonlLines(nativeSessionPath) : [];
+  if (harness === 'codex' && nativeSessionPath && (nativeSessionPath.endsWith('.jsonl') || nativeSessionPath.endsWith('.jsonl.zst'))) {
+    return codexRolloutLines(nativeSessionPath, findCodexSessionFile, { strictBase: true });
+  }
+  return nativeSessionPath?.endsWith('.jsonl') ? jsonlLines(nativeSessionPath) : [];
 }
 
 export function nativeSessionCompacted(source: NativeSessionFile, anchorId?: string | null): boolean {

@@ -26,7 +26,7 @@ import { applyGraphPatch, getReadyPoints } from '../server/src/core/graph.ts';
 import { HarnessRunner, nativeSessionKey, nativeSessionPoints } from '../server/src/harnesses/runner.ts';
 import { cursorWorkspaceSlug, extractNativeSessionDigest, findAgySessionFile, findCodexSessionFile, findCursorSessionFile } from '../server/src/harnesses/native-sessions.ts';
 import { TrifoldStore } from '../server/src/core/store.ts';
-import { TrifoldEventBus } from '../server/src/core/events.ts';
+import { nativeSessionCompacted, TrifoldEventBus } from '../server/src/core/events.ts';
 import {
   cursorSandboxError, detectHarnesses, discoverCodexModels, HARNESS_PROBE_TIMEOUT_MS, harnessCommand, harnessPath,
   parseAgyModels, parseCursorModels, resolveAgyBin, resolveCodexBin, resolveCursorBin, resolveDshBin, runCli,
@@ -34,8 +34,8 @@ import {
 } from '../server/src/harnesses/detect.ts';
 import {
   decodeZstdTranscript, extractJsonFromText, extractUsageFromEvents, parseAgyNativeTranscript, parseAgyStreamLine, parseClaudeNativeTranscript,
-  parseClaudeStreamLine, parseCodexNativeRollout, parseCodexStreamLine, parseNativeTranscript, readAgyTranscriptUsage, readCodexCumulativeUsage,
-  readCodexRolloutUsage,
+  parseClaudeStreamLine, parseCodexNativeRollout, parseCodexStreamLine, parseNativeSessionTurns, parseNativeTranscript, readAgyTranscriptUsage,
+  readCodexCumulativeUsage, readCodexForkBaseline, readCodexRolloutUsage,
 } from '../server/src/harnesses/parsers.ts';
 
 const now = '2026-12-14T00:00:00Z';
@@ -6743,4 +6743,125 @@ console.log(JSON.stringify({event:'result',conversation_id:${JSON.stringify(sess
   assert.deepEqual(extractUsageFromEvents(parseAgyNativeTranscript(altPath)), {
     inputTokens: 225, cachedInputTokens: 100, outputTokens: 13, contextTokens: 125,
   });
+});
+
+test('Codex reference-backed history_base rollouts verify baselines, chained forks, archived parents, and fail closed on invalid refs', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'trifold-codex-histbase-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  setEnv(t, 'CODEX_HOME', dir);
+
+  const sessionsDir = join(dir, 'sessions', '2026', '12', '25');
+  const archivedDir = join(dir, 'archived_sessions');
+  mkdirSync(sessionsDir, { recursive: true });
+  mkdirSync(archivedDir, { recursive: true });
+
+  const turnLines = (turnId: string, prompt: string, reply: string, input: number, cached: number, output: number, startOrd: number) => [
+    JSON.stringify({ timestamp: now, ordinal: startOrd, type: 'event_msg', payload: { type: 'task_started', turn_id: turnId } }),
+    JSON.stringify({ timestamp: now, ordinal: startOrd + 1, type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: prompt }] } }),
+    JSON.stringify({ timestamp: now, ordinal: startOrd + 2, type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: reply }] } }),
+    JSON.stringify({ timestamp: now, ordinal: startOrd + 3, type: 'event_msg', payload: { type: 'token_count', info: { total_token_usage: { input_tokens: input, cached_input_tokens: cached, output_tokens: output } } } }),
+    JSON.stringify({ timestamp: now, ordinal: startOrd + 4, type: 'event_msg', payload: { type: 'task_complete', turn_id: turnId } }),
+  ];
+
+  // Parent rollout S1 stored under archived_sessions with 2 turns.
+  const s1Id = 'codex-base-s1';
+  const s1Path = join(archivedDir, `rollout-2026-12-25T10-00-00-${s1Id}.jsonl`);
+  const s1Header = JSON.stringify({ timestamp: now, ordinal: 0, type: 'session_meta', payload: { id: s1Id } });
+  const s1Prefix = [s1Header, ...turnLines('turn-1', 'Remember ALPHA', 'ACK-1', 1000, 200, 10, 1)].join('\n') + '\n';
+  const s1PrefixBytes = Buffer.byteLength(s1Prefix, 'utf8');
+  const s1Full = s1Prefix + turnLines('turn-2', 'Remember BETA', 'ACK-2', 2500, 1000, 25, 6).join('\n') + '\n';
+  writeFileSync(s1Path, s1Full);
+  assert.equal(findCodexSessionFile(s1Id), s1Path);
+
+  // Reference-backed fork S2 from S1 after turn-1 (only session_meta + thread_settings_applied on disk).
+  const s2Id = 'codex-fork-s2';
+  const s2Path = join(sessionsDir, `rollout-2026-12-25T10-01-00-${s2Id}.jsonl`);
+  const s2Head = [
+    JSON.stringify({
+      timestamp: now, ordinal: 6, type: 'session_meta',
+      payload: { id: s2Id, forked_from_id: s1Id, history_base: { thread_id: s1Id, end_ordinal_exclusive: 6, end_byte_offset: s1PrefixBytes } },
+    }),
+    JSON.stringify({ timestamp: now, ordinal: 7, type: 'event_msg', payload: { type: 'thread_settings_applied', thread_id: s2Id } }),
+  ].join('\n') + '\n';
+  writeFileSync(s2Path, s2Head);
+
+  // Baseline reads turn-1 from S1 via archived_sessions and excludes turn-2.
+  assert.deepEqual(readCodexForkBaseline(s2Path, s2Id, 'turn-1', findCodexSessionFile), {
+    inputTokens: 1000, cachedInputTokens: 200, cacheWriteTokens: 0, outputTokens: 10,
+  });
+
+  // Append a new turn-3 to S2, then create a chained reference-backed fork S3 from S2 after turn-3.
+  const s2WithTurn3 = s2Head + turnLines('turn-3', 'Branch question', 'ALPHA only', 2400, 1000, 30, 8).join('\n') + '\n';
+  writeFileSync(s2Path, s2WithTurn3);
+  const s3Id = 'codex-fork-s3';
+  const s3Path = join(sessionsDir, `rollout-2026-12-25T10-02-00-${s3Id}.jsonl`);
+  writeFileSync(s3Path, [
+    JSON.stringify({
+      timestamp: now, ordinal: 13, type: 'session_meta',
+      payload: { id: s3Id, forked_from_id: s2Id, history_base: { thread_id: s2Id, end_ordinal_exclusive: 13, end_byte_offset: Buffer.byteLength(s2WithTurn3, 'utf8') } },
+    }),
+    JSON.stringify({ timestamp: now, ordinal: 14, type: 'event_msg', payload: { type: 'thread_settings_applied', thread_id: s3Id } }),
+  ].join('\n') + '\n');
+
+  assert.deepEqual(readCodexForkBaseline(s3Path, s3Id, 'turn-3', findCodexSessionFile), {
+    inputTokens: 2400, cachedInputTokens: 1000, cacheWriteTokens: 0, outputTokens: 30,
+  });
+
+  // Importing a reference-backed Codex rollout expands inherited turns cleanly (turn-1 + turn-3, excluding S1's turn-2).
+  const importedTurns = parseNativeSessionTurns('codex', s2Path, findCodexSessionFile);
+  assert.deepEqual(importedTurns.map(turn => [turn.prompt, turn.nativeAnchorId]), [
+    ['Remember ALPHA', 'turn-1'],
+    ['Branch question', 'turn-3'],
+  ]);
+
+  // Compaction inside an inherited history_base prefix is detected via nativeSessionCompacted.
+  const compactedParentId = 'codex-compacted-parent';
+  const compactedParentPath = join(sessionsDir, `rollout-2026-12-25T10-03-00-${compactedParentId}.jsonl`);
+  const compactedPrefix = [
+    JSON.stringify({ timestamp: now, ordinal: 0, type: 'session_meta', payload: { id: compactedParentId } }),
+    JSON.stringify({ timestamp: now, ordinal: 1, type: 'event_msg', payload: { type: 'context_compacted' } }),
+    ...turnLines('turn-c1', 'After compact', 'Done', 500, 0, 5, 2),
+  ].join('\n') + '\n';
+  writeFileSync(compactedParentPath, compactedPrefix);
+  const compactedForkId = 'codex-compacted-fork';
+  const compactedForkPath = join(sessionsDir, `rollout-2026-12-25T10-04-00-${compactedForkId}.jsonl`);
+  writeFileSync(compactedForkPath, JSON.stringify({
+    timestamp: now, ordinal: 7, type: 'session_meta',
+    payload: { id: compactedForkId, history_base: { thread_id: compactedParentId, end_ordinal_exclusive: 7, end_byte_offset: Buffer.byteLength(compactedPrefix, 'utf8') } },
+  }) + '\n');
+  assert.equal(nativeSessionCompacted({ harness: 'codex', nativeSessionPath: compactedForkPath }, 'turn-c1'), true);
+  assert.throws(() => readCodexForkBaseline(compactedForkPath, compactedForkId, 'turn-c1', findCodexSessionFile), /Cannot verify Codex fork cutoff/);
+
+  // Fail closed on missing base, mid-line offset, out-of-range offset, ordinal overflow, and cycle.
+  const badPath = join(sessionsDir, 'rollout-2026-12-25T10-05-00-codex-bad.jsonl');
+  writeFileSync(badPath, JSON.stringify({
+    timestamp: now, ordinal: 6, type: 'session_meta',
+    payload: { id: 'codex-bad', history_base: { thread_id: 'missing-thread', end_ordinal_exclusive: 6, end_byte_offset: 100 } },
+  }) + '\n');
+  assert.throws(() => readCodexForkBaseline(badPath, 'codex-bad', 'turn-1', findCodexSessionFile), /Cannot resolve Codex history_base/);
+
+  writeFileSync(badPath, JSON.stringify({
+    timestamp: now, ordinal: 6, type: 'session_meta',
+    payload: { id: 'codex-bad', history_base: { thread_id: s1Id, end_ordinal_exclusive: 6, end_byte_offset: s1PrefixBytes - 5 } },
+  }) + '\n');
+  assert.throws(() => readCodexForkBaseline(badPath, 'codex-bad', 'turn-1', findCodexSessionFile), /line boundary/);
+
+  writeFileSync(badPath, JSON.stringify({
+    timestamp: now, ordinal: 6, type: 'session_meta',
+    payload: { id: 'codex-bad', history_base: { thread_id: s1Id, end_ordinal_exclusive: 6, end_byte_offset: Buffer.byteLength(s1Full, 'utf8') + 10 } },
+  }) + '\n');
+  assert.throws(() => readCodexForkBaseline(badPath, 'codex-bad', 'turn-1', findCodexSessionFile), /exceeds file size/);
+
+  writeFileSync(badPath, JSON.stringify({
+    timestamp: now, ordinal: 6, type: 'session_meta',
+    payload: { id: 'codex-bad', history_base: { thread_id: s1Id, end_ordinal_exclusive: 3, end_byte_offset: s1PrefixBytes } },
+  }) + '\n');
+  assert.throws(() => readCodexForkBaseline(badPath, 'codex-bad', 'turn-1', findCodexSessionFile), /end_ordinal_exclusive/);
+
+  const cycPath = join(sessionsDir, 'rollout-2026-12-25T10-06-00-codex-cycle.jsonl');
+  writeFileSync(cycPath, JSON.stringify({
+    timestamp: now, ordinal: 1, type: 'session_meta',
+    payload: { id: 'codex-cycle', history_base: { thread_id: 'codex-cycle', end_ordinal_exclusive: 1, end_byte_offset: 10 } },
+  }) + '\n');
+  assert.throws(() => readCodexForkBaseline(cycPath, 'codex-cycle', 'turn-1', findCodexSessionFile), /Cycle in Codex history_base/);
 });

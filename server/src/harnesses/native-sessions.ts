@@ -13,6 +13,7 @@ import {
 } from './parsers.ts';
 
 const codexRoot = () => join(codexHome(), 'sessions');
+const codexArchivedRoot = () => join(codexHome(), 'archived_sessions');
 const agyRoot = () => join(homedir(), '.gemini/antigravity');
 const brainRoot = () => join(agyRoot(), 'brain');
 const cliBrainRoot = () => join(homedir(), '.gemini/antigravity-cli/brain');
@@ -53,12 +54,25 @@ function safeFile(root: string, path: string) {
   } catch { return false; }
 }
 
+function* archivedRollouts(dir = codexArchivedRoot(), depth = 0): Generator<string> {
+  for (const name of names(dir).sort().reverse()) {
+    const path = join(dir, name);
+    if (isCodexRolloutName(name)) {
+      yield path;
+    } else if (depth < 3 && /^\d+$/.test(name)) {
+      yield* archivedRollouts(path, depth + 1);
+    }
+  }
+}
+
 export function findCodexSessionFile(threadId: string): string | null {
   if (!/^[\w-]+$/.test(threadId)) return null;
-  for (const path of rollouts()) {
-    if ((path.endsWith(`-${threadId}.jsonl`) || path.endsWith(`-${threadId}.jsonl.zst`))
-        && safeFile(codexRoot(), path)) {
-      return path;
+  for (const [root, iter] of [[codexRoot(), rollouts()], [codexArchivedRoot(), archivedRollouts()]] as const) {
+    for (const path of iter) {
+      if ((path.endsWith(`-${threadId}.jsonl`) || path.endsWith(`-${threadId}.jsonl.zst`))
+          && safeFile(root, path)) {
+        return path;
+      }
     }
   }
   return null;

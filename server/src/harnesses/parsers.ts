@@ -1,4 +1,4 @@
-import { closeSync, constants, fstatSync, openSync, readFileSync, readSync } from 'node:fs';
+import { closeSync, constants, fstatSync, openSync, readFileSync, readSync, realpathSync } from 'node:fs';
 import { StringDecoder } from 'node:string_decoder';
 import { zstdDecompressSync } from 'node:zlib';
 import { HARNESS_NAMES } from '../../../shared/types.ts';
@@ -372,16 +372,18 @@ export function readCodexRolloutUsage(filePath: string): RolloutUsageSnapshot | 
   return null;
 }
 
-// A fork copies the source metadata after its own header. Validate identity,
-// cutoff and accounting from the same file before mutating it with exec resume.
-export function readCodexForkBaseline(path: string, id: string, anchor: string): CumulativeTokenCounts {
+// A fork either copies the source prefix or references it via session_meta.payload.history_base.
+// Validate identity, cutoff and accounting from the resolved history before mutating it with exec resume.
+export function readCodexForkBaseline(
+  path: string,
+  id: string,
+  anchor: string,
+  resolveBase?: (threadId: string) => string | null,
+): CumulativeTokenCounts {
   let baseline: CumulativeTokenCounts | undefined;
   function* forkRows() {
-    let first = true;
-    for (const row of checkedRows(jsonlLines(path))) {
+    for (const row of checkedRows(codexRolloutLines(path, resolveBase, { expectedId: id, strictBase: true }))) {
       const payload = object(row.payload);
-      if (first && (row.type !== 'session_meta' || payload.id !== id)) throw new Error('Mismatched Codex fork rollout');
-      first = false;
       if (row.type === 'event_msg' && payload.type === 'task_started') baseline = undefined;
       if (row.type === 'event_msg' && payload.type === 'token_count' && payload.info != null) {
         baseline = codexUsageSnapshot(object(payload.info))?.cumulative;
@@ -859,24 +861,139 @@ export function openSession(path: string): number | null {
   }
 }
 
-export function* jsonlLines(path: string): Generator<string> {
+export function* jsonlLines(path: string, maxBytes?: number): Generator<string> {
+  if (maxBytes !== undefined) {
+    if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) throw new Error('Invalid JSONL prefix byte limit');
+    if (path.endsWith('.zst')) {
+      const buf = Buffer.from(readTranscriptText(path), 'utf8');
+      if (maxBytes > buf.length) throw new Error('JSONL prefix exceeds file size');
+      if (maxBytes > 0 && maxBytes < buf.length && buf[maxBytes - 1] !== 0x0a) {
+        throw new Error('JSONL prefix does not end at a line boundary');
+      }
+      yield* buf.subarray(0, maxBytes).toString('utf8').split('\n');
+      return;
+    }
+  }
   const fd = openSession(path);
-  if (fd === null) return;
+  if (fd === null) {
+    if (maxBytes !== undefined) throw new Error('Missing JSONL prefix file');
+    return;
+  }
   try {
+    let remaining = maxBytes;
+    if (remaining !== undefined) {
+      const size = fstatSync(fd).size;
+      if (remaining > size) throw new Error('JSONL prefix exceeds file size');
+    }
     const buffer = Buffer.alloc(64 * 1024);
     const decoder = new TextDecoder();
     let pending = '';
+    let lastByte = -1;
     for (;;) {
-      const bytes = readSync(fd, buffer);
+      const toRead = remaining === undefined ? buffer.length : Math.min(buffer.length, remaining);
+      if (toRead <= 0) break;
+      const bytes = readSync(fd, buffer, 0, toRead, null);
       if (!bytes) break;
+      lastByte = buffer[bytes - 1];
+      if (remaining !== undefined) remaining -= bytes;
       const lines = decoder.decode(buffer.subarray(0, bytes), { stream: true }).split('\n');
       lines[0] = pending + lines[0];
       pending = lines.pop()!;
       yield* lines;
     }
+    if (maxBytes !== undefined) {
+      const size = fstatSync(fd).size;
+      if (maxBytes > 0 && maxBytes < size && lastByte !== 0x0a) {
+        throw new Error('JSONL prefix does not end at a line boundary');
+      }
+    }
     yield pending + decoder.decode();
   } finally {
     closeSync(fd);
+  }
+}
+
+export function* codexRolloutLines(
+  path: string,
+  resolveBase?: (threadId: string) => string | null,
+  opts: {
+    expectedId?: string;
+    maxBytes?: number;
+    strictBase?: boolean;
+    seen?: Set<string>;
+    depth?: number;
+  } = {},
+): Generator<string> {
+  const depth = opts.depth ?? 0;
+  if (depth > 32) throw new Error('Codex history_base chain too deep');
+  const seen = opts.seen ?? new Set<string>();
+  let canonical = path;
+  try { canonical = realpathSync(path); } catch { /* Missing file is handled below. */ }
+  if (seen.has(canonical)) throw new Error('Cycle in Codex history_base');
+  seen.add(canonical);
+  try {
+    const source: Iterable<string> = path.endsWith('.zst') && opts.maxBytes === undefined
+      ? readTranscriptText(path).split('\n')
+      : jsonlLines(path, opts.maxBytes);
+    const iter = source[Symbol.iterator]();
+    let firstLine: string | undefined;
+    for (;;) {
+      const step = iter.next();
+      if (step.done) break;
+      if (step.value.trim()) {
+        firstLine = step.value;
+        break;
+      }
+    }
+    if (firstLine === undefined) {
+      if (opts.expectedId) throw new Error('Mismatched Codex fork rollout');
+      return;
+    }
+    const firstRow = decode(firstLine);
+    const payload = object(firstRow.payload);
+    if (opts.expectedId && (firstRow.type !== 'session_meta' || string(payload.id) !== opts.expectedId)) {
+      throw new Error('Mismatched Codex fork rollout');
+    }
+    const base = firstRow.type === 'session_meta' ? object(payload.history_base) : {};
+    if (Object.keys(base).length > 0) {
+      const baseId = string(base.thread_id);
+      const endByteOffset = base.end_byte_offset;
+      const endOrdinalExclusive = base.end_ordinal_exclusive;
+      const validBase = Boolean(baseId)
+        && typeof endByteOffset === 'number' && Number.isSafeInteger(endByteOffset) && endByteOffset > 0
+        && (endOrdinalExclusive === undefined
+          || (typeof endOrdinalExclusive === 'number' && Number.isSafeInteger(endOrdinalExclusive) && endOrdinalExclusive > 0));
+      const basePath = validBase ? resolveBase?.(baseId) ?? null : null;
+      if (!validBase || !basePath) {
+        if (opts.strictBase !== false) throw new Error('Cannot resolve Codex history_base');
+      } else {
+        for (const inheritedLine of codexRolloutLines(basePath, resolveBase, {
+          expectedId: baseId,
+          maxBytes: endByteOffset,
+          strictBase: opts.strictBase,
+          seen,
+          depth: depth + 1,
+        })) {
+          if (endOrdinalExclusive !== undefined && inheritedLine.trim()) {
+            const ord = decode(inheritedLine).ordinal;
+            if (typeof ord === 'number' && ord >= endOrdinalExclusive) {
+              if (opts.strictBase !== false) throw new Error('Codex history_base exceeds end_ordinal_exclusive');
+              continue;
+            }
+          }
+          yield inheritedLine;
+        }
+      }
+    } else {
+      yield firstLine;
+    }
+    for (;;) {
+      const step = iter.next();
+      if (step.done) break;
+      yield step.value;
+    }
+  } finally {
+    seen.delete(canonical);
   }
 }
 
@@ -1069,8 +1186,15 @@ export function splitNativeTranscriptIntoTurns(harness: HarnessKind, transcript:
   return splitNativeEventsIntoTurns(harness, events);
 }
 
-export function parseNativeSessionTurns(harness: HarnessKind, filePath: string): ParsedNativeTurn[] {
-  return splitNativeTranscriptIntoTurns(harness, readTranscriptText(filePath));
+export function parseNativeSessionTurns(
+  harness: HarnessKind,
+  filePath: string,
+  resolveCodexBase?: (threadId: string) => string | null,
+): ParsedNativeTurn[] {
+  const text = harness === 'codex' && resolveCodexBase
+    ? [...codexRolloutLines(filePath, resolveCodexBase, { strictBase: false })].join('\n')
+    : readTranscriptText(filePath);
+  return splitNativeTranscriptIntoTurns(harness, text);
 }
 
 function parseDshText(transcript: string): SessionEvent[] {
