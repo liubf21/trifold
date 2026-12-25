@@ -23,10 +23,10 @@ import { HARNESSES } from '../shared/types.ts';
 import { createRequestHandler, removeStagedAttachments } from '../server/src/api/router.ts';
 import { expandAttachments, planPointContext } from '../server/src/core/context-compiler.ts';
 import { applyGraphPatch, getReadyPoints } from '../server/src/core/graph.ts';
-import { claudeWriteGrantsFromEffective, HarnessRunner, unsafeClaudeWriteAllowRule } from '../server/src/harnesses/runner.ts';
+import { claudeWriteGrantsFromEffective, HarnessRunner, nativeSessionKey, nativeSessionPoints, unsafeClaudeWriteAllowRule } from '../server/src/harnesses/runner.ts';
 import { cursorWorkspaceSlug, extractNativeSessionDigest, findAgySessionFile, findCodexSessionFile, findCursorSessionFile } from '../server/src/harnesses/native-sessions.ts';
 import { TrifoldStore } from '../server/src/core/store.ts';
-import { TrifoldEventBus } from '../server/src/core/events.ts';
+import { nativeSessionCompacted, TrifoldEventBus } from '../server/src/core/events.ts';
 import {
   cursorSandboxError, detectHarnesses, discoverCodexModels, HARNESS_PROBE_TIMEOUT_MS, harnessCommand, harnessPath,
   parseAgyModels, parseCursorModels, resolveAgyBin, resolveCodexBin, resolveCursorBin, resolveDshBin, runCli,
@@ -34,8 +34,8 @@ import {
 } from '../server/src/harnesses/detect.ts';
 import {
   decodeZstdTranscript, extractJsonFromText, extractUsageFromEvents, parseAgyNativeTranscript, parseAgyStreamLine, parseClaudeNativeTranscript,
-  parseClaudeStreamLine, parseCodexNativeRollout, parseCodexStreamLine, parseNativeTranscript, readAgyTranscriptUsage, readCodexCumulativeUsage,
-  readCodexRolloutUsage,
+  parseClaudeStreamLine, parseCodexNativeRollout, parseCodexStreamLine, parseNativeSessionTurns, parseNativeTranscript, readAgyTranscriptUsage,
+  readCodexCumulativeUsage, readCodexForkBaseline, readCodexRolloutUsage,
 } from '../server/src/harnesses/parsers.ts';
 
 const now = '2026-12-14T00:00:00Z';
@@ -2618,6 +2618,166 @@ function nextRunCompleted(bus: TrifoldEventBus): Promise<void> {
   });
 }
 
+function codexTurn(id: string) {
+  return [
+    { type: 'task_started', turn_id: id }, { type: 'user_message', message: 'Ask ' + id },
+    { type: 'agent_message', message: 'Answer ' + id }, { type: 'task_complete', turn_id: id },
+  ].map(payload => JSON.stringify({ type: 'event_msg', payload })).join('\n') + '\n';
+}
+
+test('anchor fork: live Codex A → B append, then A → C forks through A and charges only new usage', async t => {
+  const { store, bin, apiUrl, create, runner, fetch } = await httpFixture(t);
+  const home = store.dataDir;
+  const source = writeNative(home, 'origin', home).path;
+  const fork = writeNative(home, 'branch', home).path;
+  writeFileSync(source, '');
+  rmSync(fork);
+  const log = bin + '.log';
+  writePortableNodeStub(bin, `
+const fs = require('node:fs'), path = require('node:path');
+const args = process.argv.slice(2);
+const log = entry => fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(entry) + '\\n');
+const send = row => console.log(JSON.stringify(row));
+const branch = ${JSON.stringify(fork)};
+if (args[0] === 'app-server') {
+  if (args[1] === 'generate-json-schema') {
+    log('probe');
+    const dir = args[args.indexOf('--out') + 1];
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'ClientRequest.json'), JSON.stringify({
+      oneOf: [{ properties: { method: { enum: ['thread/fork'] } } }],
+      definitions: { ThreadForkParams: { properties: { threadId:{}, lastTurnId:{}, excludeTurns:{} } } },
+    }));
+    return;
+  }
+  log(args);
+  require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+    const {id, method, params} = JSON.parse(line);
+    if (method === 'initialize') return send({id, result:{userAgent:'stub'}});
+    if (method !== 'thread/fork') return;
+    log(params);
+    fs.writeFileSync(branch, ${JSON.stringify('{"type":"session_meta","payload":{"id":"branch"}}\n'
+      + '{"type":"session_meta","payload":{"id":"origin"}}\n'
+      + codexTurn('A') + tokenCount({input_tokens: 100, cached_input_tokens: 40, output_tokens: 9}) + '\n')});
+    send({id, result:{thread:{id:'branch'}}});
+  }).on('close', () => log('closed'));
+  return;
+}
+if (args[0] !== 'exec') return;
+log(args);
+const id = args[1] === 'resume' ? args.at(-2) : 'origin';
+const [turn, total] = id === 'branch' ? ['C', 160] : args[1] === 'resume' ? ['B', 150] : ['A', 100];
+const pathOut = id === 'branch' ? branch : ${JSON.stringify(source)};
+const usage = {input_tokens:total, cached_input_tokens:60, output_tokens:14};
+fs.appendFileSync(pathOut, ${JSON.stringify({ A: codexTurn('A'), B: codexTurn('B'), C: codexTurn('C') })}[turn]
+  + JSON.stringify({type:'event_msg', payload:{type:'token_count', info:{total_token_usage:usage}}}) + '\\n');
+send({type:'thread.started', thread_id:id});
+send({type:'item.completed', item:{type:'agent_message', text:'Done ' + turn}});
+send({type:'turn.completed', usage});
+`);
+  async function start(pointId: string) {
+    const { run } = await runner.startPointRun({ pointId, effort: 'high' });
+    await runner.waitForRunExit(pointId, run.id);
+    const finished = store.getRun(run.id)!;
+    assert.equal(finished.status, 'done', finished.error ?? '');
+    assert.equal(store.getPoint(pointId)?.nativeAnchorId, finished.nativeAnchorId);
+    return finished;
+  }
+  const a = create('A');
+  assert.equal((await start(a)).nativeAnchorId, 'A');
+  const b = create('B', a);
+  const second = await start(b);
+  assert.deepEqual([second.sessionStrategy, second.nativeAnchorId], ['append_upstream', 'B']);
+  const c = create('C', a);
+  const preview = async () => (await fetch(apiUrl + '/api/points/' + c + '/context?inheritStrategy=append')).json();
+  const plan = await preview();
+  assert.deepEqual([plan.sessionStrategy, plan.inheritNativeAnchorId], ['fork_upstream', 'A']);
+  const third = await start(c);
+  assert.match(third.compiledPrompt, /\[BRANCH NOTICE\].*workspace/);
+  assert.deepEqual([third.sessionStrategy, third.nativeSessionId, third.nativeAnchorId], ['fork_upstream', 'branch', 'C']);
+  assert.deepEqual([third.usage?.inputTokens, third.usage?.cachedInputTokens, third.usage?.outputTokens], [60, 20, 5]);
+  const calls = readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  assert.equal(calls.filter(v => v === 'probe').length, 1);
+  const [server, params, closed, exec] = calls.slice(-4);
+  assert.deepEqual(server, ['app-server', '--stdio']);
+  assert.deepEqual(params, { threadId: 'origin', lastTurnId: 'A', excludeTurns: true, cwd: fs.realpathSync(home) });
+  assert.equal(closed, 'closed');
+  assert.deepEqual(exec.slice(0, 2), ['exec', 'resume']);
+  assert.deepEqual(exec.slice(-2), ['branch', '-']);
+  for (const arg of ['--json', '--skip-git-repo-check', 'sandbox_mode="workspace-write"', 'approval_policy="never"', 'model_reasoning_effort="high"']) {
+    assert.ok(exec.includes(arg), arg);
+  }
+  store.updatePointRuntime(b, { status: 'running' });
+  assert.equal((await preview()).freshReason, 'session_conflict');
+  store.updatePointRuntime(b, { status: 'done' });
+  store.updatePointRuntime(b, { nativeSessionId: null });
+  assert.equal((await preview()).inheritNativeAnchorId, 'A', 'a detached later writer does not rewind the native file');
+  await assert.rejects(runner.startPointRun({ pointId: a, mode: 'resume' }), /historical anchor/i);
+  assert.equal(store.getPoint(a)?.nativeAnchorId, 'A');
+});
+
+test('turn import: an unanswered middle query stays read-only without breaking normal inheritance from the tail', async t => {
+  const { store, goalId, taskId, runner, create } = fixture(t);
+  const item = writeNative(store.dataDir, 'mixed', store.dataDir);
+  writeFileSync(item.path, codexTurn('one') + '{"type":"event_msg","payload":{"type":"user_message","message":"pending"}}\n'
+    + '{"type":"event_msg","payload":{"type":"turn_aborted"}}\n' + codexTurn('last'));
+  const { points, runs, point } = await runner.importNativeSession({ ...item, goalId, taskId });
+  assert.deepEqual(points.map(p => p.nativeAnchorId), ['one', null, 'last']);
+  assert.deepEqual([points[1].nativeSessionId, runs[1].nativeSessionId, runs[1].nativeSessionPath], [null, null, item.path]);
+  const next = store.getPoint(create('next', point.id))!;
+  const plan = planPointContext({ goal: store.getGoal(goalId)!, task: store.getTask(taskId)!, point: next,
+    allPoints: store.listPoints(goalId), edges: store.listEdges(goalId), previousRuns: [], apiUrl: '', cliPath: '',
+    codexAnchorForkSupported: false });
+  assert.deepEqual([plan.sessionStrategy, plan.inheritNativeAnchorId], ['append_upstream', null]);
+});
+
+test('anchor fork: only compaction through the anchor matters, and a missing anchor fails closed', async t => {
+  const { store, goalId, taskId, runner, create } = fixture(t);
+  const item = writeNative(store.dataDir, 'chain', store.dataDir);
+  const compact = '{"type":"compacted"}\n';
+  writeFileSync(item.path, codexTurn('one') + compact + codexTurn('two') + codexTurn('three'));
+  const { points } = await runner.importNativeSession({ ...item, goalId, taskId });
+  assert.equal(points?.length, 3);
+  const plan = (upstream: string, supported = true) => {
+    const point = store.getPoint(create('child', upstream))!;
+    return planPointContext({ goal: store.getGoal(goalId)!, task: store.getTask(taskId)!, point,
+      allPoints: store.listPoints(goalId), edges: store.listEdges(goalId), previousRuns: [], apiUrl: '', cliPath: '',
+      codexAnchorForkSupported: supported });
+  };
+  assert.equal(plan(points[0].id).inheritNativeAnchorId, 'one');
+  assert.equal(plan(points[1].id).freshReason, 'compaction_fallback');
+  assert.equal(plan(points[0].id, false).freshReason, 'anchor_fork_unsupported');
+  store.updatePointRuntime(points[0].id, { nativeAnchorId: 'missing' });
+  assert.equal(plan(points[0].id).freshReason, 'compaction_unverifiable');
+  assert.equal(plan(points[0].id, false).freshReason, 'compaction_unverifiable');
+});
+
+test('anchor fork: a later open turn or compaction invalidates a native tip even without a graph successor', async t => {
+  const { store, goalId, taskId, runner, create } = fixture(t);
+  const item = writeNative(store.dataDir, 'incomplete', store.dataDir);
+  writeFileSync(item.path, codexTurn('one'));
+  const { point: parent } = await runner.importNativeSession({ ...item, goalId, taskId });
+  const point = store.getPoint(create('branch', parent.id))!;
+  const plan = (supported?: boolean) => planPointContext({
+    goal: store.getGoal(goalId)!, task: store.getTask(taskId)!, point,
+    allPoints: store.listPoints(goalId), edges: store.listEdges(goalId), previousRuns: [], apiUrl: '', cliPath: '',
+    codexAnchorForkSupported: supported,
+  });
+  assert.equal(plan().sessionStrategy, 'append_upstream');
+  for (const later of [
+    { type: 'event_msg', payload: { type: 'task_started', turn_id: 'two' } },
+    { type: 'event_msg', payload: { type: 'user_message', message: 'new request' } },
+    { type: 'compacted' },
+  ]) {
+    writeFileSync(item.path, codexTurn('one') + JSON.stringify(later));
+    assert.equal(plan(true).inheritNativeAnchorId, 'one');
+    assert.equal(plan().freshReason, 'anchor_fork_unsupported');
+    await assert.rejects(runner.startPointRun({ pointId: parent.id, mode: 'resume' }), /historical anchor/i);
+  }
+  writeFileSync(item.path, '{"broken":\n' + codexTurn('one'));
+  assert.equal(plan(true).freshReason, 'compaction_unverifiable');
+});
+
 test('AGY two-step fork calls ACP session/fork, then runs print mode on the isolated forked conversation', async t => {
   const { goalId, taskId, store, bus, bin, runner } = fixture(t, 'TRIFOLD_AGY_BIN');
   const log = bin + '.log';
@@ -3097,6 +3257,74 @@ for (const since of ${JSON.stringify(turns)}) {
     assert.deepEqual([usage.inputTokens, usage.costUsd], [tokens, cost], JSON.stringify(turns));
   }
 });
+
+for (const supported of [true, false]) {
+  test('anchor fork: Claude validates the main-thread UUID and respects CLI support: ' + supported, async t => {
+    const { store, goalId, taskId, bin, apiUrl, runner, fetch } = await httpFixture(t);
+    setEnv(t, 'TRIFOLD_CLAUDE_BIN', bin);
+    store.updateSettings({ permissionMode: 'full-access' });
+    const dir = join(store.dataDir, '.claude/projects/workspace');
+    mkdirSync(dir, { recursive: true });
+    const path = join(dir, 'original.jsonl');
+    const pair = (uuid: string) => [
+      { type: 'user', message: { role: 'user', content: 'Ask ' + uuid } },
+      { type: 'assistant', uuid, message: { role: 'assistant', content: [{ type: 'text', text: 'Answer ' + uuid }] } },
+    ];
+    writeFileSync(path, [...pair('first'), ...pair('second')].map(row => JSON.stringify(row)).join('\n'));
+    const log = bin + '.calls';
+    writePortableNodeStub(bin, `
+const fs = require('node:fs'), args = process.argv.slice(2);
+if (args[0] === '--resume-session-at') {
+  console.error(${JSON.stringify(supported ? "error: option '--resume-session-at <message id>' argument missing" : "unknown option '--resume-session-at'")});
+  process.exit(1);
+}
+if (!args.includes('-p') || args.includes('--no-session-persistence')) return;
+fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + '\\n');
+if (fs.existsSync(${JSON.stringify(log + '.reject')})) { console.error('anchor refused'); process.exit(1); }
+if (fs.existsSync(${JSON.stringify(log + '.no-init')})) {
+  console.log(JSON.stringify({type:'result',is_error:false,result:'Unverified fork'}));
+  return;
+}
+for (const row of [{type:'system',subtype:'init',session_id:'new-id'}, ${JSON.stringify(pair('child')[1])},
+  {...${JSON.stringify(pair('side')[1])}, parent_tool_use_id:'tool'}, {type:'result',is_error:false,result:'Done'}]) console.log(JSON.stringify(row));
+`);
+    const { points } = await runner.importNativeSession({ goalId, taskId, harness: 'claude', sessionId: 'original', path });
+    assert.equal(points?.length, 2);
+    const start = async () => {
+      const pointId = store.createPoint({ goalId, taskId, harness: 'claude', title: 'C', prompt: 'C', dependsOn: [points[0].id] }).point.id;
+      const preview = await (await fetch(apiUrl + '/api/points/' + pointId + '/context')).json();
+      assert.equal(preview.inheritNativeAnchorId, supported ? 'first' : null);
+      const { run } = await runner.startPointRun({ pointId });
+      await runner.waitForRunExit(pointId, run.id);
+      assert.equal(preview.sessionStrategy, run.sessionStrategy);
+      const finished = store.getRun(run.id)!;
+      assert.equal(store.getPoint(pointId)?.nativeAnchorId, finished.nativeAnchorId);
+      return finished;
+    };
+    const run = await start();
+    assert.equal(run.status, 'done', run.error ?? '');
+    assert.equal(run.nativeAnchorId, 'child');
+    const args = JSON.parse(readFileSync(log, 'utf8'));
+    if (!supported) {
+      assert.equal(run.freshReason, 'anchor_fork_unsupported');
+      assert.ok(!args.includes('--resume'));
+      return;
+    }
+    assert.deepEqual(args.slice(-5), ['--resume', 'original', '--fork-session', '--resume-session-at', 'first']);
+    writeFileSync(log + '.no-init', '');
+    assert.match((await start()).error ?? '', /session ID/i);
+    rmSync(log + '.no-init');
+    writeFileSync(log + '.reject', '');
+    assert.match((await start()).error ?? '', /anchor refused/);
+    // The ID now resolves to a different file from the valid prefix recorded on the Point.
+    const replacement = join(store.dataDir, 'saved.jsonl');
+    fs.renameSync(path, replacement);
+    store.updatePointRuntime(points[0].id, { nativeSessionPath: replacement });
+    writeFileSync(path, JSON.stringify({ ...pair('first')[1], isSidechain: true }));
+    assert.match((await start()).error ?? '', /anchor/i);
+    assert.equal(readFileSync(log, 'utf8').trim().split('\n').length, 3, 'no retries or unvalidated worker');
+  });
+}
 
 test('Claude Code runs fresh, append and fork with the matching session flags, and plans without tools', async t => {
   const { goalId, taskId, store, bus, bin, runner } = fixture(t, 'TRIFOLD_CLAUDE_BIN');
@@ -3671,6 +3899,121 @@ async function nativeApi(t: TestContext) {
 }
 
 type SessionPreview = { plan: OrganizeSessionsPlan; digests: NativeSessionSummary[] };
+
+test('turn import: HTTP returns separate indexed slices and a compatible tail; single is explicit', async t => {
+  const { store, apiUrl, goalId, taskId, bus, fetch, sessions: [a, b] } = await nativeApi(t);
+  const post = (session: OrganizeSessionItem, granularity?: string) =>
+    fetch(apiUrl + '/api/goals/' + goalId + '/import-native-session', {
+      method: 'POST', body: JSON.stringify({ ...session, taskId, granularity }),
+    });
+  const transcript = codexTurn('first') + codexTurn('second') + tokenCount({ input_tokens: 81, output_tokens: 5 });
+  for (const session of [a, b]) writeFileSync(session.path, transcript);
+  assert.equal((await post(a, 'unknown')).status, 400);
+  const imported = await post(a);
+  assert.equal(imported.status, 201);
+  const { point, run, points, runs, edges } = await imported.json();
+  assert.deepEqual(point, points[1]);
+  assert.deepEqual(run, runs[1]);
+  assert.deepEqual([edges.length, edges[0].fromPointId, edges[0].toPointId], [1, points[0].id, point.id]);
+  for (const [i, id] of ['first', 'second'].entries()) {
+    const p = points[i], r = runs[i];
+    assert.deepEqual([p.status, p.conclusion.source, p.prompt, p.conclusion.summary, p.version, p.sessionVersion],
+      ['done', 'native_import', 'Ask ' + id, 'Answer ' + id, 1, 0]);
+    assert.deepEqual([p.nativeSessionId, p.nativeAnchorId, r.nativeSessionId, r.nativeAnchorId], [a.sessionId, id, a.sessionId, id]);
+    assert.equal(r.usage?.inputTokens, i ? 81 : undefined);
+    const events = bus.readSessionEvents(r.eventsPath);
+    assert.deepEqual(events.map(e => e.index), events.map((_, j) => j));
+    assert.deepEqual(events.filter(e => e.kind === 'user').map(e => e.text), [p.prompt]);
+  }
+  assert.notEqual(runs[0].eventsPath, run.eventsPath);
+  const single = await (await post(b, 'single')).json();
+  assert.deepEqual([single.points.length, single.edges.length, single.point.prompt, single.point.conclusion.summary],
+    [1, 0, 'Ask first', 'Answer second']);
+  assert.equal(store.listRunsForGoal(goalId).length, 3);
+});
+
+test('turn import: creating the named first Task and saving every slice is one transaction', async t => {
+  const { store, apiUrl, fetch, sessions: [item] } = await nativeApi(t);
+  const goal = store.createGoal({ title: 'Empty' });
+  writeFileSync(item.path, codexTurn('A') + codexTurn('B'));
+  const post = () => fetch(apiUrl + '/api/goals/' + goal.id + '/import-native-session', {
+    method: 'POST', body: JSON.stringify({ ...item, newTaskTitle: 'Imported history' }),
+  });
+  const fail = t.mock.method(store, 'createEdge', () => { throw new Error('rollback'); });
+  assert.equal((await post()).status, 500);
+  fail.mock.restore();
+  assert.deepEqual(store.listTasks(goal.id), []);
+  assert.deepEqual(readdirSync(store.runsDir), []);
+  assert.equal((await post()).status, 201);
+  assert.deepEqual(store.listTasks(goal.id).map(task => task.title), ['Imported history']);
+});
+
+test('turn import: native IDs are scoped by harness in listings and batch dependencies', async t => {
+  const { store, request, goalId, taskId, runner, sessions: [a] } = await nativeApi(t);
+  const other = writeNative(store.dataDir, a.sessionId, store.dataDir, 'agy');
+  await runner.importNativeSession({ ...other, goalId, taskId });
+  const { sessions } = await request<{ sessions: NativeSessionSummary[] }>('');
+  assert.equal(sessions.find(s => s.path === a.path)?.alreadyImported, false);
+  assert.equal(sessions.find(s => s.path === other.path)?.alreadyImported, true);
+  const result = await request<CommitOrganizedGoalsResult>('/commit-goals', {
+    sessions: [a], goals: [{ targetGoalId: goalId, tasks: [{ sessionIds: [a.sessionId] }] }],
+  }, 201);
+  assert.equal(result.totalImportedPoints, 1);
+});
+
+test('turn import: dependencies on an existing live append chain follow Run order, not Point creation order', async t => {
+  const { store, request, goalId, create, sessions: [a, b] } = await nativeApi(t);
+  const tail = create('Tail'), head = create('Head');
+  store.createEdge({ goalId, fromPointId: head, toPointId: tail });
+  for (const pointId of [head, tail]) {
+    const native = { nativeSessionId: a.sessionId, nativeSessionPath: a.path };
+    const run = store.createRun({ goalId, pointId, ...native, harness: 'codex', model: 'default', mode: 'fresh',
+      compiledPrompt: pointId, eventsPath: join(store.runsDir, pointId, 'events.jsonl') });
+    store.updateRun(run.id, { status: 'done' });
+    store.updatePointRuntime(pointId, { status: 'done', lastRunId: run.id, ...native });
+  }
+  const task = { sessionIds: [a.sessionId, b.sessionId], edges: [{ from: a.sessionId, to: b.sessionId }] };
+  await request('/commit-goals', { sessions: [a, b], goals: [{ targetGoalId: goalId, tasks: [task] }] }, 201);
+  const imported = store.listPoints(goalId).find(p => p.nativeSessionId === b.sessionId)!;
+  assert.equal(store.listEdges(goalId).find(e => e.toPointId === imported.id)?.fromPointId, tail);
+});
+
+test('turn import: batch links tails to heads, skips retries and cleans up every slice on rollback', async t => {
+  const { store, request, sessions: [a, , b], goalId } = await nativeApi(t);
+  const meta = { type: 'session_meta', timestamp: now, payload: { id: a.sessionId, cwd: store.dataDir } };
+  writeFileSync(a.path, JSON.stringify(meta) + '\n' + codexTurn('one') + codexTurn('two'));
+  writeFileSync(b.path, ['first', 'second'].flatMap(content => [
+    { type: 'USER_INPUT', created_at: now, content }, { type: 'PLANNER_RESPONSE', content: 'Done ' + content },
+  ]).map(row => JSON.stringify(row)).join('\n'));
+  const task = { sessionIds: [a.sessionId, b.sessionId], edges: [{ from: a.sessionId, to: b.sessionId }],
+    followUps: [{ title: 'Next', prompt: 'Next', dependsOn: [b.sessionId] }] };
+  const body = { sessions: [a, b], goals: [{ targetGoalId: goalId, tasks: [task] }] };
+  const before = readdirSync(store.runsDir);
+  const fail = t.mock.method(store, 'createEdge', () => { throw new Error('chain failure'); });
+  await request('/commit-goals', body, 500);
+  fail.mock.restore();
+  assert.deepEqual(store.listPoints(goalId), []);
+  assert.deepEqual(readdirSync(store.runsDir), before);
+  const batch = await request<CommitOrganizedGoalsResult>('/commit-goals', body, 201);
+  assert.deepEqual([batch.totalImportedPoints, batch.goals[0].createdEdgeCount, batch.totalFollowUpPoints], [4, 4, 1]);
+  const [one, two, first, second, follow] = store.listPoints(goalId);
+  assert.deepEqual([first.nativeSessionId, first.nativeAnchorId, first.nativeSessionPath], [null, null, b.path]);
+  assert.deepEqual([second.nativeSessionId, second.nativeAnchorId], [b.sessionId, null]);
+  assert.deepEqual(store.listEdges(goalId).map(e => [e.fromPointId, e.toPointId]),
+    [[one.id, two.id], [first.id, second.id], [two.id, first.id], [second.id, follow.id]]);
+  store.updatePointRuntime(one.id, { nativeSessionId: null });
+  const tracked = nativeSessionPoints(store, goalId);
+  assert.deepEqual(tracked.get(nativeSessionKey(a)), { headPointId: one.id, tailPointId: two.id });
+  assert.deepEqual(tracked.get(nativeSessionKey(b)), { headPointId: first.id, tailPointId: second.id });
+  const retry = await request<CommitOrganizedGoalsResult>('/commit-goals', body, 201);
+  assert.deepEqual(retry.goals[0].skippedSessionIds, task.sessionIds);
+  assert.equal(retry.totalImportedPoints, 0);
+  assert.equal(readdirSync(store.runsDir).length, 4);
+  const single = await request<CommitOrganizedGoalsResult>('/commit-goals', {
+    sessions: [a, b], goals: [{ title: 'Snapshots', tasks: [task] }], granularity: 'single',
+  }, 201);
+  assert.deepEqual([single.totalImportedPoints, single.goals[0].createdEdgeCount], [2, 2]);
+});
 
 test('DELETE point removes all its run logs but keeps native history, workspace files and other imports', async t => {
   const { apiUrl, goalId, taskId, runner, store, bus, request, fetch, sessions: [session] } = await nativeApi(t);
@@ -4995,6 +5338,19 @@ exec /bin/sh -c "$7"
   assert.equal(agyImport.point.taskId, taskId);
   assert.equal(agyImport.point.nativeSessionId, null);
   assert.match(agyImport.point.conclusion.summary, /Completed   remote-agy/);
+  fs.appendFileSync(a.path, '\n' + codexTurn('remote-tip'));
+  const updated = (await request()).sessions.find((s: RemoteSessionSummary) => s.sessionId === a.sessionId);
+  const endpoint = '/' + updated.key + '/import';
+  const chain = await request(endpoint, { taskId });
+  assert.deepEqual([chain.points.length, chain.runs.length, chain.edges.length], [2, 2, 1]);
+  assert.equal(chain.point.prompt, 'Ask remote-tip');
+  assert.deepEqual(chain.run, chain.runs[1]);
+  for (const snapshot of [...chain.points, ...chain.runs]) {
+    assert.deepEqual([snapshot.nativeSessionId, snapshot.nativeAnchorId, snapshot.nativeSessionPath], [null, null, null]);
+  }
+  const single = await request(endpoint, { taskId, granularity: 'single' });
+  assert.equal(single.points.length, 1);
+  assert.equal(single.point.conclusion.summary, 'Answer remote-tip');
   fs.truncateSync(b.path, 33 * 1024 * 1024);
   const large = (await request()).sessions.find((s: RemoteSessionSummary) => s.harness === 'agy');
   assert.equal(large.importable, false);
@@ -6489,3 +6845,123 @@ test('HarnessRunner rejects tainted leading-dash or newline model IDs from SQLit
   assert.equal(existsSync(spawned), false, 'CLI must not be spawned with an invalid model ID');
 });
 
+test('Codex reference-backed history_base rollouts verify baselines, chained forks, archived parents, and fail closed on invalid refs', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'trifold-codex-histbase-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  setEnv(t, 'CODEX_HOME', dir);
+
+  const sessionsDir = join(dir, 'sessions', '2026', '12', '25');
+  const archivedDir = join(dir, 'archived_sessions');
+  mkdirSync(sessionsDir, { recursive: true });
+  mkdirSync(archivedDir, { recursive: true });
+
+  const turnLines = (turnId: string, prompt: string, reply: string, input: number, cached: number, output: number, startOrd: number) => [
+    JSON.stringify({ timestamp: now, ordinal: startOrd, type: 'event_msg', payload: { type: 'task_started', turn_id: turnId } }),
+    JSON.stringify({ timestamp: now, ordinal: startOrd + 1, type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: prompt }] } }),
+    JSON.stringify({ timestamp: now, ordinal: startOrd + 2, type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: reply }] } }),
+    JSON.stringify({ timestamp: now, ordinal: startOrd + 3, type: 'event_msg', payload: { type: 'token_count', info: { total_token_usage: { input_tokens: input, cached_input_tokens: cached, output_tokens: output } } } }),
+    JSON.stringify({ timestamp: now, ordinal: startOrd + 4, type: 'event_msg', payload: { type: 'task_complete', turn_id: turnId } }),
+  ];
+
+  // Parent rollout S1 stored under archived_sessions with 2 turns.
+  const s1Id = 'codex-base-s1';
+  const s1Path = join(archivedDir, `rollout-2026-12-25T10-00-00-${s1Id}.jsonl`);
+  const s1Header = JSON.stringify({ timestamp: now, ordinal: 0, type: 'session_meta', payload: { id: s1Id } });
+  const s1Prefix = [s1Header, ...turnLines('turn-1', 'Remember ALPHA', 'ACK-1', 1000, 200, 10, 1)].join('\n') + '\n';
+  const s1PrefixBytes = Buffer.byteLength(s1Prefix, 'utf8');
+  const s1Full = s1Prefix + turnLines('turn-2', 'Remember BETA', 'ACK-2', 2500, 1000, 25, 6).join('\n') + '\n';
+  writeFileSync(s1Path, s1Full);
+  assert.equal(findCodexSessionFile(s1Id), s1Path);
+
+  // Reference-backed fork S2 from S1 after turn-1 (only session_meta + thread_settings_applied on disk).
+  const s2Id = 'codex-fork-s2';
+  const s2Path = join(sessionsDir, `rollout-2026-12-25T10-01-00-${s2Id}.jsonl`);
+  const s2Head = [
+    JSON.stringify({
+      timestamp: now, ordinal: 6, type: 'session_meta',
+      payload: { id: s2Id, forked_from_id: s1Id, history_base: { thread_id: s1Id, end_ordinal_exclusive: 6, end_byte_offset: s1PrefixBytes } },
+    }),
+    JSON.stringify({ timestamp: now, ordinal: 7, type: 'event_msg', payload: { type: 'thread_settings_applied', thread_id: s2Id } }),
+  ].join('\n') + '\n';
+  writeFileSync(s2Path, s2Head);
+
+  // Baseline reads turn-1 from S1 via archived_sessions and excludes turn-2.
+  assert.deepEqual(readCodexForkBaseline(s2Path, s2Id, 'turn-1', findCodexSessionFile), {
+    inputTokens: 1000, cachedInputTokens: 200, cacheWriteTokens: 0, outputTokens: 10,
+  });
+
+  // Append a new turn-3 to S2, then create a chained reference-backed fork S3 from S2 after turn-3.
+  const s2WithTurn3 = s2Head + turnLines('turn-3', 'Branch question', 'ALPHA only', 2400, 1000, 30, 8).join('\n') + '\n';
+  writeFileSync(s2Path, s2WithTurn3);
+  const s3Id = 'codex-fork-s3';
+  const s3Path = join(sessionsDir, `rollout-2026-12-25T10-02-00-${s3Id}.jsonl`);
+  writeFileSync(s3Path, [
+    JSON.stringify({
+      timestamp: now, ordinal: 13, type: 'session_meta',
+      payload: { id: s3Id, forked_from_id: s2Id, history_base: { thread_id: s2Id, end_ordinal_exclusive: 13, end_byte_offset: Buffer.byteLength(s2WithTurn3, 'utf8') } },
+    }),
+    JSON.stringify({ timestamp: now, ordinal: 14, type: 'event_msg', payload: { type: 'thread_settings_applied', thread_id: s3Id } }),
+  ].join('\n') + '\n');
+
+  assert.deepEqual(readCodexForkBaseline(s3Path, s3Id, 'turn-3', findCodexSessionFile), {
+    inputTokens: 2400, cachedInputTokens: 1000, cacheWriteTokens: 0, outputTokens: 30,
+  });
+
+  // Importing a reference-backed Codex rollout expands inherited turns cleanly (turn-1 + turn-3, excluding S1's turn-2).
+  const importedTurns = parseNativeSessionTurns('codex', s2Path, findCodexSessionFile);
+  assert.deepEqual(importedTurns.map(turn => [turn.prompt, turn.nativeAnchorId]), [
+    ['Remember ALPHA', 'turn-1'],
+    ['Branch question', 'turn-3'],
+  ]);
+
+  // Compaction inside an inherited history_base prefix is detected via nativeSessionCompacted.
+  const compactedParentId = 'codex-compacted-parent';
+  const compactedParentPath = join(sessionsDir, `rollout-2026-12-25T10-03-00-${compactedParentId}.jsonl`);
+  const compactedPrefix = [
+    JSON.stringify({ timestamp: now, ordinal: 0, type: 'session_meta', payload: { id: compactedParentId } }),
+    JSON.stringify({ timestamp: now, ordinal: 1, type: 'event_msg', payload: { type: 'context_compacted' } }),
+    ...turnLines('turn-c1', 'After compact', 'Done', 500, 0, 5, 2),
+  ].join('\n') + '\n';
+  writeFileSync(compactedParentPath, compactedPrefix);
+  const compactedForkId = 'codex-compacted-fork';
+  const compactedForkPath = join(sessionsDir, `rollout-2026-12-25T10-04-00-${compactedForkId}.jsonl`);
+  writeFileSync(compactedForkPath, JSON.stringify({
+    timestamp: now, ordinal: 7, type: 'session_meta',
+    payload: { id: compactedForkId, history_base: { thread_id: compactedParentId, end_ordinal_exclusive: 7, end_byte_offset: Buffer.byteLength(compactedPrefix, 'utf8') } },
+  }) + '\n');
+  assert.equal(nativeSessionCompacted({ harness: 'codex', nativeSessionPath: compactedForkPath }, 'turn-c1'), true);
+  assert.throws(() => readCodexForkBaseline(compactedForkPath, compactedForkId, 'turn-c1', findCodexSessionFile), /Cannot verify Codex fork cutoff/);
+
+  // Fail closed on missing base, mid-line offset, out-of-range offset, ordinal overflow, and cycle.
+  const badPath = join(sessionsDir, 'rollout-2026-12-25T10-05-00-codex-bad.jsonl');
+  writeFileSync(badPath, JSON.stringify({
+    timestamp: now, ordinal: 6, type: 'session_meta',
+    payload: { id: 'codex-bad', history_base: { thread_id: 'missing-thread', end_ordinal_exclusive: 6, end_byte_offset: 100 } },
+  }) + '\n');
+  assert.throws(() => readCodexForkBaseline(badPath, 'codex-bad', 'turn-1', findCodexSessionFile), /Cannot resolve Codex history_base/);
+
+  writeFileSync(badPath, JSON.stringify({
+    timestamp: now, ordinal: 6, type: 'session_meta',
+    payload: { id: 'codex-bad', history_base: { thread_id: s1Id, end_ordinal_exclusive: 6, end_byte_offset: s1PrefixBytes - 5 } },
+  }) + '\n');
+  assert.throws(() => readCodexForkBaseline(badPath, 'codex-bad', 'turn-1', findCodexSessionFile), /line boundary/);
+
+  writeFileSync(badPath, JSON.stringify({
+    timestamp: now, ordinal: 6, type: 'session_meta',
+    payload: { id: 'codex-bad', history_base: { thread_id: s1Id, end_ordinal_exclusive: 6, end_byte_offset: Buffer.byteLength(s1Full, 'utf8') + 10 } },
+  }) + '\n');
+  assert.throws(() => readCodexForkBaseline(badPath, 'codex-bad', 'turn-1', findCodexSessionFile), /exceeds file size/);
+
+  writeFileSync(badPath, JSON.stringify({
+    timestamp: now, ordinal: 6, type: 'session_meta',
+    payload: { id: 'codex-bad', history_base: { thread_id: s1Id, end_ordinal_exclusive: 3, end_byte_offset: s1PrefixBytes } },
+  }) + '\n');
+  assert.throws(() => readCodexForkBaseline(badPath, 'codex-bad', 'turn-1', findCodexSessionFile), /end_ordinal_exclusive/);
+
+  const cycPath = join(sessionsDir, 'rollout-2026-12-25T10-06-00-codex-cycle.jsonl');
+  writeFileSync(cycPath, JSON.stringify({
+    timestamp: now, ordinal: 1, type: 'session_meta',
+    payload: { id: 'codex-cycle', history_base: { thread_id: 'codex-cycle', end_ordinal_exclusive: 1, end_byte_offset: 10 } },
+  }) + '\n');
+  assert.throws(() => readCodexForkBaseline(cycPath, 'codex-cycle', 'turn-1', findCodexSessionFile), /Cycle in Codex history_base/);
+});

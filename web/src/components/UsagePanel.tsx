@@ -21,7 +21,11 @@ export const FRESH_REASON_LABEL: Record<FreshReason | 'unknown', Message> = {
   compaction_unverifiable: '压缩状态未确认',
   session_conflict: '会话冲突',
   fork_unsupported: '执行器不支持分叉',
+  anchor_fork_unsupported: '不支持中间锚点分叉',
   unknown: '原因未记录',
+};
+export const FRESH_REASON_DETAIL: Partial<Record<FreshReason, Message>> = {
+  anchor_fork_unsupported: '上游位于共享会话中间锚点，当前执行器不支持从历史锚点热分叉，已安全降级为洁净新会话。',
 };
 
 export function useUsageLedger(snapshot: GoalGraphSnapshot | null) {
@@ -123,8 +127,16 @@ export function UsagePanel({ usage, runs, point = false }: {
         <>
           <strong>{tr('洁净新会话原因')}</strong>
           <div className="tf-strategies">
-            {Object.entries(usage.freshReasons).map(([key, count]) => count > 0 &&
-              <span key={key}>{tr(FRESH_REASON_LABEL[key as keyof typeof FRESH_REASON_LABEL])} <b>{count}</b></span>)}
+            {Object.entries(usage.freshReasons).map(([key, count]) => {
+              if (count <= 0) return null;
+              const reason = key as keyof typeof FRESH_REASON_LABEL;
+              const detail = reason !== 'unknown' ? FRESH_REASON_DETAIL[reason] : undefined;
+              return (
+                <span key={key} title={detail ? tr(detail) : undefined}>
+                  {tr(FRESH_REASON_LABEL[reason])} <b>{count}</b>
+                </span>
+              );
+            })}
           </div>
         </>
       )}
