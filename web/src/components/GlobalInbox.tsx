@@ -1,7 +1,7 @@
 import { ArrowRight, ChevronDown, ChevronUp, RefreshCw } from 'lucide-react';
 import { useEffect, useMemo, useState, type RefObject } from 'react';
-import type { Goal, GoalGraphSnapshot, Point } from '../../../shared/types.ts';
-import { fetchGoalGraph, formatRelativeTime, getErrorMessage } from '../lib/api.ts';
+import type { Goal, GoalGraphSnapshot, GoalInboxSummary, Point } from '../../../shared/types.ts';
+import { fetchInbox, formatRelativeTime, getErrorMessage } from '../lib/api.ts';
 import { failureMessage } from '../lib/diagnostics.ts';
 import {
   isRecentDone, RECENT_DONE_PREVIEW_LIMIT, selectGlobalInboxPoints, sortGlobalInboxSections,
@@ -42,6 +42,30 @@ function projectInbox({ goal, points, tasks, edges, runsByPoint, liveRunIds }: G
     }));
 }
 
+function projectInboxSummary({ goal, items }: GoalInboxSummary) {
+  const english = showEnglishStarter(goal);
+  return items.map(({ point: rawPoint, task: rawTask, live, doneAt, latestRun, inputs, downstreamCount }) => {
+    const [task] = displayTasks(goal, [rawTask]);
+    const point = english ? starterPoint(rawPoint) : rawPoint;
+    return {
+      point,
+      task: task ? (task.archived ? task.title + ' · ' + tr('已归档') : task.title) : undefined,
+      live,
+      doneAt,
+      detail: point.status === 'failed'
+        ? failureMessage(latestRun).split('\n')[0]
+        : point.status === 'done'
+          ? markdownPreview(point.conclusion?.summary || point.conclusion?.highlights.at(-1) || '') || null
+          : null,
+      decision: point.status === 'needs_human' ? {
+        goal,
+        inputs: english ? (inputs ?? []).map(starterPoint) : (inputs ?? []),
+        downstreamCount: downstreamCount ?? 0,
+      } : null,
+    };
+  });
+}
+
 type Group = ReturnType<typeof projectInbox> | { error: string };
 type Refresh = (id?: string) => void;
 
@@ -53,7 +77,8 @@ export function GlobalInbox({ goals, current, refreshRef, onOpen, onAnswer }: {
   onAnswer: (scope: DecisionScope, ...args: Parameters<AnswerPoint>) => ReturnType<AnswerPoint>;
 }) {
   const active = goals.filter(g => !g.archived);
-  const ids = active.map(g => g.id).filter(id => id !== current?.goal.id).sort().join(',');
+  const currentId = current?.goal.id ?? null;
+  const ids = active.map(g => g.id).filter(id => id !== currentId).sort().join(',');
   const [groups, setGroups] = useState(new Map<string, Group>());
   const [expandedGoals, setExpandedGoals] = useState(() => new Set<string>());
   const [now, setNow] = useState(() => Date.now());
@@ -66,39 +91,56 @@ export function GlobalInbox({ goals, current, refreshRef, onOpen, onAnswer }: {
   }, []);
 
   useEffect(() => {
+    const targets = new Set(ids.split(',').filter(Boolean));
+    if (!targets.size) {
+      setGroups(new Map());
+      refreshRef.current = null;
+      return;
+    }
     const controller = new AbortController();
     const { signal } = controller;
-    const targets = new Set(ids.split(',').filter(Boolean));
-    const pending = new Set(targets);
     let timer: number | undefined;
     let fetching = false;
-    // Serialize refreshes per Goal, coalescing SSE bursts and bounding graph downloads.
-    async function drain() {
-      if (fetching || signal.aborted) return;
-      fetching = true;
-      while (pending.size && !signal.aborted) {
-        const batch = Array.from(pending).slice(0, 4);
-        for (const id of batch) pending.delete(id);
-        await Promise.all(batch.map(async id => {
-          let group: Group;
-          try {
-            group = projectInbox(await fetchGoalGraph(id, signal));
-          } catch (error) {
-            group = { error: getErrorMessage(error) };
-          }
-          if (!signal.aborted && !pending.has(id)) setGroups(prev => new Map(prev).set(id, group));
-        }));
+    let dirty = false;
+
+    async function load() {
+      if (fetching || signal.aborted) {
+        dirty = true;
+        return;
       }
-      fetching = false;
+      fetching = true;
+      dirty = false;
+      try {
+        const res = await fetchInbox(signal);
+        if (signal.aborted) return;
+        const next = new Map<string, Group>();
+        const byGoal = new Map(res.goals.map(g => [g.goal.id, g]));
+        for (const id of targets) {
+          const summary = byGoal.get(id);
+          next.set(id, summary ? projectInboxSummary(summary) : []);
+        }
+        setGroups(next);
+      } catch (error) {
+        if (signal.aborted) return;
+        const message = getErrorMessage(error);
+        const next = new Map<string, Group>();
+        for (const id of targets) next.set(id, { error: message });
+        setGroups(next);
+      } finally {
+        fetching = false;
+        if (dirty && !signal.aborted) {
+          dirty = false;
+          timer ??= window.setTimeout(() => { timer = undefined; void load(); }, 180);
+        }
+      }
     }
+
     refreshRef.current = id => {
       if (id && !targets.has(id)) return;
-      if (id) pending.add(id);
-      else for (const target of targets) pending.add(target);
-      timer ??= window.setTimeout(() => { timer = undefined; void drain(); }, 180);
+      timer ??= window.setTimeout(() => { timer = undefined; void load(); }, 180);
     };
     setGroups(prev => new Map([...prev].filter(([id]) => targets.has(id))));
-    void drain();
+    void load();
     return () => {
       controller.abort();
       window.clearTimeout(timer);

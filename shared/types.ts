@@ -327,6 +327,36 @@ export interface Run {
   endedAt: string | null;
 }
 
+/** Projected Run included in graph snapshots; omits `compiledPrompt` to keep snapshots small. */
+export type RunSummary = Omit<Run, 'compiledPrompt'> & { compiledPrompt?: string };
+
+export interface InboxRunSummary {
+  id: string;
+  status: RunStatus;
+  error: string | null;
+  startedAt: string;
+  endedAt: string | null;
+}
+
+export interface InboxItemSummary {
+  point: Point;
+  task: Task;
+  live: boolean;
+  doneAt: string | null;
+  latestRun: InboxRunSummary | null;
+  inputs?: Point[];
+  downstreamCount?: number;
+}
+
+export interface GoalInboxSummary {
+  goal: Goal;
+  items: InboxItemSummary[];
+}
+
+export interface GlobalInboxResponse {
+  goals: GoalInboxSummary[];
+}
+
 export const SESSION_EVENT_KINDS = [
   'system',
   'user',
@@ -581,7 +611,7 @@ export interface GoalGraphSnapshot {
   tasks: Task[];
   points: Point[];
   edges: Edge[];
-  runsByPoint: Record<string, Run[]>;
+  runsByPoint: Record<string, RunSummary[]>;
   crossReads: CrossReadRecord[];
   liveRunIds: string[];
   /** Failed Points with an automatic resume scheduled. Server memory, like `liveRunIds`; only the graph endpoint adds it. */

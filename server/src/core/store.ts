@@ -4,16 +4,17 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { SQLInputValue, SQLOutputValue } from 'node:sqlite';
+import { isActiveHumanGate } from '../../../shared/human-gate.ts';
 import type {
   CreateGoalInput, CreatePointInput, CreateRunInput, CreateTaskInput, MovePointInput, MovePointResult,
   MoveTaskInput, MoveTaskResult, StoreLike,
   UpdateGoalInput, UpdatePointInput, UpdatePointRuntimeInput, UpdateRunInput, UpdateSettingsInput,
 } from '../../../shared/interfaces.ts';
 import {
-  agyModelEffort, AUTO_SPAWNS, CONCURRENCY, FRESH_REASONS, HARNESSES, isAutoSpawnLimit, isBulkEffort, isConcurrencyLimit, isHarness, isReasoningEffort, parseAutoSpawnLimit,
+  agyModelEffort, archivedTaskIds, AUTO_SPAWNS, CONCURRENCY, FRESH_REASONS, HARNESSES, isAutoSpawnLimit, isBulkEffort, isConcurrencyLimit, isHarness, isReasoningEffort, parseAutoSpawnLimit,
   parseConcurrencyLimit, PERMISSION_MODES, REASONING_EFFORTS, supportsSeparateEffort,
-  type BulkEffort, type CrossReadRecord, type Edge, type FreshReason, type Goal, type GoalGraphSnapshot, type GoalUsageLedger, type GoalUsageSummary,
-  type HarnessKind, type PermissionMode, type Point, type ReasoningEffort, type Run, type StaleCode, type Task, type TrifoldSettings, type UsageSummary,
+  type BulkEffort, type CrossReadRecord, type Edge, type FreshReason, type GlobalInboxResponse, type Goal, type GoalGraphSnapshot, type GoalInboxSummary, type GoalUsageLedger, type GoalUsageSummary,
+  type HarnessKind, type InboxItemSummary, type InboxRunSummary, type PermissionMode, type Point, type ReasoningEffort, type Run, type RunSummary, type StaleCode, type Task, type TrifoldSettings, type UsageSummary,
 } from '../../../shared/types.ts';
 import { InvalidRemoteConfigError, normalizeGoalRemote } from '../harnesses/ssh.ts';
 import { hasCompactionEvent, removeRunEvents } from './events.ts';
@@ -92,6 +93,16 @@ function hydrate<T>(row: Record<string, SQLOutputValue>): T {
 }
 
 const edgeFields = 'id, goal_id AS goalId, from_point_id AS fromPointId, to_point_id AS toPointId, created_at AS createdAt';
+const runSummaryFields = 'id, pointId, pointVersion, upstreamVersions, goalId, harness, model, effort, mode, sessionStrategy, freshReason, status, pid, nativeSessionId, nativeSessionPath, eventsPath, answer, error, usage, startedAt, endedAt';
+const INBOX_RECENT_DONE_WINDOW_MS = 2 * 60 * 60 * 1000;
+const INBOX_RANK: Record<Point['status'], number> = {
+  needs_human: 0,
+  failed: 1,
+  running: 2,
+  done: 3,
+  stale: 4,
+  pending: 5,
+};
 
 const crossReadQuery = `
   SELECT cr.*, target.title AS targetTitle FROM cross_reads cr
@@ -1001,6 +1012,10 @@ export class TrifoldStore implements StoreLike {
     return this.all('SELECT * FROM runs WHERE goalId = ? ORDER BY startedAt DESC, rowid DESC', goalId);
   }
 
+  listRunSummariesForGoal(goalId: string): RunSummary[] {
+    return this.all(`SELECT ${runSummaryFields} FROM runs WHERE goalId = ? ORDER BY startedAt DESC, rowid DESC`, goalId);
+  }
+
   getRun(key: string): Run | null {
     return this.one('SELECT * FROM runs WHERE id = ?', key);
   }
@@ -1095,11 +1110,11 @@ export class TrifoldStore implements StoreLike {
       for (const p of points) {
         if (p.status === 'needs_human') p.questionId = questionId(p, goal, descriptions.get(p.taskId)!, edges, byId);
       }
-      const runsByPoint: Record<string, Run[]> = {};
+      const runsByPoint: Record<string, RunSummary[]> = {};
       for (const point of points) runsByPoint[point.id] = [];
       const live = new Set(liveRunIds);
       const active: string[] = [];
-      for (const run of this.listRunsForGoal(goalId)) {
+      for (const run of this.listRunSummariesForGoal(goalId)) {
         runsByPoint[run.pointId].push(run);
         if (live.has(run.id)) active.push(run.id);
       }
@@ -1107,6 +1122,191 @@ export class TrifoldStore implements StoreLike {
         goal, tasks, points, edges,
         runsByPoint, crossReads: this.listCrossReadsForGoal(goalId), liveRunIds: active,
       };
+    }, 'read');
+  }
+
+  getInboxSummary(liveRunIds: string[], nowMs = Date.now()): GlobalInboxResponse {
+    return this.transaction(() => {
+      const goals = this.all<Goal>(
+        'SELECT * FROM goals WHERE archived = 0 ORDER BY (pinned > 0) DESC, pinned ASC, updatedAt DESC, rowid DESC',
+      );
+      if (!goals.length) return { goals: [] };
+
+      const tasksByGoal = new Map<string, Task[]>();
+      const pointsByGoal = new Map<string, Point[]>();
+      const edgesByGoal = new Map<string, Edge[]>();
+      for (const goal of goals) {
+        tasksByGoal.set(goal.id, []);
+        pointsByGoal.set(goal.id, []);
+        edgesByGoal.set(goal.id, []);
+      }
+
+      for (const task of this.all<Task>(
+        'SELECT t.* FROM tasks t JOIN goals g ON g.id = t.goalId WHERE g.archived = 0 ORDER BY t.position, t.rowid',
+      )) {
+        tasksByGoal.get(task.goalId)?.push(task);
+      }
+      for (const point of this.all<Point>(
+        'SELECT p.* FROM points p JOIN goals g ON g.id = p.goalId WHERE g.archived = 0 ORDER BY p.rowid',
+      )) {
+        pointsByGoal.get(point.goalId)?.push(point);
+      }
+      for (const edge of this.all<Edge>(`
+        SELECT e.id, e.goal_id AS goalId, e.from_point_id AS fromPointId, e.to_point_id AS toPointId, e.created_at AS createdAt
+        FROM edges e JOIN goals g ON g.id = e.goal_id WHERE g.archived = 0 ORDER BY e.rowid
+      `)) {
+        edgesByGoal.get(edge.goalId)?.push(edge);
+      }
+
+      const live = new Set(liveRunIds);
+      type Candidate = { goal: Goal; point: Point; task: Task; needsRun: boolean };
+      const goalContexts = new Map<string, {
+        tasksById: Map<string, Task>;
+        pointsById: Map<string, Point>;
+        edges: Edge[];
+        adj: Map<string, string[]>;
+        candidates: Candidate[];
+      }>();
+      const runLookupPointIds: string[] = [];
+
+      for (const goal of goals) {
+        const tasks = tasksByGoal.get(goal.id)!;
+        const points = pointsByGoal.get(goal.id)!;
+        const edges = edgesByGoal.get(goal.id)!;
+        const tasksById = new Map(tasks.map(t => [t.id, t]));
+        const pointsById = new Map(points.map(p => [p.id, p]));
+        const archived = archivedTaskIds(tasks);
+        const childrenByFrom = new Map<string, Point[]>();
+        const adj = new Map<string, string[]>();
+        for (const edge of edges) {
+          const nexts = adj.get(edge.fromPointId);
+          if (nexts) nexts.push(edge.toPointId);
+          else adj.set(edge.fromPointId, [edge.toPointId]);
+          const child = pointsById.get(edge.toPointId);
+          if (!child) continue;
+          const list = childrenByFrom.get(edge.fromPointId);
+          if (list) list.push(child);
+          else childrenByFrom.set(edge.fromPointId, [child]);
+        }
+
+        const candidates: Candidate[] = [];
+        for (const point of points) {
+          const task = tasksById.get(point.taskId);
+          if (!task) continue;
+          if (point.status === 'running' || isActiveHumanGate(point, pointsById, edges) || point.status === 'failed') {
+            const needsRun = point.status === 'failed';
+            candidates.push({ goal, point, task, needsRun });
+            if (needsRun) runLookupPointIds.push(point.id);
+            continue;
+          }
+          if (point.status !== 'done' || archived.has(point.taskId)) continue;
+          if (point.conclusion?.source === 'native_import') continue;
+          const children = childrenByFrom.get(point.id);
+          const superseded = children?.some(child =>
+            !archived.has(child.taskId) && (
+              child.status === 'running'
+              || child.status === 'done'
+              || child.status === 'failed'
+              || isActiveHumanGate(child, pointsById, edges)
+            ),
+          );
+          if (superseded) continue;
+          candidates.push({ goal, point, task, needsRun: true });
+          runLookupPointIds.push(point.id);
+        }
+
+        goalContexts.set(goal.id, { tasksById, pointsById, edges, adj, candidates });
+      }
+
+      type ProjectedInboxRun = InboxRunSummary & {
+        pointId: string;
+        model: string;
+        sessionStrategy: Run['sessionStrategy'];
+      };
+      const latestRunByPoint = new Map<string, ProjectedInboxRun>();
+      const latestDoneRunByPoint = new Map<string, ProjectedInboxRun>();
+      for (let i = 0; i < runLookupPointIds.length; i += 500) {
+        const chunk = runLookupPointIds.slice(i, i + 500);
+        const placeholders = chunk.map(() => '?').join(', ');
+        const rows = this.all<ProjectedInboxRun>(
+          `SELECT id, pointId, status, model, sessionStrategy, error, startedAt, endedAt
+           FROM runs WHERE pointId IN (${placeholders}) ORDER BY startedAt DESC, rowid DESC`,
+          ...chunk,
+        );
+        for (const run of rows) {
+          if (!latestRunByPoint.has(run.pointId)) latestRunByPoint.set(run.pointId, run);
+          if (run.status === 'done' && !latestDoneRunByPoint.has(run.pointId)) latestDoneRunByPoint.set(run.pointId, run);
+        }
+      }
+
+      const result: GoalInboxSummary[] = [];
+      for (const goal of goals) {
+        const ctx = goalContexts.get(goal.id)!;
+        const items: InboxItemSummary[] = [];
+        for (const { point, task } of ctx.candidates) {
+          let doneAt: string | null = null;
+          if (point.status === 'done') {
+            const latestDone = latestDoneRunByPoint.get(point.id);
+            if (latestDone && latestDone.model === 'native' && latestDone.sessionStrategy === null) continue;
+            doneAt = point.conclusion?.updatedAt ?? latestDone?.endedAt ?? point.updatedAt;
+            const ms = doneAt ? Date.parse(doneAt) : Number.NaN;
+            if (Number.isNaN(ms) || nowMs - ms > INBOX_RECENT_DONE_WINDOW_MS) continue;
+          }
+
+          let inputs: Point[] | undefined;
+          let downstreamCount: number | undefined;
+          if (point.status === 'needs_human') {
+            point.questionId = questionId(point, goal, task.description, ctx.edges, ctx.pointsById);
+            inputs = ctx.edges
+              .filter(e => e.toPointId === point.id)
+              .map(e => ctx.pointsById.get(e.fromPointId))
+              .filter((p): p is Point => p !== undefined);
+            const visited = new Set<string>();
+            const queue = [point.id];
+            while (queue.length > 0) {
+              const cur = queue.shift()!;
+              for (const next of ctx.adj.get(cur) ?? []) {
+                if (next === point.id || visited.has(next)) continue;
+                visited.add(next);
+                queue.push(next);
+              }
+            }
+            downstreamCount = visited.size;
+          }
+
+          const latest = point.status === 'failed' ? latestRunByPoint.get(point.id) : undefined;
+          const latestRun: InboxRunSummary | null = latest ? {
+            id: latest.id,
+            status: latest.status,
+            error: latest.error,
+            startedAt: latest.startedAt,
+            endedAt: latest.endedAt,
+          } : null;
+
+          items.push({
+            point,
+            task,
+            live: Boolean(point.activeRunId && live.has(point.activeRunId)),
+            doneAt,
+            latestRun,
+            ...(inputs !== undefined && { inputs }),
+            ...(downstreamCount !== undefined && { downstreamCount }),
+          });
+        }
+
+        items.sort((a, b) => {
+          const rankDiff = INBOX_RANK[a.point.status] - INBOX_RANK[b.point.status];
+          if (rankDiff !== 0) return rankDiff;
+          if (a.point.status === 'done' && b.point.status === 'done') {
+            return Date.parse(b.doneAt!) - Date.parse(a.doneAt!);
+          }
+          return 0;
+        });
+
+        result.push({ goal, items });
+      }
+
+      return { goals: result };
     }, 'read');
   }
 }

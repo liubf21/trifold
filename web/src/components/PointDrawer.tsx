@@ -52,7 +52,7 @@ import type {
   PointContextPlan,
   ReasoningEffort,
   TrifoldSettings,
-  Run,
+  RunSummary,
   SessionEvent,
   SessionEventKind,
   SessionView,
@@ -62,6 +62,7 @@ import {
   fetchGoalGraph,
   fetchPointContext,
   fetchPointSession,
+  fetchRun,
   formatDuration,
   formatRelativeTime,
   getErrorMessage,
@@ -1178,7 +1179,7 @@ export function PointDrawer({
                     </p>
                   )}
                   {latestRun.usage && <RunTelemetry run={latestRun} />}
-                  <PromptText key={`last-${latestRun.id}`} label={tr('查看实际发送的 Prompt')} text={latestRun.compiledPrompt} />
+                  <PromptText key={`last-${latestRun.id}`} label={tr('查看实际发送的 Prompt')} run={latestRun} />
                   <UsagePanel key={point.id} usage={usage} runs={runs} point />
                 </div>
               )}
@@ -1527,11 +1528,76 @@ function scrollPanel(e: React.WheelEvent<HTMLElement>) {
   e.currentTarget.querySelector('.tf-drawer-body, .tf-session')?.scrollBy(0, e.deltaY);
 }
 
-function PromptText({ label, text }: { label: string; text: string }) {
+const runPromptCache = new Map<string, string>();
+const inFlightRunPrompts = new Map<string, Promise<string>>();
+
+function loadRunCompiledPrompt(runId: string): Promise<string> {
+  if (runPromptCache.has(runId)) return Promise.resolve(runPromptCache.get(runId)!);
+  const existing = inFlightRunPrompts.get(runId);
+  if (existing) return existing;
+  const req = fetchRun(runId)
+    .then(({ run }) => {
+      runPromptCache.set(runId, run.compiledPrompt);
+      return run.compiledPrompt;
+    })
+    .finally(() => {
+      inFlightRunPrompts.delete(runId);
+    });
+  inFlightRunPrompts.set(runId, req);
+  return req;
+}
+
+function useRunCompiledPrompt(run: RunSummary | undefined, enabled: boolean) {
+  const inline = run?.compiledPrompt;
+  const runId = run?.id;
+  if (runId && inline !== undefined && !runPromptCache.has(runId)) {
+    runPromptCache.set(runId, inline);
+  }
+  const cached = inline !== undefined ? inline : (runId && runPromptCache.has(runId) ? runPromptCache.get(runId)! : undefined);
+  const [loaded, setLoaded] = useState<{ runId: string; text: string } | null>(null);
+  const [error, setError] = useState<{ runId: string; message: string } | null>(null);
+  const [loading, setLoading] = useState(false);
+
+  const text = cached !== undefined ? cached : (loaded && loaded.runId === runId ? loaded.text : undefined);
+  const activeError = error && error.runId === runId ? error.message : null;
+
+  useEffect(() => {
+    if (!enabled || !runId || cached !== undefined) return;
+    let cancelled = false;
+    setLoading(true);
+    setError(null);
+    void loadRunCompiledPrompt(runId).then(
+      value => {
+        if (cancelled) return;
+        setLoaded({ runId, text: value });
+        setLoading(false);
+      },
+      err => {
+        if (cancelled) return;
+        setError({ runId, message: getErrorMessage(err) });
+        setLoading(false);
+      },
+    );
+    return () => { cancelled = true; };
+  }, [enabled, runId, cached]);
+
+  return { text, loading: loading && text === undefined, error: activeError };
+}
+
+function PromptText({ label, text, run }: { label: string; text?: string; run?: RunSummary }) {
+  const [open, setOpen] = useState(false);
+  const lazy = useRunCompiledPrompt(run, open && text === undefined);
+  const content = text ?? lazy.text;
   return (
-    <details className="tf-context-prompt">
+    <details className="tf-context-prompt" onToggle={(e) => setOpen(e.currentTarget.open)}>
       <summary><ChevronRight size={14} aria-hidden="true" />{label}</summary>
-      <pre className="tf-mono">{text}</pre>
+      {content !== undefined ? (
+        <pre className="tf-mono">{content}</pre>
+      ) : lazy.error ? (
+        <div role="alert">{tr('加载失败')}：{lazy.error}</div>
+      ) : (
+        <span role="status">{tr('正在加载 Prompt…')}</span>
+      )}
     </details>
   );
 }
@@ -1541,7 +1607,7 @@ function isErrorEvent(event: SessionEvent) {
 }
 
 function RunTelemetry({ run, sessionEvents }: {
-  run: Run;
+  run: RunSummary;
   sessionEvents?: SessionEvent[];
 }) {
   const { inputTokens, outputTokens, cachedInputTokens, contextTokens, contextWindow, ttftMs, durationMs, costUsd } = run.usage ?? {};
@@ -1604,7 +1670,7 @@ function SessionPanel({
   crossReads, pointsById, scope, onScopeChange, onNavigatePoint,
 }: Pick<PointDrawerProps, 'point' | 'liveEventTick' | 'liveStream' | 'crossReads' | 'onNavigatePoint'> & {
   paused: boolean;
-  runs: Run[];
+  runs: RunSummary[];
   selectedRunId: string;
   setSelectedRunId: (id: string) => void;
   runningId: string | null;
@@ -1689,13 +1755,16 @@ function SessionPanel({
   const liveText = savedText + (live && current ? current.text : '');
   const showLiveText = !query && !!liveText;
   const count = timeline.view?.events.length ?? 0;
+  const importedRun = run?.model === 'native' && run.sessionStrategy == null;
+  const latestPrompt = useRunCompiledPrompt(run, Boolean(replies && run && !importedRun && !run.answer && !query));
+  const hasLatestPrompt = Boolean(run && !importedRun && (run.answer?.text || latestPrompt.text));
   useLayoutEffect(() => {
     const panel = viewport.current;
     if (!panel) return;
     // SessionPanel remounts per Point. Align the next Run's first turn below the sticky tools once it loads.
     if (positionedRun.current !== run?.id) {
       // A finished search is placed whatever it found: replies, only the prompt, or nothing.
-      if (!count && !showLiveText && !(replies && run?.compiledPrompt && !query) && !(query && !timeline.loading)) return;
+      if (!count && !showLiveText && !(replies && hasLatestPrompt && !query) && !(query && !timeline.loading)) return;
       const list = panel.querySelector(replies ? '.tf-turn[data-latest]' : '.tf-timeline');
       const tools = panel.querySelector('.tf-timeline-tools');
       if (!list || !tools) return;
@@ -1710,7 +1779,7 @@ function SessionPanel({
     } else if (live && follow && !query) {
       panel.scrollTop = panel.scrollHeight;
     }
-  }, [run?.id, count, live, follow, query, showLiveText, liveText, replies, timeline.loading]);
+  }, [run?.id, count, live, follow, query, showLiveText, liveText, replies, timeline.loading, hasLatestPrompt]);
 
   // Separate outgoing reads (this point read another) and incoming reads (another read this point)
   const { outgoingCrossReads, incomingCrossReads } = useMemo(() => {
@@ -2075,12 +2144,12 @@ const TurnTime = memo(function TurnTime({ iso }: { iso: string }) {
   );
 });
 
-const runLabels: Record<Run['status'], Message> = {
+const runLabels: Record<RunSummary['status'], Message> = {
   running: '运行中', done: '已完成', failed: '失败', stopped: '已停止', interrupted: '已中断',
 };
 
 function TurnHeading({ run, number, answered, waiting }: {
-  run: Run; number: number; answered?: boolean; waiting?: boolean;
+  run: RunSummary; number: number; answered?: boolean; waiting?: boolean;
 }) {
   return (
     <>
@@ -2096,7 +2165,7 @@ function TurnHeading({ run, number, answered, waiting }: {
 }
 
 function PastTurn({ run, number, answered, query, refresh, deleting, open, onToggle, ...props }: {
-  run: Run; number: number; answered: boolean; refresh: number; deleting: boolean;
+  run: RunSummary; number: number; answered: boolean; refresh: number; deleting: boolean;
   open: boolean; onToggle: (open: boolean) => void;
 } & Pick<React.ComponentProps<typeof SessionTimeline>, 'query' | 'pointsById' | 'onNavigatePoint' | 'onSwitchToIndex'>) {
   const timeline = useSessionTimeline(run.pointId, run.id, 'replies', query, refresh, deleting || !open);
@@ -2114,11 +2183,14 @@ function PastTurn({ run, number, answered, query, refresh, deleting, open, onTog
   );
 }
 
-function TurnPrompt({ run }: { run: Run }) {
+function TurnPrompt({ run, compiledPrompt }: { run: RunSummary; compiledPrompt?: string }) {
   const [expanded, setExpanded] = useState(false);
   const [overflows, setOverflows] = useState(false);
+  const [detailsOpen, setDetailsOpen] = useState(false);
   const preview = useRef<HTMLDivElement>(null);
-  const text = run.answer?.text ?? run.compiledPrompt;
+  const lazy = useRunCompiledPrompt(run, Boolean(run.answer && detailsOpen && compiledPrompt === undefined));
+  const fullPrompt = compiledPrompt ?? lazy.text;
+  const text = run.answer?.text ?? fullPrompt ?? '';
   useLayoutEffect(() => {
     const el = preview.current;
     if (!el || expanded) return;
@@ -2142,9 +2214,15 @@ function TurnPrompt({ run }: { run: Run }) {
           </button>
         )}
         {run.answer && (
-          <details>
+          <details onToggle={(e) => setDetailsOpen(e.currentTarget.open)}>
             <summary>{tr('查看发送的完整提示')}</summary>
-            <div className="tf-reply-user-text">{run.compiledPrompt}</div>
+            {fullPrompt !== undefined ? (
+              <div className="tf-reply-user-text">{fullPrompt}</div>
+            ) : lazy.error ? (
+              <div role="alert">{tr('加载失败')}：{lazy.error}</div>
+            ) : (
+              <span role="status">{tr('正在加载 Prompt…')}</span>
+            )}
           </details>
         )}
       </div>
@@ -2162,7 +2240,7 @@ function SessionTimeline({
   live: boolean;
   /** Live text is already showing below, so the timeline is not empty. */
   streaming?: boolean;
-  run?: Run;
+  run?: RunSummary;
   pointsById: Map<string, Point>;
   onSwitchToIndex: () => void;
   onNavigatePoint: PointDrawerProps['onNavigatePoint'];
@@ -2173,14 +2251,18 @@ function SessionTimeline({
   const repliesMode = scope === 'replies';
   // Native imports already contain the original conversation, including its first user message.
   const imported = run?.model === 'native' && run.sessionStrategy == null;
-  const showPrompt = repliesMode && run && !imported && run.compiledPrompt &&
-    (!query || [run.answer?.text, run.compiledPrompt].some(t => t?.toLowerCase().includes(query.toLowerCase())));
+  const needsPrompt = Boolean(repliesMode && run && !imported && (!run.answer || !!query));
+  const promptState = useRunCompiledPrompt(run, needsPrompt);
+  const compiledPrompt = promptState.text;
+  const hasPromptContent = Boolean(run?.answer?.text || compiledPrompt);
+  const showPrompt = repliesMode && run && !imported && hasPromptContent &&
+    (!query || [run.answer?.text, compiledPrompt].some(t => t?.toLowerCase().includes(query.toLowerCase())));
   const events = view?.events ?? [];
   const echo = showPrompt && events[0]?.promptEcho;
 
   return (
     <div className="tf-timeline" aria-busy={loading}>
-      {showPrompt && <TurnPrompt run={run} />}
+      {showPrompt && <TurnPrompt run={run} compiledPrompt={compiledPrompt} />}
       {error && <div role="alert">{tr('读取时间线失败：')}{error}</div>}
       {!view && loading && <span role="status">{tr('正在加载时间线…')}</span>}
       {view && count === (echo ? 1 : 0) && !error && !streaming && !(showPrompt && query) && (

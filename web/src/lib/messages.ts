@@ -624,6 +624,7 @@ export const english = {
   '上次运行实际输入': 'Last run input',
   '查看将要发送的 Prompt': 'Show compiled prompt',
   '查看实际发送的 Prompt': 'Show sent prompt',
+  '正在加载 Prompt…': 'Loading prompt…',
   '添加上游探索点': 'Add an upstream Point',
   '添加下游探索点': 'Add a downstream Point',
   '添加': 'Add',

@@ -16,7 +16,7 @@ import {
   RefreshCw,
   RotateCcw,
 } from 'lucide-react';
-import type { Edge, Point, Run, Task } from '../../../shared/types.ts';
+import type { Edge, Point, RunSummary, Task } from '../../../shared/types.ts';
 import { formatRelativeTime } from '../lib/api.ts';
 import {
   computeStaleBlastRadius,
@@ -34,7 +34,7 @@ interface InboxViewProps {
   tasks: Task[];
   points: Point[];
   edges: Edge[];
-  runsByPoint: Record<string, Run[]>;
+  runsByPoint: Record<string, RunSummary[]>;
   onAnswerPoint: AnswerPoint;
   unfinishedInputTitles: (pointId: string) => string[];
   selectedPointId: string | null;

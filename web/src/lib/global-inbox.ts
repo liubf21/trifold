@@ -5,7 +5,7 @@ import {
   type Goal,
   type GoalGraphSnapshot,
   type Point,
-  type Run,
+  type RunSummary,
 } from '../../../shared/types.ts';
 
 export const RECENT_DONE_WINDOW_MS = 2 * 60 * 60 * 1000;
@@ -25,7 +25,7 @@ const RANK: Record<Point['status'], number> = {
   pending: 5,
 };
 
-export function pointDoneAt(point: Point, runs: readonly Run[] = []): string | null {
+export function pointDoneAt(point: Point, runs: readonly RunSummary[] = []): string | null {
   if (point.status !== 'done') return null;
   return point.conclusion?.updatedAt ?? runs.find(r => r.status === 'done')?.endedAt ?? point.updatedAt;
 }
@@ -39,7 +39,7 @@ export function isRecentDone(
   return !Number.isNaN(ms) && now - ms <= windowMs;
 }
 
-function isUnrerunNativeImport(point: Point, runs: readonly Run[] = []): boolean {
+function isUnrerunNativeImport(point: Point, runs: readonly RunSummary[] = []): boolean {
   if (point.conclusion?.source === 'native_import') return true;
   const latestDone = runs.find(r => r.status === 'done');
   return Boolean(latestDone && latestDone.model === 'native' && latestDone.sessionStrategy === null);

@@ -348,3 +348,75 @@ test('usage aggregation stays consistent across 1200 runs with mixed strategies 
   assert.equal(sumTasks(u => u.outputTokens), expectedOutput);
   assert.equal(sumPoints(u => u.outputTokens), expectedOutput);
 });
+
+test('graph snapshot omits compiledPrompt and stays compact across 600 points and 1200 runs with 8 KB prompts', t => {
+  const { dir, store } = openStore(t);
+  const taskCount = 20;
+  const pointsPerTask = 30;
+  const runsPerPoint = 2;
+  const prompt8k = 'p'.repeat(8 * 1024);
+  const goal = store.createGoal({ title: 'Snapshot payload scale', cwd: dir });
+
+  store.transaction(() => {
+    for (let ti = 0; ti < taskCount; ti++) {
+      const task = store.createTask({ goalId: goal.id, title: `Lane ${ti + 1}` });
+      for (let pi = 0; pi < pointsPerTask; pi++) {
+        const harness = HARNESSES[(ti + pi) % HARNESSES.length];
+        const { point } = store.createPoint({
+          goalId: goal.id,
+          taskId: task.id,
+          title: `Point ${ti}-${pi}`,
+          prompt: `Run step ${ti}-${pi}`,
+          harness,
+        });
+        for (let ri = 0; ri < runsPerPoint; ri++) {
+          const run = store.createRun({
+            goalId: goal.id,
+            pointId: point.id,
+            harness,
+            model: 'default',
+            mode: ri === 0 ? 'fresh' : 'resume',
+            sessionStrategy: ri === 0 ? 'fresh' : 'resume_self',
+            eventsPath: join(dir, 'runs', `${point.id}-${ri}.jsonl`),
+            compiledPrompt: prompt8k,
+          });
+          store.updateRun(run.id, { status: 'done', endedAt: new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString() });
+        }
+        store.updatePoint(point.id, {
+          status: 'done',
+          conclusion: {
+            summary: `Completed ${ti}-${pi}`,
+            artifacts: [],
+            highlights: [],
+            updatedAt: new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString(),
+            source: 'agent_commit',
+          },
+        });
+      }
+    }
+  });
+
+  const snapshot = store.getGoalGraphSnapshot(goal.id, [])!;
+  assert.ok(snapshot);
+  const allRuns = Object.values(snapshot.runsByPoint).flat();
+  assert.equal(allRuns.length, taskCount * pointsPerTask * runsPerPoint);
+  assert.ok(allRuns.every(r => !('compiledPrompt' in r)), 'snapshot runs must omit compiledPrompt');
+
+  const snapshotBytes = Buffer.byteLength(JSON.stringify(snapshot), 'utf8');
+  assert.ok(
+    snapshotBytes <= 3_500 * 1024,
+    `expected graph snapshot <= 3500 KB, got ${(snapshotBytes / 1024).toFixed(1)} KB`,
+  );
+
+  // Full run detail remains retrievable on demand via getRun.
+  const firstRun = store.getRun(allRuns[0]!.id);
+  assert.equal(firstRun?.compiledPrompt, prompt8k);
+
+  // Inbox summary across the 600-point goal stays tiny.
+  const inbox = store.getInboxSummary([]);
+  assert.equal(inbox.goals.length, 1);
+  assert.equal(inbox.goals[0]!.items.length, 0);
+  const inboxBytes = Buffer.byteLength(JSON.stringify(inbox), 'utf8');
+  assert.ok(inboxBytes < 10 * 1024, `expected inbox summary < 10 KB, got ${inboxBytes} bytes`);
+});
+
