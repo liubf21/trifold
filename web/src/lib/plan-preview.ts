@@ -57,7 +57,7 @@ export function previewGraph(
         id, goalId, taskId: op.taskId, title: op.title, prompt: op.prompt, lockedByHuman: false,
         harness: op.harness ?? defaultHarness, model: op.model ?? null, effort: op.effort ?? null,
         status: 'pending', conclusion: null, pendingQuestion: null, decisions: [], staleReason: null, staleCodes: [], version: 1,
-        activeRunId: null, lastRunId: null, spawnedByRunId: null, nativeSessionId: null, nativeSessionPath: null,
+        activeRunId: null, lastRunId: null, spawnedByRunId: null, nativeSessionId: null, nativeAnchorId: null, nativeSessionPath: null,
         sessionVersion: null, createdAt: at, updatedAt: at,
       });
       next.added.add(id);

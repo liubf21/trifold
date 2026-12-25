@@ -52,7 +52,32 @@ test('fresh session reason labels exist in English dictionary', () => {
     '压缩状态未确认',
     '会话冲突',
     '执行器不支持分叉',
+    '不支持中间锚点分叉',
+    '上游位于共享会话中间锚点，当前执行器不支持从历史锚点热分叉，已安全降级为洁净新会话。',
     '原因未记录',
+  ]) {
+    assert.ok(dict[key], `missing English translation for ${key}`);
+  }
+});
+
+test('chained import and anchor fork labels exist in English dictionary', () => {
+  for (const key of [
+    '已导入「{0}」（共 {1} 个探索点）',
+    '导入 {0} 个探索点 · 新增 {1} 个待办',
+    '导入粒度',
+    '按轮次拆点',
+    '单节点快照',
+    '1 Query = 1 探索点，还原完整对话链',
+    '整段会话收拢为 1 个探索点，适合超长碎聊',
+    '共 {0} 轮对话，按轮次导入将拆为 {0} 个探索点',
+    '{0} 轮',
+    '确认创建 {0} 个 Goal（{1} 条会话 + {2} 个待办）',
+    '确认追加（{0} 条会话 + {1} 个待办）',
+    '确认创建 {0} 个 Goal（{1} 条会话）',
+    '确认追加（{0} 条会话）',
+    '锚点热分叉',
+    '从上游历史锚点热分叉（尝试复用 KV Cache）',
+    '原会话后续回合可能已改动工作区文件，运行时将自动注入工作区核对提示（[BRANCH NOTICE]）。',
   ]) {
     assert.ok(dict[key], `missing English translation for ${key}`);
   }

@@ -66,7 +66,7 @@ import {
   formatRelativeTime,
   getErrorMessage,
 } from '../lib/api.ts';
-import { COST_NOTE, formatCompactTokens, formatCost, FRESH_REASON_LABEL, SESSION_STRATEGY_LABEL, UsagePanel, zeroOutput } from './UsagePanel.tsx';
+import { COST_NOTE, formatCompactTokens, formatCost, FRESH_REASON_DETAIL, FRESH_REASON_LABEL, SESSION_STRATEGY_LABEL, UsagePanel, zeroOutput } from './UsagePanel.tsx';
 import { markdownPreview, MarkdownView, MessagePreview } from './MarkdownView.tsx';
 import { ConclusionContent, ReviewInputs } from './ReviewInputs.tsx';
 import { RunProgress } from './RunProgress.tsx';
@@ -1092,15 +1092,36 @@ export function PointDrawer({
                 <div className="tf-context" role="group" aria-label={tr('下次运行预编译')}>
                   <div className="tf-context-head">
                     <span>{tr('下次运行预编译')}</span>
-                    <strong>{tr(SESSION_STRATEGY_LABEL[contextPlan.sessionStrategy])}</strong>
+                    <strong>
+                      {contextPlan.sessionStrategy === 'fork_upstream' && contextPlan.inheritNativeAnchorId
+                        ? tr('锚点热分叉')
+                        : tr(SESSION_STRATEGY_LABEL[contextPlan.sessionStrategy])}
+                    </strong>
                   </div>
+                  {contextPlan.inheritNativeAnchorId && (
+                    <div className="tf-context-anchor" role="note">
+                      <p className="tf-context-reason" data-tone="accent">
+                        <strong>{tr('从上游历史锚点热分叉（尝试复用 KV Cache）')}</strong>
+                        {' · '}
+                        <span className="tf-mono" title={contextPlan.inheritNativeAnchorId}>
+                          {contextPlan.inheritNativeAnchorId.slice(0, 12)}
+                        </span>
+                      </p>
+                      <p className="tf-context-reason">
+                        {tr('原会话后续回合可能已改动工作区文件，运行时将自动注入工作区核对提示（[BRANCH NOTICE]）。')}
+                      </p>
+                    </div>
+                  )}
                   {/* Each input below gives its own reason, and a clean session needs none. */}
                   {!contextPlan.upstreams.length && contextPlan.sessionStrategy !== 'fresh' && (
                     <p className="tf-context-reason">{diagnostic(contextPlan.strategySummary)}</p>
                   )}
                   {contextPlan.fallbackReason && (
                     <p className="tf-context-reason" data-tone="warning">
-                      <strong>{tr('下次降级为洁净新会话')}</strong>{' '}
+                      <strong>
+                        {tr('下次降级为洁净新会话')}
+                        {contextPlan.freshReason === 'anchor_fork_unsupported' && ` · ${tr(FRESH_REASON_LABEL.anchor_fork_unsupported)}`}
+                      </strong>{' '}
                       {diagnostic(contextPlan.fallbackReason)}{tr('。将重新注入目标和任务要求，使用上游 L0 卡片并按需跨读。')}
                     </p>
                   )}
@@ -1120,7 +1141,9 @@ export function PointDrawer({
                               </button>
                               <span>
                                 {up.delivery === 'inherited_prefix'
-                                  ? tr(SESSION_STRATEGY_LABEL[contextPlan.sessionStrategy])
+                                  ? (contextPlan.sessionStrategy === 'fork_upstream' && contextPlan.inheritNativeAnchorId
+                                    ? tr('锚点热分叉')
+                                    : tr(SESSION_STRATEGY_LABEL[contextPlan.sessionStrategy]))
                                   : up.delivery === 'inline_text' ? tr('直接内联文本') : tr('摘要 + 按需跨读')}
                               </span>
                             </div>
@@ -1149,6 +1172,11 @@ export function PointDrawer({
                         ` · ${tr(FRESH_REASON_LABEL[latestRun.freshReason])}`}
                     </strong>
                   </div>
+                  {latestRun.sessionStrategy === 'fresh' && latestRun.freshReason && FRESH_REASON_DETAIL[latestRun.freshReason] && (
+                    <p className="tf-context-reason" data-tone="warning">
+                      {tr(FRESH_REASON_DETAIL[latestRun.freshReason]!)}
+                    </p>
+                  )}
                   {latestRun.usage && <RunTelemetry run={latestRun} />}
                   <PromptText key={`last-${latestRun.id}`} label={tr('查看实际发送的 Prompt')} text={latestRun.compiledPrompt} />
                   <UsagePanel key={point.id} usage={usage} runs={runs} point />
