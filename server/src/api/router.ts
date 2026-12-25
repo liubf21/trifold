@@ -1766,7 +1766,11 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
               const sameQuestion = asked !== null &&
                 asked.question === question &&
                 sameStringArray(asked.options, options);
+              if (asked?.unconfirmedReply && !sameQuestion) {
+                throw new InvalidRequestError('Answer the pending reply confirmation before changing the question');
+              }
               pendingQuestion = {
+                ...(asked?.unconfirmedReply && { unconfirmedReply: asked.unconfirmedReply }),
                 question, options,
                 askedAt: questionInput.askedAt ??
                   (sameQuestion && typeof asked.askedAt === 'string' ? asked.askedAt : new Date().toISOString()),
@@ -1866,7 +1870,15 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           };
           const selected = openGate();
           const answer = body.answer.trim();
+          const confirmation = selected.pendingQuestion?.unconfirmedReply;
+          if (confirmation) {
+            const option = selected.pendingQuestion!.options.indexOf(answer);
+            if (option < 0 || (option === 1) !== Boolean(body.rerunPoint)) {
+              return sendError(res, 400, 'Choose the first option to accept, or the second with rerunPoint: true to continue');
+            }
+          }
           let staledPointIds: string[] = [];
+          let replyOutdated = false;
           const applyAnswer = () => store.transaction(() => {
             // A decision can change during SSH preflight.
             const existing = openGate();
@@ -1877,8 +1889,30 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             const asked = existing.pendingQuestion;
             const question = asked?.question;
             const askedBy = asked?.runId;
+            if (confirmation !== asked?.unconfirmedReply || (confirmation && askedBy !== selected.pendingQuestion?.runId)) {
+              throw new WorkerConflictError('The question has changed. Read it again before answering');
+            }
+            const askingRun = askedBy ? store.getRun(askedBy) : null;
+            if (confirmation) {
+              // Continuing is a launch, not a revision. The launch clears the question after preflight.
+              const record = { text: answer, runId: askedBy };
+              if (body.rerunPoint) return { point: existing, answer: record };
+              if (!askingRun) throw new WorkerConflictError('The run awaiting confirmation no longer exists');
+              const patch = runConclusionPatch(store, existing, askingRun, {
+                summary: confirmation, artifacts: [], highlights: [], updatedAt: now, source: 'stream_extract',
+              });
+              // Never overwrite a newer edit with an answer to an older version. Nothing is saved then, so nothing is revised.
+              replyOutdated = existing.version !== askingRun.pointVersion;
+              if (replyOutdated) {
+                delete patch.conclusion;
+                patch.bumpVersion = false;
+              }
+              const point = store.updatePointRuntime(pointId, patch)!;
+              if (!replyOutdated) staledPointIds = propagateStale(store, pointId, `Updated: ${point.title} (v${point.version})`);
+              return { point, answer: record };
+            }
             // A decision about old inputs is kept but must not release later work.
-            const drift = body.rerunPoint ? null : runDriftReason(store, existing, askedBy ? store.getRun(askedBy) : null);
+            const drift = body.rerunPoint ? null : runDriftReason(store, existing, askingRun);
             // Answering a kept question again replaces its record, so later steps never read both. Highlights keep the history.
             // The brief and the result are a person's text and stay whole, even where an old version added a decision to them.
             const corrects = asked?.answeredAt && existing.decisions.at(-1)?.question === (question ?? '');
@@ -1922,6 +1956,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             const started = await runner.startPointRun({
               pointId,
               mode: target.nativeSessionId ? 'resume' : 'fresh',
+              ...(confirmation && { extraInstruction: 'Check the previous work and finish with a final reply. Respect any denied permissions.' }),
             }, applyAnswer);
             run = started.run;
           } else {
@@ -1930,7 +1965,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           }
 
           eventBus.publish({ type: 'graph.changed', goalId: selected.goalId, pointId });
-          sendJson(res, 200, { point: store.getPoint(pointId), staledPointIds, run });
+          sendJson(res, 200, { point: store.getPoint(pointId), staledPointIds, run, replyOutdated: replyOutdated || undefined });
           return;
         }
 

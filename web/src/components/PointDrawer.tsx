@@ -246,10 +246,10 @@ export function PointDrawer({
     return () => observer.disconnect();
   }, [questionKey]);
   const backToQuestion = () => {
-    const form = detailsBody.current?.querySelector<HTMLFormElement>('.tf-point-decision');
+    const form = detailsBody.current?.querySelector<HTMLElement>('.tf-point-decision');
     const smooth = !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     form?.scrollIntoView({ block: 'start', behavior: smooth ? 'smooth' : 'auto' });
-    form?.querySelector('textarea')?.focus({ preventScroll: true });
+    form?.querySelector<HTMLElement>('textarea, .tf-decision-footer button')?.focus({ preventScroll: true });
   };
   const statusMeta = getStatusPresentation(point.status, live, notDue);
 
@@ -518,7 +518,7 @@ export function PointDrawer({
         setActionBusy('answer');
         try {
           const saved = await onAnswerPoint(id, body);
-          if (saved) setSavedDecision({
+          if (saved && !point.pendingQuestion?.unconfirmedReply) setSavedDecision({
             runId: saved.activeRunId ?? saved.lastRunId,
             prompt: saved.prompt,
             updatedAt: saved.conclusion?.updatedAt,

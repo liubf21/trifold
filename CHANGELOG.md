@@ -15,6 +15,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Overview's Recently done list now covers the last 2 hours instead of the last hour.
 
 ### Fixed
+- A run that ends on a tool call or only reports progress now asks whether to use the text or continue. The previous conclusion stays intact while you decide. Continuing spends another run without locking the Point or passing the question to later workers. An explicit commit or an open question still takes precedence. The timeline shows failed AGY tools and their errors. The planner rejects drafts that end without a clear reply.
 - When a worker adds a prerequisite to its own Point, auto-advance now runs the prerequisite and then reruns the Point with the new input. Previously the Goal could stall.
 - Opening a plan's details right as a new plan arrives keeps them open and moves the keyboard focus into them. On a slow machine they could close again or leave the focus on the button.
 
