@@ -3,16 +3,17 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import { isIP } from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { pipeline } from 'node:stream/promises';
-import { fileURLToPath, URL } from 'node:url';
+import { fileURLToPath, pathToFileURL, URL } from 'node:url';
 import type {
-  CreateGoalInput, CreatePointInput, EventBusLike, HarnessRunnerLike, InheritStrategy, MovePointInput,
+  CreateGoalInput, CreatePointInput, EventBusLike, HarnessRunnerLike, ImportGranularity, InheritStrategy, MovePointInput,
   MoveTaskInput, UpdateGoalInput, UpdatePointInput, UpdateTaskInput,
 } from '../../../shared/interfaces.ts';
 import {
-  ATTACHMENT_NAME, IMAGE_FORMATS, MAX_IMAGE_BYTES, AUTO_SPAWNS, CONCURRENCY, isAutoSpawnLimit, isConcurrencyLimit, isHarness, isReasoningEffort, isStaleCode, PERMISSION_MODES, POINT_STATUSES, REASONING_EFFORTS, SESSION_EVENT_KINDS,
+  ATTACHMENT_NAME, IMAGE_FORMATS, MAX_IMAGE_BYTES, AUTO_SPAWNS, CONCURRENCY, EFFORT_LEVELS, HARNESSES, isAutoSpawnLimit, isBulkEffort, isConcurrencyLimit, isHarness, isReasoningEffort, isStaleCode, PERMISSION_MODES, POINT_STATUSES, REASONING_EFFORTS, SESSION_EVENT_KINDS,
   type Edge, type GraphPatchOp, type Point, type PointConclusion, type PreviousPlan, type PointQuestion, type GoalRemoteConfig, type HarnessKind, type OrganizedGoalDraft, type PointStatus, type ReasoningEffort,
   type Run, type SessionEvent, type SessionEventKind, type SshHostEntry, type SshTestResult, type StaleCode,
 } from '../../../shared/types.ts';
@@ -39,7 +40,8 @@ import {
 } from '../core/store.ts';
 import { cachedAgyAcpForkSupport, checkAgyAcpFork } from '../harnesses/detect.ts';
 import {
-  type HarnessRunner, InvalidNativeSessionError, nativeSessionPoints, SessionPlannerError, SshPrecheckError, WorkerConflictError,
+  anchorForkSupport, type HarnessRunner, InvalidNativeSessionError, nativeSessionKey, nativeSessionPoints, preparePointAnchorFork,
+  SessionPlannerError, SshPrecheckError, WorkerConflictError,
 } from '../harnesses/runner.ts';
 import {
   listRemoteSessions, readRemoteSession, RemoteSessionChangedError, RemoteSessionTooLargeError,
@@ -54,6 +56,7 @@ export interface PickDirectoryResult {
 }
 
 export class PickerUnavailableError extends Error {}
+export class FileManagerUnavailableError extends Error {}
 class InvalidRequestError extends Error {}
 
 type GraphCaller = { runId?: unknown; callerPointId?: unknown };
@@ -152,6 +155,83 @@ async function defaultPickDirectory(initialPath?: string): Promise<PickDirectory
   throw new PickerUnavailableError('Directory picker is unavailable in this environment; enter a path manually.');
 }
 
+async function defaultRevealFile(resolvedPath: string, info: { isDirectory: boolean }): Promise<void> {
+  if (process.platform === 'darwin') {
+    try {
+      await execFileAsync('open', ['-R', resolvedPath], { timeout: 15_000 });
+      return;
+    } catch (err) {
+      const e = err as { code?: unknown };
+      if (e.code === 'ENOENT') {
+        throw new FileManagerUnavailableError('File manager is unavailable in this environment.');
+      }
+      throw err;
+    }
+  }
+
+  if (process.platform === 'win32') {
+    if (resolvedPath.includes('"')) {
+      throw new InvalidRequestError('Invalid file path');
+    }
+    try {
+      await execFileAsync('explorer.exe', [`/select,"${resolvedPath}"`], {
+        windowsVerbatimArguments: true,
+        timeout: 15_000,
+      });
+      return;
+    } catch (err) {
+      const e = err as { code?: unknown };
+      // explorer.exe delegates to the active shell and frequently exits 1 on success.
+      if (e.code === 1) return;
+      if (e.code === 'ENOENT') {
+        throw new FileManagerUnavailableError('File manager is unavailable in this environment.');
+      }
+      throw err;
+    }
+  }
+
+  if (process.platform === 'linux') {
+    const uri = pathToFileURL(resolvedPath).href;
+    if (process.env.DBUS_SESSION_BUS_ADDRESS || process.env.DISPLAY || process.env.WAYLAND_DISPLAY) {
+      try {
+        await execFileAsync(
+          'dbus-send',
+          [
+            '--session',
+            '--print-reply',
+            '--dest=org.freedesktop.FileManager1',
+            '/org/freedesktop/FileManager1',
+            'org.freedesktop.FileManager1.ShowItems',
+            `array:string:${uri}`,
+            'string:',
+          ],
+          { timeout: 10_000 },
+        );
+        return;
+      } catch {
+        // Fall back to opening the containing directory via xdg-open.
+      }
+    }
+    if (!process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) {
+      throw new FileManagerUnavailableError('File manager is unavailable in this environment.');
+    }
+    // Never pass a non-directory file to xdg-open: that would launch or execute it.
+    const directory = info.isDirectory ? resolvedPath : path.dirname(resolvedPath);
+    try {
+      await execFileAsync('xdg-open', [directory], { timeout: 15_000 });
+      return;
+    } catch (err) {
+      const e = err as { code?: unknown };
+      if (e.code === 'ENOENT') {
+        throw new FileManagerUnavailableError('File manager is unavailable in this environment.');
+      }
+      throw err;
+    }
+  }
+
+  throw new FileManagerUnavailableError('File manager is unavailable in this environment.');
+}
+
 interface RouterDeps {
   store: TransactionalStore & Pick<TrifoldStore, 'getGoalUsage'>;
   eventBus: EventBusLike & {
@@ -166,6 +246,7 @@ interface RouterDeps {
   cliPath?: string;
   reload?: { readonly generation: number; request: () => void; lastError?: () => string | null };
   pickDirectory?: (initialPath?: string) => Promise<PickDirectoryResult>;
+  revealFile?: (resolvedPath: string, info: { isDirectory: boolean }) => Promise<void>;
   listSshHosts?: () => SshHostEntry[];
   testSsh?: (remote: GoalRemoteConfig) => Promise<SshTestResult>;
 }
@@ -415,6 +496,65 @@ async function servePointFile(res: http.ServerResponse, cwd: string, name: strin
     else sendError(res, 404, 'File unavailable');
   } finally {
     await file?.close();
+  }
+}
+
+function parseLocalFileInput(raw: string): { path?: string; error?: string } {
+  let name = raw;
+  if (/^file:/i.test(name)) {
+    let parsed: URL;
+    try {
+      parsed = new URL(name);
+    } catch {
+      return { error: 'Invalid file URL' };
+    }
+    if (parsed.hostname && parsed.hostname.toLowerCase() !== 'localhost') {
+      return { error: 'Invalid file URL' };
+    }
+    try {
+      name = fileURLToPath(parsed);
+    } catch {
+      return { error: 'Invalid file URL' };
+    }
+  }
+  if (!name || name.includes('\0') || /^[\\/]{2}/.test(name)) {
+    return { error: 'Invalid file path' };
+  }
+  if (name === '~') {
+    name = os.homedir();
+  } else if (name.startsWith('~/') || name.startsWith('~\\')) {
+    name = path.join(os.homedir(), name.slice(2));
+  }
+  return { path: name };
+}
+
+async function revealPointFile(
+  res: http.ServerResponse,
+  cwd: string,
+  rawPath: string,
+  revealer: (resolvedPath: string, info: { isDirectory: boolean }) => Promise<void>,
+) {
+  const parsed = parseLocalFileInput(rawPath);
+  if (!parsed.path) return sendError(res, 400, parsed.error ?? 'Invalid file path');
+  if (!path.isAbsolute(parsed.path) && !cwd) return sendError(res, 400, 'Invalid file path');
+
+  const resolved = path.resolve(cwd, parsed.path);
+  let stat: fs.Stats;
+  try {
+    stat = await fs.promises.lstat(resolved);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return sendError(res, 404, 'File or folder not found');
+    return sendError(res, 403, 'File unavailable');
+  }
+
+  try {
+    await revealer(resolved, { isDirectory: stat.isDirectory() });
+    return sendJson(res, 200, { ok: true, path: resolved });
+  } catch (err) {
+    if (err instanceof FileManagerUnavailableError) return sendError(res, 501, err.message);
+    if (err instanceof InvalidRequestError) return sendError(res, 400, err.message);
+    throw err;
   }
 }
 
@@ -686,7 +826,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
     }
 
     const pointMatch = pathname.match(/^\/api\/points\/([^/]+)(?:\/(.*))?$/);
-    if (pointMatch?.[2] === 'file' || pathname === '/api/attachments' || pathname.startsWith('/api/attachments/')) {
+    if (pointMatch?.[2] === 'file' || pointMatch?.[2] === 'reveal-file' || pathname === '/api/attachments' || pathname.startsWith('/api/attachments/')) {
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
       res.setHeader('Cache-Control', 'no-store');
@@ -810,7 +950,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
         }
         if (
           body.defaultEffort !== undefined &&
-          !isReasoningEffort(body.defaultEffort)
+          !isBulkEffort(body.defaultEffort)
         ) {
           return sendError(res, 400, `defaultEffort must be one of: ${REASONING_EFFORTS.join(', ')}`);
         }
@@ -833,6 +973,21 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             }
           }
         }
+        if (body.defaultEfforts !== undefined) {
+          if (!body.defaultEfforts || typeof body.defaultEfforts !== 'object' || Array.isArray(body.defaultEfforts)) {
+            return sendError(res, 400, 'defaultEfforts must be an object');
+          }
+          for (const [k, v] of Object.entries(body.defaultEfforts)) {
+            if (!isHarness(k)) return sendError(res, 400, `Invalid harness in defaultEfforts: ${k}`);
+            if (v !== null && !isReasoningEffort(v)) {
+              return sendError(res, 400, `defaultEfforts.${k} must be one of: ${EFFORT_LEVELS.join(', ')} or null`);
+            }
+          }
+        }
+        if (body.defaultEffort !== undefined) {
+          // Kept as asked, also for a model without this level: it is fitted when used, so a later change of model still gets it.
+          body.defaultEfforts = { ...Object.fromEntries(HARNESSES.map(kind => [kind, body.defaultEffort])), ...body.defaultEfforts };
+        }
         const settings = store.updateSettings(body);
         const harnesses = await runner.detectHarnesses(settings);
         sendJson(res, 200, { settings, harnesses });
@@ -846,14 +1001,14 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
         const limit = Math.min(1000, Math.max(1, Number(url.searchParams.get('limit') || '50')));
         if (!Number.isFinite(limit)) return sendError(res, 400, 'Invalid limit');
         const sessions = await runner.listNativeSessions({ harness, limit });
-        const imported = new Map(sessions.map(s => [s.sessionId, new Map<string, string>()]));
+        const imported = new Map(sessions.map(s => [nativeSessionKey(s), new Map<string, string>()]));
         for (const goal of store.listGoals()) {
           for (const id of nativeSessionPoints(store, goal.id).keys()) {
             imported.get(id)?.set(goal.id, goal.title);
           }
         }
         for (const session of sessions) {
-          const goals = imported.get(session.sessionId)!;
+          const goals = imported.get(nativeSessionKey(session))!;
           session.importable = !session.path.endsWith('.db');
           session.alreadyImported = goals.size > 0;
           session.importedGoalIds = [...goals.keys()];
@@ -865,7 +1020,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
 
       if (method === 'POST' && (pathname === '/api/native-sessions/organize' ||
           pathname === '/api/native-sessions/commit-goals')) {
-        type Request = Parameters<HarnessRunner['organizeNativeSessions']>[0] & { goals?: OrganizedGoalDraft[] };
+        type Request = Parameters<HarnessRunner['organizeNativeSessions']>[0] & { goals?: OrganizedGoalDraft[]; granularity?: ImportGranularity };
         let body: Request;
         try {
           body = await readJsonBody<Request>(req);
@@ -879,7 +1034,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
         }
         if (!Array.isArray(body.goals)) return sendError(res, 400, 'goals must be an array');
         const result = await runner.commitOrganizedGoals({
-          sessions: body.sessions, plan: { goals: body.goals, mode: 'deterministic', warnings: [] },
+          sessions: body.sessions, granularity: body.granularity, plan: { goals: body.goals, mode: 'deterministic', warnings: [] },
         });
         return sendJson(res, 201, result);
       }
@@ -981,15 +1136,15 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             }
             return sendJson(res, 200, await readRemoteSession(remote, { key, before }));
           }
-          const body = await readJsonBody<{ taskId?: string; newTaskTitle?: string }>(req);
+          const body = await readJsonBody<{ taskId?: string; newTaskTitle?: string; granularity?: ImportGranularity }>(req);
           if (!body || typeof body !== 'object' || Array.isArray(body) ||
-              Object.keys(body).some(k => k !== 'taskId' && k !== 'newTaskTitle') ||
+              Object.keys(body).some(k => k !== 'taskId' && k !== 'newTaskTitle' && k !== 'granularity') ||
               (body.taskId !== undefined && (typeof body.taskId !== 'string' || store.getTask(body.taskId)?.goalId !== goalId)) ||
               (body.newTaskTitle !== undefined && typeof body.newTaskTitle !== 'string') || goal.archived) {
             return sendError(res, 400, 'Invalid SSH snapshot destination');
           }
           return sendJson(res, 201, await runner.importRemoteSession({
-            goalId, remote, key, taskId: body.taskId, newTaskTitle: body.newTaskTitle,
+            goalId, remote, key, taskId: body.taskId, newTaskTitle: body.newTaskTitle, granularity: body.granularity,
           }));
         }
 
@@ -1319,24 +1474,26 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           if (!store.getGoal(goalId)) return sendError(res, 404, 'Goal not found');
           const body = await readJsonBody<{
             taskId?: string;
+            newTaskTitle?: string;
             harness?: HarnessKind;
             sessionId?: string;
+            granularity?: ImportGranularity;
             path?: string;
             title?: string;
           }>(req);
           if (!body.harness || !body.sessionId || !body.path) {
             return sendError(res, 400, 'harness, sessionId, and path are required');
           }
-          const taskId = body.taskId || ensureActiveTask(store, goalId, '导入会话').id;
           const imported = await runner.importNativeSession({
             goalId,
-            taskId,
+            taskId: body.taskId,
+            newTaskTitle: body.newTaskTitle,
+            granularity: body.granularity,
             harness: body.harness,
             sessionId: body.sessionId,
             path: body.path,
             title: body.title,
           });
-          eventBus.publish({ type: 'graph.changed', goalId, pointId: imported.point.id });
           sendJson(res, 201, imported);
           return;
         }
@@ -1483,6 +1640,19 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           return servePointFile(res, goal.cwd, url.searchParams.get('path') ?? '');
         }
 
+        if (sub === 'reveal-file' && method === 'POST') {
+          const point = store.getPoint(pointId);
+          const goal = point && store.getGoal(point.goalId);
+          if (!goal) return sendError(res, 404, 'Point not found');
+          if (goal.remote) return sendError(res, 409, 'Remote files are unavailable');
+          const body = await readJsonBody<{ path?: unknown }>(req);
+          if (!body || typeof body !== 'object' || Array.isArray(body) || typeof body.path !== 'string') {
+            return sendError(res, 400, 'path must be a string');
+          }
+          const revealer = deps.revealFile ?? defaultRevealFile;
+          return revealPointFile(res, goal.cwd, body.path, revealer);
+        }
+
         if (!sub && method === 'PATCH') {
           const body = await readJsonBody<Record<string, unknown>>(req);
           if (!body || typeof body !== 'object' || Array.isArray(body)) {
@@ -1515,7 +1685,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           }
           if (body.effort !== undefined) {
             if (body.effort !== null && !isReasoningEffort(body.effort)) {
-              return sendError(res, 400, `effort must be one of: ${REASONING_EFFORTS.join(', ')} or null`);
+              return sendError(res, 400, `effort must be one of: ${EFFORT_LEVELS.join(', ')} or null`);
             }
             patch.effort = body.effort;
           }
@@ -1802,7 +1972,12 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           if (!validInheritStrategy(inheritStrategy)) {
             return sendError(res, 400, 'inheritStrategy must be one of: auto, append, fork');
           }
+          if (mode === 'auto') {
+            const probe = preparePointAnchorFork(store, existing, harness);
+            if (probe) await probe;
+          }
           const planArgs = {
+            ...anchorForkSupport(harness),
             goal,
             task,
             point: existing,
@@ -1846,7 +2021,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             body.effort !== undefined &&
             !isReasoningEffort(body.effort)
           ) {
-            return sendError(res, 400, `effort must be one of: ${REASONING_EFFORTS.join(', ')}`);
+            return sendError(res, 400, `effort must be one of: ${EFFORT_LEVELS.join(', ')}`);
           }
           const started = await runner.startPointRun({
             pointId,

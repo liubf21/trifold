@@ -1,6 +1,7 @@
 import { HarnessIcon } from './HarnessIcon.tsx';
 import { ArchiveTaskButton, ArchivedInputBadge } from './TaskArchive.tsx';
 import { language, tr } from '../lib/i18n.ts';
+import { resolveModelChoice } from '../../../shared/types.ts';
 import {
   Fragment,
   useCallback,
@@ -13,12 +14,16 @@ import {
 } from 'react';
 import {
   BookOpen,
+  ChevronDown,
   ChevronRight,
+  ChevronsLeft,
+  FoldHorizontal,
   FolderClosed,
   LockKeyhole,
   Minus,
   Plus,
   Scan,
+  UnfoldHorizontal,
 } from 'lucide-react';
 import type {
   CrossReadRecord,
@@ -27,6 +32,7 @@ import type {
   GoalGraphSnapshot,
   Point,
   Task,
+  TrifoldSettings,
 } from '../../../shared/types.ts';
 import type { PlanPreviewGraph } from '../lib/plan-preview.ts';
 import {
@@ -38,12 +44,25 @@ import {
   type FocusLineage,
   computeGraphLayout,
   getHarnessShortName,
-  pointModel,
+  modelName,
+  runModel,
+  runModelText,
   getStatusPresentation,
   isFutureHumanGate,
   isPointLive,
   runningRunId,
 } from '../lib/layout.ts';
+import {
+  countDescendants,
+  expandAll,
+  foldAllTrees,
+  resolveGraphFold,
+  toggleNodeFold,
+  toggleTaskFold,
+  type FoldSummary,
+  type GoalFoldState,
+  type GraphDefaultFold,
+} from '../lib/graph-fold.ts';
 import { isActiveHumanGate } from '../../../shared/human-gate.ts';
 import { inReach, shows, touches, zoomAt, hold, nearest, reveal, revealWithInput, type ViewportTransform } from '../lib/viewport.ts';
 import { pointPreview } from './MarkdownView.tsx';
@@ -58,6 +77,7 @@ export interface SavedViewport extends ViewportTransform {
 interface GraphCanvasProps {
   goalId: string;
   harnesses?: HarnessStatus[];
+  settings?: TrifoldSettings;
   viewports: React.RefObject<Map<string, SavedViewport>>;
   pointsById: Map<string, Point>;
   archivedInputs: Map<string, Point[]>;
@@ -70,6 +90,9 @@ interface GraphCanvasProps {
   runsByPoint: GoalGraphSnapshot['runsByPoint'];
   selectedPointId: string | null;
   focusedTaskId: string | null;
+  foldState: GoalFoldState;
+  defaultGraphFold: GraphDefaultFold;
+  onUpdateFoldState: (updater: (prev: GoalFoldState) => GoalFoldState) => void;
   onSelectPoint: (pointId: string, tab?: 'overview' | 'session') => void;
   /** A click on the empty canvas, as opposed to a drag that pans it. */
   onClearSelection?: () => void;
@@ -196,6 +219,23 @@ function CrossTaskReturnBadge({
   );
 }
 
+const foldSignals = [
+  { field: 'live', tone: 'running', dot: 'tf-dot-running-live', label: '{0} 运行中' },
+  { field: 'needsHuman', tone: 'needs_human', dot: 'tf-dot-needs_human', label: '{0} 待拍板' },
+  { field: 'failed', tone: 'failed', dot: 'tf-dot-failed', label: '{0} 失败' },
+  { field: 'stale', tone: 'stale', dot: 'tf-dot-stale', label: '{0} 已过期' },
+] as const;
+
+function formatFoldSummaryTooltip(summary: FoldSummary): string {
+  const parts = [tr('展开后续 {0} 个探索点', summary.total)];
+  if (summary.done > 0) parts.push(tr('{0} 已完成', summary.done));
+  for (const { field, label } of foldSignals) {
+    if (summary[field]) parts.push(tr(label, summary[field]));
+  }
+  if (summary.pending > 0) parts.push(tr('{0} 待执行', summary.pending));
+  return parts.join(' · ');
+}
+
 function edgeHighlightStyle(
   edge: Edge,
   focusLineage: FocusLineage | null,
@@ -218,6 +258,7 @@ function edgeHighlightStyle(
 export function GraphCanvas({
   goalId,
   harnesses,
+  settings,
   viewports,
   pointsById,
   archivedInputs,
@@ -230,6 +271,9 @@ export function GraphCanvas({
   runsByPoint,
   selectedPointId,
   focusedTaskId,
+  foldState,
+  defaultGraphFold,
+  onUpdateFoldState,
   onSelectPoint,
   onClearSelection,
   onOpenCreatePoint,
@@ -251,16 +295,67 @@ export function GraphCanvas({
     clientY: number;
     originX: number;
     originY: number;
+    dragged: boolean;
   } | null>(null);
   const [hoveredPointId, setHoveredPointId] = useState<string | null>(null);
+  const foldAnchorRef = useRef<
+    | { kind: 'point'; id: string }
+    | { kind: 'lane'; id: string }
+    | { kind: 'bulk' }
+    | null
+  >(null);
   // Coming back to a fitted graph is not picking a task again.
   const lastFocusedTaskRef = useRef<string | null>(viewports.current.get(goalId)?.whole ? focusedTaskId ?? null : null);
 
   const empty = points.length === 0 && tasks.length === 0;
 
+  // An edge-only edit can leave both Points unchanged. Reveal its real endpoints, never a proxy.
+  const previewPointIds = useMemo(() => {
+    if (!preview) return;
+    const ids = new Set<string>();
+    for (const p of points) {
+      if (preview.added.has(p.id) || preview.changed.has(p.id) || preview.removed.has(p.id)
+        || preview.stale.has(p.id) || preview.inputLost.has(p.id) || preview.archivedTasks.has(p.taskId)) ids.add(p.id);
+    }
+    for (const edge of edges) {
+      if (!preview.added.has(edge.id) && !preview.removed.has(edge.id)) continue;
+      ids.add(edge.fromPointId);
+      ids.add(edge.toPointId);
+    }
+    return ids;
+  }, [points, edges, preview]);
+
+  const foldProjection = useMemo(() => {
+    const autoRevealPointIds = new Set(previewPointIds);
+    if (selectedPointId) autoRevealPointIds.add(selectedPointId);
+    return resolveGraphFold(tasks, points, edges, liveRunIds, foldState, defaultGraphFold, {
+      autoRevealPointIds,
+      autoRevealTaskIds: preview ? new Set([...preview.changedTasks, ...preview.archivedTasks, ...preview.deletedTasks]) : undefined,
+      pointsById,
+    });
+  }, [tasks, points, edges, liveRunIds, foldState, defaultGraphFold, selectedPointId, preview, previewPointIds, pointsById]);
+
+  const handleToggleNodeFold = useCallback((pointId: string) => {
+    foldAnchorRef.current = { kind: 'point', id: pointId };
+    setHoveredPointId((cur) => (cur === pointId ? null : cur));
+    onUpdateFoldState((prev) => toggleNodeFold(prev, pointId, foldProjection));
+  }, [foldProjection, onUpdateFoldState]);
+
+  const handleToggleTaskFold = useCallback((taskId: string) => {
+    foldAnchorRef.current = { kind: 'lane', id: taskId };
+    setHoveredPointId((cur) => (cur && pointsById.get(cur)?.taskId === taskId ? null : cur));
+    onUpdateFoldState((prev) => toggleTaskFold(prev, taskId));
+  }, [onUpdateFoldState, pointsById]);
+
+  const handleBulkFold = useCallback((expand: boolean) => {
+    foldAnchorRef.current = { kind: 'bulk' };
+    setHoveredPointId(null);
+    onUpdateFoldState((prev) => (expand ? expandAll() : foldAllTrees(prev)));
+  }, [onUpdateFoldState]);
+
   const layout = useMemo(
-    () => computeGraphLayout(tasks, points, edges, crossReads, archivedInputs),
-    [tasks, points, edges, crossReads, archivedInputs, language()],
+    () => computeGraphLayout(tasks, points, edges, crossReads, archivedInputs, foldProjection),
+    [tasks, points, edges, crossReads, archivedInputs, foldProjection, language()],
   );
 
   const previews = useMemo(() => {
@@ -275,6 +370,24 @@ export function GraphCanvas({
     () => new Map(harnesses?.map((h) => [h.kind, h])),
     [harnesses],
   );
+  // Worked out here, not per card in the render: hovering and panning render every card again.
+  const models = useMemo(() => new Map(layout.nodes.map(({ point }) => {
+    const info = harnessesByKind.get(point.harness);
+    const run = runsByPoint[point.id]?.[0];
+    if (run) {
+      const ranOn = harnessesByKind.get(run.harness);
+      const used = runModel(run, ranOn);
+      const text = runModelText(run, ranOn);
+      const effort = point.effort && used.effort;
+      return [point.id, { text, short: effort ? used.model : text, effort }];
+    }
+    if (!info || !settings) return [point.id, { text: point.model ?? '', short: point.model, effort: null }];
+    const choice = resolveModelChoice(point.harness, info, settings, point);
+    const name = choice.model ? modelName(info, choice.model) : tr('未读取到模型');
+    return [point.id, {
+      text: [name, choice.effort].filter(Boolean).join(' · '), short: name, effort: point.effort && choice.effort,
+    }];
+  })), [layout.nodes, runsByPoint, harnessesByKind, settings, language()]);
 
   // Map callerPointId -> count of distinct target points read
   const crossReadsByCaller = useMemo(() => {
@@ -315,7 +428,7 @@ export function GraphCanvas({
       const fromAbove = from.y <= to.y;
       const inItem: CrossTaskReturnItem = {
         edgeId: le.edge.id,
-        point: from.point,
+        point: le.proxyFor ? pointsById.get(le.proxyFor.fromPointId)! : from.point,
         taskTitle: laneTitles.get(from.taskId) ?? '',
         above: fromAbove,
       };
@@ -325,7 +438,7 @@ export function GraphCanvas({
 
       const outItem: CrossTaskReturnItem = {
         edgeId: le.edge.id,
-        point: to.point,
+        point: le.proxyFor ? pointsById.get(le.proxyFor.toPointId)! : to.point,
         taskTitle: laneTitles.get(to.taskId) ?? '',
         above: !fromAbove,
       };
@@ -334,7 +447,7 @@ export function GraphCanvas({
       else outputs.set(from.point.id, [outItem]);
     }
     return { inputs, outputs };
-  }, [layout.edges, layout.lanes, layout.nodesById]);
+  }, [layout.edges, layout.lanes, layout.nodesById, pointsById]);
 
   const fitFor = useCallback(
     (mode: 'readable' | 'overview', rect: DOMRect): ViewportTransform => {
@@ -489,13 +602,32 @@ export function GraphCanvas({
     el.parentElement!.inert = !!node && !beside;
 
     const selectionChanged = selectedId !== (last?.selected ?? null);
+    const layoutChanged = !!last && last.layout !== layout;
+    const foldAnchor = layoutChanged ? foldAnchorRef.current : null;
+    if (layoutChanged) foldAnchorRef.current = null;
     const before = last?.selected ? last.layout.nodesById.get(last.selected) : undefined;
     const wasVisible = !!last && !!before && reveal(view, before, last.pane) === view;
-    const anchor = !last || last.layout === layout ? undefined
-      : before && layout.nodesById.has(before.point.id) ? before
-      : nearest(view, last.pane, last.layout.nodes.filter(n => touches(view, n, last.pane)), id => layout.nodesById.has(id));
+    let anchorBefore: { x: number; y: number } | undefined;
+    let anchorAfter: { x: number; y: number } | undefined;
+    if (layoutChanged) {
+      if (foldAnchor?.kind === 'point') {
+        anchorBefore = last.layout.nodesById.get(foldAnchor.id);
+        anchorAfter = layout.nodesById.get(foldAnchor.id);
+      } else if (foldAnchor?.kind === 'lane') {
+        anchorBefore = last.layout.lanes.find((l) => l.taskId === foldAnchor.id);
+        anchorAfter = layout.lanes.find((l) => l.taskId === foldAnchor.id);
+      }
+      if (!anchorBefore || !anchorAfter) {
+        const nodeAnchor = before && layout.nodesById.has(before.point.id)
+          ? before
+          : nearest(view, last.pane, last.layout.nodes.filter(n => touches(view, n, last.pane)), id => layout.nodesById.has(id));
+        anchorBefore = nodeAnchor;
+        anchorAfter = nodeAnchor && layout.nodesById.get(nodeAnchor.point.id);
+      }
+    }
+    const explicitFoldAnchor = Boolean((foldAnchor?.kind === 'point' || foldAnchor?.kind === 'lane') && anchorBefore && anchorAfter);
     const held = (v: ViewportTransform) =>
-      last ? hold(v, last.pane, pane, anchor, anchor && layout.nodesById.get(anchor.point.id)) : v;
+      last ? hold(v, last.pane, pane, anchorBefore, anchorAfter) : v;
 
     // A sidebar that appears would cover the first column. Push the graph clear of it, and take exactly that push
     // back when the sidebar leaves the layout, unless the reader has moved the graph since.
@@ -525,7 +657,7 @@ export function GraphCanvas({
     if (!selected) {
       next = home ?? shown;
       home = undefined;
-    } else if (selectionChanged || wasVisible || !last?.beside) {
+    } else if (!explicitFoldAnchor && (selectionChanged || wasVisible || !last?.beside)) {
       if (last && !last.selected && !view.whole) {
         const inputs = layout.edges
           .filter(({ edge }) => edge.toPointId === selectedId)
@@ -537,12 +669,14 @@ export function GraphCanvas({
       if (next !== shown) home ??= shown;
     }
     // Whoever asked for the whole graph keeps seeing it while panels open and close and Points come and go.
-    if (view.whole && last && (pane.width !== last.pane.width || pane.height !== last.pane.height || layout !== last.layout)) {
+    if (view.whole && !explicitFoldAnchor && last && (pane.width !== last.pane.width || pane.height !== last.pane.height || layout !== last.layout)) {
       next = fitFor('overview', pane);
       home = undefined;
+    } else if (explicitFoldAnchor && next.whole) {
+      next = { x: next.x, y: next.y, scale: next.scale };
     }
     // The first Points of an empty Goal.
-    if (last && !last.layout.nodes.length && layout.nodes.length) next = fitFor('readable', pane);
+    if (last && !last.layout.lanes.some(lane => lane.pointCount) && layout.nodes.length) next = fitFor('readable', pane);
     // Whatever the reader was looking at may be gone, for example with an archived Task or returning sidebar.
     if (last && (layout !== last.layout || pane.left !== last.pane.left)) next = inReach(next, layout, pane);
     detour.current = home ? { view: next, home } : null;
@@ -551,7 +685,7 @@ export function GraphCanvas({
     if (next === view) return;
     cancelAnimations();
     applyTransform(next);
-    if (animate && (selectionChanged || next.scale !== view.scale) && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    if (animate && (selectionChanged || next.scale !== view.scale || (foldAnchor?.kind === 'bulk' && next !== shown)) && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
       const glide = { duration: 180, easing: 'ease-out' };
       const worldAnim = worldRef.current?.animate([{ transform: toCss(shown) }, { transform: toCss(next) }], glide);
       const dotsAnim = dotsRef.current?.animate([dots(shown), dots(next)], glide);
@@ -565,8 +699,7 @@ export function GraphCanvas({
     const rect = containerRef.current?.getBoundingClientRect();
     if (previewKey === undefined || !preview || !rect?.width) return;
     const whole = fitFor('overview', rect);
-    const hit = layout.nodes.filter(({ point: p }) => preview.added.has(p.id) || preview.changed.has(p.id) || preview.removed.has(p.id)
-      || preview.movedFrom.has(p.id) || preview.stale.has(p.id) || preview.inputLost.has(p.id));
+    const hit = layout.nodes.filter(({ point }) => previewPointIds?.has(point.id));
     let next = whole;
     if (whole.scale < OPEN_WHOLE_SCALE && hit.length) {
       const pad = 48;
@@ -585,15 +718,20 @@ export function GraphCanvas({
     // Only a new plan moves the view; adjusting one leaves it where the reader put it.
   }, [previewKey]);
 
-  // The browser cannot scroll back past zero, so a card left of or above the pane needs a pan of its own.
+  // Tab can reach a card or its controls even to the left of the browser's scroll origin.
   const revealFocused = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    const id = e.key === 'Tab' && (e.target as HTMLElement).closest<HTMLElement>('[data-point-id]')?.dataset.pointId;
-    const node = id && layout.nodesById.get(id);
-    if (!node) return;
+    if (e.key !== 'Tab') return;
+    const target = e.target as HTMLElement;
     absorbScroll();
     const pane = e.currentTarget.getBoundingClientRect();
     paneRectRef.current = pane;
-    updateTransform(prev => reveal(prev, node, pane));
+    const box = target.getBoundingClientRect();
+    updateTransform(prev => reveal(prev, {
+      x: (box.left - pane.left - prev.x) / prev.scale,
+      y: (box.top - pane.top - prev.y) / prev.scale,
+      width: box.width / prev.scale,
+      height: box.height / prev.scale,
+    }, pane));
   };
 
   useLayoutEffect(() => {
@@ -684,7 +822,8 @@ export function GraphCanvas({
     const target = e.target as HTMLElement;
     if (target.closest('button, a, input, select, textarea')) return;
     if (e.button !== 0 && e.button !== 1) return;
-    e.currentTarget.setPointerCapture(e.pointerId);
+    // Keep the header as the double-click target even when the pointer leaves the canvas.
+    (target.closest('.tf-lane-header') ?? e.currentTarget).setPointerCapture(e.pointerId);
     paneRectRef.current = e.currentTarget.getBoundingClientRect();
     cancelAnimations();
     panStartRef.current = {
@@ -693,8 +832,8 @@ export function GraphCanvas({
       clientY: e.clientY,
       originX: viewRef.current.x,
       originY: viewRef.current.y,
+      dragged: false,
     };
-    e.currentTarget.dataset.panning = 'true';
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -702,6 +841,11 @@ export function GraphCanvas({
     if (!start || start.pointerId !== e.pointerId) return;
     const dx = e.clientX - start.clientX;
     const dy = e.clientY - start.clientY;
+    if (!start.dragged) {
+      if (Math.hypot(dx, dy) < 3) return;
+      start.dragged = true;
+      e.currentTarget.dataset.panning = 'true';
+    }
     const pane = paneRectRef.current ?? e.currentTarget.getBoundingClientRect();
     paneRectRef.current = pane;
     updateTransform((prev) => inReach({ x: start.originX + dx, y: start.originY + dy, scale: prev.scale }, layout, pane));
@@ -715,7 +859,7 @@ export function GraphCanvas({
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
-    if (e.button === 0 && Math.hypot(e.clientX - start.clientX, e.clientY - start.clientY) < 4) onClearSelection?.();
+    if (!start.dragged && e.button === 0 && Math.hypot(e.clientX - start.clientX, e.clientY - start.clientY) < 4) onClearSelection?.();
   };
 
   if (empty) {
@@ -844,6 +988,11 @@ export function GraphCanvas({
         {/* 1. Task Swimlanes */}
         {layout.lanes.map((lane) => {
           const isFocused = focusedTaskId === lane.taskId;
+          const isCollapsed = Boolean(lane.collapsed);
+          const canCollapseLane = !lane.isVirtual && lane.pointCount > 0;
+          const summary = lane.foldSummary;
+          const signals = summary && foldSignals.filter(({ field }) => summary[field] > 0);
+          const laneLabel = isCollapsed ? tr('展开任务泳道「{0}」', lane.title) : tr('折叠任务泳道「{0}」', lane.title);
           const lanePreview = preview?.added.has(lane.taskId) ? 'new' : preview?.deletedTasks.has(lane.taskId) ? 'deleted' : preview?.archivedTasks.has(lane.taskId) ? 'archived'
             : preview?.changedTasks.has(lane.taskId) ? 'changed' : undefined;
           return (
@@ -851,6 +1000,7 @@ export function GraphCanvas({
               key={lane.taskId}
               className="tf-lane"
               data-focused={isFocused ? 'true' : 'false'}
+              data-collapsed={isCollapsed ? 'true' : 'false'}
               data-preview={lanePreview}
               style={{
                 left: lane.x,
@@ -859,8 +1009,32 @@ export function GraphCanvas({
                 height: lane.height,
               }}
             >
-              <div className="tf-lane-header" style={{ height: LANE_HEADER_HEIGHT }}>
-                <FolderClosed size={18} aria-hidden="true" />
+              <div
+                className="tf-lane-header"
+                style={{ height: LANE_HEADER_HEIGHT }}
+                onDoubleClick={(e) => {
+                  if (!canCollapseLane) return;
+                  if ((e.target as HTMLElement).closest('button, a, input, select')) return;
+                  e.stopPropagation();
+                  handleToggleTaskFold(lane.taskId);
+                }}
+              >
+                {canCollapseLane && (
+                  <button
+                    type="button"
+                    className="tf-icon-btn tf-lane-fold-btn"
+                    aria-expanded={!isCollapsed}
+                    aria-label={laneLabel}
+                    title={laneLabel}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleToggleTaskFold(lane.taskId);
+                    }}
+                  >
+                    {isCollapsed ? <ChevronRight size={15} aria-hidden="true" /> : <ChevronDown size={15} aria-hidden="true" />}
+                  </button>
+                )}
+                <FolderClosed size={17} aria-hidden="true" />
                 <span className="tf-lane-title tf-clamp-1" title={lane.title}>{lane.title}</span>
                 {lanePreview && (
                   <span className="tf-lane-preview">
@@ -868,7 +1042,20 @@ export function GraphCanvas({
                   </span>
                 )}
                 <span className="tf-lane-count tf-tabular">{lane.doneCount}/{lane.pointCount}</span>
-                {lane.description && <span className="tf-lane-count tf-clamp-1">· {lane.description}</span>}
+                {isCollapsed && (lane.treeCount ?? 0) > 1 && (
+                  <span className="tf-lane-count tf-tabular">· {tr('{0} 棵树', lane.treeCount!)}</span>
+                )}
+                {summary && signals && signals.length > 0 && (
+                  <span className="tf-lane-signals">
+                    {signals.map(({ field, tone, dot, label }) => (
+                      <span key={field} className="tf-lane-signal tf-tabular" data-tone={tone} title={tr(label, summary[field])}>
+                        <span className={`tf-dot ${dot}`} aria-hidden="true" />
+                        <span>{summary[field]}</span>
+                      </span>
+                    ))}
+                  </span>
+                )}
+                {!isCollapsed && lane.description && <span className="tf-lane-count tf-clamp-1">· {lane.description}</span>}
                 {!lane.isVirtual && (
                   <ArchiveTaskButton taskId={lane.taskId} title={lane.title} onArchive={onArchiveTask} />
                 )}
@@ -888,7 +1075,7 @@ export function GraphCanvas({
                 )}
               </div>
 
-              {lane.pointCount === 0 && (
+              {!isCollapsed && lane.pointCount === 0 && (
                 <div
                   style={{
                     flex: 1,
@@ -929,7 +1116,7 @@ export function GraphCanvas({
           {/* Keep base paths in stable DOM order; draw highlighted edges on top in a separate group. */}
           {(() => {
             const raised: ReactNode[] = [];
-            const base = layout.edges.map(({ edge, path, crossTaskReturn }) => {
+            const base = layout.edges.map(({ edge, path, crossTaskReturn, proxyFor }) => {
               if (crossTaskReturn) return null;
               // A dependency the plan removes keeps that look, even on the focused card's lineage.
               const removed = preview?.removed.has(edge.id) ?? false;
@@ -937,7 +1124,9 @@ export function GraphCanvas({
               const dimmed = !removed && focusLineage !== null && highlight === null;
               // The steps of one Task are the main line. What a Task takes from another stays quieter until asked for.
               const crossTask = layout.nodesById.get(edge.fromPointId)?.taskId !== layout.nodesById.get(edge.toPointId)?.taskId;
-              const baseOpacity = dimmed ? (isHoverFocus ? 0.16 : 0.42) : (crossTask ? 0.6 : 0.95);
+              const baseOpacity = dimmed
+                ? (isHoverFocus ? (proxyFor ? 0.12 : 0.16) : (proxyFor ? 0.34 : 0.42))
+                : (proxyFor ? 0.48 : crossTask ? 0.6 : 0.95);
 
               const haloStroke = crossTask ? 'var(--color-canvas)' : 'var(--color-lane)';
               if (highlight !== null) {
@@ -959,6 +1148,7 @@ export function GraphCanvas({
                       strokeLinecap="round"
                       markerEnd={highlight.marker}
                       opacity={highlight.opacity}
+                      {...(proxyFor && { strokeDasharray: '4 4' })}
                     />
                   </Fragment>,
                 );
@@ -974,6 +1164,7 @@ export function GraphCanvas({
                   strokeLinecap="round"
                   markerEnd="url(#tf-arrow-default)"
                   opacity={highlight !== null ? 0 : baseOpacity}
+                  {...(proxyFor && !preview?.added.has(edge.id) && !removed && { strokeDasharray: '4 4' })}
                   {...(preview?.added.has(edge.id) && { strokeDasharray: '6 4', strokeWidth: 2 })}
                   {...(removed && { strokeDasharray: '2 5', stroke: 'var(--color-danger)', markerEnd: undefined })}
                   style={{ transition: 'opacity 160ms ease' }}
@@ -1015,7 +1206,7 @@ export function GraphCanvas({
           const notDue = isFutureHumanGate(point, pointsById, edges);
           const statusMeta = getStatusPresentation(point.status, live, notDue);
           const selected = selectedPointId === point.id;
-          const model = pointModel(point, harnessesByKind.get(point.harness));
+          const model = models.get(point.id);
           const xReadCount = crossReadsByCaller.get(point.id)?.size ?? 0;
 
           const isActive = focusLineage?.activeId === point.id;
@@ -1048,15 +1239,59 @@ export function GraphCanvas({
           ].filter(Boolean).join(' · ');
           // The row of badges above a card fills the gap to the card before it, so a label there joins the row.
           const hasBadges = archivedInputs.has(point.id) || crossTaskReturns.inputs.has(point.id) || crossTaskReturns.outputs.has(point.id);
+          const foldSummary = node.foldSummary;
+          const hiddenCount = foldSummary?.total ?? 0;
+          const isFolded = hiddenCount > 0;
+          const collapsed = foldProjection.collapsedPointIds.has(point.id);
+          const foldLabel = foldSummary ? formatFoldSummaryTooltip(foldSummary)
+            : planned || !foldProjection.branches.has(point.id) ? null
+            : collapsed ? tr('展开后续探索点')
+            : hoveredPointId === point.id ? tr('折叠后续 {0} 个探索点', countDescendants(foldProjection, point.id))
+            : tr('折叠后续探索点');
+          const signal = foldSummary && foldSignals.find(({ field }) => foldSummary[field] > 0);
           const continueVisible = !planned && (hoveredPointId === point.id || selected);
 
           return (
             <div key={point.id} style={{ display: 'contents' }}>
+              {isFolded && (
+                <div
+                  className="tf-fold-deck"
+                  aria-hidden="true"
+                  data-hovered={hoveredPointId === point.id ? 'true' : 'false'}
+                  data-selected={selected ? 'true' : 'false'}
+                  data-dimmed={isDimmed ? 'true' : 'false'}
+                >
+                  {hiddenCount >= 2 && (
+                    <span
+                      className="tf-fold-sheet"
+                      data-layer="2"
+                      style={{
+                        left: node.x + 10,
+                        top: node.y + 6,
+                        width: node.width,
+                        height: node.height - 12,
+                      }}
+                    />
+                  )}
+                  <span
+                    className="tf-fold-sheet"
+                    data-layer="1"
+                    style={{
+                      left: node.x + 5,
+                      top: node.y + 3,
+                      width: node.width,
+                      height: node.height - 6,
+                    }}
+                  />
+                </div>
+              )}
+
               <button
                 type="button"
                 className="tf-node-card"
                 data-point-id={point.id}
                 data-status={notDue ? 'pending' : point.status}
+                data-folded={isFolded ? 'true' : undefined}
                 data-preview={planned ? 'new' : preview?.removed.has(point.id) ? 'removed' : preview?.changed.has(point.id) ? 'changed' : undefined}
                 data-preview-effect={effect}
                 data-effect-label={effectLabel || undefined}
@@ -1102,8 +1337,9 @@ export function GraphCanvas({
                     {point.lockedByHuman && (
                       <span className="tf-node-lock" title={tr('人工已锁定：AI 规划不会改写标题和意图与要求，不影响运行')}><LockKeyhole size={15} role="img" aria-label={tr('人工已锁定')} /></span>
                     )}
-                    <span className="tf-node-harness" title={`${getHarnessShortName(point.harness)} / ${model}`}>
-                      <span className="tf-node-model tf-clamp-1">{model}</span>
+                    <span className="tf-node-harness" title={[getHarnessShortName(point.harness), model?.text].filter(Boolean).join(' / ')}>
+                      <span className="tf-node-model tf-clamp-1">{model?.short}</span>
+                      {model?.effort && <span className="tf-node-effort tf-mono">{model.effort}</span>}
                       <HarnessIcon kind={point.harness} />
                     </span>
                   </span>
@@ -1170,31 +1406,69 @@ export function GraphCanvas({
                 );
               })()}
 
-              <button
-                type="button"
-                className="tf-node-continue-btn"
-                data-visible={continueVisible ? 'true' : 'false'}
-                style={{
-                  left: node.x + node.width - 10,
-                  top: node.y + node.height / 2 - 11,
-                }}
-                aria-label={tr('在「{0}」后续接探索点', point.title)}
-                title={tr('在此探索点后续接新探索点')}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onContinuePoint(point);
-                }}
-                onMouseEnter={() => setHoveredPointId(point.id)}
-                onMouseLeave={() =>
-                  setHoveredPointId((cur) => (cur === point.id ? null : cur))
-                }
-                onFocus={() => setHoveredPointId(point.id)}
-                onBlur={() =>
-                  setHoveredPointId((cur) => (cur === point.id ? null : cur))
-                }
-              >
-                <Plus size={13} />
-              </button>
+              {!isFolded && (
+                <button
+                  type="button"
+                  className="tf-node-continue-btn"
+                  data-visible={continueVisible ? 'true' : 'false'}
+                  style={{
+                    left: node.x + node.width - 10,
+                    top: node.y + node.height / 2 - 11,
+                  }}
+                  aria-label={tr('在「{0}」后续接探索点', point.title)}
+                  title={tr('在此探索点后续接新探索点')}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onContinuePoint(point);
+                  }}
+                  onMouseEnter={() => setHoveredPointId(point.id)}
+                  onMouseLeave={() =>
+                    setHoveredPointId((cur) => (cur === point.id ? null : cur))
+                  }
+                  onFocus={() => setHoveredPointId(point.id)}
+                  onBlur={() =>
+                    setHoveredPointId((cur) => (cur === point.id ? null : cur))
+                  }
+                >
+                  <Plus size={13} />
+                </button>
+              )}
+
+              {foldLabel && (
+                <button
+                  type="button"
+                  className={isFolded ? 'tf-fold-pill' : 'tf-fold-collapse-btn'}
+                  data-tone={signal?.tone}
+                  data-dimmed={isDimmed ? 'true' : 'false'}
+                  data-visible={hoveredPointId === point.id ? 'true' : 'false'}
+                  style={isFolded
+                    ? { left: node.x + node.width + 4, top: node.y + node.height / 2 }
+                    : { left: node.x + node.width - 10, top: node.y + node.height - 34 }}
+                  aria-expanded={!collapsed}
+                  aria-label={point.title + ' · ' + foldLabel}
+                  title={foldLabel}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleToggleNodeFold(point.id);
+                  }}
+                  onMouseEnter={() => setHoveredPointId(point.id)}
+                  onMouseLeave={() =>
+                    setHoveredPointId((cur) => (cur === point.id ? null : cur))
+                  }
+                  onFocus={() => setHoveredPointId(point.id)}
+                  onBlur={() =>
+                    setHoveredPointId((cur) => (cur === point.id ? null : cur))
+                  }
+                >
+                  {isFolded ? (
+                    <>
+                      {signal && <span className={`tf-dot ${signal.dot}`} aria-hidden="true" />}
+                      <span className="tf-fold-pill-count tf-tabular">+{hiddenCount}</span>
+                      <ChevronRight size={12} className="tf-fold-pill-chevron" aria-hidden="true" />
+                    </>
+                  ) : collapsed ? <ChevronRight size={12} aria-hidden="true" /> : <ChevronsLeft size={12} aria-hidden="true" />}
+                </button>
+              )}
             </div>
           );
         })}
@@ -1218,7 +1492,7 @@ export function GraphCanvas({
                 overflow: 'visible',
               }}
             >
-              {arcs.map(({ edge, path }) => {
+              {arcs.map(({ edge, path, proxyFor }) => {
                 const highlight = !preview?.removed.has(edge.id) && edgeHighlightStyle(edge, focusLineage);
                 if (!highlight) return null;
                 return (
@@ -1236,7 +1510,7 @@ export function GraphCanvas({
                       fill="none"
                       stroke={highlight.stroke}
                       strokeWidth={2.4}
-                      strokeDasharray="7 5"
+                      strokeDasharray={proxyFor ? '4 4' : '7 5'}
                       strokeLinecap="round"
                       markerEnd={highlight.marker}
                       opacity={Math.min(0.96, highlight.opacity)}
@@ -1270,6 +1544,25 @@ export function GraphCanvas({
         <button type="button" className="tf-btn" onClick={() => fitView('readable')} title={tr('回到适读大小 (85%+)')}>
           {tr('重置')}
         </button>
+        {(foldProjection.anyFoldable || foldProjection.collapsedTaskIds.size > 0) && (() => {
+          const showExpandAll = foldProjection.allTreesFolded || !foldProjection.anyFoldable || !layout.nodes.length;
+          return (
+            <>
+              <span className="tf-canvas-tools-sep" aria-hidden="true" />
+              <button
+                type="button"
+                className="tf-btn"
+                onClick={() => handleBulkFold(showExpandAll)}
+                title={showExpandAll ? tr('展开所有折叠的树与任务泳道') : tr('折叠所有任务内的树，仅保留每棵树的起点')}
+              >
+                {showExpandAll
+                  ? <UnfoldHorizontal size={15} aria-hidden="true" />
+                  : <FoldHorizontal size={15} aria-hidden="true" />}
+                <span>{showExpandAll ? tr('展开全部') : tr('折叠树')}</span>
+              </button>
+            </>
+          );
+        })()}
       </div>
     </div>
   );

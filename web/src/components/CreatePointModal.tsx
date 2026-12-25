@@ -6,12 +6,13 @@ import {
   type Point,
   type ReasoningEffort,
   type Task,
+  type TrifoldSettings,
 } from '../../../shared/types.ts';
 import { confirmAction } from '../lib/confirm.ts';
 import { tr } from '../lib/i18n.ts';
-import { defaultModelLabel, getHarnessDisplayName } from '../lib/layout.ts';
+import { getHarnessDisplayName } from '../lib/layout.ts';
 import { usePastedImages } from './PastedImages.tsx';
-import { PointEffort } from './PointEffort.tsx';
+import { EffortSelect, ModelSelect } from './ModelEffort.tsx';
 
 export const NEW_TASK_OPTION = '__new__';
 
@@ -22,7 +23,8 @@ export interface CreatePointDraft {
   title: string;
   prompt: string;
   harness?: HarnessKind;
-  model: string;
+  /** Null follows the settings, like the effort. */
+  model: string | null;
   effort: ReasoningEffort | null;
   dependsOn: string[];
   insertBefore: string[];
@@ -50,7 +52,7 @@ export function createInitialPointDraft(opts: {
     title: '',
     prompt: '',
     harness: continueFromPoint?.harness,
-    model: continueFromPoint?.model || 'default',
+    model: continueFromPoint?.model ?? null,
     effort: continueFromPoint?.effort ?? null,
     dependsOn: continueFromPoint ? [continueFromPoint.id] : [],
     insertBefore: [],
@@ -77,8 +79,7 @@ interface CreatePointModalProps {
   tasks: Task[];
   points: Point[];
   harnesses: HarnessStatus[];
-  defaultHarness?: HarnessKind;
-  defaultEffort?: ReasoningEffort;
+  settings?: TrifoldSettings;
   continueFromPoint?: Point | null;
   onUpdateDraft: (updater: (prev: CreatePointDraft) => CreatePointDraft) => void;
   onToggleMinimize: (minimized: boolean) => void;
@@ -116,8 +117,7 @@ export function CreatePointModal({
   tasks,
   points,
   harnesses,
-  defaultHarness,
-  defaultEffort = 'high',
+  settings,
   continueFromPoint = null,
   onUpdateDraft,
   onToggleMinimize,
@@ -240,9 +240,7 @@ export function CreatePointModal({
     : tasks.some((t) => t.id === draft.taskId)
       ? draft.taskId
       : (tasks[0]?.id ?? NEW_TASK_OPTION);
-  const harness = draft.harness ?? defaultHarness;
-  const model = draft.model;
-  const effort = draft.effort;
+  const harness = draft.harness ?? settings?.defaultHarness;
   const linkTab = draft.linkTab;
 
   const orderedPoints = useMemo(() => {
@@ -276,13 +274,13 @@ export function CreatePointModal({
   const creatingNewTask = tasks.length === 0 || resolvedTaskId === NEW_TASK_OPTION;
   // Never silently redirect a continuation or a paid shortcut after a health refresh.
   const harnessInfo = ready.find(h => h.kind === harness);
-  const availableModels = harnessInfo?.models.filter(m => m !== 'default') ?? [];
-  const useDefault = model === 'default';
-  const defaultId = harnessInfo?.defaultModel;
-  const validDefault = !defaultId || defaultId === 'default' || !availableModels.length || availableModels.includes(defaultId);
-  const validModel = useDefault ? validDefault : availableModels.includes(model);
+  const modelProps = {
+    harness: harnessInfo?.kind ?? 'codex', info: harnessInfo, settings, value: draft,
+    onChange: (change: Partial<Pick<CreatePointDraft, 'model' | 'effort'>>) =>
+      onUpdateDraft((prev) => ({ ...prev, harness: harnessInfo?.kind, ...change })),
+  };
   const manualOnly = ready.length === 0;
-  const validSelection = Boolean(harnessInfo) && validModel;
+  const validSelection = Boolean(harnessInfo);
   const canRunNow = validSelection && dependsOn.every((id) => pointsById.get(id)?.status === 'done');
   const images = usePastedImages([], '', [
     draft.images,
@@ -351,8 +349,8 @@ export function CreatePointModal({
         title: finalTitle,
         prompt: finalPrompt,
         harness,
-        model: manualOnly || useDefault ? null : model,
-        effort,
+        model: draft.model,
+        effort: draft.effort,
         dependsOn,
         insertBefore,
         autoRun,
@@ -552,19 +550,18 @@ export function CreatePointModal({
                     {harness && tr('绑定 {0}，可稍后更改。', getHarnessDisplayName(harness))}
                   </div>
                 ) : (
-                  <div style={{ display: 'flex', gap: 8 }}>
+                  <div className="tf-create-model">
                     <select
                       id="cp-harness"
                       className="tf-select"
                       aria-label={tr('执行器')}
-                      style={{ width: harnessInfo ? '40%' : '100%', minWidth: 0 }}
                       value={harnessInfo?.kind ?? ''}
                       onChange={(e) => {
                         const nextHarness = e.target.value as HarnessKind;
                         onUpdateDraft((prev) => ({
                           ...prev,
                           harness: nextHarness,
-                          model: 'default',
+                          model: null,
                           effort: null,
                         }));
                       }}
@@ -574,39 +571,17 @@ export function CreatePointModal({
                         <option key={kind} value={kind}>{getHarnessDisplayName(kind)}</option>
                       ))}
                     </select>
-                    {harnessInfo && (
-                      <select
-                        className="tf-select tf-mono"
-                        style={{ flex: 1, minWidth: 0 }}
-                        value={validModel ? model : ''}
-                        onChange={(e) => {
-                          const nextModel = e.target.value;
-                          onUpdateDraft((prev) => ({
-                            ...prev,
-                            harness: harnessInfo.kind,
-                            model: nextModel,
-                          }));
-                        }}
-                        disabled={!availableModels.length && validModel}
-                        aria-label={tr('模型')}
-                      >
-                        {!validModel && <option value="" disabled>{tr('请重新选择模型')}</option>}
-                        {validDefault && (
-                          <option value="default">{defaultModelLabel(harnessInfo.kind, harnessInfo, defaultEffort, effort)}</option>
-                        )}
-                        {availableModels.map((m) => (
-                          <option key={m} value={m}>{harnessInfo.modelLabels?.[m] ?? m}</option>
-                        ))}
-                      </select>
-                    )}
+                    {harnessInfo && <>
+                      <ModelSelect {...modelProps} label={tr('模型')} />
+                      <EffortSelect {...modelProps} label={tr('探索点思考强度')} className="tf-point-effort" />
+                    </>}
                   </div>
                 )}
-                {harnessInfo && (
-                  <PointEffort
-                    harness={harnessInfo.kind}
-                    value={effort}
-                    onChange={(nextEffort) => onUpdateDraft((prev) => ({ ...prev, effort: nextEffort }))}
-                  />
+                {harnessInfo && (draft.model || draft.effort) && (
+                  <button type="button" className="tf-btn tf-btn-sm tf-btn-ghost tf-model-reset"
+                    onClick={() => onUpdateDraft((prev) => ({ ...prev, model: null, effort: null }))}>
+                    {tr('恢复默认')}
+                  </button>
                 )}
               </div>
             </div>

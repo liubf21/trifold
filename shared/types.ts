@@ -14,20 +14,37 @@ export function supportsSeparateEffort(harness: HarnessKind): boolean {
   return harness !== 'cursor' && harness !== 'dsh';
 }
 
-export const REASONING_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
-export type ReasoningEffort = (typeof REASONING_EFFORTS)[number];
+/** Every level a model may offer, lowest first. `off`, `none` and `minimal` are real levels, not "no setting". */
+export const EFFORT_LEVELS = ['off', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
+export type ReasoningEffort = (typeof EFFORT_LEVELS)[number];
 
 export function isReasoningEffort(value: unknown): value is ReasoningEffort {
+  return (EFFORT_LEVELS as readonly unknown[]).includes(value);
+}
+
+/** The levels that can be set for all harnesses at once. */
+export const REASONING_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const satisfies readonly ReasoningEffort[];
+export type BulkEffort = (typeof REASONING_EFFORTS)[number];
+
+export function isBulkEffort(value: unknown): value is BulkEffort {
   return (REASONING_EFFORTS as readonly unknown[]).includes(value);
 }
+
+/** Cursor picks the model itself. A real choice, unlike `default`, which stands for whatever the CLI is set to. */
+export const CURSOR_AUTO = 'auto';
 
 export const PERMISSION_MODES = ['workspace-write', 'full-access'] as const;
 export type PermissionMode = (typeof PERMISSION_MODES)[number];
 
 export interface TrifoldSettings {
   defaultHarness: HarnessKind;
-  defaultEffort: ReasoningEffort;
+  /** The last level set for all harnesses at once. Older versions read it; what a run uses is in `defaultEfforts`. */
+  defaultEffort: BulkEffort;
   defaultModels: Partial<Record<HarnessKind, string>>;
+  /** Only the harnesses whose effort was set. The others follow their CLI. */
+  defaultEfforts: Partial<Record<HarnessKind, ReasoningEffort>>;
+  /** From older settings whose AGY model name holds its own effort: the effort of every other AGY model. */
+  agyOtherEffort?: ReasoningEffort;
   permissionMode: PermissionMode;
   /** Copied into new Goals unless explicitly overridden. */
   maxAutoSpawns: number;
@@ -202,6 +219,8 @@ export interface Point {
   lastRunId: string | null;
   spawnedByRunId: string | null;
   nativeSessionId: string | null;
+  /** Completed native turn/message, or null for a session-tail binding. */
+  nativeAnchorId: string | null;
   nativeSessionPath: string | null;
   /** Point version reflected in the native session, or null if unknown. */
   sessionVersion: number | null;
@@ -250,6 +269,7 @@ export const FRESH_REASONS = [
   'compaction_unverifiable',
   'session_conflict',
   'fork_unsupported',
+  'anchor_fork_unsupported',
 ] as const;
 
 export type FreshReason = (typeof FRESH_REASONS)[number];
@@ -283,7 +303,10 @@ export interface Run {
   upstreamVersions: Record<string, number>;
   goalId: string;
   harness: HarnessKind;
+  /** `default` and `native` are older records and imports whose model is not known. */
   model: string;
+  /** Effort the run was started with. Null when the model has none or it was not recorded. */
+  effort?: ReasoningEffort | null;
   mode: 'fresh' | 'resume';
   /** Strategy used at launch; unknown for legacy runs and native imports. */
   sessionStrategy?: SessionStrategy | null;
@@ -292,6 +315,7 @@ export interface Run {
   status: RunStatus;
   pid: number | null;
   nativeSessionId: string | null;
+  nativeAnchorId: string | null;
   nativeSessionPath: string | null;
   eventsPath: string;
   compiledPrompt: string;
@@ -320,6 +344,7 @@ export type SessionEventKind = (typeof SESSION_EVENT_KINDS)[number];
 
 export interface SessionEvent {
   index: number;
+  nativeId?: string;
   timestamp: string;
   kind: SessionEventKind;
   title: string;
@@ -392,7 +417,87 @@ export interface HarnessStatus {
   models: string[];
   /** Names to show instead of the IDs, when the CLI gives them. */
   modelLabels?: Record<string, string>;
+  /** Efforts of each model. An empty list means it has no effort setting; a missing model means not known. */
+  modelEfforts?: Record<string, ReasoningEffort[]>;
+  /** Effort each model uses when none is set, where the CLI says so. */
+  modelDefaultEfforts?: Record<string, ReasoningEffort>;
+  /** Model and effort the CLI itself is set to now, whatever Trifold's settings say. Absent when not known. */
+  currentModel?: string;
+  currentEffort?: ReasoningEffort;
   detail?: string;
+}
+
+/** Older AGY model names end in the effort, for example `model-low`. */
+export function agyModelEffort(model: string): ReasoningEffort | null {
+  return (/-(none|low|medium|high|xhigh|max)$/i.exec(model)?.[1].toLowerCase() as ReasoningEffort) ?? null;
+}
+
+/** The wanted level, or the next lower one the model has, or its lowest. */
+export function fitEffort(wanted: ReasoningEffort, levels: readonly ReasoningEffort[]): ReasoningEffort | null {
+  const rank = (effort: ReasoningEffort) => EFFORT_LEVELS.indexOf(effort);
+  const sorted = [...levels].sort((a, b) => rank(a) - rank(b));
+  return sorted.findLast(effort => rank(effort) <= rank(wanted)) ?? sorted[0] ?? null;
+}
+
+export interface ModelChoice {
+  /** Null when neither Trifold nor the CLI says which model it is. */
+  model: string | null;
+  /** Null when the model has no effort setting, or when it is not known. */
+  effort: ReasoningEffort | null;
+  /** Levels to offer. Empty when the model has no effort setting, null when not known. */
+  efforts: ReasoningEffort[] | null;
+}
+
+/**
+ * The model and effort a run uses, each taken from the first that names one: this run, the Point (only on its own
+ * harness), the settings, the CLI. For display and launch only: storing the result would turn it into an override.
+ */
+export function resolveModelChoice(
+  harness: HarnessKind,
+  status: HarnessStatus | undefined,
+  settings: Pick<TrifoldSettings, 'defaultModels' | 'defaultEfforts' | 'agyOtherEffort'> | undefined,
+  point?: Pick<Point, 'harness' | 'model' | 'effort'> | null,
+  run?: { model?: string | null; effort?: ReasoningEffort | null },
+): ModelChoice {
+  const split = (name: string | null | undefined): { model?: string; effort?: ReasoningEffort } => {
+    if (!name) return {};
+    const effort = harness === 'agy' ? agyModelEffort(name) : null;
+    if (!effort || status?.modelEfforts?.[name]) return { model: name };
+    const base = name.slice(0, name.lastIndexOf('-'));
+    // Without the CLI's list to confirm the shorter name, keep the one that was chosen.
+    return { model: status?.modelEfforts?.[base]?.includes(effort) ? base : name, effort };
+  };
+  const layers = [run, point?.harness === harness ? point : null,
+    { model: settings?.defaultModels[harness], effort: settings?.defaultEfforts[harness] }]
+    .map(layer => ({ ...split(layer?.model), set: layer?.effort }));
+  const current = split(status?.currentModel);
+  const source = layers.find(layer => layer.model);
+  const chosen = source?.model;
+  // An older `default` asks for the CLI's own model, past Trifold's settings.
+  const model = (chosen === 'default' ? undefined : chosen) ?? current.model ?? null;
+  const efforts = (model && status?.modelEfforts?.[model]) || null;
+  // Cursor's effort is part of the model's name, and DSH takes one only with a model: without them there is nothing to set.
+  if (efforts ? !efforts.length : harness === 'cursor' || (harness === 'dsh' && !model)) return { model, effort: null, efforts };
+  // Cursor and Claude Code keep an effort per model; the other CLIs have one for all.
+  const cliEffort = (harness !== 'cursor' && harness !== 'claude') || model === current.model ? status?.currentEffort ?? current.effort : undefined;
+  // An effort in a model's name belongs to that model, not to another one chosen over it.
+  const levelOf = (layer: typeof layers[number]) => layer.set ?? (layer === source ? layer.effort : undefined);
+  const wanted = layers.map(levelOf).find(Boolean) ?? (harness === 'agy' ? settings?.agyOtherEffort : undefined) ?? cliEffort
+    ?? (model ? status?.modelDefaultEfforts?.[model] : undefined) ?? 'high';
+  // Codex and AGY refuse a run at `max` on a model without it, so ask for that only when the model is known to have it.
+  const levels = efforts ?? (harness === 'codex' || harness === 'agy' ? EFFORT_LEVELS.filter(level => level !== 'max') : EFFORT_LEVELS);
+  return { model, effort: fitEffort(wanted, levels), efforts };
+}
+
+/** What each harness would use now with one level set for all, to compare with. Those whose model has no effort setting are left out. */
+export function effortForAll(
+  level: BulkEffort, statuses: readonly HarnessStatus[], settings: Pick<TrifoldSettings, 'defaultModels'>,
+): Partial<Record<HarnessKind, ReasoningEffort>> {
+  return Object.fromEntries(HARNESSES.flatMap(harness => {
+    const { effort } = resolveModelChoice(harness, statuses.find(s => s.kind === harness),
+      { defaultModels: settings.defaultModels, defaultEfforts: { [harness]: level } });
+    return effort ? [[harness, effort]] : [];
+  }));
 }
 
 export interface OrganizeSessionItem {
@@ -405,6 +510,7 @@ export interface OrganizeSessionItem {
 
 export interface NativeSessionSummary extends OrganizeSessionItem {
   title: string;
+  turnCount?: number;
   updatedAt: string;
   sizeBytes?: number;
   startedAt?: string;
@@ -493,6 +599,8 @@ export type GraphPatchOp =
       harness?: HarnessKind;
       model?: string;
       effort?: ReasoningEffort | null;
+      /** Why the planner suggests this effort, for the preview only. Never stored. An effort without one was set by a person. */
+      effortReason?: string;
       dependsOn?: string[];
     }
   | {
@@ -583,6 +691,7 @@ export interface PointContextPlan {
   inheritFromPointId: string | null;
   inheritFromTitle: string | null;
   inheritNativeSessionId: string | null;
+  inheritNativeAnchorId?: string | null;
   kvCacheReuse: boolean;
   kvCacheAttempted?: boolean;
   hasSelfSyncDelta?: boolean;

@@ -248,13 +248,13 @@ const inheritedPoint = run => (inherits(run) && facts(run)?.inheritedFrom) || nu
 // AGY stamps whole seconds.
 const begins = run => run.harness === 'agy' ? Math.floor(time(run.startedAt) / 1000) * 1000 : time(run.startedAt);
 
+const earlierThan = (run, list) => (list ?? []).filter(r => r !== run && r.harness === run.harness && r.nativeSessionId &&
+  time(r.startedAt) <= time(run.startedAt) && !(time(r.endedAt) > time(run.startedAt)))
+  .sort((a, b) => time(a.endedAt ?? a.startedAt) - time(b.endedAt ?? b.startedAt));
+/** The Run of the upstream that a fork started from. */
+const forkedRun = memo(run => run.sessionStrategy === 'fork_upstream' ? earlierThan(run, runsOf.get(inheritedPoint(run))).at(-1) : undefined);
 /** Other Runs, of any Point, in the session this Run continues or forks that started before it, by the time they ended. */
-const earlierInSession = memo(run => {
-  const earlier = list => (list ?? []).filter(r => r !== run && r.harness === run.harness && r.nativeSessionId && time(r.startedAt) <= time(run.startedAt) &&
-    !(time(r.endedAt) > time(run.startedAt))).sort((a, b) => time(a.endedAt ?? a.startedAt) - time(b.endedAt ?? b.startedAt));
-  const session = run.sessionStrategy === 'fork_upstream' ? earlier(runsOf.get(inheritedPoint(run))).at(-1)?.nativeSessionId : run.nativeSessionId;
-  return earlier(runsIn.get(session));
-});
+const earlierInSession = memo(run => earlierThan(run, runsIn.get(run.sessionStrategy === 'fork_upstream' ? forkedRun(run)?.nativeSessionId : run.nativeSessionId)));
 
 /**
  * The requests of a session itself. A Codex fork can copy the counts of the session it came from, under new times. A copy is
@@ -295,6 +295,11 @@ function requestBefore(run) {
   const i = list.findLastIndex(r => forked ? r.at <= time(run.startedAt) : r.at < begins(run));
   // An undated line right after it could have been the last one.
   if (i < 0 || list[i].context === null || Number.isNaN(list[i + 1]?.at)) return null;
+  // With a recorded turn (`nativeAnchorId`) a fork starts there, not at the end of a session that went on after it. Imported
+  // turns are all dated when they were imported.
+  const origin = forkedRun(run);
+  if (origin?.nativeAnchorId && (list[i].at > time(origin.endedAt) ||
+    earlier.some(r => r.model === 'native' && r.nativeAnchorId !== origin.nativeAnchorId && begins(r) >= begins(origin)))) return null;
   // A later Run can have sent a request that left no record, and so can one that was cut off after this request.
   return earlier.some(r => !silent(r) && (begins(r) > list[i].at || (r.status !== 'done' && !(time(r.endedAt) < list[i].at)))) ? null : list[i];
 }

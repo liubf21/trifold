@@ -1,18 +1,19 @@
 import { tr } from './i18n.ts';
 import { isActiveHumanGate } from '../../../shared/human-gate.ts';
-import { HARNESS_NAMES } from '../../../shared/types.ts';
+import { agyModelEffort, CURSOR_AUTO, HARNESS_NAMES } from '../../../shared/types.ts';
 import type {
   CrossReadRecord,
   Edge,
   HarnessKind,
   HarnessStatus,
-  ReasoningEffort,
   Point,
   PointStatus,
+  Run,
   Task,
 } from '../../../shared/types.ts';
 
 import { routeEdges } from './edges.ts';
+import type { FoldSummary, GraphFoldProjection } from './graph-fold.ts';
 
 export const NODE_WIDTH = 250;
 export const NODE_HEIGHT = 122;
@@ -21,6 +22,7 @@ export const ROW_GAP = 25;
 export const LANE_PADDING_X = 24;
 export const LANE_PADDING_TOP = 64;
 export const LANE_HEADER_HEIGHT = 44;
+export const COLLAPSED_LANE_WIDTH = 560;
 export const BADGE_CLEARANCE = 23;
 export const LANE_PADDING_BOTTOM = 24;
 export const LANE_GAP = 21;
@@ -28,6 +30,8 @@ export const CANVAS_PAD = 22;
 
 export interface LayoutNode {
   point: Point;
+  /** Present only on a deck, counting its hidden descendants, not the card itself. */
+  foldSummary?: FoldSummary;
   taskId: string;
   col: number;
   rowInCol: number;
@@ -48,12 +52,17 @@ export interface LayoutLane {
   height: number;
   pointCount: number;
   doneCount: number;
+  collapsed?: boolean;
+  treeCount?: number;
+  foldSummary?: FoldSummary;
 }
 
 export interface LayoutEdge {
   edge: Edge;
   path: string;
   crossReadCount: number;
+  /** The real dependency behind a projected link. Navigation must use its endpoints. */
+  proxyFor?: Edge;
   /** Cross-Task edge whose target lies in the same or an earlier column; collapsed into a badge until focused. */
   crossTaskReturn?: boolean;
 }
@@ -94,7 +103,7 @@ export interface FocusLineage {
  * Honest liveness from observation: a stored 'running' status without an
  * observed live run ID is never animated as active execution.
  */
-export function isPointLive(point: Point, liveRunIds: string[]): boolean {
+export function isPointLive(point: Point, liveRunIds: readonly string[]): boolean {
   return Boolean(point.activeRunId && liveRunIds.includes(point.activeRunId));
 }
 
@@ -197,28 +206,30 @@ export function getHarnessDisplayName(harness: HarnessKind): string {
   return harness === 'agy' ? 'AGY' : HARNESS_NAMES[harness];
 }
 
-/** Names the model a Point without one will use, when the harness reports it, and says so when it does not. */
-export function defaultModelLabel(
-  kind: HarnessKind, info: HarnessStatus | undefined, effort: ReasoningEffort, preference: ReasoningEffort | null = null,
-) {
-  if (kind === 'dsh') return tr('由 dsh 配置');
-  const model = info?.defaultModel;
-  if (kind === 'cursor') return model || tr('自动（CLI 默认）');
-  const label = model && (info.modelLabels?.[model] ?? model);
-  // The level asked for may not be the one the model ends up using, so do not name it here.
-  if (preference) return label ? tr('{0}（默认）', label) : tr('默认模型');
-  const used = info?.defaultEffort ?? effort;
-  return label
-    ? tr('默认 · {0} ({1})', label, used)
-    : tr('默认 ({0}) · 模型由 {1} 决定', used, getHarnessShortName(kind));
+export function modelName(info: HarnessStatus | undefined, model: string): string {
+  return info?.modelLabels?.[model] ?? (info?.kind === 'cursor' && model === CURSOR_AUTO ? 'Auto' : model);
 }
 
-/** The short form for a card: never a guess. */
-export function pointModel(point: Point, info: HarnessStatus | undefined) {
-  const model = point.model || info?.defaultModel;
-  if (!model) return tr('默认模型');
-  const name = info?.modelLabels?.[model] ?? model;
-  return point.model ? name : tr('{0}（默认）', name);
+/** What a Run recorded about its model: null for what it did not, never what the settings say now. */
+export function runModel(run: Run, info: HarnessStatus | undefined) {
+  if (run.model === 'default' || run.model === 'native') return { model: null, effort: run.effort ?? null, fixed: false };
+  // Older AGY runs recorded the effort as the end of the model's name.
+  const inName = run.harness === 'agy' && !run.effort && !info?.modelEfforts?.[run.model] ? agyModelEffort(run.model) : null;
+  const base = inName ? run.model.slice(0, -inName.length - 1) : run.model;
+  const split = inName && info?.modelEfforts?.[base];
+  const model = split ? base : run.model;
+  return {
+    model: modelName(info, model),
+    effort: run.effort ?? inName,
+    /** The model has no effort setting, so there was nothing to record. */
+    fixed: info?.modelEfforts?.[model]?.length === 0,
+  };
+}
+
+export function runModelText(run: Run, info: HarnessStatus | undefined): string {
+  const { model, effort, fixed } = runModel(run, info);
+  if (!model && !effort) return tr('未记录');
+  return [model ?? tr('模型未记录'), effort ?? (fixed ? null : tr('强度未记录'))].filter(Boolean).join(' · ');
 }
 
 /**
@@ -447,6 +458,10 @@ function buildCrossReadArcPath(from: LayoutNode, to: LayoutNode): {
   };
 }
 
+export function comparePointOrder(a: Point, b: Point): number {
+  return a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id);
+}
+
 /**
  * Deterministic topological layered DAG layout grouped into Task swimlanes.
  */
@@ -456,25 +471,14 @@ export function computeGraphLayout(
   edges: Edge[],
   crossReads: CrossReadRecord[],
   archivedInputs: ReadonlyMap<string, Point[]>,
+  foldProjection?: GraphFoldProjection,
 ): GraphLayout {
   const sortedTasks = [...tasks].sort((a, b) => {
     if (a.position !== b.position) return a.position - b.position;
     return a.createdAt.localeCompare(b.createdAt);
   });
 
-  const taskRank = new Map<string, number>();
-  sortedTasks.forEach((t, idx) => taskRank.set(t.id, idx));
-
   const pointById = new Map(points.map((p) => [p.id, p]));
-  const deterministicCompare = (a: Point, b: Point): number => {
-    const ra = taskRank.get(a.taskId) ?? Number.MAX_SAFE_INTEGER;
-    const rb = taskRank.get(b.taskId) ?? Number.MAX_SAFE_INTEGER;
-    if (ra !== rb) return ra - rb;
-    const timeCmp = a.createdAt.localeCompare(b.createdAt);
-    if (timeCmp !== 0) return timeCmp;
-    return a.id.localeCompare(b.id);
-  };
-
   const seenEdgePairs = new Set<string>();
   const uniqueEdges: Edge[] = [];
   for (const e of edges) {
@@ -509,7 +513,7 @@ export function computeGraphLayout(
   const bucketByTaskId = new Map(laneBuckets.map((b) => [b.taskId, b]));
   const orphanPoints: Point[] = [];
 
-  for (const p of [...points].sort(deterministicCompare)) {
+  for (const p of points) {
     const bucket = bucketByTaskId.get(p.taskId);
     if (bucket) bucket.points.push(p);
     else orphanPoints.push(p);
@@ -525,27 +529,62 @@ export function computeGraphLayout(
     });
   }
 
+  // Keep full-lane totals (including the virtual bucket), but lay out only visible cards.
+  const visibleBuckets = laneBuckets.map(bucket => {
+    const summary = foldProjection?.taskFoldSummaries.get(bucket.taskId);
+    const visible = foldProjection ? bucket.points.filter(p => foldProjection.visiblePointIds.has(p.id)) : bucket.points;
+    return {
+      ...bucket,
+      points: visible.sort(comparePointOrder),
+      pointCount: summary?.total ?? bucket.points.length,
+      doneCount: summary?.done ?? bucket.points.filter(p => p.status === 'done').length,
+      summary,
+    };
+  });
+
   // Index each point's assigned bucket key so in-Task edges can be grouped in O(E).
   const bucketKeyByPointId = new Map<string, string>();
-  for (const bucket of laneBuckets) {
+  for (const bucket of visibleBuckets) {
     for (const p of bucket.points) {
       bucketKeyByPointId.set(p.id, bucket.taskId);
     }
   }
+  const representatives = foldProjection?.hiddenRepresentativeByPointId;
+  const proxyPairs = new Set<string>();
+  const projectedEdges: { edge: Edge; proxyFor?: Edge }[] = [];
   const inLaneEdgesByBucket = new Map<string, Edge[]>();
-  for (const e of uniqueEdges) {
-    const fromBucket = bucketKeyByPointId.get(e.fromPointId);
-    if (!fromBucket || fromBucket !== bucketKeyByPointId.get(e.toPointId)) continue;
-    const list = inLaneEdgesByBucket.get(fromBucket);
-    if (list) list.push(e);
-    else inLaneEdgesByBucket.set(fromBucket, [e]);
+  for (const original of uniqueEdges) {
+    const fromPointId = representatives?.get(original.fromPointId) ?? original.fromPointId;
+    const toPointId = representatives?.get(original.toPointId) ?? original.toPointId;
+    const fromBucket = bucketKeyByPointId.get(fromPointId);
+    const toBucket = bucketKeyByPointId.get(toPointId);
+    if (!fromBucket || !toBucket) continue;
+    const sameBucket = fromBucket === toBucket;
+    const proxied = fromPointId !== original.fromPointId || toPointId !== original.toPointId;
+    if (proxied) {
+      const toProxied = toPointId !== original.toPointId;
+      const pair = `${fromPointId}=>${toPointId}`;
+      // Within a Task, project only hidden inputs feeding a visible join; never project into a folded target.
+      // A real link always wins. Keep proxies out of seenEdgePairs: they cannot turn a read into a linked one.
+      if (fromPointId === toPointId || (sameBucket && toProxied) || seenEdgePairs.has(pair) || proxyPairs.has(pair)) {
+        continue;
+      }
+      proxyPairs.add(pair);
+    }
+    const edge = proxied ? { ...original, fromPointId, toPointId } : original;
+    projectedEdges.push({ edge, proxyFor: proxied ? original : undefined });
+    if (sameBucket) {
+      const list = inLaneEdgesByBucket.get(fromBucket);
+      if (list) list.push(edge);
+      else inLaneEdgesByBucket.set(fromBucket, [edge]);
+    }
   }
 
   // Compute each Task's columns and rows independently on a strict integer grid.
   // Cross-Task edges do not push a lane right; backward/same-column cross-Task edges are allowed.
   const depth = new Map<string, number>();
   let maxCol = 0;
-  const lanePlans = laneBuckets.map((bucket) => {
+  const lanePlans = visibleBuckets.map((bucket) => {
     const inDegree = new Map<string, number>();
     const outgoing = new Map<string, string[]>();
     const incoming = new Map<string, string[]>();
@@ -560,7 +599,7 @@ export function computeGraphLayout(
       inDegree.set(e.toPointId, (inDegree.get(e.toPointId) ?? 0) + 1);
     }
 
-    // Kahn's topological order breaking ties by creation order (deterministicCompare),
+    // Kahn's topological order breaking ties by creation order (comparePointOrder),
     // so appending a newer node never shifts already-placed nodes' rows.
     const ready = bucket.points.filter((p) => (inDegree.get(p.id) ?? 0) === 0);
     for (const p of ready) depth.set(p.id, 0);
@@ -570,7 +609,7 @@ export function computeGraphLayout(
     while (ready.length > 0) {
       let bestIdx = 0;
       for (let i = 1; i < ready.length; i++) {
-        if (deterministicCompare(ready[i]!, ready[bestIdx]!) < 0) bestIdx = i;
+        if (comparePointOrder(ready[i]!, ready[bestIdx]!) < 0) bestIdx = i;
       }
       const cur = ready.splice(bestIdx, 1)[0]!;
       if (visited.has(cur.id)) continue;
@@ -671,8 +710,11 @@ export function computeGraphLayout(
       bucket.points.length === 0
         ? 64
         : rowCount * NODE_HEIGHT + Math.max(0, rowCount - 1) * ROW_GAP;
-    const laneHeight = LANE_PADDING_TOP + contentHeight + LANE_PADDING_BOTTOM;
-    const laneWidth = columnX[laneMaxCol]! - CANVAS_PAD + NODE_WIDTH + LANE_PADDING_X;
+    const collapsed = foldProjection?.collapsedTaskIds.has(bucket.taskId);
+    const laneHeight = collapsed ? LANE_HEADER_HEIGHT : LANE_PADDING_TOP + contentHeight + LANE_PADDING_BOTTOM;
+    const gridWidth = columnX[laneMaxCol]! - CANVAS_PAD + NODE_WIDTH + LANE_PADDING_X;
+    const laneWidth = collapsed ? Math.max(COLLAPSED_LANE_WIDTH, gridWidth) : gridWidth;
+    maxLaneWidth = Math.max(maxLaneWidth, laneWidth);
     const laneY = cursorY;
     cursorY += laneHeight + LANE_GAP;
 
@@ -685,8 +727,9 @@ export function computeGraphLayout(
       y: laneY,
       width: laneWidth,
       height: laneHeight,
-      pointCount: bucket.points.length,
-      doneCount: bucket.points.filter((p) => p.status === 'done').length,
+      pointCount: bucket.pointCount,
+      doneCount: bucket.doneCount,
+      ...(collapsed && { collapsed, treeCount: foldProjection?.treeCountByTask.get(bucket.taskId), foldSummary: bucket.summary }),
     });
 
     const orderedNodes = [...bucket.points].sort((a, b) => {
@@ -697,8 +740,10 @@ export function computeGraphLayout(
     for (const point of orderedNodes) {
       const col = depth.get(point.id) ?? 0;
       const row = rowByPoint.get(point.id) ?? 0;
+      const foldSummary = foldProjection?.nodeFoldSummaries.get(point.id);
       const node: LayoutNode = {
         point,
+        ...(foldSummary && { foldSummary }),
         taskId: bucket.taskId,
         col,
         rowInCol: row,
@@ -727,11 +772,13 @@ export function computeGraphLayout(
 
   // ONE crisp structural edge per linked (fromPointId, toPointId) pair
   const layoutEdges: LayoutEdge[] = [];
-  const links = uniqueEdges.flatMap(edge => {
-    const from = nodesById.get(edge.fromPointId);
-    const to = nodesById.get(edge.toPointId);
-    return from && to ? [{ id: edge.id, edge, from, to }] : [];
-  });
+  const links = projectedEdges.map(({ edge, proxyFor }) => ({
+    id: edge.id,
+    edge,
+    from: nodesById.get(edge.fromPointId)!,
+    to: nodesById.get(edge.toPointId)!,
+    proxyFor,
+  }));
   const badgedNodeIds = new Set<string>(archivedInputs.keys());
   for (const { from, to } of links) {
     if (from.taskId !== to.taskId && to.col <= from.col) {
@@ -746,14 +793,15 @@ export function computeGraphLayout(
     columnX,
     badgedNodeIds.size ? badgedNodeIds : undefined,
   );
-  for (const { edge, from, to } of links) {
+  for (const { edge, from, to, proxyFor } of links) {
     const pairKey = `${edge.fromPointId}=>${edge.toPointId}`;
     const routed = routes.get(edge.id);
     const crossTaskReturn = !routed && from.taskId !== to.taskId;
     layoutEdges.push({
       edge,
       path: routed ?? (crossTaskReturn ? buildCrossTaskReturnArc(from, to) : buildEdgePath(from, to)),
-      crossReadCount: crossByPair.get(pairKey)?.length ?? 0,
+      crossReadCount: proxyFor ? 0 : crossByPair.get(pairKey)?.length ?? 0,
+      ...(proxyFor && { proxyFor }),
       ...(crossTaskReturn ? { crossTaskReturn: true } : {}),
     });
   }

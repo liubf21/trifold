@@ -1,11 +1,14 @@
 import { execFile, spawn, spawnSync } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
-import { accessSync, constants, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
-import { homedir } from 'node:os';
+import {
+  accessSync, constants, copyFileSync, chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync,
+  rmSync, statSync, symlinkSync,
+} from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import pkg from '../../../package.json' with { type: 'json' };
 import type { HarnessDetectionOptions } from '../../../shared/interfaces.ts';
-import { HARNESSES, REASONING_EFFORTS, supportsSeparateEffort } from '../../../shared/types.ts';
+import { agyModelEffort, CURSOR_AUTO, EFFORT_LEVELS, HARNESSES, isReasoningEffort, resolveModelChoice } from '../../../shared/types.ts';
 import type { HarnessKind, HarnessStatus, ReasoningEffort, TrifoldSettings } from '../../../shared/types.ts';
 
 export interface ResolveBinOptions {
@@ -401,6 +404,63 @@ function cursorConfigDir(cwd: string): string {
   return resolve(cwd, dir);
 }
 
+const cursorRunConfigs = (dataDir: string) => join(dataDir, 'cursor-config');
+/** Written into a run's config directory once its worker has started. */
+export const CURSOR_RUN_PID = 'trifold.pid';
+
+/** Removes the config directories of Cursor runs that a crash or a kill left behind. */
+export function sweepCursorConfigs(dataDir: string): void {
+  let names: string[];
+  try { names = readdirSync(cursorRunConfigs(dataDir)); } catch { return; }
+  for (const name of names) {
+    const dir = join(cursorRunConfigs(dataDir), name);
+    try {
+      let pid = 0;
+      try { pid = Number(readFileSync(join(dir, CURSOR_RUN_PID), 'utf8')); } catch { /* Not started yet, or never. */ }
+      if (pid > 1) {
+        // A worker can outlive a crashed server. EPERM: something with this ID still runs.
+        try { process.kill(HOST_PLATFORM === 'win32' ? pid : -pid, 0); continue; }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') continue; }
+      } else if (Date.now() - statSync(dir).mtimeMs < 60_000) continue;
+      rmSync(dir, { recursive: true, force: true });
+    } catch (error) { console.warn('Cannot remove a Cursor run configuration', error); }
+  }
+}
+
+/**
+ * Cursor saves the model of every run as the user's own choice in cli-config.json. Give each run a directory with a copy
+ * of that file, and links to everything else there: resuming needs the real `chats`. Login, workspace trust and
+ * sandbox.json do not depend on this directory. It lies in the data directory because commands in Cursor's sandbox can
+ * write to the system's temporary one, and the copy holds the approval settings.
+ */
+export function createCursorConfig(cwd: string, dataDir: string): string {
+  sweepCursorConfigs(dataDir);
+  const source = cursorConfigDir(cwd);
+  mkdirSync(join(source, 'chats'), { recursive: true });
+  mkdirSync(cursorRunConfigs(dataDir), { recursive: true, mode: 0o700 });
+  const dir = mkdtempSync(join(cursorRunConfigs(dataDir), 'run-'));
+  try {
+    for (const name of readdirSync(source)) {
+      const from = join(source, name), to = join(dir, name);
+      if (name === 'cli-config.json') {
+        copyFileSync(from, to);
+        chmodSync(to, 0o600);
+      } else if (!name.startsWith('cli-config.json') && name !== CURSOR_RUN_PID) { // Not its lock or temporary files, nor a file written here later.
+        try { symlinkSync(from, to, 'junction'); }
+        catch (error) {
+          // Windows allows links to files only with a privilege.
+          if (HOST_PLATFORM !== 'win32' || !statSync(from).isFile()) throw error;
+          copyFileSync(from, to);
+        }
+      }
+    }
+    return dir;
+  } catch (error) {
+    rmSync(dir, { recursive: true, force: true });
+    throw error;
+  }
+}
+
 function cursorSandboxPaths(cwd: string, configDir: string): string[] {
   return [...new Set([
     join(homedir(), '.cursor', 'sandbox.json'),
@@ -438,8 +498,7 @@ function isWithinWorkspace(realWorkspace: string, candidate: string): boolean {
 }
 
 // Cursor treats Run Everything as unsandboxed even with --sandbox enabled, and merges per-user and per-repo sandbox.json.
-export function cursorSandboxError(cwd: string): string | undefined {
-  const dir = cursorConfigDir(cwd);
+export function cursorSandboxError(cwd: string, dir = cursorConfigDir(cwd)): string | undefined {
   try {
     const config: unknown = JSON.parse(readFileSync(join(dir, 'cli-config.json'), 'utf8'));
     if (!config || typeof config !== 'object' || Array.isArray(config)) {
@@ -498,10 +557,21 @@ export function resolveHarnessBin(kind: HarnessKind): string | null {
 
 interface KnownModels {
   models: string[];
-  defaultModel: string;
-  efforts: Record<string, ReasoningEffort[]>;
   labels: Record<string, string>;
+  /** Of each model. Empty: it has no effort setting. Missing: not known. */
+  efforts: Record<string, ReasoningEffort[]>;
+  defaultEfforts?: Record<string, ReasoningEffort>;
+  /** What the CLI itself is set to. */
+  currentModel?: string;
+  currentEffort?: ReasoningEffort;
+  /** Cursor's full name for each model and effort; the key is empty for a model without one. */
+  cursorNames?: Record<string, Partial<Record<ReasoningEffort | '', string>>>;
+  /** DSH names a model together with its provider. */
+  dshProvider?: string;
 }
+
+const noModels = (): KnownModels => ({ models: [], labels: {}, efforts: {} });
+const effortOf = (value: unknown) => isReasoningEffort(value) ? value : undefined;
 
 export const codexHome = () => process.env.CODEX_HOME?.trim() || join(homedir(), '.codex');
 
@@ -510,29 +580,30 @@ export function discoverCodexModels(
 ): KnownModels {
   const found: string[] = [];
   const efforts: KnownModels['efforts'] = {};
+  const defaultEfforts: Record<string, ReasoningEffort> = {};
   const labels: KnownModels['labels'] = {};
   const add = (value: unknown) => {
     if (typeof value !== 'string') return;
     const modelId = value.trim();
     if (modelId && !found.includes(modelId)) found.push(modelId);
   };
-  let defaultModel = '';
+  // What the top level and each profile set. Only the top level and the profile it names are in effect.
+  const sections = new Map<string, Record<string, string>>();
   try {
     const content = readFileSync(join(home, 'config.toml'), 'utf8');
-    let inTopLevel = true;
+    let section = '';
     for (const rawLine of content.split('\n')) {
       const line = rawLine.trim();
       if (!line || line.startsWith('#')) continue;
       if (line.startsWith('[')) {
-        inTopLevel = false;
+        section = line.replace(/\s*#.*$/, '').replace(/["'\s]/g, '');
         continue;
       }
-      const match = line.match(/^model\s*=\s*(["'])(.*?)\1/);
-      if (match) {
-        const modelId = match[2].trim();
-        add(modelId);
-        if (inTopLevel && !defaultModel) defaultModel = modelId;
-      }
+      const [, key, , value] = /^(model|model_reasoning_effort|profile)\s*=\s*(["'])(.*?)\2/.exec(line) ?? [];
+      if (!key) continue;
+      if (!sections.has(section)) sections.set(section, {});
+      sections.get(section)![key] ??= value.trim();
+      if (key === 'model') add(value);
     }
   } catch { /* Missing or unreadable local config.toml; fall back cleanly to harness default. */ }
   try {
@@ -543,8 +614,10 @@ export function discoverCodexModels(
         if (typeof item?.slug !== 'string' || !Array.isArray(item.supported_reasoning_levels)) continue;
         const listed = item.supported_reasoning_levels.map((level: { effort?: unknown } | null) => level?.effort);
         // Codex also lists modes such as task delegation here. Those are not reasoning depths.
-        const known = REASONING_EFFORTS.filter(effort => listed.includes(effort));
+        const known = EFFORT_LEVELS.filter(effort => listed.includes(effort));
         if (known.length) efforts[item.slug] = known;
+        const own = effortOf(item.default_reasoning_level);
+        if (own) defaultEfforts[item.slug] = own;
       }
       const listed = parsed.models
         .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object')
@@ -560,37 +633,10 @@ export function discoverCodexModels(
       }
     }
   } catch { /* Missing or unreadable local models_cache.json; keep config.toml models. */ }
-  return { models: found, defaultModel: defaultModel || found[0] || '', efforts, labels };
-}
-
-/** AGY puts the effort in most model names, for example `model-low`. */
-export function agyModelEffort(model: string): ReasoningEffort | 'none' | null {
-  return (/-(none|low|medium|high|xhigh|max)$/i.exec(model)?.[1].toLowerCase() as ReasoningEffort | 'none') ?? null;
-}
-
-export function supportedEfforts(harness: HarnessKind, model: string, known?: KnownModels): ReasoningEffort[] {
-  if (!supportsSeparateEffort(harness)) return [];
-  if (harness === 'agy') {
-    const fixed = agyModelEffort(model);
-    // AGY does not list efforts for other models, and it refuses a run with an unsupported one.
-    return REASONING_EFFORTS.filter(effort => fixed ? effort === fixed : effort !== 'max');
-  }
-  if (harness === 'claude') {
-    // Claude Code lowers an unsupported level itself, so an unknown model can take any.
-    return (known ?? detectCache.get('claude')?.raw.known)?.efforts[model] ?? [...REASONING_EFFORTS];
-  }
-  const { efforts, defaultModel } = known ?? discoverCodexModels();
-  return efforts[!model || model === 'default' ? defaultModel : model]
-    ?? REASONING_EFFORTS.filter(effort => effort !== 'max');
-}
-
-/** The default effort is one setting for all models: use it, or the nearest level the model supports. */
-export function resolveEffort(
-  harness: HarnessKind, model: string, wanted: ReasoningEffort, known?: KnownModels,
-): ReasoningEffort {
-  const supported = supportedEfforts(harness, model, known);
-  const rank = REASONING_EFFORTS.indexOf(wanted);
-  return supported.findLast(effort => REASONING_EFFORTS.indexOf(effort) <= rank) ?? supported[0] ?? wanted;
+  const top = sections.get('');
+  const active = { ...top, ...(top?.profile ? sections.get(`[profiles.${top.profile}]`) : undefined) };
+  // Without a model there, Codex picks one itself. The first of the list would only be a guess.
+  return { models: found, labels, efforts, defaultEfforts, currentModel: active.model || undefined, currentEffort: effortOf(active.model_reasoning_effort) };
 }
 
 // Standard npm cmd-shim wrappers forward %* directly to a Node JS entry or a bundled .exe
@@ -709,7 +755,9 @@ export function runCli(
   bin: string,
   args: string[],
   timeout: number,
-  { input, stdoutOnly, maxBuffer = 16 * 1024 * 1024 }: { input?: string; stdoutOnly?: boolean; maxBuffer?: number } = {},
+  { input, stdoutOnly, anyExit, probeHome, maxBuffer = 16 * 1024 * 1024 }: {
+    input?: string; stdoutOnly?: boolean; anyExit?: boolean; probeHome?: string; maxBuffer?: number;
+  } = {},
 ): Promise<string> {
   return new Promise((res, rej) => {
     let launch;
@@ -730,13 +778,19 @@ export function runCli(
       clearTimeout(forceTimer);
       fn();
     };
+    // A server started inside a worker has that worker's API address and IDs. A probe must not act with them.
+    const env = withHarnessPath(process.env, bin);
+    for (const key of Object.keys(env)) if (key.startsWith('TRIFOLD_')) delete env[key];
+    if (probeHome) Object.assign(env, {
+      HOME: probeHome, USERPROFILE: probeHome, CODEX_HOME: probeHome, CLAUDE_CONFIG_DIR: probeHome,
+    });
     const child = execFile(launch.file, launch.args, {
-      env: withHarnessPath(process.env, bin),
+      env,
       windowsVerbatimArguments: launch.windowsVerbatimArguments,
       maxBuffer,
     }, (err, stdout, stderr) => {
       settle(() => {
-        if (err) rej(timedOut ? new Error('CLI probe timed out') : err);
+        if (err && !(anyExit && !timedOut && (stdout || (!stdoutOnly && stderr)))) rej(timedOut ? new Error('CLI probe timed out') : err);
         else res(stdoutOnly ? stdout.trim() : stdout.trim() || stderr.trim());
       });
     });
@@ -758,40 +812,47 @@ export function runCli(
         forceTimer.unref();
       }, timeout);
     }
-    if (input === undefined) return;
     child.stdin?.on('error', () => { /* The CLI exited before it read its input. */ });
-    child.stdin?.end(input);
+    if (input === undefined) child.stdin?.end();
+    else child.stdin?.end(input);
   });
 }
 
-export function pickDefaultModelForEffort(models: string[], effort: ReasoningEffort = 'high'): string {
-  const suffix = `-${effort.toLowerCase()}`;
-  const preferred = models.find(model => model.toLowerCase().endsWith(suffix));
-  return preferred || models[0] || '';
-}
-
+/** Cold-start CLIs under concurrent startup probes can briefly exceed a few seconds. */
+export const HARNESS_PROBE_TIMEOUT_MS = 8_000;
 const HARNESS_CACHE_TTL_MS = 10 * 60 * 1000;
+/** A model list that could not be read is asked for again sooner. */
+const HARNESS_RETRY_MS = 60 * 1000;
+/** A first transient probe failure expires quickly instead of sticking for 10 minutes. */
+const HARNESS_FAILURE_TTL_MS = 15 * 1000;
 
 interface RawHarnessProbe {
   kind: HarnessKind;
-  models: string[];
-  labels?: Record<string, string>;
-  /** Codex and Claude Code models and efforts read with this probe, so cached results need no new reads. */
-  known?: KnownModels;
+  /** Read with this probe, so cached results need no new reads. */
+  known: KnownModels;
   binaryPath: string | null;
   version: string | null;
   detail?: string;
   sandboxError?: string;
+  /** True when spawning or running the CLI probe failed (timeout or non-zero/exec error). */
+  probeFailed?: boolean;
 }
 
 interface CachedHarnessProbe {
   key: string;
   raw: RawHarnessProbe;
-  fetchedAt: number;
+  expiresAt: number;
+  /** True when an expired entry should re-probe synchronously once before backing off. */
+  retrySync?: boolean;
 }
 
 const detectCache = new Map<HarnessKind, CachedHarnessProbe>();
+/** Models of the last probe or launch, which are all a launch needs. */
+const modelCache = new Map<HarnessKind, { key: string; bin: string | null; known: KnownModels; retryAt?: number }>();
+const inflightModels = new Map<HarnessKind, { key: string; promise: Promise<void> }>();
 const inflightProbes = new Map<HarnessKind, { key: string; promise: Promise<RawHarnessProbe> }>();
+const latestProbeSeq = new Map<HarnessKind, number>();
+let nextProbeSeq = 0;
 const agyForkCache = new Map<string, boolean>();
 const agyForkInflight = new Map<string, Promise<boolean>>();
 
@@ -863,6 +924,59 @@ export async function checkAgyAcpFork(): Promise<boolean | null> {
   return promise;
 }
 
+type AnchorHarness = 'codex' | 'claude';
+const anchorCache = new Map<string, boolean>();
+const anchorInflight = new Map<string, Promise<boolean>>();
+
+function cachedAnchorSupport(kind: AnchorHarness): boolean | null {
+  const bin = resolveHarnessBin(kind);
+  return bin ? anchorCache.get(cacheKey(kind, bin)) ?? null : null;
+}
+
+async function probeAnchorSupport(kind: AnchorHarness, bin: string) {
+  // Both probes stop at argument parsing/schema generation. Isolate even CLI
+  // startup logs and config migrations from the user's actual state.
+  const probeHome = mkdtempSync(join(tmpdir(), 'trifold-anchor-'));
+  try {
+    if (kind === 'claude') {
+      const output = await runCli(bin, ['--resume-session-at'], 5000, { anyExit: true, probeHome });
+      return /--resume-session-at[^\n]*(?:argument missing|missing argument|requires (?:an? )?argument)/i.test(output)
+        && !/(?:unknown|unrecognized) option/i.test(output);
+    }
+    const dir = join(probeHome, 'schema');
+    await runCli(bin, ['app-server', 'generate-json-schema', '--out', dir], 5000, { probeHome });
+    const client = JSON.parse(readFileSync(join(dir, 'ClientRequest.json'), 'utf8'));
+    const properties = client.definitions?.ThreadForkParams?.properties;
+    return !!properties && ['threadId', 'lastTurnId', 'excludeTurns'].every(k => Object.hasOwn(properties, k))
+      && client.oneOf?.some((request: { properties?: { method?: { enum?: string[] } } }) =>
+        request.properties?.method?.enum?.includes('thread/fork')) === true;
+  } finally {
+    rmSync(probeHome, { recursive: true, force: true });
+  }
+}
+
+async function checkAnchorSupport(kind: AnchorHarness): Promise<boolean> {
+  const bin = resolveHarnessBin(kind);
+  if (!bin) return false;
+  const key = cacheKey(kind, bin);
+  const cached = anchorCache.get(key);
+  if (cached !== undefined) return cached;
+  const pending = anchorInflight.get(key);
+  if (pending) return pending;
+  const promise = probeAnchorSupport(kind, bin).then(supported => {
+    if (anchorCache.size >= 16) anchorCache.clear();
+    anchorCache.set(key, supported);
+    return supported;
+  }, () => false).finally(() => anchorInflight.delete(key));
+  anchorInflight.set(key, promise);
+  return promise;
+}
+
+export const checkCodexAppServerFork = () => checkAnchorSupport('codex');
+export const cachedCodexAppServerForkSupport = () => cachedAnchorSupport('codex');
+export const checkClaudeResumeAtSupport = () => checkAnchorSupport('claude');
+export const cachedClaudeResumeAtSupport = () => cachedAnchorSupport('claude');
+
 function fileStamp(path: string | null): string {
   if (!path) return '';
   try {
@@ -873,8 +987,22 @@ function fileStamp(path: string | null): string {
   }
 }
 
+const agySettings = () => join(homedir(), '.gemini', 'antigravity-cli', 'settings.json');
+
+/** Changes with the CLI and with the files that hold the model it is set to. */
 function cacheKey(kind: HarnessKind, bin: string | null): string {
   const parts = [bin ?? '', fileStamp(bin)];
+  if (kind === 'agy') parts.push(fileStamp(agySettings()));
+  if (kind === 'claude') {
+    const user = process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude');
+    for (const dir of [user, join(process.cwd(), '.claude')]) {
+      parts.push(fileStamp(join(dir, 'settings.json')), fileStamp(join(dir, 'settings.local.json')));
+    }
+  }
+  if (kind === 'dsh') {
+    const profile = join(process.env.DSH_HOME?.trim() || join(homedir(), '.dsh'), 'profiles', 'headless');
+    parts.push(fileStamp(join(profile, 'cordis.yml')), fileStamp(join(profile, 'cordis.patch.yml')));
+  }
   if (kind === 'codex') {
     const home = codexHome();
     parts.push(home, fileStamp(join(home, 'config.toml')), fileStamp(join(home, 'models_cache.json')));
@@ -886,83 +1014,294 @@ function cacheKey(kind: HarnessKind, bin: string | null): string {
   return parts.join('\0');
 }
 
-export function parseAgyModelsOutput(out: string): Pick<KnownModels, 'models' | 'labels'> {
-  const models: string[] = [];
-  const labels: KnownModels['labels'] = {};
+/** AGY lists one name per model and effort. Group them, and read which one its settings file names. */
+export function parseAgyModels(out: string, settings: unknown): KnownModels {
+  const known = noModels();
+  const listed: { model: string; effort: ReasoningEffort | null; label: string }[] = [];
   for (const rawLine of out.split('\n')) {
     const cleaned = (rawLine.split('\r').pop() ?? '').replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '').trim();
     if (!cleaned || /^fetching\b/i.test(cleaned)) continue;
     const [token, ...name] = cleaned.split(/\s+/);
-    if (token && /^[a-z0-9][a-z0-9._-]*$/i.test(token) && !models.includes(token)) {
-      models.push(token);
-      if (name.length) labels[token] = name.join(' ');
+    if (!/^[a-z0-9][a-z0-9._-]*$/i.test(token)) continue;
+    const effort = agyModelEffort(token);
+    const model = effort ? token.slice(0, token.lastIndexOf('-')) : token;
+    const label = name.join(' ');
+    listed.push({ model, effort, label });
+    if (!known.efforts[model]) {
+      known.models.push(model);
+      known.efforts[model] = [];
+      const short = effort ? label.replace(/\s*\([^()]*\)$/, '') : label;
+      if (short) known.labels[model] = short;
+    }
+    if (effort) known.efforts[model] = EFFORT_LEVELS.filter(level => level === effort || known.efforts[model].includes(level));
+  }
+  // The settings hold the listed label. Without one, or with one no longer listed, AGY starts on the first of its list.
+  const chosen = (settings as { model?: unknown } | null)?.model;
+  const current = listed.find(item => item.label && item.label === chosen) ?? listed[0];
+  if (current) known.currentModel = current.model;
+  if (current?.effort) known.currentEffort = current.effort;
+  return known;
+}
+
+function readJson(path: string): unknown {
+  try { return JSON.parse(readFileSync(path, 'utf8')); } catch { return null; }
+}
+
+/**
+ * Cursor runs only full names such as `model-high`, and describes models and efforts in a second list. Match the two by
+ * the name shown, and offer only what has a full name.
+ */
+export function parseCursorModels(names: string, acp: string, config: unknown): KnownModels {
+  const known: KnownModels = {
+    models: [CURSOR_AUTO], labels: { [CURSOR_AUTO]: 'Auto' }, efforts: { [CURSOR_AUTO]: [] }, defaultEfforts: {},
+    cursorNames: { [CURSOR_AUTO]: { '': CURSOR_AUTO } },
+  };
+  const level = (value: unknown) => effortOf(value === 'extra-high' ? 'xhigh' : value);
+  type Option = { id?: unknown; currentValue?: unknown; options?: { value?: unknown }[] };
+  const effortOption = (options: Option[]) => options.find(o => ['effort', 'reasoning', 'reasoning_effort'].includes(String(o?.id)));
+  let listed: { value: string; name: string; configOptions?: Option[] }[] = [];
+  for (const line of acp.split('\n')) {
+    if (!line.includes('"models"')) continue;
+    try {
+      const reply = JSON.parse(line);
+      if (reply.id === 2 && Array.isArray(reply.result?.models)) listed = reply.result.models;
+    } catch { /* Not a reply. */ }
+  }
+  listed = listed.filter(item => typeof item?.value === 'string' && typeof item.name === 'string' && item.name && item.value !== 'default');
+
+  // Fast variants are left out: they cost more, and nothing here says so.
+  const full = names.split('\n').flatMap(line => {
+    const [, id, label] = /^([a-z0-9][a-z0-9._-]*) - (.+)$/i.exec(line.trim()) ?? [];
+    return id && !/-fast(?:-|$)/.test(id) ? [{ id, label }] : [];
+  });
+  const extra = /^(?:\s|\(NO ZDR\)|\((?:current|default|, )+\)|\d+[KM]\b|No Thinking\b|Thinking\b|Extra High\b|None\b|Minimal\b|Low\b|Medium\b|High\b|Max\b)*$/i;
+  for (const item of listed) {
+    const options = Array.isArray(item.configOptions) ? item.configOptions : [];
+    const effort = effortOption(options);
+    const offered = (Array.isArray(effort?.options) ? effort.options : []).flatMap(option => level(option?.value) ?? []);
+    const thinking = options.find(option => option?.id === 'thinking')?.currentValue === 'true';
+    const own = full.filter(({ id, label }) => label.startsWith(item.name) && extra.test(label.slice(item.name.length)) &&
+      // A model's own name can end like an effort does.
+      !listed.some(other => other.name.length > item.name.length && label.startsWith(other.name)) &&
+      (thinking === /-thinking(?:-|$)/.test(id) || !options.some(option => option?.id === 'thinking')));
+    const byEffort: Partial<Record<ReasoningEffort | '', string>> = {};
+    if (!offered.length) {
+      if (own.length !== 1) continue;
+      byEffort[''] = own[0].id;
+    } else {
+      const plain: string[] = [];
+      for (const { id } of own) {
+        const suffix = level(/-(none|minimal|low|medium|extra-high|high|xhigh|max)$/.exec(id.replace(/-thinking(?=-|$)/, ''))?.[1]);
+        if (!suffix) plain.push(id);
+        else if (offered.includes(suffix)) byEffort[suffix] = id;
+      }
+      // One level may go without a suffix. Which one is certain only when it is the only one left.
+      const unnamed = offered.filter(effort => !byEffort[effort]);
+      if (plain.length === 1 && unnamed.length === 1) byEffort[unnamed[0]] = plain[0];
+      if (!Object.keys(byEffort).length) continue;
+    }
+    known.models.push(item.value);
+    known.labels[item.value] = item.name;
+    known.efforts[item.value] = EFFORT_LEVELS.filter(effort => byEffort[effort]);
+    known.cursorNames![item.value] = byEffort;
+    const usual = level(effort?.currentValue);
+    if (usual) known.defaultEfforts![item.value] = usual;
+  }
+
+  const selected = (config as { selectedModel?: { modelId?: unknown; parameters?: { id?: unknown; value?: unknown }[] } } | null)?.selectedModel;
+  if (!selected) {
+    // The list marks the full name in use. A fast variant counts as its model.
+    const name = /^(\S+) - .*\([^()]*\bcurrent\b[^()]*\)\s*$/m.exec(names)?.[1].replace(/-fast(?=-|$)/, '');
+    for (const [model, byEffort] of Object.entries(known.cursorNames!)) {
+      const found = Object.entries(byEffort).find(([, full]) => full === name);
+      if (found) return { ...known, currentModel: model, currentEffort: effortOf(found[0]) };
     }
   }
-  return { models, labels };
-}
-
-async function discoverAgyModels(bin: string): Promise<Pick<KnownModels, 'models' | 'labels'>> {
-  try {
-    return parseAgyModelsOutput(await runCli(bin, ['models'], 8000));
-  } catch {
-    return { models: [], labels: {} };
+  const current = selected?.modelId === 'default' ? CURSOR_AUTO : selected?.modelId;
+  if (typeof current === 'string' && known.efforts[current]) {
+    known.currentModel = current;
+    const parameters = Array.isArray(selected?.parameters) ? selected.parameters : [];
+    known.currentEffort = level(parameters.find(p => ['effort', 'reasoning', 'reasoning_effort'].includes(String(p?.id)))?.value);
   }
+  return known;
 }
 
-/** Claude Code lists its models in reply to the `initialize` request of its stream-json protocol. No model runs. */
+async function discoverCursorModels(bin: string): Promise<KnownModels> {
+  const request = (id: number, method: string, params: object) => JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n';
+  const [names, acp] = await Promise.all([
+    runCli(bin, ['models'], 8000, { stdoutOnly: true }).catch(() => ''),
+    runCli(bin, ['acp'], 8000, {
+      stdoutOnly: true,
+      input: request(1, 'initialize', { protocolVersion: 1, clientCapabilities: {}, clientInfo: ACP_CLIENT_INFO }) +
+        request(2, 'cursor/list_available_models', {}),
+    }).catch(() => ''),
+  ]);
+  return parseCursorModels(names, acp, readJson(join(cursorConfigDir(process.cwd()), 'cli-config.json')));
+}
+
+const DSH_EFFORTS: ReasoningEffort[] = ['off', 'low', 'high', 'max'];
+
+/** Reads the composed profile that `dsh headless --dump-config` prints, and the built-in model list from its schema. */
+export function parseDshModels(config: string, schema: string): KnownModels {
+  const known = noModels();
+  // ponytail: reads plain `key: value` lines, all this entry has. A computed value (`!!js`) counts as not known.
+  const entry = (id: string) => config.split(/^(?=- id: )/m).find(part => part.startsWith(`- id: ${id}\n`)) ?? '';
+  const scalar = (text: string) => {
+    const value = text.trim();
+    const [, quoted] = /^(?:"([^"\\]*)"|'([^']*)')$/.exec(value)?.filter(part => part !== undefined) ?? [];
+    return quoted ?? (/^[\w@][\w@./:+-]*$/.test(value) ? value : undefined);
+  };
+  const field = (name: string) => scalar(new RegExp(`^    ${name}: (.+)$`, 'm').exec(entry('agent-default-model'))?.[1] ?? '');
+  const [provider, model] = [field('provider'), field('model')];
+  if (!provider || !model) return known;
+  known.dshProvider = provider;
+  known.currentModel = model;
+  known.currentEffort = effortOf(field('reasoningEffort'));
+  if (provider.startsWith('deepseek')) {
+    const own = /^    models:\n((?:      .*\n?|    - .*\n?)+)/m.exec(entry('llm-deepseek'))?.[1];
+    if (own) {
+      for (const [, id] of own.matchAll(/^ +(?:- )?id: (.+)$/gm)) known.models.push(scalar(id) ?? '');
+    } else {
+      try {
+        const defs = Object.values(JSON.parse(schema).$defs ?? {}) as { anyOf?: { properties?: Record<string, { default?: unknown }> }[] }[];
+        const listed = defs.flatMap(def => def?.anyOf ?? []).map(shape => shape?.properties)
+          .find(fields => fields?.reasoningEffort && Array.isArray(fields.models?.default) && fields.models.default.length)?.models.default;
+        for (const item of (listed ?? []) as { id?: unknown; name?: unknown }[]) {
+          if (typeof item?.id !== 'string') continue;
+          known.models.push(item.id);
+          if (typeof item.name === 'string' && item.name) known.labels[item.id] = item.name;
+        }
+      } catch { /* An older CLI has no schema. The current model is enough. */ }
+    }
+    known.models = [...new Set([model, ...known.models])].filter(Boolean);
+    for (const id of known.models) known.efforts[id] = DSH_EFFORTS;
+  } else known.models = [model];
+  return known;
+}
+
+/**
+ * Claude Code lists its models and answers with its settings over its stream-json protocol. No model runs. The settings
+ * hold secrets too, so only the model fields leave this function.
+ */
 async function discoverClaudeModels(bin: string): Promise<KnownModels> {
-  const known: KnownModels = { models: [], defaultModel: '', efforts: {}, labels: {} };
+  const known: KnownModels = { ...noModels(), defaultEfforts: {} };
+  const request = (subtype: string) => JSON.stringify({ type: 'control_request', request_id: subtype, request: { subtype } }) + '\n';
   try {
     const out = await runCli(bin, ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose',
       '--no-session-persistence', '--settings', '{"disableAllHooks":true}'], 8000,
-    { input: '{"type":"control_request","request_id":"models","request":{"subtype":"initialize"}}\n' });
-    const reply = out.split('\n').find(line => line.includes('"control_response"'));
-    const listed: unknown = reply && JSON.parse(reply).response?.response?.models;
-    if (!Array.isArray(listed)) return known;
-    for (const item of listed) {
-      // `default` ignores the model in the user's settings, and the UI has its own automatic choice.
+    { input: request('initialize') + request('get_settings') });
+    const replies = out.split('\n').filter(line => line.includes('"control_response"')).map(line => {
+      try { return JSON.parse(line).response?.response; } catch { return null; }
+    });
+    const listed: unknown = replies.find(reply => Array.isArray(reply?.models))?.models;
+    const settings = replies.find(reply => reply?.effective || reply?.applied);
+    const { model: chosen, effortLevel, modelSettings } = settings?.effective ?? {};
+    const applied = settings?.applied?.model;
+    const usual = (model: unknown) => effortOf(modelSettings?.[String(model)]?.effortLevel) ?? effortOf(effortLevel);
+    const own = typeof chosen === 'string' && chosen ? chosen : undefined;
+    for (const item of Array.isArray(listed) ? listed : []) {
+      // `default` ignores the model in the user's settings.
       if (typeof item?.value !== 'string' || !item.value || item.value === 'default') continue;
       known.models.push(item.value);
       if (typeof item.displayName === 'string' && item.displayName) known.labels[item.value] = item.displayName;
       const levels: unknown = item.supportedEffortLevels;
-      known.efforts[item.value] = REASONING_EFFORTS.filter(effort => Array.isArray(levels) && levels.includes(effort));
+      known.efforts[item.value] = EFFORT_LEVELS.filter(effort => Array.isArray(levels) && levels.includes(effort));
+      const effort = usual(item.resolvedModel ?? item.value);
+      if (effort) known.defaultEfforts![item.value] = effort;
+      if (applied && item.resolvedModel === applied) {
+        known.currentModel ??= own ?? item.value;
+        // A name that is not listed, such as a full one, has the efforts of the model it stands for.
+        if (own) known.efforts[own] ??= known.efforts[item.value];
+      }
     }
-  } catch { /* An older CLI does not answer. The automatic choice still works. */ }
+    known.currentModel ??= own ?? (typeof applied === 'string' && applied ? applied : undefined);
+    known.currentEffort = effortOf(settings?.applied?.effort) ?? usual(applied);
+  } catch { /* An older CLI does not answer. The model stays unknown. */ }
   return known;
+}
+
+function discoverModels(kind: Exclude<HarnessKind, 'codex'>, bin: string): Promise<KnownModels> | KnownModels {
+  switch (kind) {
+    case 'claude': return discoverClaudeModels(bin);
+    case 'cursor': return discoverCursorModels(bin);
+    case 'agy': return runCli(bin, ['models'], 8000).then(out => parseAgyModels(out, readJson(agySettings())), noModels);
+    case 'dsh': return Promise.all([
+      runCli(bin, ['--profile', 'headless', '--dump-config'], 5000, { stdoutOnly: true }),
+      // It exits with 1 when the profile only has warnings, after printing all of it.
+      runCli(bin, ['--profile', 'headless', '--dump-config-schema'], 5000, { stdoutOnly: true, anyExit: true }).catch(() => ''),
+    ]).then(([config, schema]) => parseDshModels(config + '\n', schema), noModels);
+  }
 }
 
 async function probeHarness(kind: HarnessKind, bin: string | null): Promise<RawHarnessProbe> {
   const raw: RawHarnessProbe = {
-    kind, models: [], ...(kind === 'codex' ? { known: discoverCodexModels() } : {}),
+    kind, known: kind === 'codex' ? discoverCodexModels() : noModels(),
     binaryPath: bin, version: null,
   };
   const hint = `Check PATH or set TRIFOLD_${kind.toUpperCase()}_BIN to the ${kind === 'cursor' ? 'cursor-agent' : kind} executable.`;
   try {
     if (!bin) return { ...raw, detail: 'Executable not found. ' + hint };
-    const versionOut = await runCli(bin, ['--version'], 3000, { stdoutOnly: kind === 'claude' || kind === 'dsh' });
+    const versionOut = await runCli(bin, ['--version'], HARNESS_PROBE_TIMEOUT_MS, { stdoutOnly: kind === 'claude' || kind === 'dsh' });
     if (!cliVersion(versionOut)) return { ...raw, detail: 'Cannot verify --version. ' + hint };
     raw.version = versionOut.split('\n')[0];
     if (kind === 'cursor') {
-      raw.detail = cursorCliError(await runCli(bin, ['--help'], 5000, { stdoutOnly: true }));
+      raw.detail = cursorCliError(await runCli(bin, ['--help'], HARNESS_PROBE_TIMEOUT_MS, { stdoutOnly: true }));
       if (!raw.detail) raw.sandboxError = cursorSandboxError(process.cwd());
     } else if (kind === 'dsh') {
       raw.detail = dshVersionError(versionOut);
-    } else {
-      if (kind === 'claude') {
-        raw.sandboxError = claudeSandboxError(versionOut);
-        raw.known = await discoverClaudeModels(bin);
-      }
-      ({ models: raw.models, labels: raw.labels } = raw.known ?? await discoverAgyModels(bin));
-    }
-  } catch {
-    raw.detail = 'CLI probe failed. ' + hint;
+    } else if (kind === 'claude') raw.sandboxError = claudeSandboxError(versionOut);
+    if (!raw.detail && kind !== 'codex') raw.known = await discoverModels(kind, bin);
+  } catch (err) {
+    const timedOut = err instanceof Error && err.message === 'CLI probe timed out';
+    raw.detail = (timedOut ? 'CLI probe timed out. ' : 'CLI probe failed. ') + hint;
+    raw.probeFailed = true;
   }
   return raw;
 }
 
-function runAndCacheProbe(kind: HarnessKind, bin: string | null, key: string): Promise<RawHarnessProbe> {
+function keepModels(kind: HarnessKind, bin: string | null, key: string, known: KnownModels): KnownModels {
+  // One failed read must not take away the names a working CLI needs for the models already chosen.
+  const last = modelCache.get(kind);
+  // Cursor's Auto needs no list, so it is there even when the list is not.
+  const unread = kind === 'cursor' ? known.models.length < 2 : !known.currentModel && !known.models.length;
+  // An older read that ends after the configuration changed must not replace a newer one.
+  if (last && last.key !== key && cacheKey(kind, resolveHarnessBin(kind)) !== key) return known;
+  const { currentModel, currentEffort } = known;
+  // The list outlives a change of configuration. What the CLI was set to does not.
+  const kept = unread && last?.bin === bin ? {
+    ...last.known, ...(last.key !== key && { currentModel: undefined, currentEffort: undefined, dshProvider: undefined }),
+    ...(currentModel && { currentModel, currentEffort }),
+  } : known;
+  modelCache.set(kind, { key, bin, known: kept, ...(unread && { retryAt: Date.now() + HARNESS_RETRY_MS }) });
+  return kept;
+}
+
+function runAndCacheProbe(
+  kind: HarnessKind,
+  bin: string | null,
+  key: string,
+  { resetBackoff = false }: { resetBackoff?: boolean } = {},
+): Promise<RawHarnessProbe> {
+  const seq = ++nextProbeSeq;
+  latestProbeSeq.set(kind, seq);
   const promise = probeHarness(kind, bin).then((raw) => {
-    detectCache.set(kind, { key, raw, fetchedAt: Date.now() });
+    const isLatest = latestProbeSeq.get(kind) === seq;
+    if (isLatest) raw.known = keepModels(kind, bin, key, raw.known);
+    if (isLatest && (!detectCache.has(kind) || cacheKey(kind, resolveHarnessBin(kind)) === key)) {
+      const prev = detectCache.get(kind);
+      const probeFailed = Boolean(raw.probeFailed);
+      const repeatedFailure = probeFailed && !resetBackoff && prev?.key === key && Boolean(prev.raw.probeFailed);
+      const unread = !probeFailed && Boolean(raw.version) && (!raw.known.currentModel || modelCache.get(kind)?.retryAt !== undefined);
+      const ttl = probeFailed
+        ? (repeatedFailure ? HARNESS_CACHE_TTL_MS : HARNESS_FAILURE_TTL_MS)
+        : (unread ? HARNESS_RETRY_MS : HARNESS_CACHE_TTL_MS);
+      detectCache.set(kind, {
+        key,
+        raw,
+        expiresAt: Date.now() + ttl,
+        ...(probeFailed && !repeatedFailure ? { retrySync: true } : {}),
+      });
+    }
     return raw;
   }).finally(() => {
     if (inflightProbes.get(kind)?.promise === promise) inflightProbes.delete(kind);
@@ -972,36 +1311,64 @@ function runAndCacheProbe(kind: HarnessKind, bin: string | null, key: string): P
 }
 
 function applySettings(raw: RawHarnessProbe, settings?: TrifoldSettings): HarnessStatus {
-  const configured = settings?.defaultModels?.[raw.kind] || 'default';
-  const dshModelError = raw.kind === 'dsh' && configured !== 'default'
-    ? 'Clear the DSH model override in Settings. The headless profile controls the model.'
-    : undefined;
-  const detail = raw.detail ?? (settings?.permissionMode === 'full-access' ? undefined : raw.sandboxError) ?? dshModelError;
+  const { known } = raw;
+  const detail = raw.detail ?? (settings?.permissionMode === 'full-access' ? undefined : raw.sandboxError);
   // Claude Code's sandboxError applies to workspace-write workers only; planners run read-only without tools.
   // Cursor planners always pass --sandbox enabled, so sandbox errors still block planning.
-  const plannerDetail = raw.detail ?? (raw.kind === 'cursor' ? raw.sandboxError : undefined) ?? dshModelError;
-  const available = !detail;
-  const plannerAvailable = !plannerDetail;
-  const effort = resolveEffort(raw.kind, configured, settings?.defaultEffort ?? 'high', raw.known);
-  const efforts = supportedEfforts(raw.kind, configured, raw.known);
-  const discoveredDefault = raw.known
-    ? raw.known.defaultModel
-    : pickDefaultModelForEffort(raw.models, effort);
-  // Without a configured model AGY gets only the effort, so do not name a model of another effort.
-  const misleading = raw.kind === 'agy' && (agyModelEffort(discoveredDefault) ?? effort) !== effort;
-  return {
+  const plannerDetail = raw.detail ?? (raw.kind === 'cursor' ? raw.sandboxError : undefined);
+  const status: HarnessStatus = {
     kind: raw.kind,
-    available,
-    plannerAvailable,
+    available: !detail,
+    plannerAvailable: !plannerDetail,
     binaryPath: raw.binaryPath,
     version: raw.version,
-    models: raw.models,
-    ...(raw.labels ? { modelLabels: raw.labels } : {}),
-    defaultEffort: (raw.kind === 'agy' && agyModelEffort(configured)) || (efforts.length ? effort : 'none'),
-    efforts,
-    defaultModel: available ? (settings?.defaultModels?.[raw.kind] || (misleading ? '' : discoveredDefault)) : '',
+    models: known.models,
+    modelLabels: known.labels,
+    modelEfforts: known.efforts,
+    ...(known.defaultEfforts ? { modelDefaultEfforts: known.defaultEfforts } : {}),
+    ...(known.currentModel ? { currentModel: known.currentModel } : {}),
+    ...(known.currentEffort ? { currentEffort: known.currentEffort } : {}),
+    defaultModel: '', defaultEffort: 'none', efforts: [],
     ...(detail ? { detail } : {}),
   };
+  const choice = resolveModelChoice(raw.kind, status, settings);
+  return {
+    ...status, defaultModel: status.available ? choice.model ?? '' : '',
+    defaultEffort: choice.effort ?? 'none', efforts: choice.efforts ?? [],
+  };
+}
+
+/** The models last read for one harness, however old: launching reads them without waiting. */
+export function lastHarnessModels(kind: HarnessKind): HarnessStatus | undefined {
+  const known = modelCache.get(kind)?.known;
+  return known && applySettings({ kind, known, binaryPath: null, version: null });
+}
+
+/** Reads the models of a harness that has no current ones, for a launch that is about to need them. Undefined when it has. */
+export function prepareHarness(kind: HarnessKind): Promise<void> | undefined {
+  const bin = resolveHarnessBin(kind);
+  const key = cacheKey(kind, bin);
+  const cached = modelCache.get(kind);
+  if (!bin || (cached?.key === key && !(cached.retryAt && cached.retryAt <= Date.now()))) return undefined;
+  if (kind === 'codex') {
+    keepModels(kind, bin, key, discoverCodexModels());
+    return undefined;
+  }
+  const inflight = inflightModels.get(kind);
+  if (inflight?.key === key) return inflight.promise;
+  const probe = inflightProbes.get(kind);
+  const promise = (probe?.key === key ? probe.promise.then(() => {})
+    : Promise.resolve(discoverModels(kind, bin)).then(known => { keepModels(kind, bin, key, known); }))
+    .catch(() => {}).finally(() => { if (inflightModels.get(kind)?.promise === promise) inflightModels.delete(kind); });
+  inflightModels.set(kind, { key, promise });
+  return promise;
+}
+
+/** What to give the CLI for a model and effort: Cursor takes both in one name, and DSH needs the provider too. */
+export function launchModel(kind: HarnessKind, model: string, effort: ReasoningEffort | null): { model: string; provider?: string } {
+  const known = modelCache.get(kind)?.known;
+  if (kind === 'cursor') return { model: known?.cursorNames?.[model]?.[effort ?? ''] ?? model };
+  return { model, ...(kind === 'dsh' ? { provider: known?.dshProvider } : {}) };
 }
 
 async function detect(kind: HarnessKind, settings?: TrifoldSettings, opts?: HarnessDetectionOptions): Promise<HarnessStatus> {
@@ -1011,10 +1378,15 @@ async function detect(kind: HarnessKind, settings?: TrifoldSettings, opts?: Harn
   const keyMatches = cached?.key === key;
 
   if (!opts?.forceRefresh && keyMatches && cached) {
-    if (Date.now() - cached.fetchedAt >= HARNESS_CACHE_TTL_MS && !inflightProbes.has(kind)) {
-      void runAndCacheProbe(kind, bin, key).catch(() => {});
+    if (Date.now() < cached.expiresAt) {
+      return applySettings(cached.raw, settings);
     }
-    return applySettings(cached.raw, settings);
+    if (!cached.retrySync) {
+      if (!inflightProbes.has(kind)) {
+        void runAndCacheProbe(kind, bin, key).catch(() => {});
+      }
+      return applySettings(cached.raw, settings);
+    }
   }
 
   if (!opts?.forceRefresh) {
@@ -1024,7 +1396,7 @@ async function detect(kind: HarnessKind, settings?: TrifoldSettings, opts?: Harn
     }
   }
 
-  return applySettings(await runAndCacheProbe(kind, bin, key), settings);
+  return applySettings(await runAndCacheProbe(kind, bin, key, { resetBackoff: Boolean(opts?.forceRefresh) }), settings);
 }
 
 export function detectHarnesses(settings?: TrifoldSettings, opts?: HarnessDetectionOptions): Promise<HarnessStatus[]> {

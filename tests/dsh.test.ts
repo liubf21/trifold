@@ -1,3 +1,4 @@
+import './clean-env.ts';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -9,9 +10,10 @@ import { HARNESSES } from '../shared/types.ts';
 import { planPointContext } from '../server/src/core/context-compiler.ts';
 import { TrifoldEventBus } from '../server/src/core/events.ts';
 import { TrifoldStore } from '../server/src/core/store.ts';
-import { HarnessRunner, nativeSessionPoints } from '../server/src/harnesses/runner.ts';
+import { parseDshModels } from '../server/src/harnesses/detect.ts';
+import { HarnessRunner, nativeSessionKey, nativeSessionPoints } from '../server/src/harnesses/runner.ts';
 import { parseNativeTranscript } from '../server/src/harnesses/parsers.ts';
-import { defaultModelLabel, getHarnessShortName } from '../web/src/lib/layout.ts';
+import { getHarnessShortName } from '../web/src/lib/layout.ts';
 
 test('CLI help and MCP spawn-point advertise every native harness', () => {
   const cli = join(import.meta.dirname, '../bin/trifold.mjs');
@@ -23,6 +25,20 @@ test('CLI help and MCP spawn-point advertise every native harness', () => {
   const spawn = JSON.parse(reply).result.tools.find((tool: { name: string }) => tool.name === 'trifold_spawn_point');
   assert.deepEqual(spawn.inputSchema.properties.harness.enum, HARNESSES);
 });
+
+const config = `# == base
+- id: jobs
+  name: jobs
+- id: agent-default-model
+  name: default-model
+  config:
+    provider: deepseek-x
+    model: model-a
+- id: agent-loop
+  name: loop
+`;
+const schema = JSON.stringify({ $defs: { other: { anyOf: [{ properties: { models: { default: [] } } }] }, llm: { anyOf: [{ properties: {
+  reasoningEffort: {}, models: { default: [{ id: 'model-a', name: 'Model A' }, { id: 'model-b' }] } } }] } } });
 
 function fixture(t: TestContext) {
   const home = mkdtempSync(join(tmpdir(), 'trifold-dsh-'));
@@ -67,6 +83,8 @@ function fixture(t: TestContext) {
 const fs = require('node:fs'), args = process.argv.slice(2), env = process.env;
 if (args[0] === '--version') { console.log(env.STUB_VERSION || '0.2.2-rc.1'); process.exit(0); }
 if (!args.includes('headless')) process.exit(2);
+if (args.includes('--dump-config')) { console.log(env.STUB_CONFIG || ''); process.exit(0); }
+if (args.includes('--dump-config-schema')) { console.log(${JSON.stringify(schema)}); process.exit(1); }
 const flag = name => args[args.indexOf(name) + 1];
 const prompt = fs.readFileSync(0, 'utf8');
 const patch = fs.readFileSync(flag('--patch'), 'utf8');
@@ -111,12 +129,6 @@ test('DSH detects only supported headless versions, on PATH or by explicit overr
   assert.equal(status.available, true);
   assert.deepEqual([status.version, status.models, status.efforts, status.defaultEffort], ['0.2.2-rc.1', [], [], 'none']);
   assert.equal(getHarnessShortName(status.kind), 'DSH');
-  assert.equal(defaultModelLabel(status.kind, status, 'high'), '由 dsh 配置');
-  store.updateSettings({ defaultModels: { dsh: 'unsupported' } });
-  const blocked = (await runner.detectHarnesses()).find(h => h.kind === 'dsh')!;
-  assert.equal(blocked.available, false);
-  assert.match(blocked.detail!, /headless profile/);
-  store.updateSettings({ defaultModels: { dsh: null } });
   delete process.env.TRIFOLD_DSH_BIN;
   process.env.PATH = home + ':' + process.env.PATH;
   assert.equal((await probe()).binaryPath, bin);
@@ -175,12 +187,53 @@ test('DSH uses stdin, correct policy, exact resume/append, fresh on fork, and re
   assert.deepEqual(launch().trifold, []);
 });
 
-test('DSH refuses unsupported per-run overrides before model work', async t => {
-  const { run, log, create } = fixture(t);
-  for (const options of [{ model: 'override' }, { effort: 'low' }] as const) {
-    assert.match((await run(create().id, options)).error!, /headless profile/);
-    assert.ok(!existsSync(log));
-  }
+test('DSH runs the model and effort shown, through its temporary patch', async t => {
+  const { run, launch, create, runner, store, log } = fixture(t);
+  // Nothing known: leave the choice to DSH and say so.
+  const unknown = await run(create().id);
+  assert.deepEqual([unknown.error, unknown.model, unknown.effort], [null, 'default', null]);
+  assert.doesNotMatch(launch().patch, /agent-default-model/);
+  rmSync(log);
+  assert.match((await run(create().id, { model: 'other' })).error!, /did not report its model provider/);
+  assert.ok(!existsSync(log));
+
+  process.env.STUB_CONFIG = config;
+  const status = (await runner.detectHarnesses(undefined, { forceRefresh: true })).find(h => h.kind === 'dsh')!;
+  assert.deepEqual([status.models, status.currentModel, status.defaultEffort, status.efforts],
+    [['model-a', 'model-b'], 'model-a', 'high', ['off', 'low', 'high', 'max']]);
+  const own = await run(create().id);
+  assert.deepEqual([own.model, own.effort], ['model-a', 'high']);
+  assert.match(launch().patch, /- id: agent-default-model\n  config:\n    provider: "deepseek-x"\n    model: "model-a"\n    reasoningEffort: "high"\n$/);
+  const odd = 'b"\n- id: permission #';
+  const chosen = await run(create().id, { model: odd, effort: 'off' });
+  assert.deepEqual([chosen.model, chosen.effort], [odd, 'off']);
+  assert.ok(launch().patch.endsWith(`    model: ${JSON.stringify(odd)}\n    reasoningEffort: "off"\n`), 'a value cannot add entries');
+  store.updateSettings({ defaultModels: { dsh: 'model-b' }, defaultEfforts: { dsh: 'low' } });
+  await runner.planGraph({ goalId: store.listGoals()[0].id, instruction: 'x', harness: 'dsh' });
+  assert.match(launch().patch, /model: "model-b"\n    reasoningEffort: "low"/);
+});
+
+test('a changed DSH profile that cannot be read drops the old model and provider', async t => {
+  const { run, create, log, root } = fixture(t);
+  process.env.STUB_CONFIG = config;
+  assert.equal((await run(create().id)).model, 'model-a');
+  process.env.STUB_CONFIG = '';
+  mkdirSync(join(root, 'profiles/headless'), { recursive: true });
+  writeFileSync(join(root, 'profiles/headless/cordis.patch.yml'), '[]');
+  rmSync(log);
+  assert.deepEqual([(await run(create().id)).model, readFileSync(log, 'utf8').includes('deepseek-x')], ['default', false]);
+  assert.match((await run(create().id, { model: 'model-b' })).error!, /did not report its model provider/);
+});
+
+test('DSH models come from the composed profile, else from the built-in list', () => {
+  const known = parseDshModels(config, schema);
+  assert.deepEqual([known.models, known.labels, known.currentEffort], [['model-a', 'model-b'], { 'model-a': 'Model A' }, undefined]);
+  const own = config.replace('model: model-a', "model: 'model-c'\n    reasoningEffort: max") +
+    '- id: llm-deepseek\n  name: x\n  config:\n    models:\n      - id: model-d\n        name: D\n';
+  assert.deepEqual([parseDshModels(own, schema).models, parseDshModels(own, schema).currentEffort], [['model-c', 'model-d'], 'max']);
+  const other = parseDshModels(config.replace('deepseek-x', 'relay'), schema);
+  assert.deepEqual([other.models, other.efforts], [['model-a'], {}], 'another provider has its own levels');
+  assert.deepEqual(parseDshModels(config.replace('model-a', "!!js process.env.MODEL || 'x'"), schema).models, []);
 });
 
 test('DSH checks the durable log on exit before selecting a downstream session', async t => {
@@ -429,8 +482,8 @@ test('DSH imports top-level v0-v4 transcripts and binds nativeSessionId only for
 
   // Non-resumable DSH imports still register as already imported and deduplicate in batch commits.
   const tracked = nativeSessionPoints(store, goal.id);
-  assert.equal(tracked.get('session-preset'), presetImported.point.id);
-  assert.equal(tracked.get('session-legacy'), legacyImported.point.id);
+  assert.deepEqual(tracked.get(nativeSessionKey({ harness: 'dsh', sessionId: 'session-preset' })), { headPointId: presetImported.point.id, tailPointId: presetImported.point.id });
+  assert.deepEqual(tracked.get(nativeSessionKey({ harness: 'dsh', sessionId: 'session-legacy' })), { headPointId: legacyImported.point.id, tailPointId: legacyImported.point.id });
   const dedup = await runner.commitOrganizedGoals({
     sessions: [
       { harness: 'dsh', sessionId: 'session-preset', path: presetPath },

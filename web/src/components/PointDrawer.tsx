@@ -5,7 +5,7 @@ import { hideImageLinks } from '../lib/attachments.ts';
 import { draftText, isDirty, madeAt, openDraft, reduceDraft, type Draft, type DraftEvent } from '../lib/draft.ts';
 import type { Navigation } from '../lib/navigation.ts';
 import { HarnessIcon } from './HarnessIcon.tsx';
-import { PointEffort } from './PointEffort.tsx';
+import { EffortSelect, ModelSelect, type ModelOverride } from './ModelEffort.tsx';
 import { decisionKey, DecisionForm, type AnswerPoint } from './DecisionForm.tsx';
 import { Clamped, PointDecisions } from './PointDecisions.tsx';
 import { diagnostic, EVENT_KIND_LABEL, SOURCE_LABEL, terminalResumeCommand } from '../lib/diagnostics.ts';
@@ -38,7 +38,7 @@ import {
   LockKeyhole,
   ArrowUp,
 } from 'lucide-react';
-import { archivedTaskIds, HARNESSES, supportsSeparateEffort } from '../../../shared/types.ts';
+import { archivedTaskIds, HARNESSES } from '../../../shared/types.ts';
 import type {
   CrossReadRecord,
   Edge,
@@ -51,6 +51,7 @@ import type {
   PointConclusion,
   PointContextPlan,
   ReasoningEffort,
+  TrifoldSettings,
   Run,
   SessionEvent,
   SessionEventKind,
@@ -65,7 +66,7 @@ import {
   formatRelativeTime,
   getErrorMessage,
 } from '../lib/api.ts';
-import { COST_NOTE, formatCompactTokens, formatCost, FRESH_REASON_LABEL, SESSION_STRATEGY_LABEL, UsagePanel, zeroOutput } from './UsagePanel.tsx';
+import { COST_NOTE, formatCompactTokens, formatCost, FRESH_REASON_DETAIL, FRESH_REASON_LABEL, SESSION_STRATEGY_LABEL, UsagePanel, zeroOutput } from './UsagePanel.tsx';
 import { markdownPreview, MarkdownView, MessagePreview } from './MarkdownView.tsx';
 import { ConclusionContent, ReviewInputs } from './ReviewInputs.tsx';
 import { RunProgress } from './RunProgress.tsx';
@@ -74,8 +75,9 @@ import { StatusLabel } from './StatusIcon.tsx';
 import {
   computeStaleBlastRadius,
   directInputs,
-  defaultModelLabel, getHarnessDisplayName,
+  getHarnessDisplayName,
   getHarnessShortName,
+  runModelText,
   getStatusPresentation,
   isFutureHumanGate,
   isPointLive,
@@ -104,7 +106,7 @@ interface PointDrawerProps {
   /** The Point, its Task, or its Goal is being deleted. */
   deleting?: boolean;
   harnesses: HarnessStatus[];
-  defaultEffort?: ReasoningEffort;
+  settings?: TrifoldSettings;
   tab: Navigation['tab'];
   setTab: (tab: Navigation['tab']) => void;
   timelineScope: TimelineScope;
@@ -181,7 +183,7 @@ export function PointDrawer({
   resuming,
   deleting = false,
   harnesses,
-  defaultEffort = 'high',
+  settings,
   tab, setTab, timelineScope, setTimelineScope,
   liveEventTick,
   liveStream,
@@ -423,10 +425,10 @@ export function PointDrawer({
     linkDirection === 'upstream' ? availableUpstreamPoints : availableDownstreamPoints;
   const effectivePeerId = linkCandidates.some((p) => p.id === selectedPeerId) ? selectedPeerId : '';
 
-  const harnessInfo = harnesses.find((h) => h.kind === point.harness);
-  const modelOptions = harnessInfo?.models ?? [];
-  const defaultModel = defaultModelLabel(point.harness, harnessInfo, defaultEffort, point.effort);
-  const modelLabel = (id: string) => harnessInfo?.modelLabels?.[id] ?? id;
+  const modelProps = {
+    harness: point.harness, info: harnesses.find((h) => h.kind === point.harness), settings, value: point, disabled: live,
+    onChange: (change: Partial<ModelOverride>) => void onUpdatePoint(point.id, change),
+  };
 
   const handleToggleLock = async () => {
     if (togglingLock) return;
@@ -1041,35 +1043,26 @@ export function PointDrawer({
               </div>
               <div className="tf-field">
                 <span>{tr('模型')}</span>
-                <select
-                  className="tf-select tf-mono tf-point-model"
-                  value={point.model ?? ''}
-                  title={point.model ? modelLabel(point.model) : defaultModel}
-                  disabled={live || (!modelOptions.length && !point.model)}
-                  onChange={(e) =>
-                    void onUpdatePoint(point.id, {
-                      model: e.target.value || null,
-                    })
-                  }
-                  aria-label={tr('选择模型')}
-                >
-                  <option value="">{defaultModel}</option>
-                  {modelOptions.map((m) => (
-                    <option key={m} value={m}>
-                      {modelLabel(m)}
-                    </option>
-                  ))}
-                  {point.model && !modelOptions.includes(point.model) && (
-                    <option value={point.model}>{modelLabel(point.model)}</option>
-                  )}
-                </select>
+                <ModelSelect {...modelProps} label={tr('选择模型')} className="tf-point-model" />
               </div>
-              {supportsSeparateEffort(point.harness) && (
-                <div className="tf-field">
-                  <span>{tr('思考强度')}</span>
-                  <PointEffort harness={point.harness} value={point.effort} disabled={live}
-                    onChange={effort => void onUpdatePoint(point.id, { effort })} />
+              <div className="tf-field">
+                <span>{tr('思考强度')}</span>
+                <EffortSelect {...modelProps} label={tr('探索点思考强度')} className="tf-point-effort" />
+              </div>
+              {latestRun && (
+                <div className="tf-field tf-point-used">
+                  <span>{latestRun.id === runningId ? tr('本次使用') : tr('上次使用')}</span>
+                  <span>
+                    {latestRun.harness !== point.harness && getHarnessShortName(latestRun.harness) + ' · '}
+                    {runModelText(latestRun, harnesses.find(h => h.kind === latestRun.harness))}
+                  </span>
                 </div>
+              )}
+              {(point.model || point.effort) && (
+                <button type="button" className="tf-btn tf-btn-sm tf-btn-ghost tf-model-reset" disabled={live}
+                  onClick={() => void onUpdatePoint(point.id, { model: null, effort: null })}>
+                  {tr('恢复默认')}
+                </button>
               )}
               {!live && (
                 <div className="tf-field">
@@ -1099,15 +1092,36 @@ export function PointDrawer({
                 <div className="tf-context" role="group" aria-label={tr('下次运行预编译')}>
                   <div className="tf-context-head">
                     <span>{tr('下次运行预编译')}</span>
-                    <strong>{tr(SESSION_STRATEGY_LABEL[contextPlan.sessionStrategy])}</strong>
+                    <strong>
+                      {contextPlan.sessionStrategy === 'fork_upstream' && contextPlan.inheritNativeAnchorId
+                        ? tr('锚点热分叉')
+                        : tr(SESSION_STRATEGY_LABEL[contextPlan.sessionStrategy])}
+                    </strong>
                   </div>
+                  {contextPlan.inheritNativeAnchorId && (
+                    <div className="tf-context-anchor" role="note">
+                      <p className="tf-context-reason" data-tone="accent">
+                        <strong>{tr('从上游历史锚点热分叉（尝试复用 KV Cache）')}</strong>
+                        {' · '}
+                        <span className="tf-mono" title={contextPlan.inheritNativeAnchorId}>
+                          {contextPlan.inheritNativeAnchorId.slice(0, 12)}
+                        </span>
+                      </p>
+                      <p className="tf-context-reason">
+                        {tr('原会话后续回合可能已改动工作区文件，运行时将自动注入工作区核对提示（[BRANCH NOTICE]）。')}
+                      </p>
+                    </div>
+                  )}
                   {/* Each input below gives its own reason, and a clean session needs none. */}
                   {!contextPlan.upstreams.length && contextPlan.sessionStrategy !== 'fresh' && (
                     <p className="tf-context-reason">{diagnostic(contextPlan.strategySummary)}</p>
                   )}
                   {contextPlan.fallbackReason && (
                     <p className="tf-context-reason" data-tone="warning">
-                      <strong>{tr('下次降级为洁净新会话')}</strong>{' '}
+                      <strong>
+                        {tr('下次降级为洁净新会话')}
+                        {contextPlan.freshReason === 'anchor_fork_unsupported' && ` · ${tr(FRESH_REASON_LABEL.anchor_fork_unsupported)}`}
+                      </strong>{' '}
                       {diagnostic(contextPlan.fallbackReason)}{tr('。将重新注入目标和任务要求，使用上游 L0 卡片并按需跨读。')}
                     </p>
                   )}
@@ -1127,7 +1141,9 @@ export function PointDrawer({
                               </button>
                               <span>
                                 {up.delivery === 'inherited_prefix'
-                                  ? tr(SESSION_STRATEGY_LABEL[contextPlan.sessionStrategy])
+                                  ? (contextPlan.sessionStrategy === 'fork_upstream' && contextPlan.inheritNativeAnchorId
+                                    ? tr('锚点热分叉')
+                                    : tr(SESSION_STRATEGY_LABEL[contextPlan.sessionStrategy]))
                                   : up.delivery === 'inline_text' ? tr('直接内联文本') : tr('摘要 + 按需跨读')}
                               </span>
                             </div>
@@ -1156,6 +1172,11 @@ export function PointDrawer({
                         ` · ${tr(FRESH_REASON_LABEL[latestRun.freshReason])}`}
                     </strong>
                   </div>
+                  {latestRun.sessionStrategy === 'fresh' && latestRun.freshReason && FRESH_REASON_DETAIL[latestRun.freshReason] && (
+                    <p className="tf-context-reason" data-tone="warning">
+                      {tr(FRESH_REASON_DETAIL[latestRun.freshReason]!)}
+                    </p>
+                  )}
                   {latestRun.usage && <RunTelemetry run={latestRun} />}
                   <PromptText key={`last-${latestRun.id}`} label={tr('查看实际发送的 Prompt')} text={latestRun.compiledPrompt} />
                   <UsagePanel key={point.id} usage={usage} runs={runs} point />

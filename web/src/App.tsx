@@ -72,6 +72,17 @@ import { TaskArchive } from './components/TaskArchive.tsx';
 import { getReadyPoints, stoppedByPerson } from '../../shared/ready-points.ts';
 import { confirmAction } from './lib/confirm.ts';
 import { directInputs, projectTasks, getHarnessShortName, harnessStatusLabel, isPointLive } from './lib/layout.ts';
+import {
+  autoExpandForPoint,
+  expandNodeForChild,
+  getDefaultGraphFold,
+  loadGoalFoldState,
+  resolveGraphFold,
+  saveGoalFoldState,
+  subscribeDefaultGraphFold,
+  toggleTaskFold,
+  type GoalFoldState,
+} from './lib/graph-fold.ts';
 import { GoalModal } from './components/GoalModal.tsx';
 import { MoveTaskModal } from './components/MoveTaskModal.tsx';
 import { PathField } from './components/PathField.tsx';
@@ -186,6 +197,27 @@ export function App() {
     };
   }, []);
   const [focusedTaskId, setFocusedTaskId] = useState<string | null>(null);
+  const defaultGraphFold = useSyncExternalStore(subscribeDefaultGraphFold, getDefaultGraphFold);
+  const [goalFoldEntry, setGoalFoldEntry] = useState<{ goalId: string; state: GoalFoldState } | null>(null);
+  const foldState = useMemo<GoalFoldState>(
+    () => (selectedGoalId
+      ? (goalFoldEntry?.goalId === selectedGoalId ? goalFoldEntry.state : loadGoalFoldState(selectedGoalId))
+      : { expandedPointIds: [], collapsedPointIds: [], collapsedTaskIds: [] }),
+    [selectedGoalId, goalFoldEntry],
+  );
+  const updateFoldState = useCallback(
+    (goalId: string, updater: (prev: GoalFoldState) => GoalFoldState) => {
+      setGoalFoldEntry((prev) => {
+        const base = prev?.goalId === goalId ? prev.state : loadGoalFoldState(goalId);
+        const next = updater(base);
+        return next === base ? prev : { goalId, state: next };
+      });
+    },
+    [],
+  );
+  useEffect(() => {
+    if (goalFoldEntry) saveGoalFoldState(goalFoldEntry.goalId, goalFoldEntry.state);
+  }, [goalFoldEntry]);
 
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [sidebarHidden, setSidebarHidden] = useState(false);
@@ -564,7 +596,8 @@ export function App() {
   const [planFocus, setPlanFocus] = useState<string | null>(null);
   const [planOpen, setPlanOpen] = useState(false);
   // Only a new plan resets the panel. Adjusting one keeps it as it is.
-  useEffect(() => { setPlanFocus(null); setPlanOpen(false); }, [planPreview?.createdAt, selectedGoalId]);
+  // A layout effect, so that a click right after it cannot meet the unfinished effects of closing the panel.
+  useLayoutEffect(() => { setPlanFocus(null); setPlanOpen(false); }, [planPreview?.createdAt, selectedGoalId]);
   // Opened or closed with a button, the panel takes or returns the keyboard focus. On a narrow screen it covers the bar.
   const movePlanFocus = useRef(false);
   const togglePlan = (open: boolean) => { movePlanFocus.current = true; setPlanOpen(open); };
@@ -576,6 +609,15 @@ export function App() {
   useEffect(() => {
     if (focusedTaskId && archivedTasks.some(g => g.task.id === focusedTaskId)) setFocusedTaskId(null);
   }, [focusedTaskId, archivedTasks]);
+
+  // Auto-expand the minimal ancestor chain and containing lane whenever a hidden point is selected
+  // (from Sidebar, Inbox, Overview, List, cross-task badge, drawer jump, or deep link).
+  useEffect(() => {
+    if (!selectedGoalId || !selectedPointId || planGraph || snapshot?.goal.id !== selectedGoalId) return;
+    updateFoldState(selectedGoalId, (prev) =>
+      autoExpandForPoint(prev, selectedPointId, activePoints, edges, defaultGraphFold),
+    );
+  }, [selectedGoalId, selectedPointId, planGraph, snapshot, activePoints, edges, defaultGraphFold, updateFoldState]);
 
   const attentionCount = useMemo(
     () =>
@@ -797,6 +839,17 @@ export function App() {
   const activeCreateDraft =
     createPointDraft && createPointDraft.goalId === selectedGoalId ? createPointDraft : null;
 
+  const revealCreateTarget = (goalId: string, taskId: string | null, parents: string[]) => {
+    if (!taskId && !parents.length) return;
+    updateFoldState(goalId, prev => {
+      let next = taskId && prev.collapsedTaskIds.includes(taskId) ? toggleTaskFold(prev, taskId) : prev;
+      if (!parents.length) return next;
+      const projection = resolveGraphFold(activeTasks, activePoints, edges, liveRunIds, next, defaultGraphFold, { pointsById });
+      for (const id of parents) next = expandNodeForChild(next, id, projection);
+      return next;
+    });
+  };
+
   const openCreatePoint = async (
     opts: { taskId?: string | null; continueFromPointId?: string | null } = {},
   ) => {
@@ -839,6 +892,7 @@ export function App() {
       }
     }
 
+    revealCreateTarget(goalId, nextTaskId, nextContinueId ? [nextContinueId] : []);
     const focusToken = ++createFocusSeqRef.current;
     setCreatePointDraft(
       createInitialPointDraft({
@@ -895,6 +949,7 @@ export function App() {
           pushToast(tr('探索点已创建，但启动运行失败：{0}', getErrorMessage(runErr)), 'error');
         }
       }
+      revealCreateTarget(goalId, targetTaskId, data.dependsOn);
       await refreshGraph(goalId, { silent: true });
       if (currentGoalId.current === goalId) {
         handleSelectPoint(res.point.id, started ? 'session' : 'overview');
@@ -1281,24 +1336,29 @@ export function App() {
     }
     pushToast([
       created ? tr('已新建 {0} 个目标', created) : tr('已追加到「{0}」', goalLabel(first)),
-      tr('导入 {0} 条会话 · 新增 {1} 个待办', result.totalImportedPoints, result.totalFollowUpPoints),
+      tr('导入 {0} 个探索点 · 新增 {1} 个待办', result.totalImportedPoints, result.totalFollowUpPoints),
       skipped && tr('跳过重复会话 {0} 条', skipped),
     ].filter(Boolean).join(' · '));
   };
 
   const handleImportNativeSession = async (data: ImportSelection) => {
     if (!selectedGoalId) return;
-    const { taskId, newTaskTitle } = data;
+    const { taskId, newTaskTitle, granularity } = data;
     const res = 'remoteKey' in data
-      ? await importRemoteSession(selectedGoalId, data.remoteKey, { taskId, newTaskTitle })
+      ? await importRemoteSession(selectedGoalId, data.remoteKey, { taskId, newTaskTitle, granularity })
       : await importNativeSession(selectedGoalId, {
-          taskId: taskId ?? (await createTask(selectedGoalId, { title: newTaskTitle || tr('导入的原生会话') })).task.id,
-          harness: data.harness, sessionId: data.sessionId, path: data.path, title: data.title,
+          taskId, newTaskTitle,
+          harness: data.harness, sessionId: data.sessionId, path: data.path, title: data.title, granularity,
         });
-    if (currentGoalId.current !== selectedGoalId) return;
+    if (currentGoalId.current !== selectedGoalId) return res;
     await refreshGraph(selectedGoalId, { silent: true });
     handleSelectPoint(res.point.id, 'session');
-    pushToast(tr('已导入原生 Session「{0}」', res.point.title));
+    const importedCount = res.points.length;
+    const label = ('remoteKey' in data ? undefined : data.title?.trim()) || res.points[0]?.title || res.point.title;
+    pushToast(importedCount > 1
+      ? tr('已导入「{0}」（共 {1} 个探索点）', label, importedCount)
+      : tr('已导入原生 Session「{0}」', res.point.title));
+    return res;
   };
 
   const handleUpdateSettings = useCallback(
@@ -1364,6 +1424,11 @@ export function App() {
         focusedTaskId={focusedTaskId}
         onFocusTask={(id) => {
           if (activeView === 'global') navigate({ view: 'graph' });
+          if (id && selectedGoalId) {
+            updateFoldState(selectedGoalId, (prev) =>
+              prev.collapsedTaskIds.includes(id) ? toggleTaskFold(prev, id) : prev,
+            );
+          }
           setFocusedTaskId(id);
         }}
         onCreateTask={handleCreateTask}
@@ -1627,6 +1692,7 @@ export function App() {
                   key={snapshot.goal.id}
                   goalId={snapshot.goal.id}
                   harnesses={health?.harnesses}
+                  settings={health?.settings}
                   viewports={viewports}
                   pointsById={planPoints ?? pointsById}
                   archivedInputs={archivedInputs}
@@ -1641,6 +1707,9 @@ export function App() {
                   liveRunIds={liveRunIds}
                   selectedPointId={planGraph ? planFocus : selectedPointId}
                   focusedTaskId={focusedTaskId}
+                  foldState={foldState}
+                  defaultGraphFold={defaultGraphFold}
+                  onUpdateFoldState={(updater) => updateFoldState(snapshot.goal.id, updater)}
                   onSelectPoint={(id, tab) => planGraph ? (setPlanFocus(id), setPlanOpen(true)) : handleSelectPoint(id, tab)}
                   onClearSelection={() => planGraph ? setPlanFocus(null) : (navigate({ point: null }), setJumpBackStack([]))}
                   onOpenCreatePoint={(taskId) => void openCreatePoint({ taskId })}
@@ -1724,7 +1793,7 @@ export function App() {
               {planGraph && planPoints && previewPlan && planOpen && planPreview!.items.length > 0 && (
                 <PlanReview plan={previewPlan} instructions={[...planPreview!.earlier ?? [], planPreview!.instruction]} adjusted={!!planPreview!.adjusted} items={planPreview!.items} removed={planPreview!.removed} checking={!!planPreview!.checking}
                   onAdjust={handleAdjustPreview} before={pointsById} after={planPoints} tasksBefore={activeTasks} tasks={planGraph.tasks} edges={edges} runsByPoint={runsByPoint}
-                  defaultHarness={health?.settings?.defaultHarness ?? 'codex'}
+                  defaultHarness={health?.settings?.defaultHarness ?? 'codex'} harnesses={health?.harnesses ?? []} settings={health?.settings}
                   focus={planFocus} onFocus={setPlanFocus} onClose={() => togglePlan(false)} />
               )}
               {!planGraph && selectedPoint && (
@@ -1750,7 +1819,7 @@ export function App() {
                   liveRunIds={liveRunIds}
                   resuming={snapshot?.resumingPointIds?.includes(selectedPoint.id) ?? false}
                   harnesses={health?.harnesses ?? []}
-                  defaultEffort={health?.settings?.defaultEffort ?? 'high'}
+                  settings={health?.settings}
                   tab={route.tab}
                   setTab={tab => navigate({ tab })}
                   timelineScope={route.scope}
@@ -1802,8 +1871,7 @@ export function App() {
           tasks={activeTasks}
           points={activePoints}
           harnesses={health?.harnesses ?? []}
-          defaultHarness={health?.settings?.defaultHarness}
-          defaultEffort={health?.settings?.defaultEffort ?? 'high'}
+          settings={health?.settings}
           continueFromPoint={
             activeCreateDraft.continueFromPointId
               ? points.find((p) => p.id === activeCreateDraft.continueFromPointId) ?? null

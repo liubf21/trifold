@@ -1,10 +1,11 @@
+import './clean-env.ts';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
 import { EventEmitter, once } from 'node:events';
 import fs, { appendFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer, ServerResponse, IncomingMessage } from 'node:http';
 import { Socket } from 'node:net';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
@@ -12,14 +13,20 @@ import type { TestContext } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { Worker } from 'node:worker_threads';
+import { zstdCompressSync } from 'node:zlib';
 import { isActiveHumanGate } from '../shared/human-gate.ts';
-import { HARNESSES } from '../shared/types.ts';
+import { CURSOR_AUTO, effortForAll, HARNESSES, resolveModelChoice } from '../shared/types.ts';
 import type {
-  GoalRemoteConfig, NativeSessionSummary, Point, PointConclusion, PointDecision, Run, SessionEvent, SshTestResult,
+  GoalRemoteConfig, HarnessKind, HarnessStatus, NativeSessionSummary, Point, PointConclusion, PointDecision, ReasoningEffort, Run, SessionEvent, SshTestResult,
 } from '../shared/types.ts';
-import { createRequestHandler, PickerUnavailableError, type PickDirectoryResult } from '../server/src/api/router.ts';
+import { createRequestHandler, FileManagerUnavailableError, PickerUnavailableError, type PickDirectoryResult } from '../server/src/api/router.ts';
 import { ensureStarterGoal } from '../server/src/api/seed.ts';
 import { HarnessRunner } from '../server/src/harnesses/runner.ts';
+import { extractNativeSessionDigest, readDshSession } from '../server/src/harnesses/native-sessions.ts';
+import {
+  hasClaudeMainThreadMessage, hasNativeCompactionBefore, parseClaudeStreamLine, parseNativeSessionTurns,
+  parseNativeTranscript, readCodexLastCompletedTurnId, splitNativeTranscriptIntoTurns,
+} from '../server/src/harnesses/parsers.ts';
 import { listSshHosts } from '../server/src/harnesses/ssh.ts';
 import { InvalidEdgeEndpointError, TrifoldStore } from '../server/src/core/store.ts';
 import {
@@ -27,7 +34,7 @@ import {
   graphPatchProblem, propagateGoalStale, propagateStale, wouldCreateCycle,
 } from '../server/src/core/graph.ts';
 import { compilePointPrompt, isTrifoldSkillInstalled, planPointContext } from '../server/src/core/context-compiler.ts';
-import { TrifoldEventBus } from '../server/src/core/events.ts';
+import { nativeSessionCompacted, TrifoldEventBus } from '../server/src/core/events.ts';
 import { buildDeterministicOrganizePlan, validateOrganizePlan } from '../server/src/core/session-organizer.ts';
 import { computeGraphLayout, projectTasks } from '../web/src/lib/layout.ts';
 import { dropItem, keptOps, restoreItem, withTempIds } from '../web/src/lib/plan-preview.ts';
@@ -708,10 +715,15 @@ test('Markdown math delimiters preserve code and prices; previews are one clean 
         displayBlocks === undefined ? helpers[name](text) : helpers[name](text, displayBlocks),
       );
       const html = renderToStaticMarkup(createElement(helpers.MarkdownView, { text: ssrInput }));
-      const { RemoteFiles } = await vite.ssrLoadModule('/src/components/PointFile.tsx');
+      const { PointFile, RemoteFiles } = await vite.ssrLoadModule('/src/components/PointFile.tsx');
       const remote = renderToStaticMarkup(createElement(RemoteFiles.Provider, { value: true },
         createElement(helpers.MarkdownView, { pointId: 'remote', text: '![Plot](plot.png) [Results](result.csv)' })));
-      process.stdout.write(JSON.stringify({ values, html, remote }));
+      const localFiles = renderToStaticMarkup(createElement('div', null,
+        createElement(PointFile, { pointId: 'p_local', path: '/tmp/outside-archive.tar.gz' }),
+        createElement(PointFile, { pointId: 'p_local', path: 'file://evil.example/share/secret.txt' }),
+        createElement(helpers.MarkdownView, { pointId: 'p_local', text: '[risk.rs](./src/risk.rs) [Web](https://example.org)' }),
+      ));
+      process.stdout.write(JSON.stringify({ values, html, remote, localFiles }));
     } finally {
       await vite.close();
     }
@@ -723,9 +735,14 @@ test('Markdown math delimiters preserve code and prices; previews are one clean 
     }),
     encoding: 'utf8',
   });
-  const parsed = JSON.parse(output) as { values: string[]; html: string; remote: string };
+  const parsed = JSON.parse(output) as { values: string[]; html: string; remote: string; localFiles: string };
   assert.match(parsed.remote, /tf-remote-file/);
   assert.doesNotMatch(parsed.remote, /<img|\/api\/points/);
+  assert.match(parsed.localFiles, /button[^>]*class="tf-file-card"[^>]*data-file-path="\/tmp\/outside-archive\.tar\.gz"/);
+  assert.match(parsed.localFiles, /button[^>]*class="tf-md-link tf-local-file-btn"[^>]*data-file-path="\.\/src\/risk\.rs"/);
+  assert.match(parsed.localFiles, /<a href="https:\/\/example\.org"/);
+  assert.doesNotMatch(parsed.localFiles, /\/api\/points\/p_local\/file/);
+  assert.doesNotMatch(parsed.localFiles, /data-file-path="file:\/\/evil\.example/);
   assert.deepEqual(parsed.values, cases.map(([, , expected]) => expected));
   assert.ok(!parsed.html.includes('katex-error'), parsed.html);
   assert.ok(parsed.html.includes('Next paragraph'), parsed.html);
@@ -739,6 +756,255 @@ test('Markdown math delimiters preserve code and prices; previews are one clean 
 function event(kind: SessionEvent['kind'], text: string): Omit<SessionEvent, 'index'> {
   return { kind, text, title: kind, timestamp: new Date().toISOString() };
 }
+
+const jsonl = (...rows: object[]) => rows.map(row => JSON.stringify(row)).join('\n');
+const codexEvent = (type: string, fields = {}) => ({ type: 'event_msg', payload: { type, ...fields } });
+const codexUser = (message: string) => codexEvent('user_message', { message });
+const codexAnswer = (message: string) => codexEvent('agent_message', { message });
+const codexContext = (turn_id: string) => ({ type: 'turn_context', payload: { turn_id } });
+const claudeAnswer = (uuid: string, text: string, extra = {}) =>
+  ({ type: 'assistant', uuid, message: { content: [{ type: 'text', text }] }, ...extra });
+
+test('Codex native turns deduplicate mirrored messages, preserve preamble and charge cumulative usage once', t => {
+  const { store } = fixture(t);
+  const mirror = (text: string) => ({ type: 'response_item', payload: { type: 'message', role: 'user',
+    content: [{ type: 'input_text', text }] } });
+  const count = (input_tokens: number) => codexEvent('token_count', { info: { total_token_usage: { input_tokens } } });
+  const transcript = jsonl(
+    { type: 'session_meta', payload: { id: 'thread' } },
+    mirror('# AGENTS.md instructions'), codexUser('<environment_context>metadata</environment_context>'),
+    codexEvent('task_started', { turn_id: 'turn-1' }), mirror('First'), codexUser('First'),
+    codexAnswer('Draft'), codexAnswer('Final'), count(10), codexEvent('task_complete'),
+    codexContext('turn-2'), codexUser('Second'), mirror('Second'), { type: 'compacted' },
+    codexAnswer('Second answer'), count(25), codexEvent('task_complete'),
+    codexUser('Third'), codexAnswer('Last'), codexEvent('task_complete', { turn_id: 'turn-3' }),
+  );
+  const turns = splitNativeTranscriptIntoTurns('codex', transcript);
+  assert.deepEqual(turns.map(x => [x.prompt, x.summary, x.nativeAnchorId, x.compactedInTurn, x.usage?.inputTokens]), [
+    ['First', 'Final', 'turn-1', false, undefined],
+    ['Second', 'Second answer', 'turn-2', true, undefined],
+    ['Third', 'Last', 'turn-3', false, 25],
+  ]);
+  assert.equal(turns[0].events[0].title, 'Codex session');
+  assert.equal(turns.flatMap(x => x.events).filter(e => e.kind === 'usage').length, 1);
+  for (const turn of turns) {
+    assert.deepEqual(turn.events.map(e => e.index), turn.events.map((_, i) => i));
+    assert.deepEqual(turn.events.filter(e => e.kind === 'user').map(e => e.nativeId), [turn.nativeAnchorId]);
+  }
+  const file = join(store.dataDir, 'rollout.jsonl');
+  writeFileSync(file, transcript + '\n{"torn":');
+  assert.equal(readCodexLastCompletedTurnId(file), 'turn-3');
+  writeFileSync(file + '.zst', zstdCompressSync(Buffer.from(transcript)));
+  assert.deepEqual(parseNativeSessionTurns('codex', file + '.zst').map(x => x.prompt), ['First', 'Second', 'Third']);
+});
+
+test('Codex native turns never anchor aborted, errored, mismatched or unfinished work', t => {
+  const { store } = fixture(t);
+  const transcript = jsonl(
+    codexContext('history'), codexUser('A'), codexAnswer('Done'),
+    codexContext('abort'), codexUser('B'), codexAnswer('Partial'), codexEvent('turn_aborted'),
+    codexContext('error'), codexUser('C'), codexEvent('error', { message: 'Stopped' }),
+    codexContext('wrong'), codexUser('D'), codexAnswer('Reply'), codexEvent('task_complete', { turn_id: 'other' }),
+    codexContext('pending'), codexUser('E'), codexAnswer('Working'),
+  );
+  const turns = splitNativeTranscriptIntoTurns('codex', transcript);
+  assert.deepEqual(turns.map(x => x.nativeAnchorId), ['history', null, null, null, null]);
+  const file = join(store.dataDir, 'rollout.jsonl');
+  writeFileSync(file, jsonl(codexContext('current'), codexUser('Incomplete')));
+  assert.equal(readCodexLastCompletedTurnId(file), null);
+  appendFileSync(file, '\n' + jsonl(codexAnswer('Done'), codexEvent('task_complete')));
+  assert.equal(readCodexLastCompletedTurnId(file), 'current');
+});
+
+test('Codex native turns distinguish a retry from a mirror and reject invalid completion evidence', () => {
+  const transcript = jsonl(
+    codexContext('abort'), codexUser('Retry'), codexEvent('turn_aborted'),
+    codexContext('retry'), { type: 'response_item', payload: { type: 'message', role: 'user', content: 'Retry' } },
+    codexAnswer('Done'), codexEvent('task_complete'),
+    codexContext('cancelled'), codexUser('C'), codexEvent('task_complete', { status: 'aborted' }),
+    codexUser('D'), codexEvent('task_complete', { turn_id: 'invalid id' }),
+  );
+  const turns = splitNativeTranscriptIntoTurns('codex', transcript);
+  assert.deepEqual(turns.map(x => [x.prompt, x.nativeAnchorId]), [
+    ['Retry', null], ['Retry', 'retry'], ['C', null], ['D', null],
+  ]);
+});
+
+test('Codex native turns do not fork an earlier steering query at a later reply', () => {
+  const transcript = jsonl(
+    codexEvent('task_started', { turn_id: 'shared' }), codexUser('First'), codexAnswer('Draft'),
+    codexUser('Correction'), { type: 'compacted' }, codexAnswer('Final'), codexEvent('task_complete', { turn_id: 'shared' }),
+  );
+  const turns = splitNativeTranscriptIntoTurns('codex', transcript);
+  assert.deepEqual(turns.map(x => [x.prompt, x.nativeAnchorId]), [['First', null], ['Correction', 'shared']]);
+  assert.equal(hasNativeCompactionBefore('codex', transcript.split('\n'), 'shared'), true);
+});
+
+test('single native turns retain the full query and ignore empty text blocks and scaffolding', () => {
+  const query = 'Review\nall changes';
+  const samples: [HarnessKind, string][] = [
+    ['codex', jsonl({ type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '' }] } },
+      codexUser(query), codexAnswer('Done'))],
+    ['claude', jsonl({ type: 'user', message: { content: query } }, claudeAnswer('not valid', 'Done'))],
+    ['agy', jsonl({ type: 'USER_INPUT', content: '<USER_REQUEST>' + query + '</USER_REQUEST>' },
+      { type: 'PLANNER_RESPONSE', content: 'Done' })],
+    ['cursor', jsonl({ role: 'user', message: { content: '<timestamp>now</timestamp>' + query } },
+      { role: 'assistant', message: { content: 'Done' } })],
+    ['dsh', jsonl({ type: 'user/message', surfaceOp: 'append', data: { source: { kind: 'user' }, content: [{ type: 'text', text: query }] } },
+      { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'Done' }] } } })],
+  ];
+  for (const [harness, transcript] of samples) {
+    const turns = splitNativeTranscriptIntoTurns(harness, transcript);
+    assert.deepEqual(turns.map(x => [x.prompt, x.summary, x.nativeAnchorId]), [[query, 'Done', null]], harness);
+  }
+});
+
+test('Claude native turns and stream use only closed main-thread answers as anchors', t => {
+  const { store } = fixture(t);
+  const user = (content: unknown, extra = {}) => ({ type: 'user', message: { content }, ...extra });
+  const final = claudeAnswer('first-end', 'Answer');
+  const tool = { type: 'assistant', uuid: 'open', message: { content: [
+    { type: 'text', text: 'Checking' }, { type: 'tool_use', name: 'Read', input: {} },
+  ] } };
+  const excluded = [
+    claudeAnswer('sub', 'Nested', { parent_tool_use_id: 'call' }), claudeAnswer('side', 'Side', { isSidechain: true }),
+    claudeAnswer('meta', 'Meta', { isMeta: true }), claudeAnswer('error', 'Error', { isApiErrorMessage: true }),
+    claudeAnswer('api', 'Error', { is_api_error_message: true }), tool,
+  ];
+  const transcript = jsonl(
+    user('Ignore', { isMeta: true }), user('Ignore', { isSidechain: true }), user('<system-reminder>Hidden</system-reminder>'),
+    user('First<system-reminder>Hidden</system-reminder>'), claudeAnswer('early', 'Draft'),
+    user([{ type: 'tool_result', content: 'Result' }]), final, ...excluded.slice(0, -1),
+    user('/compact'), user('<command-name>/compact</command-name>'), { type: 'system', subtype: 'compact_boundary' },
+    user('Second'), tool,
+  );
+  const turns = splitNativeTranscriptIntoTurns('claude', transcript);
+  assert.deepEqual(turns.map(x => [x.prompt, x.summary, x.nativeAnchorId, x.compactedInTurn]), [
+    ['First', 'Answer', 'first-end', true], ['Second', 'Checking', null, false],
+  ]);
+  assert.ok(turns[0].events.some(e => e.kind === 'tool_result'));
+  assert.equal(turns[0].events.find(e => e.text === 'Answer')?.nativeId, 'first-end');
+  assert.equal(parseClaudeStreamLine(jsonl(final)).anchorId, 'first-end');
+  const file = join(store.dataDir, 'session.jsonl');
+  writeFileSync(file, transcript);
+  assert.equal(hasClaudeMainThreadMessage(file, 'first-end'), true);
+  for (const row of excluded) {
+    assert.equal(parseClaudeStreamLine(jsonl(row)).anchorId, row === tool ? null : undefined);
+    assert.equal(hasClaudeMainThreadMessage(file, row.uuid), false);
+  }
+  assert.equal(hasClaudeMainThreadMessage(file, 'absent'), false);
+});
+
+test('Claude incomplete stops cannot authorize a historical fork', t => {
+  const { store } = fixture(t);
+  const path = join(store.dataDir, 'claude.jsonl');
+  for (const stop_reason of ['max_tokens', 'pause_turn', 'tool_use']) {
+    const row = jsonl({ type: 'assistant', uuid: 'unfinished', message: {
+      stop_reason, content: [{ type: 'text', text: 'Partial' }],
+    } });
+    writeFileSync(path, row);
+    assert.equal(hasClaudeMainThreadMessage(path, 'unfinished'), false, stop_reason);
+    assert.equal(parseClaudeStreamLine(row).anchorId, null);
+    assert.throws(() => hasNativeCompactionBefore('claude', [row], 'unfinished'), /anchor/i);
+  }
+});
+
+test('AGY native turns strip metadata and control commands without losing checkpoints or multiplying usage', () => {
+  const input = (content: string) => ({ type: 'USER_INPUT', content });
+  const metadata = '<ADDITIONAL_METADATA>hidden</ADDITIONAL_METADATA>';
+  const transcript = jsonl(input(metadata), input('<USER_REQUEST> First </USER_REQUEST>' + metadata),
+    { type: 'PLANNER_RESPONSE', content: 'First answer', input_tokens: 5 }, input('/compact'), { type: 'CHECKPOINT' },
+    input('Second'), { type: 'AGENT_RESPONSE', content: 'Done', input_tokens: 7 });
+  const turns = splitNativeTranscriptIntoTurns('agy', transcript);
+  assert.deepEqual(turns.map(x => [x.prompt, x.summary, x.nativeAnchorId, x.compactedInTurn, x.usage?.inputTokens]), [
+    ['First', 'First answer', null, true, undefined], ['Second', 'Done', null, false, 12],
+  ]);
+  assert.equal(parseNativeTranscript('agy', transcript).filter(e => e.kind === 'user').length, 4);
+});
+
+test('Cursor native turns keep unanswered prompts separate, and degrade to a single slice without a query', () => {
+  const user = (content: string) => ({ role: 'user', message: { content } });
+  const answer = { role: 'assistant', message: { content: 'Answer' } };
+  const turns = splitNativeTranscriptIntoTurns('cursor', jsonl(user('<timestamp>now</timestamp>'),
+    user('First'), user('<system-reminder>Ignore</system-reminder>'), user('<user_query>Second</user_query>'), answer));
+  assert.deepEqual(turns.map(x => [x.prompt, x.summary, x.nativeAnchorId]), [
+    ['First', 'First', null], ['Second', 'Answer', null],
+  ]);
+  assert.deepEqual(splitNativeTranscriptIntoTurns('cursor', jsonl(answer)).map(x => x.summary), ['Answer']);
+});
+
+test('DSH native turns require user append text and keep one aggregate usage sample', t => {
+  const { store } = fixture(t);
+  const content = (text: string) => [{ type: 'text', text }];
+  const user = (text: string, kind = 'user', surfaceOp = 'append') =>
+    ({ type: 'user/message', surfaceOp, data: { source: { kind }, content: content(text) } });
+  const answer = (text: string) => ({ type: 'assistant/message',
+    data: { message: { content: content(text) }, usage: { inputTokens: 5, outputTokens: 3 } } });
+  const transcript = jsonl(user('First'), user('Hidden', 'system'), answer('A'), user('  '),
+    user('Hidden', 'user', 'replace'), user('Second'), answer('B'));
+  assert.deepEqual(splitNativeTranscriptIntoTurns('dsh', transcript).map(x =>
+    [x.prompt, x.summary, x.nativeAnchorId, x.usage?.inputTokens]), [['First', 'A', null, undefined], ['Second', 'B', null, 10]]);
+  const previous = process.env.DSH_HOME;
+  process.env.DSH_HOME = store.dataDir;
+  t.after(() => { if (previous === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = previous; });
+  const dir = join(store.dataDir, 'sessions', 'project', 'test');
+  mkdirSync(dir, { recursive: true });
+  const path = join(dir, 'session.v4.jsonl.zstd');
+  const header = { type: 'session', id: 'test', cwd: store.dataDir, version: 4, createdAt: 1, delegationDepth: 0, isSeeded: false };
+  writeFileSync(path, zstdCompressSync(Buffer.from(jsonl(header) + '\n' + transcript)));
+  assert.equal(readDshSession(path, 'test').digest.turnCount, 2);
+  assert.deepEqual(parseNativeSessionTurns('dsh', path).map(x => x.prompt), ['First', 'Second']);
+});
+
+test('anchor compaction scans stop at completion, not start, and fail closed even after compaction', t => {
+  const { store } = fixture(t);
+  const file = join(store.dataDir, 'session.jsonl');
+  const clean = jsonl(codexContext('start'), codexUser('First'), codexAnswer('Reply'), codexEvent('task_complete'));
+  const lines = (clean + '\n' + jsonl(codexContext('end'), { type: 'compacted' }, codexEvent('task_complete'))).split('\n');
+  function* prefix() {
+    yield* clean.split('\n');
+    assert.fail('scanned beyond the anchor');
+  }
+  assert.equal(hasNativeCompactionBefore('codex', prefix(), 'start'), false);
+  assert.equal(hasNativeCompactionBefore('codex', lines, 'end'), true);
+  assert.equal(hasNativeCompactionBefore('codex', lines), true);
+  assert.throws(() => hasNativeCompactionBefore('codex', lines, 'absent'), /anchor/i);
+  assert.throws(() => hasNativeCompactionBefore('codex', ['{"torn":', ...lines], 'start'));
+  assert.throws(() => hasNativeCompactionBefore('codex', [jsonl(codexContext('pending'))], 'pending'), /anchor/i);
+  const point = { harness: 'codex', nativeSessionPath: file } as const;
+  assert.throws(() => nativeSessionCompacted(point, 'start'), /anchor/i);
+  writeFileSync(file, lines.join('\n'));
+  assert.equal(nativeSessionCompacted(point, 'start'), false);
+  assert.equal(nativeSessionCompacted(point), true);
+  writeFileSync(file + '.zst', zstdCompressSync(Buffer.from(lines.join('\n'))));
+  assert.equal(nativeSessionCompacted({ ...point, nativeSessionPath: file + '.zst' }, 'start'), false);
+  const claude = jsonl(claudeAnswer('a', 'First'), { type: 'system', subtype: 'compact_boundary' },
+    claudeAnswer('side', 'Hidden', { isSidechain: true }), claudeAnswer('b', 'Last')).split('\n');
+  assert.equal(hasNativeCompactionBefore('claude', claude, 'a'), false);
+  assert.equal(hasNativeCompactionBefore('claude', claude, 'b'), true);
+  assert.throws(() => hasNativeCompactionBefore('claude', claude, 'side'), /anchor/i);
+});
+
+test('turn counts are exact for small sessions and omitted for incomplete scan windows', t => {
+  const { store } = fixture(t);
+  const path = join(store.dataDir, 'transcript.jsonl');
+  const summary = { ...nativeSummary('small'), path };
+  const rows = jsonl(codexUser('A'), codexAnswer('One'), codexUser('B'), codexAnswer('Two'));
+  writeFileSync(path, rows);
+  assert.equal(extractNativeSessionDigest(summary).turnCount, 2);
+  appendFileSync(path, '\n' + jsonl(codexAnswer('x'.repeat(300_000)), codexUser('C')));
+  assert.equal(extractNativeSessionDigest(summary).turnCount, undefined);
+});
+
+test('session index includes the actual user query at its original event index', t => {
+  const { point, run } = fixture(t);
+  const p = point('Index'), r = run(p);
+  const bus = new TrifoldEventBus();
+  bus.appendSessionEvent(r.eventsPath, event('thinking', 'hidden'));
+  const query = bus.appendSessionEvent(r.eventsPath, event('user', 'Check the query'));
+  const view = bus.buildSessionView({ point: p, run: r, crossReads: [], level: 'index', query: 'QUERY' });
+  assert.deepEqual(view.events, [query]);
+});
 
 test('session previews distinguish a prompt echo from a message with the same prefix and length', t => {
   const { point, run } = fixture(t);
@@ -914,6 +1180,66 @@ function legacyDatabase(t: TestContext) {
   db.close();
   return { dir, path };
 }
+
+test('native anchors migrate as null, persist across reopen and detach on startup repair', t => {
+  const { store, point, run } = fixture(t);
+  const p = point('Legacy'), r = run(p);
+  const binding = { nativeSessionId: 'thread', nativeAnchorId: 'turn-a' };
+  store.updateRun(r.id, { status: 'done', nativeSessionId: binding.nativeSessionId });
+  store.updatePointRuntime(p.id, { nativeSessionId: binding.nativeSessionId });
+  store.close();
+  const db = new DatabaseSync(join(store.dataDir, 'trifold.sqlite'));
+  db.exec('ALTER TABLE points DROP COLUMN nativeAnchorId; ALTER TABLE runs DROP COLUMN nativeAnchorId');
+  db.close();
+  const migrated = new TrifoldStore(store.dataDir);
+  assert.equal(migrated.getPoint(p.id)?.nativeAnchorId, null);
+  assert.equal(migrated.getRun(r.id)?.nativeAnchorId, null);
+  migrated.updatePointRuntime(p.id, binding);
+  migrated.updateRun(r.id, binding);
+  migrated.close();
+  const reopened = new TrifoldStore(store.dataDir);
+  assert.equal(reopened.getPoint(p.id)?.nativeAnchorId, binding.nativeAnchorId);
+  assert.equal(reopened.getRun(r.id)?.nativeAnchorId, binding.nativeAnchorId);
+  reopened.close();
+  const legacy = new DatabaseSync(join(store.dataDir, 'trifold.sqlite'));
+  legacy.prepare("UPDATE points SET harness = 'claude' WHERE id = ?").run(p.id);
+  legacy.close();
+  const repaired = new TrifoldStore(store.dataDir);
+  try {
+    assert.equal(repaired.getPoint(p.id)?.nativeAnchorId, null);
+    assert.equal(repaired.getRun(r.id)?.nativeAnchorId, binding.nativeAnchorId);
+  } finally {
+    repaired.close();
+  }
+});
+
+test('native anchors follow session identity, not Point edits, harness switches or cross-Goal moves', t => {
+  const { store, goalId, task, point } = fixture(t);
+  const p = point('Bound');
+  assert.throws(() => store.updatePointRuntime(p.id, { nativeAnchorId: 'unbound' }), /CHECK/);
+  const binding = { nativeSessionId: 'thread', nativeAnchorId: 'turn-a' };
+  const r = store.createRun({ goalId, pointId: p.id, model: 'default', harness: p.harness, mode: 'fresh',
+    eventsPath: join(store.runsDir, 'events.jsonl'), compiledPrompt: p.prompt, ...binding });
+  assert.equal(r.nativeAnchorId, 'turn-a');
+  store.updatePointRuntime(p.id, binding);
+  assert.equal(store.updatePointRuntime(p.id, { nativeSessionId: 'thread' })?.nativeAnchorId, 'turn-a');
+  assert.equal(store.updateRun(r.id, { status: 'done' })?.nativeAnchorId, 'turn-a');
+  for (const nativeSessionId of ['other', null]) {
+    assert.equal(store.updatePointRuntime(p.id, { nativeSessionId })?.nativeAnchorId, null);
+    assert.equal(store.updateRun(r.id, { nativeSessionId })?.nativeAnchorId, null);
+    store.updatePointRuntime(p.id, binding);
+    store.updateRun(r.id, binding);
+  }
+  assert.equal(store.updatePoint(p.id, { harness: 'claude' })?.nativeAnchorId, null);
+  const other = point('Task move');
+  store.updatePointRuntime(other.id, binding);
+  const targetGoalId = store.createGoal({ title: 'Target' }).id;
+  store.updatePointRuntime(p.id, binding);
+  assert.equal(store.movePoint(p.id, { targetGoalId })?.point.nativeAnchorId, null);
+  store.moveTask(task.id, { targetGoalId });
+  assert.equal(store.getPoint(other.id)?.nativeAnchorId, null);
+  assert.equal(store.getRun(r.id)?.nativeAnchorId, 'turn-a');
+});
 
 test('V0.1 migration folds briefs once, deduplicates edges and preserves runs and cross-reads', t => {
   const { dir, path } = legacyDatabase(t);
@@ -1107,6 +1433,7 @@ function apiFixture(
   t: TestContext,
   overrides?: {
     pickDirectory?: (initialPath?: string) => Promise<PickDirectoryResult>;
+    revealFile?: (resolvedPath: string, info: { isDirectory: boolean }) => Promise<void>;
     testSsh?: (remote: GoalRemoteConfig) => Promise<SshTestResult>;
   },
 ) {
@@ -1117,6 +1444,7 @@ function apiFixture(
   const handle = createRequestHandler({
     store, eventBus, runner, staticDir: store.dataDir,
     pickDirectory: overrides?.pickDirectory,
+    revealFile: overrides?.revealFile,
     testSsh: overrides?.testSsh,
   });
   async function request(method: string, path: string, body: object = {}, status = 200) {
@@ -1165,6 +1493,7 @@ test('usage ledger weights comparable inputs and counts every persisted Run in i
     freshReasons: {
       explicit_fresh: 0, no_upstream: 0, no_inheritable_session: 0, cross_harness: 0,
       compaction_fallback: 0, compaction_unverifiable: 0, session_conflict: 0, fork_unsupported: 0,
+      anchor_fork_unsupported: 0,
       unknown: 2,
     },
     observed: { inputTokens: 4, cachedInputTokens: 4, uncachedInputTokens: 2, outputTokens: 3,
@@ -3873,7 +4202,8 @@ test('operator CLI covers editing, effort, settings, guarded deletion and worker
   await cli('move', fork.id, '--goal', other.id);
   assert.equal(store.getPoint(fork.id)?.goalId, other.id);
   await request('PATCH', 'points/' + id, { effort: 'unknown' }, 400);
-  await request('PATCH', 'points/' + id, { harness: 'cursor', effort: 'low' }, 400);
+  assert.equal((await request('PATCH', 'points/' + id, { harness: 'cursor', effort: 'low' })).point.effort, 'low');
+  await request('PATCH', 'points/' + id, { harness: 'codex' });
   assert.equal((await cli('edit', id, '--harness', 'cursor')).point.effort, null);
   assert.equal((await cli('settings', '--effort', 'medium')).settings.defaultEffort, 'medium');
   await assert.rejects(cli('delete', task.id), { code: 3 });
@@ -3900,7 +4230,7 @@ test('a Point keeps its own effort through the API, patches, forks and migration
   applyGraphPatch(store, goalId, [{ op: 'update_point', pointId: point.id, effort: 'max' }]);
   assert.deepEqual([store.getPoint(point.id)?.effort, store.getPoint(point.id)?.version], ['max', point.version]);
   assert.equal(graphPatchProblem([{ op: 'update_point', pointId: point.id, effort: null }]), null);
-  assert.match(graphPatchProblem([{ op: 'update_point', pointId: point.id, effort: 'huge' }])!, /operation 1: effort must be one of low, /);
+  assert.match(graphPatchProblem([{ op: 'update_point', pointId: point.id, effort: 'huge' }])!, /operation 1: effort must be one of off, none, /);
   assert.equal((await request('PATCH', `points/${point.id}`, { effort: null })).point.effort, null);
 
   const dir = mkdtempSync(join(tmpdir(), 'trifold-effort-'));
@@ -3916,6 +4246,154 @@ test('a Point keeps its own effort through the API, patches, forks and migration
   assert.equal(migrated.getPoint(id)?.effort, null);
   assert.equal(migrated.updatePoint(id, { effort: 'high' })?.effort, 'high');
   migrated.close();
+});
+
+test('the model and effort of a run come from the run, the Point, the settings, then the CLI', () => {
+  const status = (kind: HarnessKind, more: Partial<HarnessStatus>): HarnessStatus => ({
+    kind, available: true, binaryPath: null, version: null, defaultModel: '', defaultEffort: 'none', efforts: [], models: [], ...more,
+  });
+  const none = { defaultModels: {}, defaultEfforts: {} };
+  const codex = status('codex', {
+    currentModel: 'big', currentEffort: 'medium',
+    modelEfforts: { big: ['low', 'medium', 'high'], small: ['high', 'max'], plain: [] },
+  });
+  const pick = (...args: Parameters<typeof resolveModelChoice>) => {
+    const { model, effort } = resolveModelChoice(...args);
+    return [model, effort];
+  };
+  const settings = { defaultModels: { codex: 'small' }, defaultEfforts: { codex: 'max' as const } };
+  const point = { harness: 'codex' as const, model: null, effort: 'low' as const };
+  assert.deepEqual(pick('codex', codex, none), ['big', 'medium']);
+  assert.deepEqual(pick('codex', codex, settings), ['small', 'max']);
+  assert.deepEqual(pick('codex', codex, settings, point), ['small', 'high'], 'below the lowest level, use the lowest');
+  assert.deepEqual(pick('codex', codex, settings, { ...point, model: 'big', effort: 'max' }), ['big', 'high'], 'missing level, next lower');
+  assert.deepEqual(pick('codex', codex, settings, point, { model: 'big' }), ['big', 'low'], 'each field on its own');
+  assert.deepEqual(pick('codex', codex, settings, { ...point, harness: 'claude' }), ['small', 'max'], 'another harness');
+  assert.deepEqual(pick('codex', codex, settings, { ...point, model: 'default' }), ['big', 'low'], 'an older default is the CLI choice');
+  assert.deepEqual(resolveModelChoice('codex', codex, none, null, { model: 'plain' }), { model: 'plain', effort: null, efforts: [] });
+  assert.deepEqual(resolveModelChoice('codex', codex, none, null, { model: 'unlisted' }), { model: 'unlisted', effort: 'medium', efforts: null });
+  assert.deepEqual(resolveModelChoice('claude', undefined, none), { model: null, effort: 'high', efforts: null });
+
+  const cursor = status('cursor', {
+    currentModel: CURSOR_AUTO, modelEfforts: { [CURSOR_AUTO]: [], one: ['none', 'low', 'high'] }, modelDefaultEfforts: { one: 'low' },
+  });
+  assert.deepEqual(pick('cursor', cursor, none), [CURSOR_AUTO, null]);
+  assert.deepEqual(pick('cursor', cursor, none, null, { model: 'one' }), ['one', 'low']);
+  assert.deepEqual(pick('cursor', cursor, none, null, { model: 'one', effort: 'none' }), ['one', 'none'], 'none is a level here');
+  assert.deepEqual(pick('cursor', { ...cursor, currentModel: 'two', currentEffort: 'high' }, none, null, { model: 'one' }), ['one', 'low']);
+  assert.deepEqual(pick('cursor', { ...cursor, currentModel: 'one' }, { defaultModels: { cursor: CURSOR_AUTO }, defaultEfforts: {} }),
+    [CURSOR_AUTO, null], 'Auto is a choice of its own');
+  assert.deepEqual(pick('cursor', cursor, none, null, { model: 'one-high-odd', effort: 'low' }), ['one-high-odd', null]);
+
+  const agy = status('agy', { modelEfforts: { base: ['low', 'medium', 'high'], 'solo-max': [] } });
+  const old = { defaultModels: { agy: 'base-medium' }, defaultEfforts: {} };
+  assert.deepEqual(pick('agy', agy, old), ['base', 'medium']);
+  assert.deepEqual(pick('agy', agy, { ...old, defaultEfforts: { agy: 'high' } }), ['base', 'high']);
+  assert.deepEqual(pick('agy', agy, old, { harness: 'agy', model: 'base-low', effort: null }), ['base', 'low']);
+  assert.deepEqual(pick('agy', agy, old, null, { model: 'solo-max' }), ['solo-max', null], 'a listed name is not split');
+  assert.deepEqual(pick('agy', undefined, old), ['base-medium', 'medium'], 'without the list the name stays whole');
+
+  assert.deepEqual(effortForAll('xhigh', [codex, cursor, agy, status('dsh', {
+    currentModel: 'deep', modelEfforts: { deep: ['off', 'low', 'high', 'max'] },
+  })], none), { agy: 'xhigh', claude: 'xhigh', codex: 'high', dsh: 'high' });
+});
+
+test('effort settings are kept per harness and set all at once', async t => {
+  const { store, runner, request } = apiFixture(t);
+  t.mock.method(runner, 'detectHarnesses', async () => [
+    { kind: 'cursor', currentModel: CURSOR_AUTO, modelEfforts: { [CURSOR_AUTO]: [], one: ['low', 'high'] } },
+    { kind: 'dsh', currentModel: 'deep', modelEfforts: { deep: ['off', 'low', 'high', 'max'] } },
+  ] as unknown as HarnessStatus[]);
+  const patch = async (body: object, status?: number) => (await request('PATCH', 'settings', body, status)).settings;
+  assert.deepEqual(store.getSettings().defaultEfforts, {}, 'a level nobody set is not a setting');
+  assert.deepEqual((await patch({ defaultEfforts: { dsh: 'off' } })).defaultEfforts, { dsh: 'off' });
+  const all = { agy: 'medium', claude: 'medium', codex: 'medium', cursor: 'medium', dsh: 'medium' };
+  assert.deepEqual((await patch({ defaultEffort: 'medium' })).defaultEfforts, all);
+  assert.deepEqual((await patch({ defaultEfforts: { codex: 'max', agy: null } })).defaultEfforts,
+    { claude: 'medium', codex: 'max', cursor: 'medium', dsh: 'medium' }, 'a cleared harness does not fall back to the last level for all');
+  assert.deepEqual((await patch({ defaultEffort: 'xhigh', defaultEfforts: { dsh: 'off' } })).defaultEfforts,
+    { agy: 'xhigh', claude: 'xhigh', codex: 'xhigh', cursor: 'xhigh', dsh: 'off' }, 'one named in the same request wins');
+  const before = store.getSettings();
+  await patch({ defaultEffort: 'off' }, 400);
+  for (const defaultEfforts of [[], 'low', { codex: 'huge' }, { unknown: 'low' }]) await patch({ defaultHarness: 'agy', defaultEfforts }, 400);
+  assert.throws(() => store.updateSettings({ defaultHarness: 'agy', defaultEfforts: { codex: 'huge' as 'low' } }));
+  assert.deepEqual(store.getSettings(), before);
+});
+
+test('setting the effort before or after the model gives the same result', async t => {
+  const { goalId, task, runner, request } = apiFixture(t);
+  const statuses = [
+    { kind: 'cursor', currentModel: CURSOR_AUTO, modelEfforts: { [CURSOR_AUTO]: [], one: ['low', 'medium', 'high'] }, modelDefaultEfforts: { one: 'high' } },
+    { kind: 'agy', currentModel: 'short', modelEfforts: { short: ['low', 'high'], long: ['low', 'high', 'xhigh'] } },
+  ] as unknown as HarnessStatus[];
+  t.mock.method(runner, 'detectHarnesses', async () => statuses);
+  for (const [kind, start, model, effort] of [['cursor', CURSOR_AUTO, 'one', 'medium'], ['agy', 'short', 'long', 'xhigh']] as const) {
+    const status = statuses.find(s => s.kind === kind);
+    const setModel = { defaultModels: { [kind]: model } };
+    for (const setEffort of [{ defaultEffort: effort }, { defaultEfforts: { [kind]: effort } }]) {
+      for (const steps of [[setEffort, setModel], [setModel, setEffort]]) {
+        await request('PATCH', 'settings', { defaultModels: { [kind]: start }, defaultEfforts: { [kind]: null } });
+        let settings;
+        for (const step of steps) ({ settings } = await request('PATCH', 'settings', step));
+        assert.deepEqual(resolveModelChoice(kind, status, settings), { model, effort, efforts: status!.modelEfforts![model] }, JSON.stringify(steps));
+      }
+    }
+    for (const steps of [[{ effort }, { model }], [{ model }, { effort }]]) {
+      let { point } = await request('POST', `goals/${goalId}/points`, { taskId: task.id, title: kind, harness: kind, model: start }, 201);
+      for (const step of steps) ({ point } = await request('PATCH', 'points/' + point.id, step));
+      assert.equal(resolveModelChoice(kind, status, undefined, point).effort, effort, JSON.stringify(steps));
+    }
+  }
+});
+
+test('a database from before per-harness effort keeps what its runs really used', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'trifold-model-effort-'));
+  const old = new TrifoldStore(dir);
+  const goal = old.createGoal({ title: 'Old', cwd: dir });
+  const taskId = old.createTask({ goalId: goal.id, title: 'T' }).id;
+  const point = (model: string | null, effort: ReasoningEffort | null, harness: HarnessKind = 'agy') =>
+    old.createPoint({ goalId: goal.id, taskId, title: 'P', prompt: 'P', harness, model, effort }).point.id;
+  const [suffixed, plain, codex] = [point('base-low', 'high'), point('base', 'high'), point('base-low', 'high', 'codex')];
+  const [inherits, other, neither] = [point(null, 'high'), point('other', null), point(null, null)];
+  const run = old.createRun({ pointId: codex, goalId: goal.id, harness: 'codex', model: 'default', mode: 'fresh', eventsPath: 'e', compiledPrompt: '' });
+  old.close();
+  const edit = (sql: string) => {
+    const db = new DatabaseSync(join(dir, 'trifold.sqlite'));
+    db.exec(sql);
+    db.close();
+  };
+  edit(`ALTER TABLE points DROP COLUMN effortIgnored; ALTER TABLE runs DROP COLUMN effort;
+    INSERT INTO settings VALUES ('defaultEffort', 'xhigh', ''), ('defaultModels', '{"agy":"base-medium"}', '')`);
+
+  let store = new TrifoldStore(dir);
+  t.after(() => {
+    // Windows cannot remove a database that is still open.
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  assert.deepEqual(store.getSettings().defaultEfforts, { claude: 'xhigh', codex: 'xhigh' }, 'the AGY model name had its own');
+  assert.deepEqual([suffixed, plain, codex].map(id => store.getPoint(id)!.effort), [null, 'high', 'high']);
+  assert.equal(store.getPoint(suffixed)!.model, 'base-low');
+  assert.deepEqual([store.getRun(run.id)!.model, store.getRun(run.id)!.effort], ['default', null]);
+  assert.equal(store.updateRun(run.id, { model: 'seen', effort: 'low' })?.effort, 'low');
+  assert.equal(store.updatePoint(suffixed, { title: 'Renamed' })!.effort, null);
+  assert.equal(store.updatePoint(suffixed, { effort: 'high' })!.effort, 'high', 'an effort set now takes effect');
+  store.updateSettings({ defaultEfforts: { claude: 'low' } });
+  store.close();
+  store = new TrifoldStore(dir);
+  assert.equal(store.getPoint(suffixed)!.effort, 'high');
+  assert.deepEqual(store.getSettings().defaultEfforts, { claude: 'low', codex: 'xhigh' });
+  // AGY as before: its name's effort is for that model only, and won over the Point's own.
+  const agy = { kind: 'agy', modelEfforts: { base: ['low', 'medium', 'high', 'xhigh'], other: ['low', 'high', 'xhigh'] } } as unknown as HarnessStatus;
+  const used = (id: string) => { const { model, effort } = resolveModelChoice('agy', agy, store.getSettings(), store.getPoint(id)); return [model, effort]; };
+  assert.deepEqual([used(inherits), used(other), used(neither)], [['base', 'medium'], ['other', 'xhigh'], ['base', 'medium']]);
+  store.updatePoint(inherits, { effort: 'low' });
+  store.updateSettings({ defaultEfforts: { agy: 'high' } });
+  assert.deepEqual([used(inherits), used(other), used(neither)], [['base', 'low'], ['other', 'high'], ['base', 'high']]);
+  store.close();
+  edit("DELETE FROM settings WHERE key IN ('defaultEffort', 'defaultEfforts')");
+  store = new TrifoldStore(dir);
+  assert.deepEqual(store.getSettings().defaultEfforts, {}, 'the built-in high is not a level anyone set');
 });
 
 test('POST /api/server/reload returns 501 without supervision, drains synchronously when supervised, and refuses shutdown', async t => {
@@ -4355,6 +4833,92 @@ test('Point files stay inside the local Goal and only stream bounded regular fil
   assert.equal((await get(source)).status, 409);
 });
 
+test('Point reveal-file opens local files and directories in the OS file manager with safe validation', async t => {
+  const revealed: Array<{ path: string; isDirectory: boolean }> = [];
+  let unavailable = false;
+  const { goalId, goal, store, point, handle } = apiFixture(t, {
+    revealFile: async (resolvedPath, info) => {
+      if (unavailable) throw new FileManagerUnavailableError('File manager is unavailable in this environment.');
+      revealed.push({ path: resolvedPath, isDirectory: info.isDirectory });
+    },
+  });
+  const cwd = join(goal.cwd, 'project');
+  mkdirSync(cwd);
+  store.updateGoal(goalId, { cwd });
+  const p = point('Reveal');
+  const url = await serveApi(t, handle) + '/api/points/' + p.id + '/reveal-file';
+  const post = (body: unknown, headers?: Record<string, string>) => fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify(body),
+  });
+
+  const inside = join(cwd, 'report 1.js');
+  writeFileSync(inside, 'report');
+  const outside = join(goal.cwd, 'archive-export.tar.gz');
+  writeFileSync(outside, '');
+  fs.truncateSync(outside, 26 * 1024 * 1024);
+  const dir = join(goal.cwd, 'exports');
+  mkdirSync(dir);
+
+  for (const [input, expectedPath, expectedDir] of [
+    ['report 1.js', inside, false],
+    ['./report 1.js', inside, false],
+    [outside, outside, false],
+    [pathToFileURL(outside).href, outside, false],
+    [pathToFileURL(inside).href + '#L10', inside, false],
+    ['../archive-export.tar.gz', outside, false],
+    [dir, dir, true],
+    [dir + '/', dir, true],
+    ['~', homedir(), true],
+  ] as const) {
+    const res = await post({ path: input });
+    assert.equal(res.status, 200, `expected 200 for ${input}`);
+    assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(res.headers.get('cross-origin-resource-policy'), 'same-origin');
+    assert.equal(res.headers.get('cache-control'), 'no-store');
+    assert.deepEqual(await res.json(), { ok: true, path: expectedPath });
+    assert.deepEqual(revealed.at(-1), { path: expectedPath, isDirectory: expectedDir });
+  }
+
+  // Preserves literal percent signs when not a file:// URL.
+  const literal = join(cwd, 'a%41.txt');
+  writeFileSync(literal, 'literal');
+  assert.equal((await post({ path: 'a%41.txt' })).status, 200);
+  assert.deepEqual(revealed.at(-1), { path: literal, isDirectory: false });
+
+  // Cross-site requests are rejected before touching the filesystem or OS.
+  for (const site of ['cross-site', 'same-site']) {
+    assert.equal((await post({ path: inside }, { 'Sec-Fetch-Site': site })).status, 403);
+  }
+
+  // Invalid inputs, malformed file URLs, remote file hosts, and UNC paths return 400.
+  for (const bad of [
+    { path: '' },
+    { path: '\0' },
+    { path: 'file://[' },
+    { path: 'file://evil.example/share/secret.txt' },
+    { path: '//evil.example/share/secret.txt' },
+    { path: '\\\\evil.example\\share\\secret.txt' },
+    { path: 123 },
+    {},
+  ]) {
+    assert.equal((await post(bad)).status, 400, JSON.stringify(bad));
+  }
+
+  // Missing local files return 404.
+  assert.equal((await post({ path: join(goal.cwd, 'does-not-exist.tar.gz') })).status, 404);
+
+  // Unavailable file manager returns 501.
+  unavailable = true;
+  assert.equal((await post({ path: outside })).status, 501);
+  unavailable = false;
+
+  // Remote Goals return 409.
+  store.updateGoal(goalId, { remote: { sshTarget: 'host', remoteCwd: '/work' } });
+  assert.equal((await post({ path: outside })).status, 409);
+});
+
 test('static file serving enforces root containment, serves .ttf fonts, and handles read errors', async t => {
   const { store } = fixture(t);
   const root = mkdtempSync(join(tmpdir(), 'trifold-static-'));
@@ -4470,7 +5034,7 @@ test('selectGlobalInboxPoints keeps recent unarchived completion frontiers and o
   const siblingDone = add('Sibling done', [branchRoot.id]);
   store.updatePoint(branchRoot.id, { status: 'done', conclusion: doneConclusion(20) });
   store.updatePoint(runningChild.id, { status: 'running' });
-  store.updatePoint(siblingDone.id, { status: 'done', conclusion: doneConclusion(15) });
+  store.updatePoint(siblingDone.id, { status: 'done', conclusion: doneConclusion(90) });
 
   // Done upstream feeding an active human gate is superseded; not-yet-due gate keeps upstream visible.
   const beforeDueGate = add('Before due gate');
@@ -4493,7 +5057,7 @@ test('selectGlobalInboxPoints keeps recent unarchived completion frontiers and o
   store.updatePoint(beforeFailed.id, { status: 'done', conclusion: doneConclusion(18) });
   store.updatePoint(failedChild.id, { status: 'failed' });
 
-  // Excluded done points: archived task, native import (including edited conclusion), older than 1h.
+  // Excluded done points: archived task, native import (including edited conclusion), older than 2h.
   const archivedDone = add('Archived done', [], archivedTask.id);
   store.updatePoint(archivedDone.id, { status: 'done', conclusion: doneConclusion(1) });
   const importedDone = add('Imported done');
@@ -4522,7 +5086,7 @@ test('selectGlobalInboxPoints keeps recent unarchived completion frontiers and o
   store.updateRun(workerRun.id, { status: 'done', endedAt: iso(3) });
   store.updatePoint(rerunImport.id, { status: 'done', conclusion: doneConclusion(3, 'agent_commit') });
   const oldDone = add('Old done');
-  store.updatePoint(oldDone.id, { status: 'done', conclusion: doneConclusion(60 + 5) });
+  store.updatePoint(oldDone.id, { status: 'done', conclusion: doneConclusion(120 + 5) });
 
   // Active done point whose only child is in an archived task stays visible.
   const activeBeforeArchived = add('Active before archived');
@@ -4531,7 +5095,7 @@ test('selectGlobalInboxPoints keeps recent unarchived completion frontiers and o
   store.updatePoint(archivedChild.id, { status: 'done', conclusion: doneConclusion(6) });
 
   const snapshot = store.getGoalGraphSnapshot(goal.id, [])!;
-  assert.equal(RECENT_DONE_WINDOW_MS, 60 * 60 * 1000);
+  assert.equal(RECENT_DONE_WINDOW_MS, 2 * 60 * 60 * 1000);
   assert.equal(RECENT_DONE_PREVIEW_LIMIT, 3);
   const selected = selectGlobalInboxPoints(snapshot, now, RECENT_DONE_WINDOW_MS);
   assert.deepEqual(
@@ -4561,7 +5125,7 @@ test('selectGlobalInboxPoints keeps recent unarchived completion frontiers and o
     { goal: gError, rows: { error: 'Network error' } },
   ]);
   assert.deepEqual(sorted.map(s => s.goal.title), ['Active goal', 'Error goal', 'Done newer', 'Done older']);
-  assert.equal(isRecentDone(iso(60 - 1), now, RECENT_DONE_WINDOW_MS), true);
-  assert.equal(isRecentDone(iso(60), now, RECENT_DONE_WINDOW_MS), true);
-  assert.equal(isRecentDone(iso(60 + 1), now, RECENT_DONE_WINDOW_MS), false);
+  assert.equal(isRecentDone(iso(120 - 1), now, RECENT_DONE_WINDOW_MS), true);
+  assert.equal(isRecentDone(iso(120), now, RECENT_DONE_WINDOW_MS), true);
+  assert.equal(isRecentDone(iso(120 + 1), now, RECENT_DONE_WINDOW_MS), false);
 });

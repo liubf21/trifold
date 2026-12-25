@@ -1,4 +1,4 @@
-import { closeSync, constants, fstatSync, openSync, readFileSync, readSync } from 'node:fs';
+import { closeSync, constants, fstatSync, openSync, readFileSync, readSync, realpathSync } from 'node:fs';
 import { StringDecoder } from 'node:string_decoder';
 import { zstdDecompressSync } from 'node:zlib';
 import { HARNESS_NAMES } from '../../../shared/types.ts';
@@ -9,6 +9,8 @@ type Row = Record<string, unknown>;
 interface Frame {
   events: Event[];
   sessionId?: string;
+  /** A new main-thread assistant message supersedes the previous candidate, even without a usable ID. */
+  anchorId?: string | null;
   model?: string;
   finalMessage?: string;
   usage?: RunUsage;
@@ -108,6 +110,57 @@ export function hasNativeCompaction(harness: HarnessKind, lines: Iterable<string
     if (detect(decode(line))) return true;
   }
   return false;
+}
+
+export function hasNativeCompactionBefore(
+  harness: HarnessKind, lines: Iterable<string>, anchorId?: string | null,
+): boolean {
+  if (anchorId == null) return hasNativeCompaction(harness, lines);
+  return inspectNativeAnchor(harness, lines, anchorId, false).compacted;
+}
+
+// Tolerant decoding is useful for displaying damaged transcripts, but cannot
+// establish that an inherited prefix contains no compaction or later query.
+function* checkedRows(lines: Iterable<string>) {
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    const row = decode(line);
+    if (!string(row.type)) throw new Error('Invalid native session record');
+    yield row;
+  }
+}
+
+function advancesHistory(harness: HarnessKind, row: Row): boolean {
+  if (harness === 'claude') return isCompactBoundary(row) || (!!claudeMessage(row) && !row.parent_tool_use_id);
+  return isCodexCompaction(row) || row.type === 'turn_context' || row.type === 'response_item' ||
+    (row.type === 'event_msg' && ['task_started', 'user_message', 'agent_message', 'task_complete', 'turn_aborted']
+      .includes(string(object(row.payload).type)));
+}
+
+export function inspectNativeAnchor(harness: HarnessKind, lines: Iterable<string>, anchorId: string, checkTail = true) {
+  return scanAnchor(harness, checkedRows(lines), anchorId, checkTail);
+}
+
+function scanAnchor(harness: HarnessKind, rows: Iterable<Row>, anchorId: string, checkTail: boolean) {
+  const detect = nativeCompactionDetector(harness);
+  const codex = harness === 'codex' ? codexRecords(true) : null;
+  let compacted = false;
+  let found = false;
+  for (const row of rows) {
+    if (found) {
+      if (advancesHistory(harness, row)) return { compacted, atTail: false };
+      continue;
+    }
+    if (detect(row)) compacted = true;
+    // Finding compaction isn't proof that the requested prefix exists.
+    const completed = codex ? codex(row, '').completed : harness === 'claude' ? claudeAnchor(row) : null;
+    if (completed !== anchorId) continue;
+    // A legacy completion inferred from the next turn cannot be the tip.
+    if (!checkTail || (codex && object(row.payload).type !== 'task_complete')) return { compacted, atTail: false };
+    found = true;
+  }
+  if (!found) throw new Error('Native session anchor not found');
+  return { compacted, atTail: true };
 }
 
 function finiteNumber(...candidates: unknown[]): number | undefined {
@@ -267,50 +320,99 @@ export interface RolloutUsageSnapshot {
   contextWindow?: number;
 }
 
-export function readCodexRolloutUsage(filePath: string): RolloutUsageSnapshot | null {
-  if (filePath.endsWith('.zst')) return null;
-  let fd: number;
+function* codexTailWindows(filePath: string) {
+  const fd = openSession(filePath);
+  if (fd === null) return;
   try {
-    fd = openSync(filePath, 'r');
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
-    throw error;
-  }
-  try {
-    // Most rollouts end with a token count. Expand the tail only if necessary.
     const size = fstatSync(fd).size;
     for (let length = 16384; ; length *= 2) {
       const start = Math.max(0, size - length);
       const buffer = Buffer.alloc(size - start);
       const bytes = readSync(fd, buffer, 0, buffer.length, start);
       const lines = buffer.toString('utf8', 0, bytes).split('\n');
-      for (let i = lines.length - 1; i >= (start ? 1 : 0); i--) {
-        if (!lines[i].includes('total_token_usage')) continue;
-        const row = decode(lines[i]);
-        const payload = object(row.payload);
-        if (row.type !== 'event_msg' || payload.type !== 'token_count') continue;
-        const info = object(payload.info);
-        const counts = usage({ usage: info.total_token_usage });
-        if (counts?.inputTokens === undefined) continue;
-        const lastCounts = usage({ usage: info.last_token_usage });
-        const contextTokens = lastCounts?.inputTokens && lastCounts.inputTokens > 0 ? lastCounts.inputTokens : undefined;
-        const contextWindow = positiveNumber(info.model_context_window);
-        return {
-          cumulative: {
-            inputTokens: counts.inputTokens,
-            cachedInputTokens: counts.cachedInputTokens ?? 0,
-            cacheWriteTokens: counts.cacheWriteTokens ?? 0,
-            outputTokens: counts.outputTokens ?? 0,
-          },
-          ...(contextTokens !== undefined ? { contextTokens } : {}),
-          ...(contextWindow !== undefined ? { contextWindow: Math.round(contextWindow) } : {}),
-        };
-      }
-      if (!start) return null;
+      if (start) lines.shift();
+      yield { lines, start };
+      if (!start) return;
     }
   } finally {
     closeSync(fd);
   }
+}
+
+function codexUsageSnapshot(info: Row): RolloutUsageSnapshot | null {
+  const counts = usage({ usage: info.total_token_usage });
+  if (counts?.inputTokens === undefined) return null;
+  const lastCounts = usage({ usage: info.last_token_usage });
+  const contextTokens = positiveNumber(lastCounts?.inputTokens);
+  const contextWindow = positiveNumber(info.model_context_window);
+  return {
+    cumulative: {
+      inputTokens: counts.inputTokens,
+      cachedInputTokens: counts.cachedInputTokens ?? 0,
+      cacheWriteTokens: counts.cacheWriteTokens ?? 0,
+      outputTokens: counts.outputTokens ?? 0,
+    },
+    ...(contextTokens !== undefined ? { contextTokens } : {}),
+    ...(contextWindow !== undefined ? { contextWindow: Math.round(contextWindow) } : {}),
+  };
+}
+
+export function readCodexRolloutUsage(filePath: string): RolloutUsageSnapshot | null {
+  if (filePath.endsWith('.zst')) return null;
+  for (const { lines } of codexTailWindows(filePath)) {
+    for (let i = lines.length - 1; i >= 0; i--) {
+      if (!lines[i].includes('total_token_usage')) continue;
+      const row = decode(lines[i]);
+      const payload = object(row.payload);
+      if (row.type !== 'event_msg' || payload.type !== 'token_count') continue;
+      const snapshot = codexUsageSnapshot(object(payload.info));
+      if (snapshot) return snapshot;
+    }
+  }
+  return null;
+}
+
+// A fork either copies the source prefix or references it via session_meta.payload.history_base.
+// Validate identity, cutoff and accounting from the resolved history before mutating it with exec resume.
+export function readCodexForkBaseline(
+  path: string,
+  id: string,
+  anchor: string,
+  resolveBase?: (threadId: string) => string | null,
+): CumulativeTokenCounts {
+  let baseline: CumulativeTokenCounts | undefined;
+  function* forkRows() {
+    for (const row of checkedRows(codexRolloutLines(path, resolveBase, { expectedId: id, strictBase: true }))) {
+      const payload = object(row.payload);
+      if (row.type === 'event_msg' && payload.type === 'task_started') baseline = undefined;
+      if (row.type === 'event_msg' && payload.type === 'token_count' && payload.info != null) {
+        baseline = codexUsageSnapshot(object(payload.info))?.cumulative;
+        if (!baseline) throw new Error('Invalid Codex fork usage');
+      }
+      yield row;
+    }
+  }
+  const { atTail, compacted } = scanAnchor('codex', forkRows(), anchor, true);
+  if (!atTail || compacted || !baseline) throw new Error('Cannot verify Codex fork cutoff or usage baseline');
+  return baseline;
+}
+
+export function readCodexLastCompletedTurnId(filePath: string): string | null {
+  const windows = filePath.endsWith('.zst')
+    ? [{ lines: readTranscriptText(filePath).split('\n'), start: 0 }]
+    : codexTailWindows(filePath);
+  for (const { lines, start } of windows) {
+    const records = codexRecords(true);
+    let last: string | undefined;
+    let inTurn = !start;
+    for (const line of lines) {
+      const row = decode(line);
+      if (row.type === 'turn_context' || (row.type === 'event_msg' && object(row.payload).type === 'task_started')) inTurn = true;
+      if (inTurn) last = records(row, '').completed ?? last;
+    }
+    if (last) return last;
+  }
+  return null;
 }
 
 export function readCodexCumulativeUsage(filePath: string): CumulativeTokenCounts | null {
@@ -451,7 +553,7 @@ export function parseAgyStreamLine(line: string, now = new Date().toISOString())
   }
   switch (row.event) {
     case 'init':
-      return { sessionId, events: [event(now, 'system', 'Antigravity', data.model)] };
+      return { sessionId, model: string(data.model) || undefined, events: [event(now, 'system', 'Antigravity', data.model)] };
     case 'step_update': {
       if (typeof data.step_index !== 'number') break;
       const done = data.state === 'DONE';
@@ -538,6 +640,28 @@ function claudeUsage(row: Row): { usage?: RunUsage; contextWindows?: Record<stri
   return { usage: counts, ...(contextWindows ? { contextWindows } : {}) };
 }
 
+function nativeId(value: unknown): string | undefined {
+  return typeof value === 'string' && /^\w[\w-]*$/.test(value) ? value : undefined;
+}
+
+function claudeAnchor(row: Row): string | undefined {
+  if (row.type !== 'assistant' || row.parent_tool_use_id || row.is_api_error_message) return;
+  const message = claudeMessage(row);
+  if (!message || (message.stop_reason != null && !['end_turn', 'stop_sequence'].includes(string(message.stop_reason)))) return;
+  const content = message.content;
+  if (Array.isArray(content)) {
+    if (content.some(b => b?.type === 'tool_use') || !content.some(b => b?.type === 'text' && string(b.text).trim())) return;
+  } else if (!string(content).trim()) return;
+  return nativeId(row.uuid);
+}
+
+export function hasClaudeMainThreadMessage(filePath: string, uuid: string): boolean {
+  if (!nativeId(uuid)) return false;
+  try {
+    return !hasNativeCompactionBefore('claude', jsonlLines(filePath), uuid);
+  } catch { return false; }
+}
+
 export function parseClaudeStreamLine(line: string, now = new Date().toISOString()): Frame {
   const row = decode(line);
   const blocks = object(row.message).content;
@@ -558,6 +682,7 @@ export function parseClaudeStreamLine(line: string, now = new Date().toISOString
         ? claudeMessageContextTokens(object(row.message).usage)
         : undefined;
       return {
+        ...(!row.parent_tool_use_id && claudeMessage(row) && { anchorId: claudeAnchor(row) ?? null }),
         ...(contextTokens !== undefined ? { contextTokens } : {}),
         events: blocks.map(object).flatMap((block): Event[] => {
           const name = string(block.name);
@@ -602,7 +727,7 @@ export function parseCursorStreamLine(line: string, now = new Date().toISOString
   const sessionId = string(row.session_id);
   switch (row.type) {
     case 'system':
-      if (row.subtype === 'init') return { sessionId, events: [event(now, 'system', 'Cursor', row.model)] };
+      if (row.subtype === 'init') return { sessionId, model: string(row.model) || undefined, events: [event(now, 'system', 'Cursor', row.model)] };
       if (isCompactBoundary(row)) return { events: [compactionEvent(now, 'cursor')] };
       break;
     case 'assistant': {
@@ -727,10 +852,156 @@ export function decodeZstdTranscript(input: Buffer, maxOutputLength: number): st
   return text + decoder.end();
 }
 
+export function openSession(path: string): number | null {
+  try {
+    return openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
+export function* jsonlLines(path: string, maxBytes?: number): Generator<string> {
+  if (maxBytes !== undefined) {
+    if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) throw new Error('Invalid JSONL prefix byte limit');
+    if (path.endsWith('.zst')) {
+      const buf = Buffer.from(readTranscriptText(path), 'utf8');
+      if (maxBytes > buf.length) throw new Error('JSONL prefix exceeds file size');
+      if (maxBytes > 0 && maxBytes < buf.length && buf[maxBytes - 1] !== 0x0a) {
+        throw new Error('JSONL prefix does not end at a line boundary');
+      }
+      yield* buf.subarray(0, maxBytes).toString('utf8').split('\n');
+      return;
+    }
+  }
+  const fd = openSession(path);
+  if (fd === null) {
+    if (maxBytes !== undefined) throw new Error('Missing JSONL prefix file');
+    return;
+  }
+  try {
+    let remaining = maxBytes;
+    if (remaining !== undefined) {
+      const size = fstatSync(fd).size;
+      if (remaining > size) throw new Error('JSONL prefix exceeds file size');
+    }
+    const buffer = Buffer.alloc(64 * 1024);
+    const decoder = new TextDecoder();
+    let pending = '';
+    let lastByte = -1;
+    for (;;) {
+      const toRead = remaining === undefined ? buffer.length : Math.min(buffer.length, remaining);
+      if (toRead <= 0) break;
+      const bytes = readSync(fd, buffer, 0, toRead, null);
+      if (!bytes) break;
+      lastByte = buffer[bytes - 1];
+      if (remaining !== undefined) remaining -= bytes;
+      const lines = decoder.decode(buffer.subarray(0, bytes), { stream: true }).split('\n');
+      lines[0] = pending + lines[0];
+      pending = lines.pop()!;
+      yield* lines;
+    }
+    if (maxBytes !== undefined) {
+      const size = fstatSync(fd).size;
+      if (maxBytes > 0 && maxBytes < size && lastByte !== 0x0a) {
+        throw new Error('JSONL prefix does not end at a line boundary');
+      }
+    }
+    yield pending + decoder.decode();
+  } finally {
+    closeSync(fd);
+  }
+}
+
+export function* codexRolloutLines(
+  path: string,
+  resolveBase?: (threadId: string) => string | null,
+  opts: {
+    expectedId?: string;
+    maxBytes?: number;
+    strictBase?: boolean;
+    seen?: Set<string>;
+    depth?: number;
+  } = {},
+): Generator<string> {
+  const depth = opts.depth ?? 0;
+  if (depth > 32) throw new Error('Codex history_base chain too deep');
+  const seen = opts.seen ?? new Set<string>();
+  let canonical = path;
+  try { canonical = realpathSync(path); } catch { /* Missing file is handled below. */ }
+  if (seen.has(canonical)) throw new Error('Cycle in Codex history_base');
+  seen.add(canonical);
+  try {
+    const source: Iterable<string> = path.endsWith('.zst') && opts.maxBytes === undefined
+      ? readTranscriptText(path).split('\n')
+      : jsonlLines(path, opts.maxBytes);
+    const iter = source[Symbol.iterator]();
+    let firstLine: string | undefined;
+    for (;;) {
+      const step = iter.next();
+      if (step.done) break;
+      if (step.value.trim()) {
+        firstLine = step.value;
+        break;
+      }
+    }
+    if (firstLine === undefined) {
+      if (opts.expectedId) throw new Error('Mismatched Codex fork rollout');
+      return;
+    }
+    const firstRow = decode(firstLine);
+    const payload = object(firstRow.payload);
+    if (opts.expectedId && (firstRow.type !== 'session_meta' || string(payload.id) !== opts.expectedId)) {
+      throw new Error('Mismatched Codex fork rollout');
+    }
+    const base = firstRow.type === 'session_meta' ? object(payload.history_base) : {};
+    if (Object.keys(base).length > 0) {
+      const baseId = string(base.thread_id);
+      const endByteOffset = base.end_byte_offset;
+      const endOrdinalExclusive = base.end_ordinal_exclusive;
+      const validBase = Boolean(baseId)
+        && typeof endByteOffset === 'number' && Number.isSafeInteger(endByteOffset) && endByteOffset > 0
+        && (endOrdinalExclusive === undefined
+          || (typeof endOrdinalExclusive === 'number' && Number.isSafeInteger(endOrdinalExclusive) && endOrdinalExclusive > 0));
+      const basePath = validBase ? resolveBase?.(baseId) ?? null : null;
+      if (!validBase || !basePath) {
+        if (opts.strictBase !== false) throw new Error('Cannot resolve Codex history_base');
+      } else {
+        for (const inheritedLine of codexRolloutLines(basePath, resolveBase, {
+          expectedId: baseId,
+          maxBytes: endByteOffset,
+          strictBase: opts.strictBase,
+          seen,
+          depth: depth + 1,
+        })) {
+          if (endOrdinalExclusive !== undefined && inheritedLine.trim()) {
+            const ord = decode(inheritedLine).ordinal;
+            if (typeof ord === 'number' && ord >= endOrdinalExclusive) {
+              if (opts.strictBase !== false) throw new Error('Codex history_base exceeds end_ordinal_exclusive');
+              continue;
+            }
+          }
+          yield inheritedLine;
+        }
+      }
+    } else {
+      yield firstLine;
+    }
+    for (;;) {
+      const step = iter.next();
+      if (step.done) break;
+      yield step.value;
+    }
+  } finally {
+    seen.delete(canonical);
+  }
+}
+
 function readTranscriptText(filePath: string): string {
   const fd = openSync(filePath, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
     const raw = readFileSync(fd);
+    if (filePath.endsWith('.zstd')) return decodeZstdTranscript(raw, 64 * 1024 * 1024);
     return filePath.endsWith('.zst')
       ? decodeZstdTranscript(raw, 128 * 1024 * 1024)
       : raw.toString('utf8');
@@ -754,7 +1025,8 @@ function nativeEvents(harness: HarnessKind, transcript: string, parse: (row: Row
       continue;
     }
     for (const e of parse(row, timestamp)) {
-      events.push({ ...e, index: events.length });
+      // A later Codex completion can supply the native ID of an earlier query.
+      events.push(Object.assign(e, { index: events.length }));
     }
   }
   return events;
@@ -790,7 +1062,13 @@ function nativeToolTitle(name: string, payload: unknown): string {
   return label;
 }
 
-function codexNative(row: Row, now: string): Event[] {
+export function messageText(value: unknown): string {
+  if (Array.isArray(value)) return value.map(part => typeof part === 'string' ? part : part?.text)
+    .filter(part => typeof part === 'string').join('\n');
+  return typeof value === 'string' ? value : '';
+}
+
+function codexNative(row: Row, now: string, trackTurns: boolean): Event[] {
   const p = object(row.payload);
   switch (row.type) {
     case 'session_meta':
@@ -799,7 +1077,10 @@ function codexNative(row: Row, now: string): Event[] {
       // Per-step token records are coalesced into one final Turn completed usage event below.
       return [];
     case 'event_msg':
-      if (p.type === 'user_message') return [event(now, isCodexContext(text(p.message)) ? 'system' : 'user', 'User', p.message)];
+      if (p.type === 'user_message') {
+        const body = trackTurns ? messageText(p.message).trim() : text(p.message);
+        return [event(now, isCodexContext(body) ? 'system' : 'user', 'User', body)];
+      }
       if (p.type === 'agent_message') return [event(now, 'message', 'Codex', p.message)];
       if (p.type === 'agent_reasoning') return [event(now, 'thinking', 'Reasoning', p.text)];
       if (p.type === 'error') return [event(now, 'error', 'Error', p.message, 'error')];
@@ -807,7 +1088,7 @@ function codexNative(row: Row, now: string): Event[] {
     case 'response_item':
       switch (p.type) {
         case 'message': {
-          const body = text(p.content);
+          const body = trackTurns && p.role === 'user' ? messageText(p.content).trim() : text(p.content);
           const kind = p.role === 'assistant' ? 'message' : p.role === 'user' && !isCodexContext(body) ? 'user' : 'system';
           return [event(now, kind, string(p.role), body)];
         }
@@ -839,6 +1120,81 @@ export function parseNativeTranscript(harness: HarnessKind, transcript: string):
   if (harness === 'codex') return parseCodexText(transcript);
   if (harness === 'claude') return parseClaudeText(transcript);
   return parseAgyText(transcript);
+}
+
+export interface ParsedNativeTurn {
+  prompt: string;
+  summary: string;
+  events: SessionEvent[];
+  nativeAnchorId: string | null;
+  usage?: RunUsage;
+  compactedInTurn: boolean;
+}
+
+function nativeQuery(harness: HarnessKind, raw: string): string {
+  let body = raw.trim();
+  if (harness === 'agy') {
+    body = body.replace(/<ADDITIONAL_METADATA>[\s\S]*?(?:<\/ADDITIONAL_METADATA>|$)/gi, '');
+    body = (/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/i.exec(body)?.[1] ?? body).trim();
+    if (body === '/compact') return '';
+  }
+  if (harness === 'claude') {
+    body = body.replace(/<(command-name|command-message|command-args|local-command-stdout|local-command-stderr|local-command-caveat)>[\s\S]*?<\/\1>/gi, '').trim();
+    if (/^\/(?:compact|clear|exit|help|status|context|cost|usage|resume)$/.test(body)) return '';
+  }
+  return body;
+}
+
+/** Also accepts already normalized, read-only snapshots without native IDs. */
+export function splitNativeEventsIntoTurns(harness: HarnessKind, events: SessionEvent[]): ParsedNativeTurn[] {
+  const turns: ParsedNativeTurn[] = [];
+  let prompt = '';
+  let slice: SessionEvent[] = [];
+  let nativeAnchorId: string | null = null;
+  function flush() {
+    if (!slice.length) return;
+    const summary = slice.findLast(e => e.kind === 'message' && e.text.trim())?.text ?? prompt;
+    const usage = extractUsageFromEvents(slice);
+    turns.push({ prompt, summary, events: slice, nativeAnchorId, compactedInTurn: slice.some(e => e.contextCompacted),
+      ...(usage && { usage }) });
+    slice = [];
+    nativeAnchorId = null;
+  }
+  for (const e of events) {
+    let text = e.text;
+    if (e.kind === 'user') {
+      text = nativeQuery(harness, text);
+      if (!text) continue;
+      // Keep the preamble with the first query and unanswered queries with their own evidence.
+      if (prompt) flush();
+      prompt = text;
+      if (harness === 'codex') nativeAnchorId = e.nativeId ?? null;
+    }
+    if (harness === 'claude' && (e.kind === 'message' || e.kind === 'tool_call')) {
+      nativeAnchorId = e.nativeId ?? null;
+    }
+    slice.push({ ...e, text, index: slice.length });
+  }
+  flush();
+  return turns;
+}
+
+export function splitNativeTranscriptIntoTurns(harness: HarnessKind, transcript: string): ParsedNativeTurn[] {
+  // Normalize the whole session once: its coalesced usage event belongs only to the tail.
+  const events = harness === 'codex' ? parseCodexText(transcript, true)
+    : harness === 'claude' ? parseClaudeText(transcript, true) : parseNativeTranscript(harness, transcript);
+  return splitNativeEventsIntoTurns(harness, events);
+}
+
+export function parseNativeSessionTurns(
+  harness: HarnessKind,
+  filePath: string,
+  resolveCodexBase?: (threadId: string) => string | null,
+): ParsedNativeTurn[] {
+  const text = harness === 'codex' && resolveCodexBase
+    ? [...codexRolloutLines(filePath, resolveCodexBase, { strictBase: false })].join('\n')
+    : readTranscriptText(filePath);
+  return splitNativeTranscriptIntoTurns(harness, text);
 }
 
 function parseDshText(transcript: string): SessionEvent[] {
@@ -878,10 +1234,75 @@ function parseDshText(transcript: string): SessionEvent[] {
   return events;
 }
 
-function parseCodexText(transcript: string): SessionEvent[] {
+// A turn ID can first appear at start, in the context, or only at completion.
+// Older rollouts omit task_complete: only a subsequent turn can close a historical reply.
+function codexCompletions() {
+  let id: string | undefined;
+  let query: Event | undefined;
+  let answered = false;
+  let failed = false;
+  function finish(closed: boolean) {
+    const completed = closed && !failed && id ? id : null;
+    if (completed && query) query.nativeId = completed;
+    id = undefined;
+    query = undefined;
+    answered = failed = false;
+    return completed;
+  }
+  return (row: Row, e?: Event) => {
+    const p = object(row.payload);
+    const type = row.type === 'event_msg' ? p.type : undefined;
+    const next = nativeId(p.turn_id);
+    if (type === 'task_complete') {
+      if ((id && next && id !== next) || (p.turn_id != null && !next) || p.error ||
+          (p.status != null && p.status !== 'completed' && p.status !== 'success')) failed = true;
+      id ??= next;
+      return finish(true);
+    }
+    if (type === 'task_started' || row.type === 'turn_context') {
+      const changed = next && next !== id;
+      const boundary = (id && changed) || ((answered || failed) && (changed || (type === 'task_started' && !next)));
+      const completed = boundary ? finish(answered) : undefined;
+      id ??= next;
+      return completed;
+    }
+    if (e?.kind === 'user' && e.text.trim()) {
+      // A follow-up can steer an open turn. The query alone does not prove a native boundary.
+      if (query) finish(false);
+      query = e;
+      return;
+    }
+    if (type === 'turn_aborted' || type === 'task_failed' || type === 'error' || row.type === 'turn.failed') failed = true;
+    if (e?.kind === 'message' && e.text.trim()) answered = p.phase !== 'commentary';
+    if (e?.kind === 'tool_call') answered = false;
+  };
+}
+
+function codexRecords(trackTurns: boolean) {
   // Some versions mirror the same message in both response_item and event_msg.
   let previous: Event | undefined;
   let previousType: unknown;
+  const complete = trackTurns ? codexCompletions() : undefined;
+  return (row: Row, now: string) => {
+    const items = codexNative(row, now, trackTurns);
+    const e = items[0];
+    if (e && ['user', 'thinking', 'message'].includes(e.kind)) {
+      if (previousType !== row.type && previous?.kind === e.kind && previous.text === e.text) {
+        previous = undefined;
+        return { items: [], completed: undefined };
+      }
+      previous = e;
+      previousType = row.type;
+    }
+    const completed = complete?.(row, e);
+    // Even a failed or unanchored turn ends the mirror pair.
+    if (completed !== undefined) previous = e;
+    return { items, completed };
+  };
+}
+
+function parseCodexText(transcript: string, trackTurns = false): SessionEvent[] {
+  const records = codexRecords(trackTurns);
   let totalUsage: RunUsage | undefined;
   let summedUsage: RunUsage | undefined;
   let turnUsage: RunUsage | undefined;
@@ -924,17 +1345,7 @@ function parseCodexText(transcript: string): SessionEvent[] {
         }
       }
     }
-    const items = codexNative(row, now);
-    const e = items[0];
-    if (e && ['user', 'thinking', 'message'].includes(e.kind)) {
-      if (previousType !== row.type && previous?.kind === e.kind && previous.text === e.text) {
-        previous = undefined;
-        return [];
-      }
-      previous = e;
-      previousType = row.type;
-    }
-    return items;
+    return records(row, now).items;
   });
   const baseUsage = totalUsage ?? summedUsage ?? turnUsage;
   const finalUsage = baseUsage || lastContextTokens !== undefined || contextWindow !== undefined
@@ -1006,12 +1417,13 @@ export function parseClaudeNativeTranscript(filePath: string): SessionEvent[] {
   return parseClaudeText(readTranscriptText(filePath));
 }
 
-function parseClaudeText(transcript: string): SessionEvent[] {
+function parseClaudeText(transcript: string, trackTurns = false): SessionEvent[] {
   let lastContextTokens: number | undefined;
   let usageTimestamp = '';
   const events = nativeEvents('claude', transcript, (row, now) => {
     const message = claudeMessage(row);
-    if (!message) return [];
+    if (!message || (trackTurns && (row.parent_tool_use_id || row.is_api_error_message || row.isCompactSummary))) return [];
+    const anchor = trackTurns && claudeAnchor(row);
     if (row.type === 'assistant' && !row.parent_tool_use_id) {
       const ctx = claudeMessageContextTokens(message.usage);
       if (ctx !== undefined) {
@@ -1029,7 +1441,8 @@ function parseClaudeText(transcript: string): SessionEvent[] {
       const name = string(block.name);
       switch (block.type) {
         case 'text': return body && block === texts[0]
-          ? [row.type === 'user' ? event(now, 'user', 'User', body) : event(now, 'message', 'Claude Code', body)] : [];
+          ? [row.type === 'user' ? event(now, 'user', 'User', body)
+            : { ...event(now, 'message', 'Claude Code', body), ...(anchor && { nativeId: anchor }) }] : [];
         case 'thinking': return string(block.thinking) ? [event(now, 'thinking', 'Thinking', block.thinking)] : [];
         case 'tool_use': return [{ ...event(now, 'tool_call', nativeToolTitle(name, block.input), block.input), toolName: name }];
         case 'tool_result': return [event(now, 'tool_result', 'Tool output', block.content, block.is_error ? 'error' : 'ok')];

@@ -23,7 +23,7 @@ if (isMain && !node.ok) {
 }
 // Node refuses to strip TypeScript inside node_modules. A checkout uses source even after packing.
 const ext = existsSync(new URL('../shared/types.ts', import.meta.url)) ? 'ts' : 'js';
-const { HARNESSES, REASONING_EFFORTS } = await import(`../shared/types.${ext}`);
+const { EFFORT_LEVELS, HARNESSES } = await import(`../shared/types.${ext}`);
 const { id, request } = await import(`../server/src/cli/client.${ext}`);
 const { version } = createRequire(import.meta.url)('../package.json');
 
@@ -54,21 +54,21 @@ const usage = `Usage: trifold [--host <host>] [--port <port>] [--data-dir <dir>]
                 [--pin | --no-pin] [--cwd <dir>]
   archive-task <taskId> | restore-task <taskId>
   edit <taskId> [--title] [--description]
-  edit <pointId> [--title] [--prompt] [--harness] [--model] [--effort <level|default>] [--lock | --no-lock]
+  edit <pointId> [--title] [--prompt] [--harness] [--model <id|default>] [--effort <level|default>] [--lock | --no-lock]
                  [--gate --question '...' [--options 'A|B']]
   unlink <fromPointId> <toPointId>
   move <pointId> [--task <id>] [--goal <id>]
   move <taskId> --goal <id>  Move a Task (with its Points and internal dependencies) to another Goal
-  fork <pointId> [--title] [--prompt] [--harness] [--model] [--effort <level|default>]  Copy a Point with its dependencies
+  fork <pointId> [--title] [--prompt] [--harness] [--model <id|default>] [--effort <level|default>]  Copy a Point with its dependencies
   delete <goalId | taskId | pointId> [--yes]  Show what would be lost, or delete it with --yes
-  settings [--model <harness>=<model>]... [--effort <level>] [--default-harness <kind>] [--max-auto-spawns N]
+  settings [--model <harness>=<id|default>]... [--effort <level> | <harness>=<level|default>]... [--default-harness <kind>] [--max-auto-spawns N]
            [--max-concurrency N]
   graph [--goal <id>]
   read-session <pointId> [--level card|index|slice] [--from 0] [--limit 30] [--query '...']
                          [--max-chars N] [--event-index N] [--include-raw]
   create-task [--goal <id>] --title '...' [--description '...']
   spawn-point --task <id> --title '...' --prompt '...' [--harness ${HARNESSES.join('|')}] [--depends-on id1,id2]
-              [--effort <level>] [--insert-before id1,id2]
+              [--model <id>] [--effort <level>] [--insert-before id1,id2]
   link <fromPointId> <toPointId>
   ask-human --question '...' [--options 'A|B|C']
   commit --summary '...' [--artifacts 'a,b'] [--highlights 'h1|h2']
@@ -94,7 +94,7 @@ export const tools = [
   }, ['pointId']),
   tool('spawn_point', 'Create a point after dependsOn and before insertBefore, preserving existing edges.', {
     goalId: string, taskId: string, title: string, prompt: string, harness: { ...string, enum: HARNESSES },
-    effort: { ...string, enum: REASONING_EFFORTS }, dependsOn: strings, insertBefore: strings,
+    model: string, effort: { ...string, enum: EFFORT_LEVELS }, dependsOn: strings, insertBefore: strings,
   }, ['taskId', 'title', 'prompt']),
   tool('link_points', 'Link points: toPoint builds on fromPoint.', {
     goalId: string, fromPointId: string, toPointId: string,
@@ -174,6 +174,8 @@ export async function callTool(name, args = {}) {
       const goal = id(await resolveGoal(args, caller));
       if (name === 'trifold_graph') return request(`goals/${goal}/graph`);
       const { goalId, ...body } = args;
+      // As for edit: follow the settings.
+      if (body.model === 'default') delete body.model;
       if (caller) body.callerPointId = caller;
       if (process.env.TRIFOLD_RUN_ID) body.runId = process.env.TRIFOLD_RUN_ID;
       const endpoint = name === 'trifold_spawn_point' ? 'points' : name === 'trifold_create_task' ? 'tasks' : 'edges';
@@ -185,7 +187,7 @@ export async function callTool(name, args = {}) {
 // Avoid model discovery (including 'agy models') and never print raw CLI diagnostics.
 async function checkHarness(kind, remote) {
   const {
-    resolveHarnessBin, runCli, cliVersion, claudeSandboxError, cursorCliError, cursorSandboxError, dshVersionError,
+    HARNESS_PROBE_TIMEOUT_MS, resolveHarnessBin, runCli, cliVersion, claudeSandboxError, cursorCliError, cursorSandboxError, dshVersionError,
   } = await import(`../server/src/harnesses/detect.${ext}`);
   const { isTrifoldSkillInstalled } = await import(`../server/src/core/context-compiler.${ext}`);
   const bin = resolveHarnessBin(kind);
@@ -194,7 +196,7 @@ async function checkHarness(kind, remote) {
     try {
       // The runner accepts version evidence only on stdout for Claude Code and DSH.
       const stdoutOnly = kind === 'claude' || kind === 'dsh' || (kind === 'cursor' && args[0] === '--help');
-      return await runCli(bin, args, 3000, { stdoutOnly, maxBuffer: 256 * 1024 });
+      return await runCli(bin, args, HARNESS_PROBE_TIMEOUT_MS, { stdoutOnly, maxBuffer: 256 * 1024 });
     } catch {
       return '';
     }

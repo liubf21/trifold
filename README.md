@@ -53,7 +53,7 @@ Your browser opens [the local app](http://127.0.0.1:4319). Keep the terminal run
 
 If you have no goals at startup, Trifold creates **Starter · Add a to-do feature**. Click **Make a choice**, pick a feature and click **Save decision**. **Run ready (2)** means you can now design the user flow and write test cases in parallel. No AI tool or model call is needed to get this far.
 
-The interface follows your browser language. Use the language picker at the bottom of the sidebar (or in **Settings**) to switch between English and 简体中文. Open **Overview** in the sidebar to watch running, awaiting-review, failed, and recently completed (last hour) Points across all unarchived Goals.
+The interface follows your browser language. Use the language picker at the bottom of the sidebar (or in **Settings**) to switch between English and 简体中文. Open **Overview** in the sidebar to watch running, awaiting-review, failed, and recently completed (last 2 hours) Points across all unarchived Goals.
 
 [**Illustrated guide: finish the example, start your own project and troubleshoot setup**](./docs/getting-started.md) · [Run a checkout](./CONTRIBUTING.md#run-a-local-checkout)
 
@@ -121,7 +121,7 @@ Suppose you switch from “Complete multiple tasks” to “Due date reminders�
 
 [Auto-advance](./docs/agent-playbook.md#13-operator-execution-pattern-parallel-waves--gates) is **off by default**. Enabling it or restarting the server while it is on can start paid work. Eligible workers can [resume automatically](./docs/agent-playbook.md#unattended-recovery) up to twice after temporary failures or interruptions. Archived Tasks and manually stopped Points do not restart automatically. It keeps up to three ready `pending` Points of a Goal running at once, without a planner call; change the number, 1 to 16, in Goal settings. A failure in an unarchived Task pauses new automatic starts across the Goal; a human gate blocks only its downstream steps while unrelated branches continue. Running agents continue.
 
-Create, hide or restore Tasks with `trifold create-task`, `trifold archive-task "$task"` and `trifold restore-task "$task"` (active workers can also use these within their own Goal when authorized). Archiving removes a Task from planning and ready waves without stopping live work or losing history; dependencies still count. Set a Point's preferred effort with `trifold edit "$point" --effort medium`; `--effort default` clears it. Cursor and DSH have no separate effort setting.
+Create, hide or restore Tasks with `trifold create-task`, `trifold archive-task "$task"` and `trifold restore-task "$task"` (active workers can also use these within their own Goal when authorized). Archiving removes a Task from planning and ready waves without stopping live work or losing history; dependencies still count. Set a Point's preferred effort with `trifold edit "$point" --effort medium`; `--effort default` clears it. Levels depend on the model; `trifold settings` lists them.
 
 The [portable Skill](./skills/trifold/SKILL.md) teaches workers how to read evidence, ask a human and report results. See [per-harness paths](./docs/agent-playbook.md#21-worker-skill-and-injected-environment-variables).
 

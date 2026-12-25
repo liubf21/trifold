@@ -57,7 +57,7 @@ export function previewGraph(
         id, goalId, taskId: op.taskId, title: op.title, prompt: op.prompt, lockedByHuman: false,
         harness: op.harness ?? defaultHarness, model: op.model ?? null, effort: op.effort ?? null,
         status: 'pending', conclusion: null, pendingQuestion: null, decisions: [], staleReason: null, staleCodes: [], version: 1,
-        activeRunId: null, lastRunId: null, spawnedByRunId: null, nativeSessionId: null, nativeSessionPath: null,
+        activeRunId: null, lastRunId: null, spawnedByRunId: null, nativeSessionId: null, nativeAnchorId: null, nativeSessionPath: null,
         sessionVersion: null, createdAt: at, updatedAt: at,
       });
       next.added.add(id);
@@ -65,7 +65,8 @@ export function previewGraph(
     } else if (op.op === 'update_point') {
       const { op: _, pointId, ...fields } = op;
       next.points = next.points.map(p => p.id === pointId
-        ? { ...p, ...(p.lockedByHuman ? { ...fields, title: p.title, prompt: p.prompt } : fields) } : p);
+        // A model and an effort belong to their harness, as on the server.
+        ? { ...p, ...(fields.harness && fields.harness !== p.harness && { model: null, effort: null }), ...(p.lockedByHuman ? { ...fields, title: p.title, prompt: p.prompt } : fields) } : p);
       next.changed.add(pointId);
     } else if (op.op === 'add_edge') {
       link(op.fromPointId, op.toPointId);

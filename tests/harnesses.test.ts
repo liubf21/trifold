@@ -1,9 +1,10 @@
+import './clean-env.ts';
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import fs, {
-  existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync,
+  existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, utimesSync, writeFileSync,
 } from 'node:fs';
 import { createServer, request as httpRequest } from 'node:http';
 import { syncBuiltinESMExports } from 'node:module';
@@ -16,24 +17,25 @@ import { promisify } from 'node:util';
 import { zstdCompressSync } from 'node:zlib';
 import type {
   CommitOrganizedGoalsResult, HarnessKind, HarnessStatus, NativeSessionSummary, OrganizeSessionItem, OrganizeSessionsPlan,
-  PlanResult, RemoteSessionSummary, SessionEvent, SessionView, ReasoningEffort,
+  GraphPatchOp, PlanResult, RemoteSessionSummary, SessionEvent, SessionView, ReasoningEffort,
 } from '../shared/types.ts';
 import { HARNESSES } from '../shared/types.ts';
 import { createRequestHandler, removeStagedAttachments } from '../server/src/api/router.ts';
 import { expandAttachments, planPointContext } from '../server/src/core/context-compiler.ts';
-import { getReadyPoints } from '../server/src/core/graph.ts';
-import { HarnessRunner } from '../server/src/harnesses/runner.ts';
+import { applyGraphPatch, getReadyPoints } from '../server/src/core/graph.ts';
+import { HarnessRunner, nativeSessionKey, nativeSessionPoints } from '../server/src/harnesses/runner.ts';
 import { cursorWorkspaceSlug, extractNativeSessionDigest, findAgySessionFile, findCodexSessionFile, findCursorSessionFile } from '../server/src/harnesses/native-sessions.ts';
 import { TrifoldStore } from '../server/src/core/store.ts';
-import { TrifoldEventBus } from '../server/src/core/events.ts';
+import { nativeSessionCompacted, TrifoldEventBus } from '../server/src/core/events.ts';
 import {
-  cursorSandboxError, detectHarnesses, discoverCodexModels, harnessCommand, harnessPath, parseAgyModelsOutput,
-  pickDefaultModelForEffort, resolveAgyBin, resolveCodexBin, resolveCursorBin, resolveDshBin, resolveEffort, runCli, withHarnessPath,
+  cursorSandboxError, detectHarnesses, discoverCodexModels, HARNESS_PROBE_TIMEOUT_MS, harnessCommand, harnessPath,
+  parseAgyModels, parseCursorModels, resolveAgyBin, resolveCodexBin, resolveCursorBin, resolveDshBin, runCli,
+  sweepCursorConfigs, withHarnessPath,
 } from '../server/src/harnesses/detect.ts';
 import {
   decodeZstdTranscript, extractJsonFromText, extractUsageFromEvents, parseAgyNativeTranscript, parseAgyStreamLine, parseClaudeNativeTranscript,
-  parseClaudeStreamLine, parseCodexNativeRollout, parseCodexStreamLine, parseNativeTranscript, readAgyTranscriptUsage, readCodexCumulativeUsage,
-  readCodexRolloutUsage,
+  parseClaudeStreamLine, parseCodexNativeRollout, parseCodexStreamLine, parseNativeSessionTurns, parseNativeTranscript, readAgyTranscriptUsage,
+  readCodexCumulativeUsage, readCodexForkBaseline, readCodexRolloutUsage,
 } from '../server/src/harnesses/parsers.ts';
 
 const now = '2026-12-14T00:00:00Z';
@@ -410,7 +412,22 @@ test('Codex reads single-quoted TOML defaults and double-quoted profile models',
 model = "secondary"
 [profiles.empty]
 model = "" # use "default"`);
-  assert.deepEqual(discoverCodexModels(dir), { defaultModel: 'primary', models: ['primary', 'secondary'], efforts: {}, labels: {} });
+  assert.deepEqual(discoverCodexModels(dir), { models: ['primary', 'secondary'], labels: {}, efforts: {}, defaultEfforts: {}, currentModel: 'primary', currentEffort: undefined });
+});
+
+test('Codex is on a profile only when the configuration names it', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'trifold-toml-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const read = (config: string) => {
+    writeFileSync(join(dir, 'config.toml'), config);
+    const { currentModel, currentEffort } = discoverCodexModels(dir);
+    return [currentModel, currentEffort];
+  };
+  const other = '\n[profiles.other]\nmodel = "other"\nmodel_reasoning_effort = "low"\n';
+  writeFileSync(join(dir, 'models_cache.json'), JSON.stringify({ models: [{ slug: 'listed', priority: 1 }] }));
+  assert.deepEqual(read(other), [undefined, undefined], 'neither an unused profile nor the first of the list');
+  assert.deepEqual(read('model = "main"\nmodel_reasoning_effort = "high"' + other), ['main', 'high']);
+  assert.deepEqual(read('profile = "other"\nmodel = "main"' + other), ['other', 'low']);
 });
 
 test('common bin directories resolve harnesses outside PATH', t => {
@@ -704,7 +721,7 @@ test('discoverCodexModels merges config.toml default with listed models_cache.js
     ],
   }));
   const discovered = discoverCodexModels(dir);
-  assert.equal(discovered.defaultModel, 'model-primary');
+  assert.equal(discovered.currentModel, 'model-primary');
   assert.deepEqual(discovered.models, ['model-primary', 'model-profile', 'model-second', 'model-third']);
 });
 
@@ -717,8 +734,9 @@ function setEnv(t: TestContext, key: string, value: string) {
   });
 }
 
-function fixture(t: TestContext, key = 'TRIFOLD_CODEX_BIN', apiUrl = 'http://localhost:4319') {
+function fixture(t: TestContext, key = 'TRIFOLD_CODEX_BIN', apiUrl = 'http://127.0.0.1:1') {
   const dir = mkdtempSync(join(tmpdir(), 'trifold-run-'));
+  isolateHome(t, dir);
   const store = new TrifoldStore(dir);
   const bus = new TrifoldEventBus();
   const bin = join(dir, 'stub');
@@ -955,31 +973,156 @@ if [ "$1" = "--version" ]; then echo "test version 1.0.0"; else cat "$0.models";
 
   writeFileSync(models, 'alpha-low\nalpha-high');
   const first = await read();
-  assert.deepEqual(first.models, ['alpha-low', 'alpha-high']);
-  assert.equal(first.defaultModel, 'alpha-high');
+  assert.deepEqual([first.models, first.efforts, first.defaultEffort], [['alpha'], ['low', 'high'], 'low']);
   const initialCalls = callCount();
 
   // Subsequent health checks and effort setting changes reuse the cached probe without spawning CLI processes.
   writeFileSync(models, 'beta-low\nbeta-high');
-  assert.deepEqual((await read('?refresh=false')).models, ['alpha-low', 'alpha-high']);
+  assert.deepEqual((await read('?refresh=false')).models, ['alpha']);
   const patchRes = await fetch(apiUrl + '/api/settings', {
-    method: 'PATCH', body: JSON.stringify({ defaultEffort: 'low' }),
+    method: 'PATCH', body: JSON.stringify({ defaultEffort: 'high' }),
   });
   assert.equal(patchRes.status, 200);
   const patched = await patchRes.json() as { harnesses: HarnessStatus[] };
-  assert.equal(patched.harnesses.find(h => h.kind === 'agy')?.defaultModel, 'alpha-low');
+  assert.equal(patched.harnesses.find(h => h.kind === 'agy')?.defaultEffort, 'high');
   assert.equal(callCount(), initialCalls);
 
   // Explicit refresh=true bypasses cache and updates models.
   const refreshed = await read('?refresh=true');
-  assert.deepEqual(refreshed.models, ['beta-low', 'beta-high']);
-  assert.equal(refreshed.defaultModel, 'beta-low');
+  assert.deepEqual([refreshed.models, refreshed.defaultModel], [['beta'], 'beta']);
   assert.ok(callCount() > initialCalls);
   const afterRefreshCalls = callCount();
 
   writeFileSync(models, 'gamma-high');
-  assert.deepEqual((await read()).models, ['beta-low', 'beta-high']);
+  assert.deepEqual((await read()).models, ['beta']);
   assert.equal(callCount(), afterRefreshCalls);
+});
+
+test('transient CLI probe failures recover once synchronously, back off on repeated failure, and never overwrite newer successes', async t => {
+  assert.equal(HARNESS_PROBE_TIMEOUT_MS, 8_000);
+
+  const { apiUrl, store } = await httpFixture(t);
+  isolateHome(t, store.dataDir);
+  const fastBin = join(store.dataDir, 'fast-stub');
+  writeFileSync(fastBin, '#!/bin/sh\necho 1.0.0\n', { mode: 0o755 });
+  for (const kind of HARNESSES) {
+    if (kind !== 'agy') setEnv(t, `TRIFOLD_${kind.toUpperCase()}_BIN`, fastBin);
+  }
+  const agyBin = join(store.dataDir, 'agy-stub');
+  setEnv(t, 'TRIFOLD_AGY_BIN', agyBin);
+  const modeFile = agyBin + '.mode';
+  const callsFile = agyBin + '.calls';
+  const slowStarted = agyBin + '.slow-started';
+  const slowRelease = agyBin + '.slow-release';
+  writeFileSync(agyBin, `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(callsFile)}, args[0] + '\\n');
+const mode = fs.readFileSync(${JSON.stringify(modeFile)}, 'utf8').trim();
+if (args[0] === '--version') {
+  if (mode === 'fail') process.exit(1);
+  if (mode === 'empty') process.exit(0);
+  if (mode === 'slow-fail') {
+    fs.writeFileSync(${JSON.stringify(slowStarted)}, '1');
+    const timer = setInterval(() => {
+      if (fs.existsSync(${JSON.stringify(slowRelease)})) {
+        clearInterval(timer);
+        process.exit(1);
+      }
+    }, 20);
+    return;
+  }
+  console.log('1.6.3');
+  return;
+}
+if (args[0] === 'models') console.log('alpha-high Alpha (High)');
+`, { mode: 0o755 });
+
+  const read = async (query = '') => {
+    const response = await fetch(apiUrl + '/api/health' + query);
+    assert.equal(response.status, 200);
+    const { harnesses } = await response.json() as { harnesses: HarnessStatus[] };
+    return harnesses.find(h => h.kind === 'agy')!;
+  };
+  const versionCalls = () => readFileSync(callsFile, 'utf8').trim().split('\n').filter(line => line === '--version').length;
+
+  t.mock.timers.enable({ apis: ['Date'] });
+
+  // 1. First transient failure is cached only briefly (15s), then recovers synchronously without refresh=true.
+  writeFileSync(modeFile, 'fail');
+  const failed = await read();
+  assert.equal(failed.available, false);
+  assert.match(failed.detail ?? '', /CLI probe failed/);
+  const callsAfterFail = versionCalls();
+
+  // Within the short negative TTL, rapid health checks reuse the cached failure without hammering the binary.
+  writeFileSync(modeFile, 'ok');
+  t.mock.timers.tick(14_000);
+  const stillCached = await read();
+  assert.equal(stillCached.available, false);
+  assert.equal(versionCalls(), callsAfterFail);
+
+  // Once the 15s negative TTL expires, the very next non-refresh health check re-probes synchronously and recovers.
+  t.mock.timers.tick(1_000);
+  const recovered = await read();
+  assert.equal(recovered.available, true);
+  assert.equal(recovered.version, '1.6.3');
+  assert.deepEqual(recovered.models, ['alpha']);
+  assert.equal(versionCalls(), callsAfterFail + 1);
+
+  // 2. Repeated consecutive failure on an unchanged binary backs off instead of blocking health every 15s.
+  writeFileSync(modeFile, 'fail');
+  const firstFail = await read('?refresh=true');
+  assert.equal(firstFail.available, false);
+  t.mock.timers.tick(15_000);
+  const secondFail = await read();
+  assert.equal(secondFail.available, false);
+  const callsAfterBackoff = versionCalls();
+
+  writeFileSync(modeFile, 'ok');
+  t.mock.timers.tick(15_000);
+  const backedOff = await read();
+  assert.equal(backedOff.available, false);
+  assert.equal(versionCalls(), callsAfterBackoff);
+
+  // Explicit refresh=true still bypasses the backed-off cache immediately.
+  const manualRecovery = await read('?refresh=true');
+  assert.equal(manualRecovery.available, true);
+  assert.equal(manualRecovery.version, '1.6.3');
+
+  // 3. Deterministic non-version output (clean exit 0) does not trigger 15s synchronous retries.
+  writeFileSync(modeFile, 'empty');
+  const unreadable = await read('?refresh=true');
+  assert.equal(unreadable.available, false);
+  assert.match(unreadable.detail ?? '', /Cannot verify --version/);
+  const callsAfterUnreadable = versionCalls();
+  writeFileSync(modeFile, 'ok');
+  t.mock.timers.tick(15_000);
+  const stillUnreadable = await read();
+  assert.equal(stillUnreadable.available, false);
+  assert.equal(versionCalls(), callsAfterUnreadable);
+
+  // 4. An older slow probe that finishes late with a failure must not overwrite a newer successful refresh.
+  writeFileSync(modeFile, 'slow-fail');
+  const slowProbe = read('?refresh=true');
+  for (let i = 0; i < 200 && !existsSync(slowStarted); i++) {
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  assert.ok(existsSync(slowStarted), 'slow probe did not start');
+
+  writeFileSync(modeFile, 'ok');
+  const newerSuccess = await read('?refresh=true');
+  assert.equal(newerSuccess.available, true);
+  assert.equal(newerSuccess.version, '1.6.3');
+
+  writeFileSync(slowRelease, '1');
+  const slowResult = await slowProbe;
+  assert.equal(slowResult.available, false);
+
+  // Cache must retain the newer successful probe, not the superseded slow failure.
+  const afterSlowSettled = await read();
+  assert.equal(afterSlowSettled.available, true);
+  assert.equal(afterSlowSettled.version, '1.6.3');
 });
 
 function stubSuccessfulWorker(bin: string) {
@@ -1693,7 +1836,63 @@ finish();
   }
 }
 
+for (const change of ['autoAdvance off', 'edited brief', 'changed input', 'removed input', 'external input']) {
+  test(`a self-spawned prerequisite leaves the worker stale with ${change}`, async t => {
+    const { goalId, taskId, store, bin, runner, completed, create } = fixture(t);
+    const base = create('Base'), a = create('A', base);
+    store.updatePoint(base, { status: 'done' });
+    store.updateGoal(goalId, { autoAdvance: true });
+    stubSuccessfulWorker(bin);
+    const { run } = await runner.startPointRun({ pointId: a });
+    store.createPoint({ goalId, taskId, title: 'Input', prompt: 'Input', spawnedByRunId: run.id, insertBefore: [a] });
+    if (change === 'autoAdvance off') store.updateGoal(goalId, { autoAdvance: false });
+    if (change === 'edited brief') store.updatePoint(a, { prompt: 'Edited', bumpVersion: true });
+    if (change === 'changed input') store.updatePoint(base, { bumpVersion: true, prompt: 'Edited' });
+    if (change === 'removed input') store.deleteEdge(store.listEdges(goalId).find(e => e.fromPointId === base)!.id);
+    if (change === 'external input') store.createEdge({ goalId, fromPointId: create('Other'), toPointId: a });
+    await completed;
+    assert.equal(store.getPoint(a)?.status, 'stale');
+    assert.equal(store.listRunsForGoal(goalId).length, 1);
+  });
+}
+
 for (const source of ['stream_extract', 'agent_commit'] as const) {
+  test(`${source} autoAdvance waits for a self-spawned prerequisite then reruns the worker`, { timeout: 10000 }, async t => {
+    const { goalId, taskId, store, bin, runner, bus, completed, create } = await httpFixture(t);
+    const base = create('Base'), a = create('A', base), b = create('B', a);
+    store.updatePoint(base, { status: 'done' });
+    store.updateGoal(goalId, { autoAdvance: true, maxConcurrency: 1, maxAutoSpawns: 1 });
+    writeFileSync(bin, `#!/usr/bin/env node
+const { TRIFOLD_CLI, TRIFOLD_POINT_ID: id } = process.env;
+if (id === '${a}' && !require('node:fs').existsSync('spawned')) {
+  const cli = (...args) => require('node:child_process').execFileSync(process.execPath, [TRIFOLD_CLI, ...args]);
+  cli('spawn-point', '--task', '${taskId}', '--title', 'Input', '--prompt', 'Input', '--insert-before', id);
+  require('node:fs').writeFileSync('spawned', '');
+  if (${source === 'agent_commit'}) cli('commit', '--summary', 'Waiting');
+}
+console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'OK'}}));
+`, { mode: 0o755 });
+    const order: string[] = [];
+    const finished = new Promise<void>(resolve => {
+      const publish = bus.publish.bind(bus);
+      bus.publish = event => {
+        publish(event);
+        if (event.type !== 'run.completed') return;
+        order.push(event.pointId!);
+        if (event.pointId === b) resolve();
+      };
+    });
+    const { run } = await runner.startPointRun({ pointId: a });
+    await completed;
+    const input = store.listPoints(goalId).find(p => p.spawnedByRunId === run.id)!;
+    assert.equal(store.getPoint(a)?.conclusion?.source, source);
+    assert.equal(store.getPoint(a)?.status, 'pending');
+    await finished;
+    assert.deepEqual(order, [a, input.id, a, b]);
+    assert.equal(store.listRunsForPoint(a)[0].upstreamVersions[input.id], store.getPoint(input.id)?.version);
+    assert.equal(store.getPoint(b)?.status, 'done');
+  });
+
   for (const scope of ['goal', 'task'] as const) {
     test(`${source} marks A stale and blocks autoAdvance when ${scope} description changes mid-run`, { timeout: 10000 }, async t => {
       const { goalId, taskId, store, bin, runner, completed, create, apiUrl } = await httpFixture(t);
@@ -2405,6 +2604,166 @@ function nextRunCompleted(bus: TrifoldEventBus): Promise<void> {
   });
 }
 
+function codexTurn(id: string) {
+  return [
+    { type: 'task_started', turn_id: id }, { type: 'user_message', message: 'Ask ' + id },
+    { type: 'agent_message', message: 'Answer ' + id }, { type: 'task_complete', turn_id: id },
+  ].map(payload => JSON.stringify({ type: 'event_msg', payload })).join('\n') + '\n';
+}
+
+test('anchor fork: live Codex A → B append, then A → C forks through A and charges only new usage', async t => {
+  const { store, bin, apiUrl, create, runner } = await httpFixture(t);
+  const home = store.dataDir;
+  const source = writeNative(home, 'origin', home).path;
+  const fork = writeNative(home, 'branch', home).path;
+  writeFileSync(source, '');
+  rmSync(fork);
+  const log = bin + '.log';
+  writePortableNodeStub(bin, `
+const fs = require('node:fs'), path = require('node:path');
+const args = process.argv.slice(2);
+const log = entry => fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(entry) + '\\n');
+const send = row => console.log(JSON.stringify(row));
+const branch = ${JSON.stringify(fork)};
+if (args[0] === 'app-server') {
+  if (args[1] === 'generate-json-schema') {
+    log('probe');
+    const dir = args[args.indexOf('--out') + 1];
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'ClientRequest.json'), JSON.stringify({
+      oneOf: [{ properties: { method: { enum: ['thread/fork'] } } }],
+      definitions: { ThreadForkParams: { properties: { threadId:{}, lastTurnId:{}, excludeTurns:{} } } },
+    }));
+    return;
+  }
+  log(args);
+  require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+    const {id, method, params} = JSON.parse(line);
+    if (method === 'initialize') return send({id, result:{userAgent:'stub'}});
+    if (method !== 'thread/fork') return;
+    log(params);
+    fs.writeFileSync(branch, ${JSON.stringify('{"type":"session_meta","payload":{"id":"branch"}}\n'
+      + '{"type":"session_meta","payload":{"id":"origin"}}\n'
+      + codexTurn('A') + tokenCount({input_tokens: 100, cached_input_tokens: 40, output_tokens: 9}) + '\n')});
+    send({id, result:{thread:{id:'branch'}}});
+  }).on('close', () => log('closed'));
+  return;
+}
+if (args[0] !== 'exec') return;
+log(args);
+const id = args[1] === 'resume' ? args.at(-2) : 'origin';
+const [turn, total] = id === 'branch' ? ['C', 160] : args[1] === 'resume' ? ['B', 150] : ['A', 100];
+const pathOut = id === 'branch' ? branch : ${JSON.stringify(source)};
+const usage = {input_tokens:total, cached_input_tokens:60, output_tokens:14};
+fs.appendFileSync(pathOut, ${JSON.stringify({ A: codexTurn('A'), B: codexTurn('B'), C: codexTurn('C') })}[turn]
+  + JSON.stringify({type:'event_msg', payload:{type:'token_count', info:{total_token_usage:usage}}}) + '\\n');
+send({type:'thread.started', thread_id:id});
+send({type:'item.completed', item:{type:'agent_message', text:'Done ' + turn}});
+send({type:'turn.completed', usage});
+`);
+  async function start(pointId: string) {
+    const { run } = await runner.startPointRun({ pointId, effort: 'high' });
+    await runner.waitForRunExit(pointId, run.id);
+    const finished = store.getRun(run.id)!;
+    assert.equal(finished.status, 'done', finished.error ?? '');
+    assert.equal(store.getPoint(pointId)?.nativeAnchorId, finished.nativeAnchorId);
+    return finished;
+  }
+  const a = create('A');
+  assert.equal((await start(a)).nativeAnchorId, 'A');
+  const b = create('B', a);
+  const second = await start(b);
+  assert.deepEqual([second.sessionStrategy, second.nativeAnchorId], ['append_upstream', 'B']);
+  const c = create('C', a);
+  const preview = async () => (await fetch(apiUrl + '/api/points/' + c + '/context?inheritStrategy=append')).json();
+  const plan = await preview();
+  assert.deepEqual([plan.sessionStrategy, plan.inheritNativeAnchorId], ['fork_upstream', 'A']);
+  const third = await start(c);
+  assert.match(third.compiledPrompt, /\[BRANCH NOTICE\].*workspace/);
+  assert.deepEqual([third.sessionStrategy, third.nativeSessionId, third.nativeAnchorId], ['fork_upstream', 'branch', 'C']);
+  assert.deepEqual([third.usage?.inputTokens, third.usage?.cachedInputTokens, third.usage?.outputTokens], [60, 20, 5]);
+  const calls = readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  assert.equal(calls.filter(v => v === 'probe').length, 1);
+  const [server, params, closed, exec] = calls.slice(-4);
+  assert.deepEqual(server, ['app-server', '--stdio']);
+  assert.deepEqual(params, { threadId: 'origin', lastTurnId: 'A', excludeTurns: true, cwd: fs.realpathSync(home) });
+  assert.equal(closed, 'closed');
+  assert.deepEqual(exec.slice(0, 2), ['exec', 'resume']);
+  assert.deepEqual(exec.slice(-2), ['branch', '-']);
+  for (const arg of ['--json', '--skip-git-repo-check', 'sandbox_mode="workspace-write"', 'approval_policy="never"', 'model_reasoning_effort="high"']) {
+    assert.ok(exec.includes(arg), arg);
+  }
+  store.updatePointRuntime(b, { status: 'running' });
+  assert.equal((await preview()).freshReason, 'session_conflict');
+  store.updatePointRuntime(b, { status: 'done' });
+  store.updatePointRuntime(b, { nativeSessionId: null });
+  assert.equal((await preview()).inheritNativeAnchorId, 'A', 'a detached later writer does not rewind the native file');
+  await assert.rejects(runner.startPointRun({ pointId: a, mode: 'resume' }), /historical anchor/i);
+  assert.equal(store.getPoint(a)?.nativeAnchorId, 'A');
+});
+
+test('turn import: an unanswered middle query stays read-only without breaking normal inheritance from the tail', async t => {
+  const { store, goalId, taskId, runner, create } = fixture(t);
+  const item = writeNative(store.dataDir, 'mixed', store.dataDir);
+  writeFileSync(item.path, codexTurn('one') + '{"type":"event_msg","payload":{"type":"user_message","message":"pending"}}\n'
+    + '{"type":"event_msg","payload":{"type":"turn_aborted"}}\n' + codexTurn('last'));
+  const { points, runs, point } = await runner.importNativeSession({ ...item, goalId, taskId });
+  assert.deepEqual(points.map(p => p.nativeAnchorId), ['one', null, 'last']);
+  assert.deepEqual([points[1].nativeSessionId, runs[1].nativeSessionId, runs[1].nativeSessionPath], [null, null, item.path]);
+  const next = store.getPoint(create('next', point.id))!;
+  const plan = planPointContext({ goal: store.getGoal(goalId)!, task: store.getTask(taskId)!, point: next,
+    allPoints: store.listPoints(goalId), edges: store.listEdges(goalId), previousRuns: [], apiUrl: '', cliPath: '',
+    codexAnchorForkSupported: false });
+  assert.deepEqual([plan.sessionStrategy, plan.inheritNativeAnchorId], ['append_upstream', null]);
+});
+
+test('anchor fork: only compaction through the anchor matters, and a missing anchor fails closed', async t => {
+  const { store, goalId, taskId, runner, create } = fixture(t);
+  const item = writeNative(store.dataDir, 'chain', store.dataDir);
+  const compact = '{"type":"compacted"}\n';
+  writeFileSync(item.path, codexTurn('one') + compact + codexTurn('two') + codexTurn('three'));
+  const { points } = await runner.importNativeSession({ ...item, goalId, taskId });
+  assert.equal(points?.length, 3);
+  const plan = (upstream: string, supported = true) => {
+    const point = store.getPoint(create('child', upstream))!;
+    return planPointContext({ goal: store.getGoal(goalId)!, task: store.getTask(taskId)!, point,
+      allPoints: store.listPoints(goalId), edges: store.listEdges(goalId), previousRuns: [], apiUrl: '', cliPath: '',
+      codexAnchorForkSupported: supported });
+  };
+  assert.equal(plan(points[0].id).inheritNativeAnchorId, 'one');
+  assert.equal(plan(points[1].id).freshReason, 'compaction_fallback');
+  assert.equal(plan(points[0].id, false).freshReason, 'anchor_fork_unsupported');
+  store.updatePointRuntime(points[0].id, { nativeAnchorId: 'missing' });
+  assert.equal(plan(points[0].id).freshReason, 'compaction_unverifiable');
+  assert.equal(plan(points[0].id, false).freshReason, 'compaction_unverifiable');
+});
+
+test('anchor fork: a later open turn or compaction invalidates a native tip even without a graph successor', async t => {
+  const { store, goalId, taskId, runner, create } = fixture(t);
+  const item = writeNative(store.dataDir, 'incomplete', store.dataDir);
+  writeFileSync(item.path, codexTurn('one'));
+  const { point: parent } = await runner.importNativeSession({ ...item, goalId, taskId });
+  const point = store.getPoint(create('branch', parent.id))!;
+  const plan = (supported?: boolean) => planPointContext({
+    goal: store.getGoal(goalId)!, task: store.getTask(taskId)!, point,
+    allPoints: store.listPoints(goalId), edges: store.listEdges(goalId), previousRuns: [], apiUrl: '', cliPath: '',
+    codexAnchorForkSupported: supported,
+  });
+  assert.equal(plan().sessionStrategy, 'append_upstream');
+  for (const later of [
+    { type: 'event_msg', payload: { type: 'task_started', turn_id: 'two' } },
+    { type: 'event_msg', payload: { type: 'user_message', message: 'new request' } },
+    { type: 'compacted' },
+  ]) {
+    writeFileSync(item.path, codexTurn('one') + JSON.stringify(later));
+    assert.equal(plan(true).inheritNativeAnchorId, 'one');
+    assert.equal(plan().freshReason, 'anchor_fork_unsupported');
+    await assert.rejects(runner.startPointRun({ pointId: parent.id, mode: 'resume' }), /historical anchor/i);
+  }
+  writeFileSync(item.path, '{"broken":\n' + codexTurn('one'));
+  assert.equal(plan(true).freshReason, 'compaction_unverifiable');
+});
+
 test('AGY two-step fork calls ACP session/fork, then runs print mode on the isolated forked conversation', async t => {
   const { goalId, taskId, store, bus, bin, runner } = fixture(t, 'TRIFOLD_AGY_BIN');
   const log = bin + '.log';
@@ -2638,6 +2997,7 @@ if (process.argv[2] === 'acp') {
   });
   return;
 }
+if (process.argv[2] === 'models') process.exit();
 fs.writeFileSync(${JSON.stringify(printFile)}, '1');
 console.log(JSON.stringify({ event: 'init', conversation_id: 'forked-after-req', init: {} }));
 console.log(JSON.stringify({ event: 'step_update', step_update: { step_index: 1, state: 'DONE', step_type: 'agent_response', text_delta: 'OK' } }));
@@ -2733,6 +3093,7 @@ test('outside macOS, Claude Code workers are refused until the user turns the sa
   setPlatform(t, 'linux');
   const launched = join(store.dataDir, 'launched');
   writeFileSync(bin, `#!/usr/bin/env node
+if (process.argv.includes('--input-format')) process.exit(); // Asked for its models, which starts no run.
 require('node:fs').writeFileSync(${JSON.stringify(launched)}, process.argv.slice(2).join(' '));
 console.log(JSON.stringify({type:'result',result:'OK'}));
 `, { mode: 0o755 });
@@ -2882,6 +3243,74 @@ for (const since of ${JSON.stringify(turns)}) {
     assert.deepEqual([usage.inputTokens, usage.costUsd], [tokens, cost], JSON.stringify(turns));
   }
 });
+
+for (const supported of [true, false]) {
+  test('anchor fork: Claude validates the main-thread UUID and respects CLI support: ' + supported, async t => {
+    const { store, goalId, taskId, bin, apiUrl, runner } = await httpFixture(t);
+    setEnv(t, 'TRIFOLD_CLAUDE_BIN', bin);
+    store.updateSettings({ permissionMode: 'full-access' });
+    const dir = join(store.dataDir, '.claude/projects/workspace');
+    mkdirSync(dir, { recursive: true });
+    const path = join(dir, 'original.jsonl');
+    const pair = (uuid: string) => [
+      { type: 'user', message: { role: 'user', content: 'Ask ' + uuid } },
+      { type: 'assistant', uuid, message: { role: 'assistant', content: [{ type: 'text', text: 'Answer ' + uuid }] } },
+    ];
+    writeFileSync(path, [...pair('first'), ...pair('second')].map(row => JSON.stringify(row)).join('\n'));
+    const log = bin + '.calls';
+    writePortableNodeStub(bin, `
+const fs = require('node:fs'), args = process.argv.slice(2);
+if (args[0] === '--resume-session-at') {
+  console.error(${JSON.stringify(supported ? "error: option '--resume-session-at <message id>' argument missing" : "unknown option '--resume-session-at'")});
+  process.exit(1);
+}
+if (!args.includes('-p') || args.includes('--no-session-persistence')) return;
+fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + '\\n');
+if (fs.existsSync(${JSON.stringify(log + '.reject')})) { console.error('anchor refused'); process.exit(1); }
+if (fs.existsSync(${JSON.stringify(log + '.no-init')})) {
+  console.log(JSON.stringify({type:'result',is_error:false,result:'Unverified fork'}));
+  return;
+}
+for (const row of [{type:'system',subtype:'init',session_id:'new-id'}, ${JSON.stringify(pair('child')[1])},
+  {...${JSON.stringify(pair('side')[1])}, parent_tool_use_id:'tool'}, {type:'result',is_error:false,result:'Done'}]) console.log(JSON.stringify(row));
+`);
+    const { points } = await runner.importNativeSession({ goalId, taskId, harness: 'claude', sessionId: 'original', path });
+    assert.equal(points?.length, 2);
+    const start = async () => {
+      const pointId = store.createPoint({ goalId, taskId, harness: 'claude', title: 'C', prompt: 'C', dependsOn: [points[0].id] }).point.id;
+      const preview = await (await fetch(apiUrl + '/api/points/' + pointId + '/context')).json();
+      assert.equal(preview.inheritNativeAnchorId, supported ? 'first' : null);
+      const { run } = await runner.startPointRun({ pointId });
+      await runner.waitForRunExit(pointId, run.id);
+      assert.equal(preview.sessionStrategy, run.sessionStrategy);
+      const finished = store.getRun(run.id)!;
+      assert.equal(store.getPoint(pointId)?.nativeAnchorId, finished.nativeAnchorId);
+      return finished;
+    };
+    const run = await start();
+    assert.equal(run.status, 'done', run.error ?? '');
+    assert.equal(run.nativeAnchorId, 'child');
+    const args = JSON.parse(readFileSync(log, 'utf8'));
+    if (!supported) {
+      assert.equal(run.freshReason, 'anchor_fork_unsupported');
+      assert.ok(!args.includes('--resume'));
+      return;
+    }
+    assert.deepEqual(args.slice(-5), ['--resume', 'original', '--fork-session', '--resume-session-at', 'first']);
+    writeFileSync(log + '.no-init', '');
+    assert.match((await start()).error ?? '', /session ID/i);
+    rmSync(log + '.no-init');
+    writeFileSync(log + '.reject', '');
+    assert.match((await start()).error ?? '', /anchor refused/);
+    // The ID now resolves to a different file from the valid prefix recorded on the Point.
+    const replacement = join(store.dataDir, 'saved.jsonl');
+    fs.renameSync(path, replacement);
+    store.updatePointRuntime(points[0].id, { nativeSessionPath: replacement });
+    writeFileSync(path, JSON.stringify({ ...pair('first')[1], isSidechain: true }));
+    assert.match((await start()).error ?? '', /anchor/i);
+    assert.equal(readFileSync(log, 'utf8').trim().split('\n').length, 3, 'no retries or unvalidated worker');
+  });
+}
 
 test('Claude Code runs fresh, append and fork with the matching session flags, and plans without tools', async t => {
   const { goalId, taskId, store, bus, bin, runner } = fixture(t, 'TRIFOLD_CLAUDE_BIN');
@@ -3220,6 +3649,64 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
   assert.deepEqual(JSON.parse(next.summary), { earlier: '["Split it","Add two"]', first: null });
 });
 
+test('the planner sees usable efforts, and its suggestions never void the plan or undo a person', async t => {
+  const { goalId, taskId, store, bin, runner } = fixture(t);
+  mkdirSync(join(store.dataDir, '.codex'), { recursive: true });
+  writeFileSync(join(store.dataDir, '.codex/config.toml'), 'model = "model-a"\nmodel_reasoning_effort = "medium"');
+  writeFileSync(join(store.dataDir, '.codex/models_cache.json'), JSON.stringify({ models: [
+    { slug: 'model-a', supported_reasoning_levels: ['low', 'medium', 'high'].map(effort => ({ effort })) }] }));
+  const reply = join(store.dataDir, 'reply'), seen = join(store.dataDir, 'prompt');
+  writeFileSync(bin, `#!/usr/bin/env node
+const fs = require('node:fs');
+fs.writeFileSync(${JSON.stringify(seen)}, fs.readFileSync(0, 'utf8'));
+console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:fs.readFileSync(${JSON.stringify(reply)}, 'utf8')}}));
+`, { mode: 0o755 });
+  const add = (title: string, more: object = {}) => ({ op: 'create_point' as const, taskId, title, prompt: title, ...more });
+  const plan = async (ops: object[], previous?: GraphPatchOp[]) => {
+    writeFileSync(reply, JSON.stringify({ summary: 'ok', ops }));
+    return (await runner.planGraph({ goalId, instruction: 'x', harness: 'codex',
+      ...(previous && { previous: { instructions: ['x'], summary: 'ok', ops: previous } }) })).ops;
+  };
+  const why = { effortReason: 'Concurrent writes' };
+  const ops = await plan([
+    add('fits', { effort: 'max', ...why }), add('odd', { effort: 'ultra', ...why }), add('plain', why), add('bare', { effort: 'high', effortReason: ' ' }),
+    add('silent', { effort: 'high' }), add('same', { effort: 'medium', ...why }), add('lower', { effort: 'low', ...why }),
+  ]);
+  assert.deepEqual(ops, [add('fits', { effort: 'high', ...why }), add('odd'), add('plain'), add('bare'), add('silent'), add('same'), add('lower')],
+    'only a higher effort with a reason is kept');
+  assert.match(readFileSync(seen, 'utf8'), /"codex":\{"model":"model-a","effort":"medium","efforts":\["low","medium","high"\]\}/);
+
+  // The person set `low` on both. A follow-up may change it only when it says why.
+  const edited = [add('kept', { tempId: 'k', effort: 'low' }), add('asked', { effort: 'low' }), add('ai', { effort: 'high', ...why })];
+  assert.deepEqual(await plan([
+    add('kept, renamed', { tempId: 'k' }), add('asked', { effort: 'high', ...why }), add('ai'),
+  ], edited), [add('kept, renamed', { tempId: 'k', effort: 'low' }), add('asked', { effort: 'high', ...why }), add('ai')]);
+  assert.deepEqual(await plan([add('asked', { effort: 'high' })], edited), [add('asked', { effort: 'low' })]);
+
+  const { createdPointIds: [id] } = applyGraphPatch(store, goalId, [add('stored', { effort: 'high', ...why })]);
+  assert.equal(store.getPoint(id)!.effort, 'high');
+  assert.ok(!JSON.stringify(store.getPoint(id)).includes(why.effortReason));
+});
+
+test('a batch that waited for a tool starts only the Points it was asked for', async t => {
+  const { goalId, taskId, store, bin, runner, completed } = fixture(t, 'TRIFOLD_AGY_BIN');
+  const go = bin + '.go';
+  writeFileSync(bin, `#!/usr/bin/env node
+if (process.argv[2] === 'models') { const wait = () => require('node:fs').existsSync(${JSON.stringify(go)}) ? console.log('one-low One (Low)') : setTimeout(wait, 10); wait(); }
+else console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: 'ok' } }));
+`, { mode: 0o755 });
+  const add = (title: string) => store.createPoint({ goalId, taskId, title, prompt: title, harness: 'agy' }).point.id;
+  const [asked, switched] = [add('Asked'), add('Switched')];
+  const batch = runner.runReadyPoints({ goalId });
+  const late = add('Late');
+  store.updatePoint(switched, { harness: 'codex' });
+  writeFileSync(go, '');
+  const { startedRuns, skippedPointIds } = await batch;
+  assert.deepEqual([startedRuns.map(run => run.pointId), skippedPointIds], [[asked], [switched]]);
+  await completed;
+  assert.equal(store.listRunsForPoint(late).length, 0);
+});
+
 test('trimmed CODEX_HOME controls model discovery, native lookup, listing and SQLite metadata', async t => {
   const { store, runner } = fixture(t);
   isolateHome(t, store.dataDir);
@@ -3238,7 +3725,7 @@ test('trimmed CODEX_HOME controls model discovery, native lookup, listing and SQ
   const [session] = await runner.listNativeSessions({ harness: 'codex' });
   assert.equal(session.path, file);
   assert.equal(session.updatedAt, new Date(1000).toISOString());
-  assert.equal(discoverCodexModels().defaultModel, 'custom');
+  assert.equal(discoverCodexModels().currentModel, 'custom');
 });
 
 test('native discovery and import expose a card and full events without accepting unrelated files', async t => {
@@ -3398,6 +3885,121 @@ async function nativeApi(t: TestContext) {
 }
 
 type SessionPreview = { plan: OrganizeSessionsPlan; digests: NativeSessionSummary[] };
+
+test('turn import: HTTP returns separate indexed slices and a compatible tail; single is explicit', async t => {
+  const { store, apiUrl, goalId, taskId, bus, sessions: [a, b] } = await nativeApi(t);
+  const post = (session: OrganizeSessionItem, granularity?: string) =>
+    fetch(apiUrl + '/api/goals/' + goalId + '/import-native-session', {
+      method: 'POST', body: JSON.stringify({ ...session, taskId, granularity }),
+    });
+  const transcript = codexTurn('first') + codexTurn('second') + tokenCount({ input_tokens: 81, output_tokens: 5 });
+  for (const session of [a, b]) writeFileSync(session.path, transcript);
+  assert.equal((await post(a, 'unknown')).status, 400);
+  const imported = await post(a);
+  assert.equal(imported.status, 201);
+  const { point, run, points, runs, edges } = await imported.json();
+  assert.deepEqual(point, points[1]);
+  assert.deepEqual(run, runs[1]);
+  assert.deepEqual([edges.length, edges[0].fromPointId, edges[0].toPointId], [1, points[0].id, point.id]);
+  for (const [i, id] of ['first', 'second'].entries()) {
+    const p = points[i], r = runs[i];
+    assert.deepEqual([p.status, p.conclusion.source, p.prompt, p.conclusion.summary, p.version, p.sessionVersion],
+      ['done', 'native_import', 'Ask ' + id, 'Answer ' + id, 1, 0]);
+    assert.deepEqual([p.nativeSessionId, p.nativeAnchorId, r.nativeSessionId, r.nativeAnchorId], [a.sessionId, id, a.sessionId, id]);
+    assert.equal(r.usage?.inputTokens, i ? 81 : undefined);
+    const events = bus.readSessionEvents(r.eventsPath);
+    assert.deepEqual(events.map(e => e.index), events.map((_, j) => j));
+    assert.deepEqual(events.filter(e => e.kind === 'user').map(e => e.text), [p.prompt]);
+  }
+  assert.notEqual(runs[0].eventsPath, run.eventsPath);
+  const single = await (await post(b, 'single')).json();
+  assert.deepEqual([single.points.length, single.edges.length, single.point.prompt, single.point.conclusion.summary],
+    [1, 0, 'Ask first', 'Answer second']);
+  assert.equal(store.listRunsForGoal(goalId).length, 3);
+});
+
+test('turn import: creating the named first Task and saving every slice is one transaction', async t => {
+  const { store, apiUrl, sessions: [item] } = await nativeApi(t);
+  const goal = store.createGoal({ title: 'Empty' });
+  writeFileSync(item.path, codexTurn('A') + codexTurn('B'));
+  const post = () => fetch(apiUrl + '/api/goals/' + goal.id + '/import-native-session', {
+    method: 'POST', body: JSON.stringify({ ...item, newTaskTitle: 'Imported history' }),
+  });
+  const fail = t.mock.method(store, 'createEdge', () => { throw new Error('rollback'); });
+  assert.equal((await post()).status, 500);
+  fail.mock.restore();
+  assert.deepEqual(store.listTasks(goal.id), []);
+  assert.deepEqual(readdirSync(store.runsDir), []);
+  assert.equal((await post()).status, 201);
+  assert.deepEqual(store.listTasks(goal.id).map(task => task.title), ['Imported history']);
+});
+
+test('turn import: native IDs are scoped by harness in listings and batch dependencies', async t => {
+  const { store, request, goalId, taskId, runner, sessions: [a] } = await nativeApi(t);
+  const other = writeNative(store.dataDir, a.sessionId, store.dataDir, 'agy');
+  await runner.importNativeSession({ ...other, goalId, taskId });
+  const { sessions } = await request<{ sessions: NativeSessionSummary[] }>('');
+  assert.equal(sessions.find(s => s.path === a.path)?.alreadyImported, false);
+  assert.equal(sessions.find(s => s.path === other.path)?.alreadyImported, true);
+  const result = await request<CommitOrganizedGoalsResult>('/commit-goals', {
+    sessions: [a], goals: [{ targetGoalId: goalId, tasks: [{ sessionIds: [a.sessionId] }] }],
+  }, 201);
+  assert.equal(result.totalImportedPoints, 1);
+});
+
+test('turn import: dependencies on an existing live append chain follow Run order, not Point creation order', async t => {
+  const { store, request, goalId, create, sessions: [a, b] } = await nativeApi(t);
+  const tail = create('Tail'), head = create('Head');
+  store.createEdge({ goalId, fromPointId: head, toPointId: tail });
+  for (const pointId of [head, tail]) {
+    const native = { nativeSessionId: a.sessionId, nativeSessionPath: a.path };
+    const run = store.createRun({ goalId, pointId, ...native, harness: 'codex', model: 'default', mode: 'fresh',
+      compiledPrompt: pointId, eventsPath: join(store.runsDir, pointId, 'events.jsonl') });
+    store.updateRun(run.id, { status: 'done' });
+    store.updatePointRuntime(pointId, { status: 'done', lastRunId: run.id, ...native });
+  }
+  const task = { sessionIds: [a.sessionId, b.sessionId], edges: [{ from: a.sessionId, to: b.sessionId }] };
+  await request('/commit-goals', { sessions: [a, b], goals: [{ targetGoalId: goalId, tasks: [task] }] }, 201);
+  const imported = store.listPoints(goalId).find(p => p.nativeSessionId === b.sessionId)!;
+  assert.equal(store.listEdges(goalId).find(e => e.toPointId === imported.id)?.fromPointId, tail);
+});
+
+test('turn import: batch links tails to heads, skips retries and cleans up every slice on rollback', async t => {
+  const { store, request, sessions: [a, , b], goalId } = await nativeApi(t);
+  const meta = { type: 'session_meta', timestamp: now, payload: { id: a.sessionId, cwd: store.dataDir } };
+  writeFileSync(a.path, JSON.stringify(meta) + '\n' + codexTurn('one') + codexTurn('two'));
+  writeFileSync(b.path, ['first', 'second'].flatMap(content => [
+    { type: 'USER_INPUT', created_at: now, content }, { type: 'PLANNER_RESPONSE', content: 'Done ' + content },
+  ]).map(row => JSON.stringify(row)).join('\n'));
+  const task = { sessionIds: [a.sessionId, b.sessionId], edges: [{ from: a.sessionId, to: b.sessionId }],
+    followUps: [{ title: 'Next', prompt: 'Next', dependsOn: [b.sessionId] }] };
+  const body = { sessions: [a, b], goals: [{ targetGoalId: goalId, tasks: [task] }] };
+  const before = readdirSync(store.runsDir);
+  const fail = t.mock.method(store, 'createEdge', () => { throw new Error('chain failure'); });
+  await request('/commit-goals', body, 500);
+  fail.mock.restore();
+  assert.deepEqual(store.listPoints(goalId), []);
+  assert.deepEqual(readdirSync(store.runsDir), before);
+  const batch = await request<CommitOrganizedGoalsResult>('/commit-goals', body, 201);
+  assert.deepEqual([batch.totalImportedPoints, batch.goals[0].createdEdgeCount, batch.totalFollowUpPoints], [4, 4, 1]);
+  const [one, two, first, second, follow] = store.listPoints(goalId);
+  assert.deepEqual([first.nativeSessionId, first.nativeAnchorId, first.nativeSessionPath], [null, null, b.path]);
+  assert.deepEqual([second.nativeSessionId, second.nativeAnchorId], [b.sessionId, null]);
+  assert.deepEqual(store.listEdges(goalId).map(e => [e.fromPointId, e.toPointId]),
+    [[one.id, two.id], [first.id, second.id], [two.id, first.id], [second.id, follow.id]]);
+  store.updatePointRuntime(one.id, { nativeSessionId: null });
+  const tracked = nativeSessionPoints(store, goalId);
+  assert.deepEqual(tracked.get(nativeSessionKey(a)), { headPointId: one.id, tailPointId: two.id });
+  assert.deepEqual(tracked.get(nativeSessionKey(b)), { headPointId: first.id, tailPointId: second.id });
+  const retry = await request<CommitOrganizedGoalsResult>('/commit-goals', body, 201);
+  assert.deepEqual(retry.goals[0].skippedSessionIds, task.sessionIds);
+  assert.equal(retry.totalImportedPoints, 0);
+  assert.equal(readdirSync(store.runsDir).length, 4);
+  const single = await request<CommitOrganizedGoalsResult>('/commit-goals', {
+    sessions: [a, b], goals: [{ title: 'Snapshots', tasks: [task] }], granularity: 'single',
+  }, 201);
+  assert.deepEqual([single.totalImportedPoints, single.goals[0].createdEdgeCount], [2, 2]);
+});
 
 test('DELETE point removes all its run logs but keeps native history, workspace files and other imports', async t => {
   const { apiUrl, goalId, taskId, runner, store, bus, request, sessions: [session] } = await nativeApi(t);
@@ -3870,31 +4472,22 @@ test('the default effort follows what each model supports', async t => {
     { slug: 'model-small', priority: 2, supported_reasoning_levels: levels('low', 'medium') },
     { slug: 'model-broken', priority: 3, supported_reasoning_levels: [null, {}] },
   ] }));
-  assert.equal(resolveEffort('codex', 'default', 'max'), 'max');
-  assert.equal(resolveEffort('codex', 'model-deep', 'xhigh'), 'high');
-  assert.equal(resolveEffort('codex', 'model-small', 'max'), 'medium');
-  assert.equal(resolveEffort('codex', 'model-broken', 'max'), 'xhigh');
-  assert.equal(resolveEffort('codex', 'unlisted', 'max'), 'xhigh');
-  assert.equal(resolveEffort('agy', 'model-low', 'high'), 'low');
-  assert.equal(resolveEffort('agy', 'model-max', 'high'), 'max');
-  assert.equal(resolveEffort('agy', 'default', 'max'), 'xhigh');
-  assert.equal(resolveEffort('agy', 'custom-agent', 'max'), 'xhigh');
-  assert.equal(resolveEffort('claude', 'default', 'max'), 'max');
-
   // Health reports what a run will really use.
-  writeFileSync(bin, '#!/bin/sh\nif [ "$1" = models ]; then echo model-high; else echo 1.0; fi\n', { mode: 0o755 });
+  writeFileSync(bin, '#!/bin/sh\nif [ "$1" = models ]; then printf "model-high Model (High)\\nmodel-low Model (Low)\\nplain Plain\\n"; else echo 1.0; fi\n', { mode: 0o755 });
   setEnv(t, 'TRIFOLD_AGY_BIN', bin);
   const status = async () => Object.fromEntries((await runner.detectHarnesses(store.getSettings())).map(h => [h.kind, h]));
   store.updateSettings({ defaultEffort: 'max', defaultModels: { codex: 'model-small', agy: 'model-low' } });
   let { codex, agy } = await status();
   assert.deepEqual([codex.defaultEffort, codex.efforts], ['medium', ['low', 'medium']]);
-  assert.deepEqual([agy.defaultEffort, agy.defaultModel], ['low', 'model-low']);
-  store.updateSettings({ defaultModels: { agy: 'model-none' } });
-  ({ agy } = await status());
+  assert.deepEqual([agy.models, agy.modelLabels], [['model', 'plain'], { model: 'Model', plain: 'Plain' }]);
+  assert.deepEqual([agy.defaultModel, agy.defaultEffort], ['model', 'high'], 'set for all harnesses, over the older name');
+  store.updateSettings({ defaultModels: { agy: 'plain', codex: 'model-broken' } });
+  ({ codex, agy } = await status());
   assert.deepEqual([agy.defaultEffort, agy.efforts], ['none', []]);
-  store.updateSettings({ defaultModels: { agy: null } });
+  assert.deepEqual([codex.defaultEffort, codex.modelEfforts!['model-broken']], ['xhigh', undefined], 'max only where it is known');
+  store.updateSettings({ defaultEfforts: { agy: null }, defaultModels: { agy: null, codex: 'model-small' } });
   ({ agy } = await status());
-  assert.deepEqual([agy.defaultEffort, agy.defaultModel], ['xhigh', '']);
+  assert.deepEqual([agy.defaultModel, agy.defaultEffort], ['model', 'high'], 'the first of the list is what AGY starts on');
 
   writeFileSync(bin, `#!/usr/bin/env node
 console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:process.argv.slice(2).join(' ')}}));
@@ -3980,22 +4573,29 @@ test('Claude Code models, names and efforts come from its CLI', async t => {
   isolateHome(t, store.dataDir);
   store.updateSettings({ permissionMode: 'full-access' });
   const models = [
-    { value: 'default', displayName: 'Default', supportedEffortLevels: ['low'] },
-    { value: 'alias', displayName: 'Model 2', supportedEffortLevels: ['low', 'high', 'max', 'other'] },
+    { value: 'default', resolvedModel: 'full-old', displayName: 'Default', supportedEffortLevels: ['low'] },
+    { value: 'alias', resolvedModel: 'full-alias', displayName: 'Model 2', supportedEffortLevels: ['low', 'high', 'max', 'other'] },
     { value: 'old', displayName: 'Model 1' },
     null,
   ];
   writeFileSync(bin, `#!/usr/bin/env node
 if (process.argv.includes('--version')) console.log('1.0');
-else process.stdin.once('data', data => {
-  if (JSON.parse(data).request.subtype !== 'initialize' || !process.argv.join(' ').includes('disableAllHooks')) process.exit(1);
-  console.log(JSON.stringify({ type: 'control_response', response: { subtype: 'success', response: { models: ${JSON.stringify(models)} } } }));
-});
+else {
+  if (!process.argv.join(' ').includes('disableAllHooks')) process.exit(1);
+  const settings = JSON.parse(require('node:fs').readFileSync(${JSON.stringify(join(store.dataDir, 'claude.json'))}, 'utf8'));
+  for (const line of require('node:fs').readFileSync(0, 'utf8').trim().split('\\n')) {
+    const response = JSON.parse(line).request.subtype === 'initialize' ? { models: ${JSON.stringify(models)} } : settings;
+    if (response) console.log(JSON.stringify({ type: 'control_response', response: { subtype: 'success', response } }));
+  }
+}
 `, { mode: 0o755 });
-  const claude = async (model: string | null) => {
-    store.updateSettings({ defaultEffort: 'xhigh', defaultModels: { claude: model } });
-    return (await runner.detectHarnesses(store.getSettings())).find(h => h.kind === 'claude')!;
+  const answer = (settings: object | null) => writeFileSync(join(store.dataDir, 'claude.json'), JSON.stringify(settings));
+  answer(null);
+  const claude = async (model: string | null, forceRefresh = false) => {
+    store.updateSettings({ defaultModels: { claude: model } });
+    return (await runner.detectHarnesses(store.getSettings(), { forceRefresh })).find(h => h.kind === 'claude')!;
   };
+  store.updateSettings({ defaultEfforts: { claude: 'xhigh' } });
   const auto = await claude(null);
   assert.deepEqual(auto.models, ['alias', 'old']);
   assert.deepEqual(auto.modelLabels, { alias: 'Model 2', old: 'Model 1' });
@@ -4004,12 +4604,136 @@ else process.stdin.once('data', data => {
   assert.deepEqual([alias.defaultEffort, alias.efforts], ['high', ['low', 'high', 'max']]);
   const old = await claude('old');
   assert.deepEqual([old.defaultEffort, old.efforts], ['none', []]);
-  // Runs use the same list.
-  assert.equal(resolveEffort('claude', 'alias', 'xhigh'), 'high');
+
+  // What the CLI itself is set to, with the effort it keeps for each model.
+  store.updateSettings({ defaultEfforts: { claude: null } });
+  const secret = 'not-for-anyone';
+  answer({ effective: { env: { KEY: secret }, model: 'alias', effortLevel: 'max', modelSettings: { 'full-alias': { effortLevel: 'low' } } },
+    applied: { model: 'full-alias', effort: 'low' } });
+  const own = await claude(null, true);
+  assert.deepEqual([own.currentModel, own.currentEffort, own.defaultModel, own.defaultEffort], ['alias', 'low', 'alias', 'low']);
+  assert.ok(!JSON.stringify(own).includes(secret));
+  answer({ effective: {}, applied: { model: 'full-alias', effort: 'high' } });
+  assert.deepEqual([(await claude(null, true)).currentModel, (await claude(null)).defaultEffort], ['alias', 'high'], 'nothing chosen: the name of what applies');
+  answer({ effective: { model: 'full-alias' }, applied: { model: 'full-alias' } });
+  const full = await claude(null, true);
+  assert.deepEqual([full.defaultModel, full.efforts], ['full-alias', ['low', 'high', 'max']], 'an unlisted name keeps the efforts of its model');
+  store.updateSettings({ defaultEfforts: { claude: 'xhigh' } });
 
   writeFileSync(bin, '#!/bin/sh\necho 1.0.1\n', { mode: 0o755 });
   const silent = await claude(null);
-  assert.deepEqual([silent.available, silent.models, silent.defaultEffort], [true, [], 'xhigh']);
+  assert.equal(silent.available, true);
+  assert.deepEqual(silent.models, ['alias', 'old'], 'a failed read keeps the last list');
+});
+
+test('AGY names are grouped by model, and its settings name the current one', () => {
+  const out = '\r⠋ Fetching available models...\rmodel-alpha-high   Alpha (High)\nmodel-alpha-low    Alpha (Low)\nbeta-xhigh\tBeta (XHigh)\nsolo Solo (Team)\n';
+  const known = parseAgyModels(out, null);
+  assert.deepEqual(known, {
+    models: ['model-alpha', 'beta', 'solo'], labels: { 'model-alpha': 'Alpha', beta: 'Beta', solo: 'Solo (Team)' },
+    efforts: { 'model-alpha': ['low', 'high'], beta: ['xhigh'], solo: [] }, currentModel: 'model-alpha', currentEffort: 'high',
+  });
+  const current = (model: string) => { const k = parseAgyModels(out, { model }); return [k.currentModel, k.currentEffort]; };
+  assert.deepEqual(current('Alpha (Low)'), ['model-alpha', 'low']);
+  assert.deepEqual(current('Solo (Team)'), ['solo', undefined]);
+  assert.deepEqual(current('Gone'), ['model-alpha', 'high']);
+  assert.deepEqual(parseAgyModels('', null), { models: [], labels: {}, efforts: {} });
+});
+
+const cursorNames = `Available models
+
+auto - Auto (current, default)
+one-low - One Low
+one-low-fast - One Low Fast
+one-high - One
+vendor-one-mini-low - One Mini 1M Low
+two - Two
+two-low - Two Low
+two-extra-high - Two Extra High
+three-thinking-high - Three 1M Thinking
+three-high - Three 1M
+three-thinking-low - Three 1M Low Thinking (NO ZDR)
+four-medium - Four 300K Medium
+five - Five
+five-low - Five Low
+`;
+const cursorOption = (id: string, currentValue: string, ...values: string[]) => ({ id, currentValue, options: values.map(value => ({ value })) });
+const cursorReply = [{ jsonrpc: '2.0', id: 1, result: {} }, { jsonrpc: '2.0', id: 2, result: { models: [
+  { value: 'default', name: 'Auto', configOptions: [] },
+  { value: 'one', name: 'One', configOptions: [cursorOption('effort', 'high', 'low', 'high', 'max')] },
+  { value: 'one-mini', name: 'One Mini', configOptions: [cursorOption('reasoning', 'low', 'low')] },
+  { value: 'two', name: 'Two', configOptions: [cursorOption('reasoning', 'medium', 'low', 'medium', 'extra-high')] },
+  { value: 'three', name: 'Three', configOptions: [cursorOption('thinking', 'true', 'false', 'true'), cursorOption('reasoning_effort', 'high', 'low', 'high')] },
+  { value: 'four', name: 'Four', configOptions: [] },
+  { value: 'five', name: 'Five', configOptions: [cursorOption('effort', 'low', 'low', 'medium', 'high')] },
+  { value: 'gone', name: 'Gone', configOptions: [] },
+] } }].map(row => JSON.stringify(row)).join('\n');
+
+test('Cursor offers only the models and efforts that have a full name', () => {
+  const known = parseCursorModels(cursorNames, cursorReply, { selectedModel: { modelId: 'two', parameters: [{ id: 'reasoning', value: 'extra-high' }] } });
+  assert.deepEqual(known.models, ['auto', 'one', 'one-mini', 'two', 'three', 'four', 'five']);
+  assert.deepEqual(known.cursorNames, {
+    auto: { '': 'auto' }, one: { low: 'one-low', high: 'one-high' }, 'one-mini': { low: 'vendor-one-mini-low' },
+    two: { low: 'two-low', medium: 'two', xhigh: 'two-extra-high' }, three: { low: 'three-thinking-low', high: 'three-thinking-high' },
+    four: { '': 'four-medium' }, five: { low: 'five-low' },
+  }, 'five without a suffix could be either of two levels, so neither is offered');
+  assert.deepEqual([known.efforts.two, known.efforts.four, known.defaultEfforts!.two], [['low', 'medium', 'xhigh'], [], 'medium']);
+  assert.deepEqual([known.currentModel, known.currentEffort], ['two', 'xhigh']);
+  const current = (names: string, config: unknown) => parseCursorModels(names, cursorReply, config).currentModel;
+  assert.equal(current(cursorNames, { selectedModel: { modelId: 'default' } }), 'auto');
+  assert.equal(current(cursorNames, null), 'auto');
+  assert.equal(current('', null), undefined);
+  const marked = parseCursorModels(cursorNames.replace(' (current, default)', '').replace('One Low\n', 'One Low (current)\n'), cursorReply, null);
+  assert.deepEqual([marked.currentModel, marked.currentEffort, marked.cursorNames!.one.low], ['one', 'low', 'one-low'], 'the mark in the list');
+  assert.equal(current(cursorNames, { selectedModel: { modelId: 'unlisted' } }), undefined);
+  assert.deepEqual(parseCursorModels('', 'not json "models"', null).models, ['auto']);
+});
+
+test('Cursor runs the full name of the chosen model and effort and records the choice', async t => {
+  const { goalId, taskId, store, bus, bin, runner } = fixture(t, 'TRIFOLD_CURSOR_BIN');
+  isolateHome(t, store.dataDir);
+  store.updateSettings({ permissionMode: 'full-access' });
+  const log = join(store.dataDir, 'cursor.log');
+  // A probe with this worker's environment would act on its server.
+  setEnv(t, 'TRIFOLD_API_URL', 'http://127.0.0.1:1');
+  writeFileSync(bin, `#!/usr/bin/env node
+const args = process.argv.slice(2), send = v => console.log(JSON.stringify(v));
+if ((args[0] === 'models' || args[0] === 'acp') && process.env.TRIFOLD_API_URL) require('node:fs').writeFileSync(${JSON.stringify(log + '.leak')}, args.join(' '));
+if (args[0] === '--help') console.log('Cursor Agent --print --output-format stream-json --sandbox --mode --resume');
+else if (args[0] === 'models') console.log(${JSON.stringify(cursorNames)});
+else if (args[0] === 'acp') console.log(${JSON.stringify(cursorReply)});
+else {
+  const name = args[args.indexOf('--model') + 1];
+  require('node:fs').appendFileSync(${JSON.stringify(log)}, name + '\\n');
+  if (name === 'one-low') { console.error('Cannot use this model: your plan does not include it'); process.exit(1); }
+  send({ type: 'system', subtype: 'init', session_id: 's', model: 'Shown' });
+  send({ type: 'assistant', session_id: 's', message: { content: [{ type: 'text', text: 'ok' }] } });
+  send({ type: 'result', subtype: 'success', session_id: 's', is_error: false, result: 'ok' });
+}
+`, { mode: 0o755 });
+  const run = async (model: string | null, effort: ReasoningEffort | null) => {
+    const { point } = store.createPoint({ goalId, taskId, title: 'C', prompt: 'Hi', harness: 'cursor', model, effort });
+    const done = new Promise<void>(resolve => {
+      const publish = bus.publish.bind(bus);
+      bus.publish = event => { publish(event); if (event.type === 'run.completed' && event.pointId === point.id) resolve(); };
+    });
+    const { run } = await runner.startPointRun({ pointId: point.id });
+    await done;
+    assert.deepEqual([store.getPoint(point.id)!.model, store.getPoint(point.id)!.effort], [model, effort], 'a run is not an override');
+    const saved = store.getRun(run.id)!;
+    return [readFileSync(log, 'utf8').trim().split('\n').at(-1), saved.model, saved.effort, saved.error];
+  };
+  assert.deepEqual(await run(null, null), ['auto', 'auto', null, null]);
+  assert.deepEqual(await run('two', 'max'), ['two-extra-high', 'two', 'xhigh', null]);
+  // The list cannot be read for a while. The names already known still work, and it is asked for again later.
+  const working = readFileSync(bin, 'utf8');
+  writeFileSync(bin, working.replace("args[0] === 'models'", "args[0] === 'models' && process.exit(1)"), { mode: 0o755 });
+  assert.deepEqual(await run('two', 'max'), ['two-extra-high', 'two', 'xhigh', null]);
+  writeFileSync(bin, working.replace('two-extra-high', 'two-top-extra-high'), { mode: 0o755 });
+  assert.deepEqual(await run('two', 'max'), ['two-top-extra-high', 'two', 'xhigh', null]);
+  assert.deepEqual(await run('two', null), ['two', 'two', 'medium', null]);
+  assert.match(String((await run('one', 'low'))[3]), /your plan does not include it/);
+  assert.ok(!existsSync(log + '.leak'));
 });
 
 test('every harness names the command or file in its tool call titles, and Codex notices are not errors', () => {
@@ -4076,7 +4800,7 @@ console.log(JSON.stringify(args[0] === 'exec' ? { type: 'item.completed', item: 
       for (const harness of HARNESSES) {
         if (harness === 'dsh' || harness === 'cursor') continue; // No separate effort switch.
         assert.equal(await run(harness), expected[harness], `${harness} default`);
-        assert.equal(await run(harness, 'high'), 'high', `${harness} explicit`);
+        assert.equal(await run(harness, 'high'), harness === 'codex' ? codex : 'high', `${harness} explicit, where the model has it`);
         await runner.planGraph({ goalId, instruction: 'x', harness });
         const args = lastArgs();
         assert.equal(effortOf(args), expected[harness], `${harness} planner`);
@@ -4127,19 +4851,6 @@ test('a cached Codex probe answers effort questions without reading its files ag
 });
 
 test('effort selection defaults to high and honors user settings and overrides', async t => {
-  assert.deepEqual(
-    parseAgyModelsOutput('\r⠋ Fetching available models...\rmodel-alpha-high   Alpha (High)\nmodel-alpha-low    Alpha (Low)\n'),
-    { models: ['model-alpha-high', 'model-alpha-low'], labels: { 'model-alpha-high': 'Alpha (High)', 'model-alpha-low': 'Alpha (Low)' } },
-  );
-  assert.equal(
-    pickDefaultModelForEffort(['model-alpha-low', 'model-alpha-medium', 'model-alpha-high'], 'high'),
-    'model-alpha-high',
-  );
-  assert.equal(
-    pickDefaultModelForEffort(['model-alpha-low', 'model-alpha-medium'], 'xhigh'),
-    'model-alpha-low',
-  );
-
   // Codex receives model_reasoning_effort="high" by default and updates when settings change
   {
     const { goalId, taskId, store, bin, runner, completed } = fixture(t, 'TRIFOLD_CODEX_BIN');
@@ -4613,6 +5324,19 @@ exec /bin/sh -c "$7"
   assert.equal(agyImport.point.taskId, taskId);
   assert.equal(agyImport.point.nativeSessionId, null);
   assert.match(agyImport.point.conclusion.summary, /Completed   remote-agy/);
+  fs.appendFileSync(a.path, '\n' + codexTurn('remote-tip'));
+  const updated = (await request()).sessions.find((s: RemoteSessionSummary) => s.sessionId === a.sessionId);
+  const endpoint = '/' + updated.key + '/import';
+  const chain = await request(endpoint, { taskId });
+  assert.deepEqual([chain.points.length, chain.runs.length, chain.edges.length], [2, 2, 1]);
+  assert.equal(chain.point.prompt, 'Ask remote-tip');
+  assert.deepEqual(chain.run, chain.runs[1]);
+  for (const snapshot of [...chain.points, ...chain.runs]) {
+    assert.deepEqual([snapshot.nativeSessionId, snapshot.nativeAnchorId, snapshot.nativeSessionPath], [null, null, null]);
+  }
+  const single = await request(endpoint, { taskId, granularity: 'single' });
+  assert.equal(single.points.length, 1);
+  assert.equal(single.point.conclusion.summary, 'Answer remote-tip');
   fs.truncateSync(b.path, 33 * 1024 * 1024);
   const large = (await request()).sessions.find((s: RemoteSessionSummary) => s.harness === 'agy');
   assert.equal(large.importable, false);
@@ -4622,12 +5346,91 @@ exec /bin/sh -c "$7"
   assert.doesNotMatch(error.error, /node -e|require\(|PRIVATE_TOOL_OUTPUT/);
 });
 
+test('a Cursor run cannot change the configuration of the user, and still finds its chats and settings', { skip: process.platform === 'win32' }, async t => {
+  const { bin, store, runner, goalId, taskId } = fixture(t, 'TRIFOLD_CURSOR_BIN');
+  const home = process.env.CURSOR_CONFIG_DIR!, config = join(home, 'cli-config.json');
+  mkdirSync(home);
+  const own = (extra = {}) => JSON.stringify({ approvalMode: 'allowlist', selectedModel: { modelId: 'default', parameters: [] }, ...extra });
+  writeFileSync(config, own());
+  writeFileSync(join(home, 'permissions.json'), '{"own":true}');
+  const seen = join(store.dataDir, 'seen');
+  // Like the real CLI: a run saves its model as the choice of the user, and keeps its chat beside it.
+  writeFileSync(bin, `#!/usr/bin/env node
+const fs = require('node:fs'), { join } = require('node:path'), args = process.argv.slice(2), dir = process.env.CURSOR_CONFIG_DIR;
+if (args[0] === '--help') { console.log('Cursor Agent --print --output-format stream-json --sandbox --mode --resume'); process.exit(); }
+if (args[0] === 'models' || args[0] === 'acp') process.exit();
+const file = join(dir, 'cli-config.json'), model = args[args.indexOf('--model') + 1];
+const config = JSON.parse(fs.readFileSync(file, 'utf8')), mode = fs.statSync(file).mode & 0o77;
+fs.writeFileSync(file + '.tmp', JSON.stringify({ ...config, selectedModel: { modelId: model } }));
+fs.renameSync(file + '.tmp', file);
+fs.writeFileSync(join(dir, 'chats', model), 'chat');
+fs.appendFileSync(${JSON.stringify(seen)}, JSON.stringify({ model, dir, before: config.selectedModel.modelId, mode,
+  dirMode: fs.statSync(dir).mode & 0o77, permissions: fs.readFileSync(join(dir, 'permissions.json'), 'utf8') }) + '\\n');
+const emit = row => console.log(JSON.stringify({ session_id: 'chat-1', ...row }));
+emit({ type: 'system', subtype: 'init' });
+if (model === 'hang') setInterval(() => {}, 1000);
+else {
+  if (model === 'edit') fs.writeFileSync(${JSON.stringify(config)}, ${JSON.stringify(own({ edited: true }))});
+  const text = fs.readFileSync(0, 'utf8').startsWith('Propose') ? '{"summary":"plan","ops":[]}' : 'ok';
+  emit({ type: 'result', subtype: 'success', is_error: false, result: text });
+}
+`, { mode: 0o755 });
+  const start = async (model: string) => {
+    const { point } = store.createPoint({ goalId, taskId, title: model, prompt: 'Hi', harness: 'cursor', model });
+    return (await runner.startPointRun({ pointId: point.id })).run;
+  };
+  const settled = async () => { while (runner.getLiveRunIds().length) await new Promise(resolve => setTimeout(resolve, 20)); };
+  const rows = () => readFileSync(seen, 'utf8').trim().split('\n').map(row => JSON.parse(row));
+  const left = () => fs.readdirSync(join(store.dataDir, 'cursor-config'));
+
+  const runs = await Promise.all(['one', 'two', 'three'].map(start));
+  await settled();
+  for (const run of runs) assert.equal(store.getRun(run.id)!.error, null);
+  assert.equal(readFileSync(config, 'utf8'), own());
+  assert.equal(new Set(rows().map(row => row.dir)).size, 3, 'runs at the same time do not share one');
+  for (const row of rows()) assert.deepEqual([row.before, row.mode, row.dirMode, row.permissions], ['default', 0, 0, '{"own":true}']);
+  assert.deepEqual(fs.readdirSync(join(home, 'chats')).sort(), ['one', 'three', 'two'], 'chats stay where a resume looks for them');
+  assert.deepEqual(left(), []);
+
+  store.updateSettings({ defaultModels: { cursor: 'planner' } });
+  assert.equal((await runner.planGraph({ goalId, instruction: 'x', harness: 'cursor' })).summary, 'plan');
+  assert.equal(readFileSync(config, 'utf8'), own());
+
+  await start('edit');
+  await settled();
+  assert.equal(readFileSync(config, 'utf8'), own({ edited: true }), 'what the user changes meanwhile stays');
+
+  const hung = await start('hang');
+  while (rows().at(-1).model !== 'hang') await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(left().length, 1);
+  // A second server start, as after a crash: the worker is still alive, so its directory must stay.
+  sweepCursorConfigs(store.dataDir);
+  assert.equal(left().length, 1);
+  await runner.stopPointRun(hung.pointId);
+  assert.deepEqual(left(), []);
+  assert.equal(readFileSync(config, 'utf8'), own({ edited: true }));
+
+  // Left behind by a worker that is gone, and by a launch that never got that far.
+  const dead = spawnSync(process.execPath, ['-e', '']).pid;
+  for (const name of ['run-dead', 'run-old', 'run-new']) {
+    const dir = join(store.dataDir, 'cursor-config', name);
+    mkdirSync(dir);
+    symlinkSync(join(home, 'chats'), join(dir, 'chats'));
+    if (name === 'run-dead') writeFileSync(join(dir, 'trifold.pid'), String(dead));
+    if (name === 'run-old') utimesSync(dir, 1, 1);
+  }
+  sweepCursorConfigs(store.dataDir);
+  assert.deepEqual(left(), ['run-new']);
+  assert.equal(fs.readdirSync(join(home, 'chats')).length, 6, 'only the links are removed');
+});
+
 test('Cursor runs and resumes the exact chat, preserves tool events and keeps planning read-only', async t => {
   const { bin, store, runner, bus, goalId, create, completed } = fixture(t, 'TRIFOLD_CURSOR_BIN');
   isolateHome(t, store.dataDir);
   writeFileSync(bin, `#!/usr/bin/env node
 const fs = require('node:fs'), args = process.argv.slice(2);
 if (args[0] === '--help') { console.log('Cursor Agent --print --output-format stream-json --sandbox --mode --resume'); process.exit(); }
+if (args[0] === 'models' || args[0] === 'acp') process.exit();
 const prompt = fs.readFileSync(0, 'utf8');
 fs.writeFileSync('launch', JSON.stringify({ args, prompt, point: process.env.TRIFOLD_POINT_ID }));
 const emit = row => console.log(JSON.stringify({ session_id: 'chat-1', ...row }));
@@ -4696,6 +5499,7 @@ for (const scenario of ['wrong CLI', 'truncated', 'mismatched ID', 'error result
     isolateHome(t, store.dataDir);
     writeFileSync(bin, `#!/bin/sh
 if [ "$1" = --help ]; then echo '${scenario === 'wrong CLI' ? 'Grok Build TUI --sandbox' : 'Cursor Agent --print --output-format stream-json --sandbox --mode --resume'}'; exit; fi
+case "$1" in models|acp) exit;; esac
 touch launched
 echo '{"type":"system","subtype":"init","session_id":"chat-1"}'
 echo '{"type":"assistant","message":{"content":[{"type":"text","text":"not finished"}]}}'
@@ -5444,6 +6248,7 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
 
 test('dropping a plan request stops the planner; a finished plan reports only the usage it has', { timeout: 15000 }, async t => {
   const { runner, apiUrl, goalId, bin } = await httpFixture(t);
+  t.mock.method(runner, 'detectHarnesses', async () => []);
   const gateDir = mkdtempSync(join(tmpdir(), 'trifold-plan-cancel-'));
   t.after(() => rmSync(gateDir, { recursive: true, force: true }));
   const ready = join(gateDir, 'ready');
@@ -5482,6 +6287,7 @@ else console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_m
 
 test('GET /api/health reports live planners and SSH pre-flight launches, and local workers strip stale SSH env', { timeout: 15000 }, async t => {
   const { store, runner, apiUrl, goalId, bin, create } = await httpFixture(t);
+  t.mock.method(runner, 'detectHarnesses', async () => []);
   const gateDir = mkdtempSync(join(tmpdir(), 'trifold-health-gate-'));
   t.after(() => rmSync(gateDir, { recursive: true, force: true }));
   const planReady = join(gateDir, 'plan-ready');
@@ -5884,6 +6690,7 @@ console.log(JSON.stringify({event:'result',conversation_id:${JSON.stringify(sess
   const run1 = await runner.startPointRun({ pointId: point.id, harness: 'agy' });
   await completed;
   const saved1 = store.getRun(run1.run.id)!;
+  assert.deepEqual([run1.run.model, saved1.model], ['default', 'test-model'], 'not known at launch, then reported');
   assert.equal(saved1.status, 'done', saved1.error ?? '');
   assert.equal(saved1.usage?.inputTokens, 43000);
   assert.equal(saved1.usage?.cachedInputTokens, 20000);
@@ -5902,6 +6709,7 @@ console.log(JSON.stringify({event:'result',conversation_id:${JSON.stringify(sess
     created_at: now, type: 'PLANNER_RESPONSE', input_tokens: 4000, cache_read_tokens: 23000, output_tokens: 100, content: 'Follow-up answer',
   }) + '\n';
   writeFileSync(bin, `#!/usr/bin/env node
+if (process.argv[2] === 'models') process.exit();
 require('node:fs').appendFileSync(${JSON.stringify(transcriptPath)}, ${JSON.stringify(thirdStep)});
 console.log(JSON.stringify({event:'init',conversation_id:${JSON.stringify(sessionId)},init:{model:'test-model'}}));
 console.log(JSON.stringify({event:'result',conversation_id:${JSON.stringify(sessionId)},result:{status:'SUCCESS',response:'Follow-up answer',usage:{input_tokens:27000,cached_input_tokens:43000,output_tokens:450}}}));
@@ -5935,4 +6743,125 @@ console.log(JSON.stringify({event:'result',conversation_id:${JSON.stringify(sess
   assert.deepEqual(extractUsageFromEvents(parseAgyNativeTranscript(altPath)), {
     inputTokens: 225, cachedInputTokens: 100, outputTokens: 13, contextTokens: 125,
   });
+});
+
+test('Codex reference-backed history_base rollouts verify baselines, chained forks, archived parents, and fail closed on invalid refs', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'trifold-codex-histbase-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  setEnv(t, 'CODEX_HOME', dir);
+
+  const sessionsDir = join(dir, 'sessions', '2026', '12', '25');
+  const archivedDir = join(dir, 'archived_sessions');
+  mkdirSync(sessionsDir, { recursive: true });
+  mkdirSync(archivedDir, { recursive: true });
+
+  const turnLines = (turnId: string, prompt: string, reply: string, input: number, cached: number, output: number, startOrd: number) => [
+    JSON.stringify({ timestamp: now, ordinal: startOrd, type: 'event_msg', payload: { type: 'task_started', turn_id: turnId } }),
+    JSON.stringify({ timestamp: now, ordinal: startOrd + 1, type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: prompt }] } }),
+    JSON.stringify({ timestamp: now, ordinal: startOrd + 2, type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: reply }] } }),
+    JSON.stringify({ timestamp: now, ordinal: startOrd + 3, type: 'event_msg', payload: { type: 'token_count', info: { total_token_usage: { input_tokens: input, cached_input_tokens: cached, output_tokens: output } } } }),
+    JSON.stringify({ timestamp: now, ordinal: startOrd + 4, type: 'event_msg', payload: { type: 'task_complete', turn_id: turnId } }),
+  ];
+
+  // Parent rollout S1 stored under archived_sessions with 2 turns.
+  const s1Id = 'codex-base-s1';
+  const s1Path = join(archivedDir, `rollout-2026-12-25T10-00-00-${s1Id}.jsonl`);
+  const s1Header = JSON.stringify({ timestamp: now, ordinal: 0, type: 'session_meta', payload: { id: s1Id } });
+  const s1Prefix = [s1Header, ...turnLines('turn-1', 'Remember ALPHA', 'ACK-1', 1000, 200, 10, 1)].join('\n') + '\n';
+  const s1PrefixBytes = Buffer.byteLength(s1Prefix, 'utf8');
+  const s1Full = s1Prefix + turnLines('turn-2', 'Remember BETA', 'ACK-2', 2500, 1000, 25, 6).join('\n') + '\n';
+  writeFileSync(s1Path, s1Full);
+  assert.equal(findCodexSessionFile(s1Id), s1Path);
+
+  // Reference-backed fork S2 from S1 after turn-1 (only session_meta + thread_settings_applied on disk).
+  const s2Id = 'codex-fork-s2';
+  const s2Path = join(sessionsDir, `rollout-2026-12-25T10-01-00-${s2Id}.jsonl`);
+  const s2Head = [
+    JSON.stringify({
+      timestamp: now, ordinal: 6, type: 'session_meta',
+      payload: { id: s2Id, forked_from_id: s1Id, history_base: { thread_id: s1Id, end_ordinal_exclusive: 6, end_byte_offset: s1PrefixBytes } },
+    }),
+    JSON.stringify({ timestamp: now, ordinal: 7, type: 'event_msg', payload: { type: 'thread_settings_applied', thread_id: s2Id } }),
+  ].join('\n') + '\n';
+  writeFileSync(s2Path, s2Head);
+
+  // Baseline reads turn-1 from S1 via archived_sessions and excludes turn-2.
+  assert.deepEqual(readCodexForkBaseline(s2Path, s2Id, 'turn-1', findCodexSessionFile), {
+    inputTokens: 1000, cachedInputTokens: 200, cacheWriteTokens: 0, outputTokens: 10,
+  });
+
+  // Append a new turn-3 to S2, then create a chained reference-backed fork S3 from S2 after turn-3.
+  const s2WithTurn3 = s2Head + turnLines('turn-3', 'Branch question', 'ALPHA only', 2400, 1000, 30, 8).join('\n') + '\n';
+  writeFileSync(s2Path, s2WithTurn3);
+  const s3Id = 'codex-fork-s3';
+  const s3Path = join(sessionsDir, `rollout-2026-12-25T10-02-00-${s3Id}.jsonl`);
+  writeFileSync(s3Path, [
+    JSON.stringify({
+      timestamp: now, ordinal: 13, type: 'session_meta',
+      payload: { id: s3Id, forked_from_id: s2Id, history_base: { thread_id: s2Id, end_ordinal_exclusive: 13, end_byte_offset: Buffer.byteLength(s2WithTurn3, 'utf8') } },
+    }),
+    JSON.stringify({ timestamp: now, ordinal: 14, type: 'event_msg', payload: { type: 'thread_settings_applied', thread_id: s3Id } }),
+  ].join('\n') + '\n');
+
+  assert.deepEqual(readCodexForkBaseline(s3Path, s3Id, 'turn-3', findCodexSessionFile), {
+    inputTokens: 2400, cachedInputTokens: 1000, cacheWriteTokens: 0, outputTokens: 30,
+  });
+
+  // Importing a reference-backed Codex rollout expands inherited turns cleanly (turn-1 + turn-3, excluding S1's turn-2).
+  const importedTurns = parseNativeSessionTurns('codex', s2Path, findCodexSessionFile);
+  assert.deepEqual(importedTurns.map(turn => [turn.prompt, turn.nativeAnchorId]), [
+    ['Remember ALPHA', 'turn-1'],
+    ['Branch question', 'turn-3'],
+  ]);
+
+  // Compaction inside an inherited history_base prefix is detected via nativeSessionCompacted.
+  const compactedParentId = 'codex-compacted-parent';
+  const compactedParentPath = join(sessionsDir, `rollout-2026-12-25T10-03-00-${compactedParentId}.jsonl`);
+  const compactedPrefix = [
+    JSON.stringify({ timestamp: now, ordinal: 0, type: 'session_meta', payload: { id: compactedParentId } }),
+    JSON.stringify({ timestamp: now, ordinal: 1, type: 'event_msg', payload: { type: 'context_compacted' } }),
+    ...turnLines('turn-c1', 'After compact', 'Done', 500, 0, 5, 2),
+  ].join('\n') + '\n';
+  writeFileSync(compactedParentPath, compactedPrefix);
+  const compactedForkId = 'codex-compacted-fork';
+  const compactedForkPath = join(sessionsDir, `rollout-2026-12-25T10-04-00-${compactedForkId}.jsonl`);
+  writeFileSync(compactedForkPath, JSON.stringify({
+    timestamp: now, ordinal: 7, type: 'session_meta',
+    payload: { id: compactedForkId, history_base: { thread_id: compactedParentId, end_ordinal_exclusive: 7, end_byte_offset: Buffer.byteLength(compactedPrefix, 'utf8') } },
+  }) + '\n');
+  assert.equal(nativeSessionCompacted({ harness: 'codex', nativeSessionPath: compactedForkPath }, 'turn-c1'), true);
+  assert.throws(() => readCodexForkBaseline(compactedForkPath, compactedForkId, 'turn-c1', findCodexSessionFile), /Cannot verify Codex fork cutoff/);
+
+  // Fail closed on missing base, mid-line offset, out-of-range offset, ordinal overflow, and cycle.
+  const badPath = join(sessionsDir, 'rollout-2026-12-25T10-05-00-codex-bad.jsonl');
+  writeFileSync(badPath, JSON.stringify({
+    timestamp: now, ordinal: 6, type: 'session_meta',
+    payload: { id: 'codex-bad', history_base: { thread_id: 'missing-thread', end_ordinal_exclusive: 6, end_byte_offset: 100 } },
+  }) + '\n');
+  assert.throws(() => readCodexForkBaseline(badPath, 'codex-bad', 'turn-1', findCodexSessionFile), /Cannot resolve Codex history_base/);
+
+  writeFileSync(badPath, JSON.stringify({
+    timestamp: now, ordinal: 6, type: 'session_meta',
+    payload: { id: 'codex-bad', history_base: { thread_id: s1Id, end_ordinal_exclusive: 6, end_byte_offset: s1PrefixBytes - 5 } },
+  }) + '\n');
+  assert.throws(() => readCodexForkBaseline(badPath, 'codex-bad', 'turn-1', findCodexSessionFile), /line boundary/);
+
+  writeFileSync(badPath, JSON.stringify({
+    timestamp: now, ordinal: 6, type: 'session_meta',
+    payload: { id: 'codex-bad', history_base: { thread_id: s1Id, end_ordinal_exclusive: 6, end_byte_offset: Buffer.byteLength(s1Full, 'utf8') + 10 } },
+  }) + '\n');
+  assert.throws(() => readCodexForkBaseline(badPath, 'codex-bad', 'turn-1', findCodexSessionFile), /exceeds file size/);
+
+  writeFileSync(badPath, JSON.stringify({
+    timestamp: now, ordinal: 6, type: 'session_meta',
+    payload: { id: 'codex-bad', history_base: { thread_id: s1Id, end_ordinal_exclusive: 3, end_byte_offset: s1PrefixBytes } },
+  }) + '\n');
+  assert.throws(() => readCodexForkBaseline(badPath, 'codex-bad', 'turn-1', findCodexSessionFile), /end_ordinal_exclusive/);
+
+  const cycPath = join(sessionsDir, 'rollout-2026-12-25T10-06-00-codex-cycle.jsonl');
+  writeFileSync(cycPath, JSON.stringify({
+    timestamp: now, ordinal: 1, type: 'session_meta',
+    payload: { id: 'codex-cycle', history_base: { thread_id: 'codex-cycle', end_ordinal_exclusive: 1, end_byte_offset: 10 } },
+  }) + '\n');
+  assert.throws(() => readCodexForkBaseline(cycPath, 'codex-cycle', 'turn-1', findCodexSessionFile), /Cycle in Codex history_base/);
 });

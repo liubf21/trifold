@@ -363,6 +363,29 @@ test('AGY ignores unrelated metadata and keeps an unambiguous start-second miss'
   assert.deepEqual(diagnose('--json').report.details.firstRequests.map((r: { hitRate: number }) => r.hitRate), [0.7, 0]);
 });
 
+test('a fork from the middle of a session is not compared with what came later in it', t => {
+  const { points: { up, down }, root, jsonl, run, diagnose } = fixture(t);
+  const launched = { kind: 'system', targetPointId: up } as const, said = { kind: 'message', text: 'Done.' } as const;
+  const see = (name: string, minutes: number[], sources: Partial<Run>[]) => {
+    const file = { nativeSessionId: name, nativeSessionPath: jsonl(join(root, name), [codexModel(at(0), 'm'), ...minutes.map((m, i) => codexCount(at(m), 100, 0, 100 * (i + 1)))]) };
+    for (const fields of sources) run({ pointId: up, ...file, ...fields }, [said]);
+    const id = run({ pointId: down, sessionStrategy: 'fork_upstream', nativeSessionId: name + '-fork', startedAt: at(80), endedAt: at(90),
+      nativeSessionPath: jsonl(join(root, name + '-fork'), [codexModel(at(81), 'm'), codexCount(at(81), 100, 90, 900)]) }, [launched]);
+    const { hitRate, model, idleMinutes } = diagnose('--json').report.details.firstRequests.find((r: { runId: string }) => r.runId === id);
+    return [hitRate, model, idleMinutes];
+  };
+  // The upstream's turn is still the end of its session.
+  assert.deepEqual(see('tail', [5], [{ nativeAnchorId: 'turn-1', startedAt: at(4), endedAt: at(6) }]), [0.9, 'same', 76]);
+  // The session went on after it, so the fork starts at the turn and not at the last request.
+  assert.deepEqual(see('moved', [5, 70], [{ nativeAnchorId: 'turn-1', startedAt: at(4), endedAt: at(6) }]), [0.9, null, null]);
+  // Without a recorded turn a fork takes the whole session.
+  assert.deepEqual(see('whole', [5, 70], [{ startedAt: at(4), endedAt: at(6) }]), [0.9, 'same', 11]);
+  // Turns imported one by one: all Runs are dated when they were imported. Only the last one is the end of the session.
+  const turns = [{ nativeAnchorId: 'turn-1', startedAt: at(72), endedAt: at(73) }, { nativeAnchorId: 'turn-2', startedAt: at(74), endedAt: at(75) }].map(turn => ({ ...turn, model: 'native', sessionStrategy: null }));
+  assert.deepEqual(see('imported-middle', [5, 70], [turns[0], { ...turns[1], pointId: down }]), [0.9, null, null]);
+  assert.deepEqual(see('imported-tail', [5, 70], turns), [0.9, 'same', 11]);
+});
+
 test('AGY counts are read under every name the server knows, and a later request never stands in for the first', t => {
   const { points: { up: pointId }, root, jsonl, run, diagnose } = fixture(t);
   const later = { type: 'PLANNER_RESPONSE', created_at: at(1), model: 'm', input_tokens: 10, cache_read_tokens: 90 };
