@@ -1,7 +1,7 @@
 import { nextImageNumber } from './attachments.ts';
 import { tr } from './i18n.ts';
 import { useEffect, useRef, useState } from 'react';
-import type { MovePointInput, MovePointResult, MoveTaskInput, MoveTaskResult, RunReadyResult, UpdateGoalInput, UpdateSettingsInput, UpdateTaskInput } from '../../../shared/interfaces.ts';
+import type { ImportGranularity, MovePointInput, MovePointResult, MoveTaskInput, MoveTaskResult, NativeImportResult, RunReadyResult, UpdateGoalInput, UpdateSettingsInput, UpdateTaskInput } from '../../../shared/interfaces.ts';
 import type {
   CommitOrganizedGoalsResult,
   Edge,
@@ -525,9 +525,11 @@ export function previewRemoteSession(goalId: string, key: string, before?: numbe
 }
 
 export function importRemoteSession(
-  goalId: string, key: string, target: { taskId?: string; newTaskTitle?: string },
-): Promise<{ point: Point; run: Run }> {
-  return requestJson(`${remoteSessionsUrl(goalId)}/${encodeURIComponent(key)}/import`, {
+  goalId: string,
+  key: string,
+  target: { taskId?: string; newTaskTitle?: string; granularity?: ImportGranularity },
+): Promise<NativeImportResult> {
+  return requestJson<NativeImportResult>(`${remoteSessionsUrl(goalId)}/${encodeURIComponent(key)}/import`, {
     method: 'POST', body: JSON.stringify(target),
   });
 }
@@ -547,6 +549,7 @@ export function organizeNativeSessions(body: {
 export function commitOrganizedGoals(body: {
   goals: OrganizedGoalDraft[];
   sessions: OrganizeSessionItem[];
+  granularity?: ImportGranularity;
 }): Promise<CommitOrganizedGoalsResult> {
   return requestJson('/api/native-sessions/commit-goals', {
     method: 'POST',
@@ -557,14 +560,16 @@ export function commitOrganizedGoals(body: {
 export function importNativeSession(
   goalId: string,
   body: {
-    taskId: string;
+    taskId?: string;
+    newTaskTitle?: string;
     harness: HarnessKind;
     sessionId: string;
     path: string;
     title?: string;
+    granularity?: ImportGranularity;
   },
-): Promise<{ point: Point; run: Run }> {
-  return requestJson<{ point: Point; run: Run }>(
+): Promise<NativeImportResult> {
+  return requestJson<NativeImportResult>(
     `/api/goals/${encodeURIComponent(goalId)}/import-native-session`,
     {
       method: 'POST',
