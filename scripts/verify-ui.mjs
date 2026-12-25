@@ -609,7 +609,13 @@ function createPageChecks(fixture, width, height) {
     }
   }
   const cards = () => all('.tf-node-card').length;
-  const settled = () => Promise.all($('.tf-canvas-viewport > div').getAnimations().map(a => a.finished));
+  const settled = async () => {
+    for (let i = 0; i < 10; i++) {
+      const running = $('.tf-canvas-viewport > div')?.getAnimations() ?? [];
+      if (!running.length) break;
+      await Promise.allSettled(running.map(a => a.finished));
+    }
+  };
   async function reachable(el) {
     el.scrollIntoView({ block: 'center', inline: 'nearest' });
     await frame();

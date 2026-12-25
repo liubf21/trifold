@@ -1205,9 +1205,12 @@ test('native anchors migrate as null, persist across reopen and detach on startu
   legacy.prepare("UPDATE points SET harness = 'claude' WHERE id = ?").run(p.id);
   legacy.close();
   const repaired = new TrifoldStore(store.dataDir);
-  t.after(() => repaired.close());
-  assert.equal(repaired.getPoint(p.id)?.nativeAnchorId, null);
-  assert.equal(repaired.getRun(r.id)?.nativeAnchorId, binding.nativeAnchorId);
+  try {
+    assert.equal(repaired.getPoint(p.id)?.nativeAnchorId, null);
+    assert.equal(repaired.getRun(r.id)?.nativeAnchorId, binding.nativeAnchorId);
+  } finally {
+    repaired.close();
+  }
 });
 
 test('native anchors follow session identity, not Point edits, harness switches or cross-Goal moves', t => {
