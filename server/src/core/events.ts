@@ -31,12 +31,15 @@ export function newEventsPath(runsDir: string): string {
   return join(runsDir, crypto.randomUUID(), eventFile);
 }
 
+const activeBuses = new Set<TrifoldEventBus>();
+
 export function removeRunEvents(runsDir: string, eventsPath: string): void {
   // Stored paths can predate this layout. Never recursively remove a directory or follow a redirect.
   const dir = dirname(eventsPath);
   const name = basename(dir);
   if (!/^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/.test(name) ||
       eventsPath !== join(runsDir, name, eventFile)) return;
+  for (const bus of activeBuses) bus.releaseRunDir(dir, eventsPath);
   try {
     if (!lstatSync(runsDir).isDirectory() || !lstatSync(dir).isDirectory()) return;
     for (const path of [eventsPath, join(dir, eventLock)]) {
@@ -230,6 +233,7 @@ export class TrifoldEventBus implements EventBusLike {
         rollback: db.prepare('ROLLBACK'),
       };
       this.locks.set(dir, lock);
+      activeBuses.add(this);
       return lock;
     } catch (error) {
       try { db.close(); } catch { /* ignore */ }
@@ -241,11 +245,17 @@ export class TrifoldEventBus implements EventBusLike {
     const lock = this.locks.get(dir);
     if (!lock) return;
     this.locks.delete(dir);
+    if (!this.locks.size) activeBuses.delete(this);
     try {
       lock.db.close();
     } catch {
       // Handle may already be closed or invalidated.
     }
+  }
+
+  releaseRunDir(dir: string, eventsPath?: string): void {
+    this.evictLock(dir);
+    if (eventsPath) this.tailCache.delete(eventsPath);
   }
 
   private setTailCache(eventsPath: string, entry: { nextIndex: number; expectedSize: number }): void {
@@ -259,6 +269,7 @@ export class TrifoldEventBus implements EventBusLike {
   }
 
   close(): void {
+    activeBuses.delete(this);
     for (const lock of this.locks.values()) {
       try {
         lock.db.close();

@@ -997,9 +997,10 @@ test('turn counts are exact for small sessions and omitted for incomplete scan w
 });
 
 test('session index includes the actual user query at its original event index', t => {
+  const bus = new TrifoldEventBus();
+  t.after(() => bus.close());
   const { point, run } = fixture(t);
   const p = point('Index'), r = run(p);
-  const bus = new TrifoldEventBus();
   bus.appendSessionEvent(r.eventsPath, event('thinking', 'hidden'));
   const query = bus.appendSessionEvent(r.eventsPath, event('user', 'Check the query'));
   const view = bus.buildSessionView({ point: p, run: r, crossReads: [], level: 'index', query: 'QUERY' });
