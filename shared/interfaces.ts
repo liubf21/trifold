@@ -132,7 +132,7 @@ export interface MoveTaskResult {
 
 export type UpdatePointRuntimeInput = Pick<UpdatePointInput,
   'status' | 'conclusion' | 'pendingQuestion' | 'staleReason' | 'staleCodes' | 'bumpVersion'
-> & Partial<Pick<Point, 'activeRunId' | 'lastRunId' | 'nativeSessionId' | 'nativeSessionPath' | 'sessionVersion'>>;
+> & Partial<Pick<Point, 'activeRunId' | 'lastRunId' | 'nativeSessionId' | 'nativeAnchorId' | 'nativeSessionPath' | 'sessionVersion'>>;
 
 export interface CreateRunInput {
   pointId: string;
@@ -149,6 +149,7 @@ export interface CreateRunInput {
   compiledPrompt: string;
   answer?: Run['answer'];
   nativeSessionId?: string | null;
+  nativeAnchorId?: string | null;
   nativeSessionPath?: string | null;
 }
 
@@ -159,6 +160,7 @@ export interface UpdateRunInput {
   status?: RunStatus;
   pid?: number | null;
   nativeSessionId?: string | null;
+  nativeAnchorId?: string | null;
   nativeSessionPath?: string | null;
   error?: string | null;
   usage?: RunUsage | null;
@@ -254,7 +256,17 @@ export interface StoreLike {
 }
 
 export type InheritStrategy = 'auto' | 'append' | 'fork';
+export type ImportGranularity = 'turns' | 'single';
 export type HarnessDetectionOptions = { forceRefresh?: boolean };
+
+export interface NativeImportResult {
+  /** Tail of the imported chain, including single-session snapshots. */
+  point: Point;
+  run: Run;
+  points: Point[];
+  runs: Run[];
+  edges: Edge[];
+}
 
 export interface HarnessRunnerLike {
   detectHarnesses(settings?: TrifoldSettings, opts?: HarnessDetectionOptions): Promise<HarnessStatus[]>;
@@ -299,6 +311,7 @@ export interface HarnessRunnerLike {
   commitOrganizedGoals(args: {
     sessions: OrganizeSessionItem[];
     plan: OrganizeSessionsPlan;
+    granularity?: ImportGranularity;
   }): Promise<CommitOrganizedGoalsResult>;
   importRemoteSession(args: {
     goalId: string;
@@ -306,13 +319,16 @@ export interface HarnessRunnerLike {
     key: string;
     taskId?: string;
     newTaskTitle?: string;
-  }): Promise<{ point: Point; run: Run }>;
+    granularity?: ImportGranularity;
+  }): Promise<NativeImportResult>;
   importNativeSession(args: {
     goalId: string;
-    taskId: string;
+    taskId?: string;
+    newTaskTitle?: string;
     harness: HarnessKind;
     sessionId: string;
     path: string;
     title?: string;
-  }): Promise<{ point: Point; run: Run }>;
+    granularity?: ImportGranularity;
+  }): Promise<NativeImportResult>;
 }

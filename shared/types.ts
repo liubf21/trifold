@@ -219,6 +219,8 @@ export interface Point {
   lastRunId: string | null;
   spawnedByRunId: string | null;
   nativeSessionId: string | null;
+  /** Completed native turn/message, or null for a session-tail binding. */
+  nativeAnchorId: string | null;
   nativeSessionPath: string | null;
   /** Point version reflected in the native session, or null if unknown. */
   sessionVersion: number | null;
@@ -267,6 +269,7 @@ export const FRESH_REASONS = [
   'compaction_unverifiable',
   'session_conflict',
   'fork_unsupported',
+  'anchor_fork_unsupported',
 ] as const;
 
 export type FreshReason = (typeof FRESH_REASONS)[number];
@@ -312,6 +315,7 @@ export interface Run {
   status: RunStatus;
   pid: number | null;
   nativeSessionId: string | null;
+  nativeAnchorId: string | null;
   nativeSessionPath: string | null;
   eventsPath: string;
   compiledPrompt: string;
@@ -340,6 +344,7 @@ export type SessionEventKind = (typeof SESSION_EVENT_KINDS)[number];
 
 export interface SessionEvent {
   index: number;
+  nativeId?: string;
   timestamp: string;
   kind: SessionEventKind;
   title: string;
@@ -505,6 +510,7 @@ export interface OrganizeSessionItem {
 
 export interface NativeSessionSummary extends OrganizeSessionItem {
   title: string;
+  turnCount?: number;
   updatedAt: string;
   sizeBytes?: number;
   startedAt?: string;
@@ -685,6 +691,7 @@ export interface PointContextPlan {
   inheritFromPointId: string | null;
   inheritFromTitle: string | null;
   inheritNativeSessionId: string | null;
+  inheritNativeAnchorId?: string | null;
   kvCacheReuse: boolean;
   kvCacheAttempted?: boolean;
   hasSelfSyncDelta?: boolean;

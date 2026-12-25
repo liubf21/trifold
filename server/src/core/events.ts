@@ -1,5 +1,5 @@
 import {
-  appendFileSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, rmdirSync, unlinkSync,
+  appendFileSync, closeSync, fstatSync, lstatSync, mkdirSync, readSync, rmdirSync, unlinkSync,
 } from 'node:fs';
 import type { ServerResponse } from 'node:http';
 import { basename, dirname, join } from 'node:path';
@@ -7,8 +7,8 @@ import { DatabaseSync } from 'node:sqlite';
 import type { EventBusLike } from '../../../shared/interfaces.ts';
 import { SESSION_EVENT_KINDS } from '../../../shared/types.ts';
 import type { Point, Run, SessionEvent, SessionEventKind, SessionView, TrifoldSseEvent } from '../../../shared/types.ts';
-import { compressedRolloutLines } from '../harnesses/native-sessions.ts';
-import { compactionEvent, hasNativeCompaction } from '../harnesses/parsers.ts';
+import { findCodexSessionFile } from '../harnesses/native-sessions.ts';
+import { codexRolloutLines, compactionEvent, hasNativeCompactionBefore, jsonlLines, openSession } from '../harnesses/parsers.ts';
 
 const eventFile = 'events.jsonl';
 const eventLock = '.events-lock.sqlite';
@@ -35,7 +35,7 @@ export function removeRunEvents(runsDir: string, eventsPath: string): void {
   }
 }
 
-const signals = new Set<SessionEventKind>(['tool_call', 'cross_read', 'graph_op', 'message', 'error', 'usage']);
+const signals = new Set<SessionEventKind>(['user', 'tool_call', 'cross_read', 'graph_op', 'message', 'error', 'usage']);
 const validKinds = new Set<string>(SESSION_EVENT_KINDS);
 type SessionViewArgs = Parameters<EventBusLike['buildSessionView']>[0] & {
   includeRaw?: boolean;
@@ -65,36 +65,6 @@ function parseEvent(line: string): SessionEvent | null {
   return null;
 }
 
-function openSession(path: string): number | null {
-  try {
-    return openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
-    throw error;
-  }
-}
-
-function* jsonlLines(path: string): Generator<string> {
-  const fd = openSession(path);
-  if (fd === null) return;
-  try {
-    const buffer = Buffer.alloc(64 * 1024);
-    const decoder = new TextDecoder();
-    let pending = '';
-    for (;;) {
-      const bytes = readSync(fd, buffer);
-      if (!bytes) break;
-      const lines = decoder.decode(buffer.subarray(0, bytes), { stream: true }).split('\n');
-      lines[0] = pending + lines[0];
-      pending = lines.pop()!;
-      yield* lines;
-    }
-    yield pending + decoder.decode();
-  } finally {
-    closeSync(fd);
-  }
-}
-
 function* sessionEvents(path: string): Generator<SessionEvent> {
   for (const line of jsonlLines(path)) {
     const event = parseEvent(line);
@@ -111,11 +81,17 @@ export function hasCompactionEvent(path: string): boolean {
   return false;
 }
 
-export function nativeSessionCompacted({ harness, nativeSessionPath }: Pick<Point, 'harness' | 'nativeSessionPath'>): boolean {
-  if (harness === 'codex' && nativeSessionPath?.endsWith('.jsonl.zst')) {
-    return hasNativeCompaction(harness, compressedRolloutLines(nativeSessionPath));
+type NativeSessionFile = Pick<Point, 'harness' | 'nativeSessionPath'>;
+
+export function nativeSessionLines({ harness, nativeSessionPath }: NativeSessionFile) {
+  if (harness === 'codex' && nativeSessionPath && (nativeSessionPath.endsWith('.jsonl') || nativeSessionPath.endsWith('.jsonl.zst'))) {
+    return codexRolloutLines(nativeSessionPath, findCodexSessionFile, { strictBase: true });
   }
-  return !!nativeSessionPath?.endsWith('.jsonl') && hasNativeCompaction(harness, jsonlLines(nativeSessionPath));
+  return nativeSessionPath?.endsWith('.jsonl') ? jsonlLines(nativeSessionPath) : [];
+}
+
+export function nativeSessionCompacted(source: NativeSessionFile, anchorId?: string | null): boolean {
+  return hasNativeCompactionBefore(source.harness, nativeSessionLines(source), anchorId);
 }
 
 // Scan only the tail in the normal case. A torn record must not consume an index
