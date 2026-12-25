@@ -2492,6 +2492,14 @@ const { TRIFOLD_API_URL, TRIFOLD_POINT_ID, TRIFOLD_RUN_ID } = process.env;
     assert.ok(!getReadyPoints(store.listPoints(goalId), store.listEdges(goalId)).some(p => p.id === next.id));
   });
 
+  await t.test('continue still works when the text is not the end of the session', async () => {
+    const { point } = await runCase('claude', [claudeRows('')[0], { ...claudeSay('Checking.'), uuid: 'checking' }, claudeResults('t1'), claudeEnd('Checking.')]);
+    // Only the last message of a session can be continued as a completed turn.
+    assert.equal(point.nativeAnchorId, null);
+    const res = await answer(point.id, { answer: point.pendingQuestion!.options[1], rerunPoint: true });
+    assert.deepEqual([res.status, (await res.json()).run?.sessionStrategy], [200, 'resume_self']);
+    while (runner.getLiveRunIds().length) await new Promise(resolve => setTimeout(resolve, 10));
+  });
   await t.test('a reply keeps its indentation, however the recap joins it', async () => {
     const code = 'def f():\n    return 42';
     const steps = [agyInit, say(1, 'Checking.'), agyTool(2, 'ACTIVE'), agyTool(2, 'DONE')];

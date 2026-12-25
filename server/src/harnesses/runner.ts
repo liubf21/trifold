@@ -1391,7 +1391,8 @@ export class HarnessRunner implements HarnessRunnerLike {
       const path = run.nativeSessionId ? nativeFile(run.harness, run.nativeSessionId) : null;
       let anchor: string | null = null;
       if (!stopped && !shutdown && !result.error && run.nativeSessionId) {
-        if (run.harness === 'claude') anchor = result.anchorId ?? null;
+        // Text that is not the final reply is not the end of the session, so continuing must not start from it.
+        if (run.harness === 'claude' && !result.unconfirmed) anchor = result.anchorId ?? null;
         if (run.harness === 'codex' && path) {
           try {
             // A delayed/torn rollout can still end at the inherited completion.
