@@ -9,7 +9,7 @@ import { promisify } from 'node:util';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath, pathToFileURL, URL } from 'node:url';
 import type {
-  CreateGoalInput, CreatePointInput, EventBusLike, HarnessRunnerLike, InheritStrategy, MovePointInput,
+  CreateGoalInput, CreatePointInput, EventBusLike, HarnessRunnerLike, ImportGranularity, InheritStrategy, MovePointInput,
   MoveTaskInput, UpdateGoalInput, UpdatePointInput, UpdateTaskInput,
 } from '../../../shared/interfaces.ts';
 import {
@@ -40,7 +40,8 @@ import {
 } from '../core/store.ts';
 import { cachedAgyAcpForkSupport, checkAgyAcpFork } from '../harnesses/detect.ts';
 import {
-  type HarnessRunner, InvalidNativeSessionError, nativeSessionPoints, SessionPlannerError, SshPrecheckError, WorkerConflictError,
+  anchorForkSupport, type HarnessRunner, InvalidNativeSessionError, nativeSessionKey, nativeSessionPoints, preparePointAnchorFork,
+  SessionPlannerError, SshPrecheckError, WorkerConflictError,
 } from '../harnesses/runner.ts';
 import {
   listRemoteSessions, readRemoteSession, RemoteSessionChangedError, RemoteSessionTooLargeError,
@@ -1000,14 +1001,14 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
         const limit = Math.min(1000, Math.max(1, Number(url.searchParams.get('limit') || '50')));
         if (!Number.isFinite(limit)) return sendError(res, 400, 'Invalid limit');
         const sessions = await runner.listNativeSessions({ harness, limit });
-        const imported = new Map(sessions.map(s => [s.sessionId, new Map<string, string>()]));
+        const imported = new Map(sessions.map(s => [nativeSessionKey(s), new Map<string, string>()]));
         for (const goal of store.listGoals()) {
           for (const id of nativeSessionPoints(store, goal.id).keys()) {
             imported.get(id)?.set(goal.id, goal.title);
           }
         }
         for (const session of sessions) {
-          const goals = imported.get(session.sessionId)!;
+          const goals = imported.get(nativeSessionKey(session))!;
           session.importable = !session.path.endsWith('.db');
           session.alreadyImported = goals.size > 0;
           session.importedGoalIds = [...goals.keys()];
@@ -1019,7 +1020,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
 
       if (method === 'POST' && (pathname === '/api/native-sessions/organize' ||
           pathname === '/api/native-sessions/commit-goals')) {
-        type Request = Parameters<HarnessRunner['organizeNativeSessions']>[0] & { goals?: OrganizedGoalDraft[] };
+        type Request = Parameters<HarnessRunner['organizeNativeSessions']>[0] & { goals?: OrganizedGoalDraft[]; granularity?: ImportGranularity };
         let body: Request;
         try {
           body = await readJsonBody<Request>(req);
@@ -1033,7 +1034,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
         }
         if (!Array.isArray(body.goals)) return sendError(res, 400, 'goals must be an array');
         const result = await runner.commitOrganizedGoals({
-          sessions: body.sessions, plan: { goals: body.goals, mode: 'deterministic', warnings: [] },
+          sessions: body.sessions, granularity: body.granularity, plan: { goals: body.goals, mode: 'deterministic', warnings: [] },
         });
         return sendJson(res, 201, result);
       }
@@ -1135,15 +1136,15 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             }
             return sendJson(res, 200, await readRemoteSession(remote, { key, before }));
           }
-          const body = await readJsonBody<{ taskId?: string; newTaskTitle?: string }>(req);
+          const body = await readJsonBody<{ taskId?: string; newTaskTitle?: string; granularity?: ImportGranularity }>(req);
           if (!body || typeof body !== 'object' || Array.isArray(body) ||
-              Object.keys(body).some(k => k !== 'taskId' && k !== 'newTaskTitle') ||
+              Object.keys(body).some(k => k !== 'taskId' && k !== 'newTaskTitle' && k !== 'granularity') ||
               (body.taskId !== undefined && (typeof body.taskId !== 'string' || store.getTask(body.taskId)?.goalId !== goalId)) ||
               (body.newTaskTitle !== undefined && typeof body.newTaskTitle !== 'string') || goal.archived) {
             return sendError(res, 400, 'Invalid SSH snapshot destination');
           }
           return sendJson(res, 201, await runner.importRemoteSession({
-            goalId, remote, key, taskId: body.taskId, newTaskTitle: body.newTaskTitle,
+            goalId, remote, key, taskId: body.taskId, newTaskTitle: body.newTaskTitle, granularity: body.granularity,
           }));
         }
 
@@ -1473,24 +1474,26 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           if (!store.getGoal(goalId)) return sendError(res, 404, 'Goal not found');
           const body = await readJsonBody<{
             taskId?: string;
+            newTaskTitle?: string;
             harness?: HarnessKind;
             sessionId?: string;
+            granularity?: ImportGranularity;
             path?: string;
             title?: string;
           }>(req);
           if (!body.harness || !body.sessionId || !body.path) {
             return sendError(res, 400, 'harness, sessionId, and path are required');
           }
-          const taskId = body.taskId || ensureActiveTask(store, goalId, '导入会话').id;
           const imported = await runner.importNativeSession({
             goalId,
-            taskId,
+            taskId: body.taskId,
+            newTaskTitle: body.newTaskTitle,
+            granularity: body.granularity,
             harness: body.harness,
             sessionId: body.sessionId,
             path: body.path,
             title: body.title,
           });
-          eventBus.publish({ type: 'graph.changed', goalId, pointId: imported.point.id });
           sendJson(res, 201, imported);
           return;
         }
@@ -1969,7 +1972,12 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           if (!validInheritStrategy(inheritStrategy)) {
             return sendError(res, 400, 'inheritStrategy must be one of: auto, append, fork');
           }
+          if (mode === 'auto') {
+            const probe = preparePointAnchorFork(store, existing, harness);
+            if (probe) await probe;
+          }
           const planArgs = {
+            ...anchorForkSupport(harness),
             goal,
             task,
             point: existing,

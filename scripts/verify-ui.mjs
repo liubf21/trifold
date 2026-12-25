@@ -25,7 +25,8 @@ const desktop = [1440, 900];
 const viewports = values['desktop-only'] ? [desktop] : [desktop, [1080, 760], [390, 844]];
 const { names } = createPageChecks();
 const navigation = 'URL navigation';
-names.unshift(navigation);
+const folding = 'graph tree and lane folding';
+names.unshift(navigation, folding);
 if (values['list-scenarios']) {
   console.log(names.join('\n'));
   process.exit(0);
@@ -92,6 +93,12 @@ function seedNativeSessions(home) {
       { type: 'session_meta', payload: { id, cwd: project === 'risk' ? join(home, 'workspace/risk') : '/workspace/' + project } },
       { type: 'event_msg', payload: { type: 'user_message', message } },
       { type: 'event_msg', payload: { type: 'agent_message', message: 'Completed ' + id } },
+      ...(id === 'alpha-design' ? [
+        { type: 'event_msg', payload: { type: 'task_complete', turn_id: 'design-start' } },
+        { type: 'event_msg', payload: { type: 'user_message', message: 'Refine alpha design' } },
+        { type: 'event_msg', payload: { type: 'agent_message', message: 'Refined' } },
+        { type: 'event_msg', payload: { type: 'task_complete', turn_id: 'design-end' } },
+      ] : []),
     ].map(row => JSON.stringify(row)).join('\n'));
   }
 }
@@ -602,7 +609,13 @@ function createPageChecks(fixture, width, height) {
     }
   }
   const cards = () => all('.tf-node-card').length;
-  const settled = () => Promise.all($('.tf-canvas-viewport > div').getAnimations().map(a => a.finished));
+  const settled = async () => {
+    for (let i = 0; i < 10; i++) {
+      const running = $('.tf-canvas-viewport > div')?.getAnimations() ?? [];
+      if (!running.length) break;
+      await Promise.allSettled(running.map(a => a.finished));
+    }
+  };
   async function reachable(el) {
     el.scrollIntoView({ block: 'center', inline: 'nearest' });
     await frame();
@@ -5080,8 +5093,9 @@ function createPageChecks(fixture, width, height) {
     alpha.dispatchEvent(new Event('input', { bubbles: true }));
     await audit('renamed preview', () => titles().some(input => input.value === renamed));
     const first = titles()[0].value;
-    const expected = first === renamed ? ['Design the alpha pipeline', 'Verify the alpha pipeline'] : ['Review beta'];
-    await click('.tf-import-footer button', '确认创建 2 个 Goal（共 3 个点）');
+    const expected = first === renamed
+      ? ['Design the alpha pipeline', 'Refine alpha design', 'Verify the alpha pipeline'] : ['Review beta'];
+    await click('.tf-import-footer button', '确认创建 2 个 Goal（共 4 个点）');
     await audit('imported canvas', () => !$(modal) && cards() === expected.length &&
       expected.every(title => find('.tf-node-card[data-status="done"]', title)));
     await openSidebar();
@@ -5210,8 +5224,15 @@ function createPageChecks(fixture, width, height) {
       await remove('Review beta');
       await audit('pruned group', () => all('.tf-import-card').length === 2);
       await click('.tf-import-preview button', 'Append to current goal');
+      const split = '.tf-import-preview [role="radio"]';
       await audit('duplicate-only task skipped', () => all('.tf-import-card').length === 1 &&
-        !find('.tf-import-assignment', 'Previously imported simulation') && $(submit).innerText.includes('New points: 2'));
+        !find('.tf-import-assignment', 'Previously imported simulation') && $(submit).innerText.includes('New points: 3'));
+      check(visible(find('.tf-import-turns', '2 turns')) && !!find(split + '[aria-checked="true"]', 'Split by turns'),
+        'the default import must show both queries');
+      await click(split, 'Single snapshot');
+      await audit('snapshot count', () => $(submit).innerText.includes('New points: 2'));
+      await click(split, 'Split by turns');
+      await audit('chain count', () => $(submit).innerText.includes('New points: 3'));
       await click('.tf-import-back button', 'Back');
       await wait(() => find('.tf-import-footer', 'Sessions selected: 3'), 'selection after removal');
       await select('beta');
@@ -5226,7 +5247,7 @@ function createPageChecks(fixture, width, height) {
       await click('.tf-import-preview button', 'Append to current goal');
       await click(submit, 'Append');
       await wait(() => find('.tf-import-error', 'Fixture conflict'), 'commit failure');
-      check($(task).value === 'Edited history' && body.sessions.length === 3 &&
+      check($(task).value === 'Edited history' && body.sessions.length === 3 && body.granularity === 'turns' &&
         !body.sessions.some(s => s.sessionId === 'alpha-test') &&
         body.goals.every(g => g.targetGoalId === before.goal.id) && !JSON.stringify(body.goals).includes('alpha-test'),
         'draft lost on error, invalid target or removed session submitted');
@@ -5235,15 +5256,23 @@ function createPageChecks(fixture, width, height) {
       const after = await graph();
       const added = after.points.filter(p => !before.points.some(old => old.id === p.id));
       const follow = added.find(p => p.title === 'Keep');
-      const design = added.find(p => p.nativeSessionId === 'alpha-design');
+      const design = added.find(p => p.nativeAnchorId === 'design-start');
+      const tail = added.find(p => p.nativeAnchorId === 'design-end');
       const existingSim = before.points.find(p => p.nativeSessionId === 'fixture-simulation');
-      check(plans === 2 && added.length === 3 && added.some(p => p.nativeSessionId === 'beta-review') &&
-        follow?.status === 'pending' && after.edges.some(e => e.fromPointId === design?.id && e.toPointId === follow.id) &&
+      check(plans === 2 && added.length === 4 && added.some(p => p.nativeSessionId === 'beta-review') &&
+        after.edges.some(e => e.fromPointId === design?.id && e.toPointId === tail?.id) &&
+        follow?.status === 'pending' && after.edges.some(e => e.fromPointId === tail?.id && e.toPointId === follow.id) &&
         after.edges.some(e => e.fromPointId === existingSim?.id && e.toPointId === design?.id) &&
         !after.edges.some(e => e.fromPointId === design?.id && e.toPointId === existingSim?.id) &&
         after.tasks.some(t => t.id === design?.taskId && t.title === 'Edited history') &&
         after.goal.description === before.goal.description && after.goal.cwd === before.goal.cwd,
         'unexpected recovered session, duplicate edge, follow-up, task or goal metadata');
+      await click('.tf-node-card', 'Refine alpha design');
+      await audit('anchor fork preview', () => !!find('.tf-context-head', 'Anchor fork') &&
+        !!find('.tf-context-anchor', 'design-start') && !!find('.tf-context-anchor', '[BRANCH NOTICE]'));
+      choose('.tf-language', 'zh-CN');
+      await audit('锚点热分叉', () => !!find('.tf-context-head', '锚点热分叉'));
+      await closeDrawer();
     } finally {
       window.fetch = original;
       choose('.tf-language', 'zh-CN');
@@ -5251,6 +5280,7 @@ function createPageChecks(fixture, width, height) {
   });
   scenarios.set('continuous single import', async () => {
     await goal('Weekly update');
+    await switchTheme('dark');
     await openSidebar();
     await click(nav + ' button', '导入原生 Session');
     await closeSidebar();
@@ -5258,6 +5288,9 @@ function createPageChecks(fixture, width, height) {
     await click('.tf-import-filters input[type="checkbox"]');
     const search = '.tf-import-search input';
     setVal($(search), 'alpha');
+    await audit('dark query chain', () => visible(find('.tf-import-turns', '2 轮')) &&
+      !!find('.tf-import [role="radio"][aria-checked="true"]', '按轮次拆点'));
+    await click('.tf-import [role="radio"]', '单节点快照');
     for (const remaining of [1, 0]) {
       await click('.tf-import-row button:enabled', '导入');
       await audit('continue single import ' + remaining, () => all('.tf-import-row').length === 2 &&
@@ -5265,6 +5298,7 @@ function createPageChecks(fixture, width, height) {
     }
     await click('.tf-import-footer button', '完成');
     await audit('single imports done', () => !$(modal) && cards() === 3);
+    await switchTheme('light');
   });
   scenarios.set('streamed reply after answer', async () => {
     await goal('Streaming');
@@ -5366,6 +5400,141 @@ function createPageChecks(fixture, width, height) {
     for (const name of names) await scenario(name, scenarios.get(name));
     return { problems, states, layout };
   }
+  // Change the browser preference before any per-Goal override. The driver reloads the real page
+  // and sends native Tab/Enter events between steps, so neither storage nor keyboard handling is mocked.
+  async function checkFolding(step) {
+    const { rich, stale, blocked, gate, failed, research } = fixture;
+    const card = point => $(`.tf-node-card[data-point-id="${point.id}"]`);
+    const branch = (point, selector) => card(point)?.parentElement.querySelector(selector);
+    const pill = point => branch(point, '.tf-fold-pill');
+    const lane = title => find('.tf-lane', title);
+    const researchLane = () => lane(research.title);
+    const tools = '.tf-canvas-tools button';
+    const samePosition = (before, el) => {
+      const after = el.getBoundingClientRect();
+      check(Math.hypot(before.x - after.x, before.y - after.y) < 1 && Math.abs(before.width - after.width) < 1,
+        `lost anchor: ${describe(el)} moved from ${before.x},${before.y} to ${after.x},${after.y}`);
+    };
+    const changeDefault = async (from, to, theme) => {
+      await openSidebar();
+      await click(action('打开设置'));
+      await click(modal + ' [role="tab"]', '界面');
+      const options = modal + ' [aria-label="图谱默认折叠"] button';
+      check(find(options, from)?.ariaPressed === 'true', 'expected default: ' + from);
+      await click(options, to);
+      check(find(options, to)?.ariaPressed === 'true', 'did not select ' + to);
+      await click(modal + ' [aria-label="主题"] button', theme);
+      await click(modal + ' [aria-label="关闭窗口"]');
+      await closeSidebar();
+    };
+    const checkTrees = () => {
+      check(cards() === fixture.count - 9 && all('.tf-fold-deck').length === 2 &&
+        pill(rich)?.textContent === '+3' && pill(gate)?.textContent === '+6' &&
+        branch(rich, '.tf-fold-deck')?.childElementCount === 2 && !card(stale), 'wrong folded roots, sheets or counts');
+      check(!branch(failed, '.tf-fold-deck, .tf-fold-collapse-btn, .tf-fold-pill'), 'leaf has fold controls');
+    };
+    if (step === 'initial') {
+      await audit('folding: default graph', () => cards() === fixture.count);
+      check(!$('.tf-fold-deck, .tf-fold-pill, .tf-lane[data-collapsed="true"]'), 'not expanded by default');
+      await changeDefault('全部展开', '折叠每棵树', '深色');
+    } else if (step === 'reloaded') {
+      await audit('folding: saved preference', () => !!card(rich));
+      checkTrees();
+      check(document.documentElement.dataset.theme === 'dark' && visible(pill(rich)), 'dark folded graph missing');
+      await changeDefault('折叠每棵树', '全部展开', '浅色');
+      await audit('folding: expanded again', () => cards() === fixture.count && !$('.tf-fold-pill'));
+      await click(...fitAll);
+      await click(tools, '折叠树');
+      await settled();
+      checkTrees();
+      const button = pill(rich);
+      const { x, y, width, height } = button.getBoundingClientRect();
+      check(button.ariaExpanded === 'false' && button.ariaLabel?.includes('展开后续 3 个探索点') &&
+        button.contains(document.elementFromPoint(x + width / 2, y + height / 2)), 'expand pill covered or not labelled');
+      const before = card(rich).getBoundingClientRect();
+      button.click();
+      await audit('folding: expand one tree', () => !!card(stale));
+      samePosition(before, card(rich));
+      check(!$('.tf-drawer') && !!pill(gate) && !pill(rich), 'pill opened details or expanded another branch');
+      card(rich).dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+      await frame();
+      check(branch(rich, '.tf-fold-collapse-btn')?.dataset.visible === 'true', 'hover did not expose collapse');
+      branch(rich, '.tf-node-continue-btn').focus();
+    } else if (step === 'tab') {
+      const button = branch(rich, '.tf-fold-collapse-btn');
+      await audit('folding: keyboard collapse', () => visible(button));
+      check(document.activeElement === button && button.ariaExpanded === 'true' &&
+        button.ariaLabel?.includes('折叠后续 3 个探索点'), 'expected labelled collapse button, focused: ' + describe(document.activeElement));
+    } else if (step === 'collapsed') {
+      await audit('folding: one branch', () => !!pill(rich));
+      checkTrees();
+      check(document.activeElement === pill(rich) && !$('.tf-drawer'), 'keyboard toggle lost focus or opened details');
+      await click('.tf-node-card', rich.title);
+      await wait(() => drawerShows(rich) && pill(rich), 'stack body opens its own details');
+      await closeDrawer();
+      await settled();
+      const jump = branch(gate, '.tf-return-badge');
+      check(jump?.title.includes(blocked.title), 'proxy badge attributed a dependency to the root');
+      jump.click();
+      await wait(() => !!$('.tf-drawer'), 'cross-task jump');
+      check(drawerShows(blocked) && card(blocked), 'proxy badge did not reveal the real dependency');
+      await closeDrawer();
+      await click(tools, '折叠树');
+      await settled();
+      const toggle = title => lane(title).querySelector('.tf-lane-fold-btn');
+      const header = toggle(research.title);
+      const before = header.getBoundingClientRect();
+      header.click();
+      await audit('folding: lane summary', () => header.ariaExpanded === 'false');
+      samePosition(before, header);
+      check(researchLane().offsetHeight === 44 && !card(rich) && header.ariaLabel.includes(research.title) &&
+        find('.tf-lane[data-collapsed="true"] .tf-lane-count', '1/6') &&
+        researchLane().querySelector('[data-tone="stale"]')?.textContent === '2' &&
+        researchLane().querySelector('[data-tone="failed"]')?.textContent === '2', 'wrong lane height, progress or signals');
+      toggle(fixture.delivery.title).click();
+      await wait(() => !cards(), 'all lanes folded');
+      const closed = header.getBoundingClientRect();
+      header.click();
+      await audit('folding: reopen first lane', () => header.ariaExpanded === 'true' && !!pill(rich));
+      await settled();
+      samePosition(closed, header);
+      header.click();
+      await wait(() => !cards(), 'both lanes closed for preview');
+      const { fetch } = window;
+      window.fetch = (url, init) => url.endsWith('/plan') ? Promise.resolve(planned({ previewId: 'v_fold', ops: [
+        { op: 'add_edge', fromPointId: stale.id, toPointId: blocked.id },
+        { op: 'archive_task', taskId: fixture.delivery.id },
+      ] })) : fetch(url, init);
+      try {
+        setVal($('.tf-command-form textarea'), 'Review a dependency');
+        await click('.tf-command-form button', '生成改动预览');
+        await audit('folding: plan over closed lanes', () => !!$('.tf-plan-bar'));
+        check(card(stale) && card(blocked) && $('.tf-canvas-viewport [stroke-dasharray="6 4"]') &&
+          cards() === fixture.count, 'folds hid a proposed edge or an archived task’s points');
+        await click('.tf-plan-bar button', '取消');
+        await wait(() => !$('.tf-plan-bar') && !cards(), 'preview restored both folds');
+      } finally { window.fetch = fetch; }
+      await openSidebar();
+      await click(action(research.title + ' 的探索点'));
+      await click('.tf-nav-points button', stale.title);
+      await closeSidebar();
+      await audit('folding: sidebar reveal', () => drawerShows(stale) && card(stale)?.dataset.selected === 'true');
+      await closeDrawer();
+      await settled();
+      check(card(stale) && !card(gate) && header.ariaExpanded === 'true', 'sidebar did not persist just the selected path');
+      await click(tools, '折叠树');
+      history.replaceState(null, '', '#g=' + rich.goalId + '&p=' + blocked.id);
+    } else if (step === 'linked') {
+      await audit('folding: deep link', () => drawerShows(blocked) && card(blocked)?.dataset.selected === 'true');
+      check(!card(gate), 'deep link opened an unrelated lane');
+      await closeDrawer();
+      await click(tools, '折叠树');
+      await click(tools, '展开全部');
+      await wait(() => cards() === fixture.count, 'restore expanded graph');
+    }
+    return problems;
+  }
+
   // The driver reloads the document between steps, destroying this execution context.
   async function checkNavigation(step) {
     const { rich, session, target, spawned, archive } = fixture;
@@ -5470,7 +5639,7 @@ function createPageChecks(fixture, width, height) {
       if (writes !== 3) throw new Error('Unexpected history retries: ' + writes);
     }
   }
-  return { names: [...scenarios.keys()], run, checkNavigation };
+  return { names: [...scenarios.keys()], run, checkNavigation, checkFolding };
 }
 
 /** Drive one page across the layout breakpoints: what a fixed-size audit cannot see. Expects the fixture goal at 1440x900. */
@@ -6150,6 +6319,25 @@ fi
     // The remaining scenarios require the Chinese override to survive reload.
     await send('Emulation.setUserAgentOverride', { userAgent, acceptLanguage: 'en-US' });
     await navigate(url);
+    if (requested.has(folding)) {
+      for (const step of ['initial', 'reloaded', 'tab', 'collapsed', 'linked']) {
+        if (step === 'reloaded' || step === 'linked') await navigate();
+        if (step === 'tab' || step === 'collapsed') {
+          const key = step === 'tab' ? 'Tab' : 'Enter';
+          for (const type of ['keyDown', 'keyUp']) {
+            await send('Input.dispatchKeyEvent', { type, key, code: key, windowsVirtualKeyCode: key === 'Tab' ? 9 : 13,
+              ...(type === 'keyDown' && key === 'Enter' && { text: '\r' }) });
+          }
+        }
+        const { result, exceptionDetails } = await send('Runtime.evaluate', {
+          expression: `(${createPageChecks})(${JSON.stringify(fixture)}, ${width}, ${height}).checkFolding('${step}')`,
+          awaitPromise: true, returnByValue: true,
+        });
+        if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
+        for (const problem of result.value) report(problem);
+      }
+      await navigate(url);
+    }
     if (requested.has(navigation)) {
       await send('Page.resetNavigationHistory');
       const links = {
@@ -6181,7 +6369,7 @@ fi
       await navigate(url);
     }
     const { result, exceptionDetails } = await send('Runtime.evaluate', {
-      expression: `(${createPageChecks})(${JSON.stringify(fixture)}, ${width}, ${height}).run(${JSON.stringify(selected.filter(name => name !== navigation))})`,
+      expression: `(${createPageChecks})(${JSON.stringify(fixture)}, ${width}, ${height}).run(${JSON.stringify(selected.filter(name => name !== navigation && name !== folding))})`,
       awaitPromise: true, returnByValue: true,
     });
     if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
@@ -6221,11 +6409,14 @@ fi
       }
     }
     if (requested.has('organize native sessions')) {
-      for (const [title, ids] of [['Alpha history', ['alpha-design', 'alpha-test']], ['beta', ['beta-review']]]) {
+      for (const [title, sessions] of [
+        ['Alpha history', [['alpha-design', 'Completed alpha-design'], ['alpha-design', 'Refined'], ['alpha-test', 'Completed alpha-test']]],
+        ['beta', [['beta-review', 'Completed beta-review']]],
+      ]) {
         const goals = store.listGoals().filter(goal => goal.title === title);
         const points = goals.flatMap(goal => store.listPoints(goal.id));
-        if (goals.length !== 1 || points.length !== ids.length ||
-            !ids.every(id => points.some(p => p.nativeSessionId === id && p.conclusion?.summary === 'Completed ' + id))) {
+        if (goals.length !== 1 || points.length !== sessions.length ||
+            !sessions.every(([id, summary]) => points.some(p => p.nativeSessionId === id && p.conclusion?.summary === summary))) {
           report(`Unexpected native import for ${title}`);
         }
       }
@@ -6261,7 +6452,17 @@ async function main() {
     seedNativeSessions(home);
     // Fail closed if the zero-token path ever attempts to launch a planner.
     const stub = join(home, 'unexpected-planner');
-    writeFileSync(stub, '#!/usr/bin/env node\nprocess.exit(1);\n', { mode: 0o755 });
+    writeFileSync(stub, `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args[0] !== 'app-server' || args[1] !== 'generate-json-schema') process.exit(1);
+const dir = args[args.indexOf('--out') + 1];
+const fs = require('node:fs');
+fs.mkdirSync(dir, {recursive: true});
+fs.writeFileSync(require('node:path').join(dir, 'ClientRequest.json'), JSON.stringify({
+  oneOf: [{properties: {method: {enum: ['thread/fork']}}}],
+  definitions: {ThreadForkParams: {properties: {threadId: {}, lastTurnId: {}, excludeTurns: {}}}},
+}));
+`, { mode: 0o755 });
     for (const kind of HARNESSES) process.env['TRIFOLD_' + kind.toUpperCase() + '_BIN'] = stub;
     if (requested.has('streamed reply after answer')) {
       process.env.TRIFOLD_AGY_BIN = join(home, 'streaming-agy');

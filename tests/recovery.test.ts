@@ -161,6 +161,105 @@ function fixture(t: TestContext, delays = [40, 80]) {
   return { dir, store, bus, goalId, taskId, create, steps, calls, runs, status, afterRun, newRunner, sleeper, orphan };
 }
 
+for (const outcome of [
+  'stop', 'timeout', 'same-id', 'unsupported', 'nonzero', 'missing', 'torn', 'wrong-id', 'wrong-tail', 'no-usage', 'bad-count', 'helper',
+]) {
+  test('anchor fork: Codex app-server cleanup and fail-closed dispatch on ' + outcome, { timeout: 30000 }, async t => {
+    const { store, goalId, dir, create, newRunner, runs } = fixture(t);
+    store.updateGoal(goalId, { autoAdvance: false });
+    const source = create('A'), later = create('B', source), branch = create('C', source);
+    const path = join(dir, 'original.jsonl');
+    writeFileSync(path, ['A', 'B'].map(turn_id => JSON.stringify({
+      type: 'event_msg', payload: { type: 'task_complete', turn_id },
+    })).join('\n'));
+    for (const [id, anchor] of [[source, 'A'], [later, 'B']]) {
+      store.updatePointRuntime(id, { status: 'done', nativeSessionId: 'original', nativeSessionPath: path, nativeAnchorId: anchor });
+    }
+    const started = join(dir, 'fork-started');
+    writeFileSync(join(dir, 'stub'), `#!/usr/bin/env node
+const fs = require('node:fs'), path = require('node:path');
+const args = process.argv.slice(2), mode = ${JSON.stringify(outcome)};
+if (args[1] === 'generate-json-schema') {
+  const out = args[args.indexOf('--out') + 1];
+  fs.mkdirSync(out, {recursive:true});
+  const properties = {threadId:{}, excludeTurns:{}};
+  if (mode !== 'unsupported') properties.lastTurnId = {};
+  fs.writeFileSync(path.join(out, 'ClientRequest.json'), JSON.stringify({
+    oneOf: [{properties: {method:{enum:['thread/fork']}}}],
+    definitions: {ThreadForkParams: {properties}},
+  }));
+} else if (args[0] === 'app-server') {
+  require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+    const {id, method} = JSON.parse(line);
+    if (method === 'initialize') console.log(JSON.stringify({id, result:{}}));
+    if (method !== 'thread/fork') return;
+    fs.writeFileSync('fork-started', String(process.pid));
+    if (mode === 'same-id') console.log(JSON.stringify({id, result:{thread:{id:'original'}}}));
+    if (['stop', 'timeout', 'same-id'].includes(mode)) return;
+    if (mode !== 'missing') {
+      const dir = path.join(process.env.HOME, '.codex/sessions/2026/01/01');
+      fs.mkdirSync(dir, {recursive:true});
+      const rows = [
+        { type:'session_meta', payload:{id:mode === 'wrong-id' ? 'original' : 'branch'} },
+        { type:'event_msg', payload:{type:'task_started',turn_id:'A'} },
+        { type:'event_msg', payload:{type:'user_message',message:'First'} },
+        { type:'event_msg', payload:{type:'token_count',info:{total_token_usage:{input_tokens:12}}} },
+        { type:'event_msg', payload:{type:'task_complete',turn_id:'A'} },
+      ];
+      if (mode === 'no-usage') rows.splice(3,1);
+      if (mode === 'wrong-tail') rows.push({type:'event_msg',payload:{type:'task_started',turn_id:'B'}});
+      if (mode === 'bad-count') rows.push({type:'event_msg',payload:{type:'token_count',info:{total_token_usage:{input_tokens:-1}}}});
+      const text = rows.map(row => JSON.stringify(row)).join('\\n');
+      fs.writeFileSync(path.join(dir, 'rollout-2026-01-01T00-00-00-branch.jsonl'), text + (mode === 'torn' ? '\\n{"torn":' : ''));
+    }
+    if (mode === 'nonzero') process.exitCode = 1;
+    if (mode === 'helper') {
+      const helper = require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 10000)'], {stdio:'ignore'});
+      fs.writeFileSync('helper', String(helper.pid));
+      helper.unref();
+    }
+    console.log(JSON.stringify({id, result:{thread:{id:'branch'}}}));
+  });
+} else if (args[0] === 'exec') {
+  fs.writeFileSync('worker', JSON.stringify(args));
+  console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'fresh'}}));
+}
+`);
+    const runner = newRunner();
+    const { startedRuns } = await runner.runReadyPoints({ goalId });
+    assert.equal(startedRuns.length, 1);
+    const [run] = runs(branch);
+    if (outcome === 'unsupported') {
+      await runner.waitForRunExit(branch, run.id);
+      assert.equal(run.freshReason, 'anchor_fork_unsupported');
+      assert.equal(existsSync(started), false);
+      assert.doesNotMatch(readFileSync(join(dir, 'worker'), 'utf8'), /original|resume|fork/);
+      return;
+    }
+    assert.equal(run.sessionStrategy, 'fork_upstream');
+    await until(() => existsSync(started), 'thread/fork request');
+    if (outcome === 'stop') await runner.stopPointRun(branch);
+    await runner.waitForRunExit(branch, run.id);
+    const [finished] = runs(branch);
+    if (outcome === 'helper') {
+      assert.equal(finished.status, 'done', finished.error ?? '');
+      assert.equal(finished.nativeSessionId, 'branch');
+      const pid = Number(readFileSync(join(dir, 'helper'), 'utf8'));
+      await until(() => !alive(pid), 'the app-server helper group to exit', 3000);
+      return;
+    }
+    assert.equal(finished.status, outcome === 'stop' ? 'stopped' : 'failed');
+    if (outcome === 'same-id') assert.match(finished.error ?? '', /distinct/);
+    if (outcome === 'nonzero') assert.match(finished.error ?? '', /exit cleanly/);
+    if (outcome === 'timeout') assert.match(finished.error ?? '', /thread\/fork timed out/);
+    assert.equal(alive(Number(readFileSync(started, 'utf8'))), false);
+    assert.equal(existsSync(join(dir, 'worker')), false);
+    assert.equal(finished.nativeSessionId, null);
+    assert.equal(finished.nativeAnchorId, null);
+    assert.deepEqual(runner.getLiveRunIds(), []);
+  });
+}
+
 test('only rate limits, overload and dropped connections count as temporary failures', () => {
   for (const error of [
     RATE_LIMIT,
