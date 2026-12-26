@@ -6,7 +6,7 @@ import { tmpdir, uptime } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { EventBusLike, HarnessRunnerLike, ImportGranularity, UpdatePointRuntimeInput } from '../../../shared/interfaces.ts';
-import { agyModelEffort, archivedTaskIds, EFFORT_LEVELS, HARNESSES, HARNESS_NAMES, isHarness, isReasoningEffort, isValidModelId, resolveModelChoice } from '../../../shared/types.ts';
+import { agyModelEffort, archivedTaskIds, EFFORT_LEVELS, fitEffort, HARNESSES, HARNESS_NAMES, isHarness, isReasoningEffort, isValidModelId, resolveModelChoice } from '../../../shared/types.ts';
 import type {
   CommitOrganizedGoalsResult, Edge, Goal, GoalRemoteConfig, GraphPatchOp, HarnessKind, NativeSessionSummary, OrganizeSessionItem,
   Point, PointConclusion, PointQuestion, ReasoningEffort, Run, RunUsage, SessionEvent, TrifoldSettings,
@@ -1064,6 +1064,18 @@ async function execute(
   return result;
 }
 
+/** Planning is a bounded single-turn JSON call, and planners must never auto-select `persistent`. */
+function capPlannerEffort(
+  harness: HarnessKind,
+  choice: { effort: ReasoningEffort | null; efforts: ReasoningEffort[] | null },
+): ReasoningEffort | null {
+  if (choice.effort !== 'persistent') return choice.effort;
+  const levels = (choice.efforts ?? EFFORT_LEVELS).filter(level =>
+    level !== 'persistent' && !(level === 'max' && !choice.efforts && (harness === 'codex' || harness === 'agy')),
+  );
+  return fitEffort('max', levels);
+}
+
 /**
  * Makes the planner's efforts ones that can run, instead of refusing the plan over them, and keeps those a person set.
  * A new Point follows the settings unless the planner asks for more than they give and says why.
@@ -1086,9 +1098,10 @@ function settleEfforts(ops: unknown, points: Point[], settings: TrifoldSettings,
       const harness = op.harness ?? point?.harness ?? settings.defaultHarness;
       if (!isReasoningEffort(op.effort)) delete op.effort;
       else if (isHarness(harness)) {
-        const { effort, efforts } = resolveModelChoice(harness, lastHarnessModels(harness), settings, point, op);
+        const resolved = resolveModelChoice(harness, lastHarnessModels(harness), settings, point, op);
+        const effort = byPerson ? resolved.effort : capPlannerEffort(harness, resolved);
         if (effort) op.effort = effort;
-        else if (efforts) delete op.effort;
+        else if (resolved.efforts) delete op.effort;
         const usual = resolveModelChoice(harness, lastHarnessModels(harness), settings, null, { model: op.model }).effort;
         if (op.op === 'create_point' && !byPerson && op.effort && usual && EFFORT_LEVELS.indexOf(op.effort) <= EFFORT_LEVELS.indexOf(usual)) delete op.effort;
       }
@@ -1934,7 +1947,8 @@ export class HarnessRunner implements HarnessRunnerLike {
       `Fields are strings except dependsOn (string array). harness: ${HARNESSES.join('|')}. effort: one of the efforts listed for the harness below.`,
       'What each harness uses when a Point names no model or effort: ' + JSON.stringify(Object.fromEntries(HARNESSES.map(kind => {
         const { model, effort, efforts } = resolveModelChoice(kind, lastHarnessModels(kind), settings);
-        return [kind, { model: model ?? 'not known', effort, efforts: efforts ?? 'not known' }];
+        const plannerEfforts = efforts?.filter(level => level !== 'persistent') ?? null;
+        return [kind, { model: model ?? 'not known', effort, efforts: plannerEfforts ?? 'not known' }];
       }))),
       'Leave effort out by default. Only for a new Point that is really hard, such as concurrency, crash recovery or data migration, suggest a higher effort than its harness uses, and say why in one sentence in effortReason, in the language of the instruction. Never give effortReason without effort.',
       'Each edge means toPoint builds on fromPoint. No duplicates or cycles, including dependsOn.',
@@ -1982,7 +1996,7 @@ export class HarnessRunner implements HarnessRunnerLike {
           child.once('close', () => { this.plannerProcesses.delete(child); signal?.removeEventListener('abort', cancel); });
           if (this.shutdownPromise || signal?.aborted) terminate(child, 'SIGKILL');
         },
-        model: choice.model, effort: choice.effort, settings, dataDir: this.options.store.dataDir,
+        model: choice.model, effort: capPlannerEffort(harness, choice), settings, dataDir: this.options.store.dataDir,
       });
       if (signal?.aborted) throw new Error('Planner cancelled');
       if (result.error) throw new Error(result.error);

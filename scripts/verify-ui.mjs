@@ -1479,6 +1479,17 @@ function createPageChecks(fixture, width, height) {
     await click(dialog + ' [aria-label="关闭窗口"]');
     await closeSidebar();
   });
+  // Native selects can clip text without reporting horizontal overflow. Measure
+  // the intrinsic width with the same font, padding and native dropdown arrow.
+  function checkFit(select, options = select.options) {
+    const probe = select.cloneNode(false);
+    probe.append(...Array.from(options, o => o.cloneNode(true)));
+    Object.assign(probe.style, { position: 'absolute', visibility: 'hidden', width: 'max-content' });
+    select.after(probe);
+    const required = probe.offsetWidth;
+    probe.remove();
+    check(select.offsetWidth >= required, `${describe(select)} width=${select.offsetWidth}, needs ${required}px`);
+  }
   async function checkSettings() {
     check(!$('.tf-commandbar-wrap select[aria-label="自演化派生上限"]'),
       'command bar should not clutter the toolbar with a 21-item auto-spawn dropdown');
@@ -1660,6 +1671,21 @@ function createPageChecks(fixture, width, height) {
     await audit('Cursor levels after choosing a model', () => levels() === 'high,high,medium,medium,high');
     choose(dialog + ' [aria-label="DSH 思考强度"]', 'off');
     await audit('one harness apart', () => levels().endsWith(',off') && all(all5).every(b => b.getAttribute('aria-pressed') === 'false'));
+    choose(dialog + ' [aria-label="Codex 模型"]', 'deep');
+    await audit('Codex persistent option offered', () =>
+      [...$(dialog + ' [aria-label="Codex 思考强度"]').options].map(o => o.value).includes('persistent'));
+    choose(dialog + ' [aria-label="Codex 思考强度"]', 'persistent');
+    await audit('Codex persistent selected', () => levels() === 'high,high,persistent,medium,off' &&
+      all(all5).every(b => b.getAttribute('aria-pressed') === 'false') && !!$(rows + ' select:enabled'));
+    checkFit($(dialog + ' [aria-label="Codex 思考强度"]'));
+    choose(dialog + ' [aria-label="Codex 模型"]', 'sample');
+    await audit('Codex persistent downgrades on smaller model', () => levels() === 'high,high,medium,medium,off' && !!$(rows + ' select:enabled'));
+    choose(dialog + ' [aria-label="Codex 模型"]', 'deep');
+    await audit('Codex deep restored before resetting effort', () => levels() === 'high,high,persistent,medium,off' && !!$(rows + ' select:enabled'));
+    choose(dialog + ' [aria-label="Codex 思考强度"]', 'high');
+    await audit('Codex effort restored to high', () => levels() === 'high,high,high,medium,off' && !!$(rows + ' select:enabled'));
+    choose(dialog + ' [aria-label="Codex 模型"]', 'sample');
+    await audit('Codex model restored', () => levels() === 'high,high,medium,medium,off' && !!$(rows + ' select:enabled'));
     // Later scenarios start from these.
     choose(dialog + ' [aria-label="DSH 思考强度"]', 'max');
     await audit('DSH effort restored', () => levels().endsWith(',max') && !!$(rows + ' select:enabled'));
@@ -1849,17 +1875,6 @@ function createPageChecks(fixture, width, height) {
     await closeDrawer();
   });
   scenarios.set('drawer controls', async () => {
-    // Native selects can clip text without reporting horizontal overflow. Measure
-    // the intrinsic width with the same font, padding and native dropdown arrow.
-    function checkFit(select, options = select.options) {
-      const probe = select.cloneNode(false);
-      probe.append(...Array.from(options, o => o.cloneNode(true)));
-      Object.assign(probe.style, { position: 'absolute', visibility: 'hidden', width: 'max-content' });
-      select.after(probe);
-      const required = probe.offsetWidth;
-      probe.remove();
-      check(select.offsetWidth >= required, `${describe(select)} width=${select.offsetWidth}, needs ${required}px`);
-    }
     for (const point of [fixture.session, fixture.stale]) {
       await drawer(point);
       try {
@@ -6460,7 +6475,7 @@ fi
     const oldClaude = kind === 'claude' && !refreshed;
     const available = kind === 'codex' || refreshed || (oldClaude && settings.permissionMode === 'full-access');
     const levels = {
-      codex: { sample: ['low', 'medium'], deep: ['low', 'medium', 'high', 'xhigh'] },
+      codex: { sample: ['low', 'medium'], deep: ['low', 'medium', 'high', 'xhigh', 'persistent'] },
       cursor: { auto: [], 'gpt-sample': ['none', 'low', 'high'], 'grok-sample': ['low', 'medium'] },
       dsh: { sample: ['off', 'low', 'high', 'max'] },
     }[kind] ?? { [oldClaude ? 'alternate' : 'sample']: ['low', 'medium', 'high', 'xhigh', 'max'] };

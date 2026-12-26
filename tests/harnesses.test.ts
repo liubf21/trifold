@@ -4752,6 +4752,97 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
   assert.ok(!JSON.stringify(store.getPoint(id)).includes(why.effortReason));
 });
 
+test('Codex persistent effort is discovered, passed at launch, bounded out of planners, and parses sleep items', async t => {
+  const { goalId, taskId, store, bin, runner, completed } = fixture(t);
+  isolateHome(t, store.dataDir);
+  const home = join(store.dataDir, '.codex');
+  mkdirSync(home, { recursive: true });
+  const levels = (...efforts: string[]) => efforts.map(effort => ({ effort }));
+  writeFileSync(join(home, 'config.toml'), 'model = "model-long"\nmodel_reasoning_effort = "persistent"\n');
+  writeFileSync(join(home, 'models_cache.json'), JSON.stringify({ models: [
+    { slug: 'model-long', priority: 1, supported_reasoning_levels: levels('low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent') },
+    { slug: 'model-std', priority: 2, supported_reasoning_levels: levels('low', 'medium', 'high', 'max') },
+  ] }));
+
+  const discovered = discoverCodexModels(home);
+  assert.equal(discovered.currentModel, 'model-long');
+  assert.equal(discovered.currentEffort, 'persistent');
+  assert.deepEqual(discovered.efforts['model-long'], ['low', 'medium', 'high', 'xhigh', 'max', 'persistent']);
+  assert.deepEqual(discovered.efforts['model-std'], ['low', 'medium', 'high', 'max']);
+
+  const seenArgs = join(store.dataDir, 'args.txt');
+  const seenPrompt = join(store.dataDir, 'prompt.txt');
+  const reply = join(store.dataDir, 'reply.json');
+  writeFileSync(bin, `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+if (args[0] === '--version') { console.log('codex-cli 1.0.0'); process.exit(0); }
+fs.writeFileSync(${JSON.stringify(seenArgs)}, args.join(' '));
+fs.writeFileSync(${JSON.stringify(seenPrompt)}, fs.readFileSync(0, 'utf8'));
+const text = fs.existsSync(${JSON.stringify(reply)}) ? fs.readFileSync(${JSON.stringify(reply)}, 'utf8') : args.join(' ');
+console.log(JSON.stringify({ type: 'item.started', item: { type: 'sleep', duration_ms: 15000 } }));
+console.log(JSON.stringify({ type: 'item.completed', item: { type: 'sleep', durationMs: 15000 } }));
+console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text } }));
+`, { mode: 0o755 });
+
+  // Worker launches with model_reasoning_effort="persistent" when the model supports it, and records it on the Run.
+  const p = store.createPoint({ goalId, taskId, title: 'Long run', prompt: 'Work persistently', harness: 'codex' }).point;
+  await runner.startPointRun({ pointId: p.id });
+  await completed;
+  assert.match(store.getPoint(p.id)!.conclusion!.summary, /model_reasoning_effort="persistent"/);
+  assert.equal(store.listRunsForPoint(p.id)[0]!.effort, 'persistent');
+
+  // Sleep items from Codex stream JSONL are recorded as tool_call / tool_result events.
+  const startedSleep = parseCodexStreamLine(JSON.stringify({ type: 'item.started', item: { type: 'sleep', duration_ms: 15000 } }));
+  const completedSleep = parseCodexStreamLine(JSON.stringify({ type: 'item.completed', item: { type: 'sleep', durationMs: 500 } }));
+  assert.equal(startedSleep.events[0]?.kind, 'tool_call');
+  assert.equal(startedSleep.events[0]?.toolName, 'sleep');
+  assert.equal(startedSleep.events[0]?.title, 'sleep: 15s');
+  assert.equal(completedSleep.events[0]?.kind, 'tool_result');
+  assert.equal(completedSleep.events[0]?.toolName, 'sleep');
+  assert.equal(completedSleep.events[0]?.text, 'Sleeping for 500ms');
+
+  // Switching to a model without persistent downgrades cleanly to max.
+  await runner.startPointRun({ pointId: p.id, mode: 'fresh', model: 'model-std', effort: 'persistent' });
+  while (runner.getLiveRunIds().length) await new Promise(resolve => setTimeout(resolve, 20));
+  assert.match(store.getPoint(p.id)!.conclusion!.summary, /model_reasoning_effort="max"/);
+  assert.equal(store.listRunsForPoint(p.id)[0]!.effort, 'max');
+
+  // Planner calls never run in persistent mode even when Codex default is persistent, and never advertise persistent.
+  const add = (title: string, more: object = {}) => ({ op: 'create_point' as const, taskId, title, prompt: title, ...more });
+  const why = { effortReason: 'Very long task' };
+  writeFileSync(reply, JSON.stringify({
+    summary: 'ok',
+    ops: [
+      add('ai-persistent', { effort: 'persistent', ...why }),
+      { op: 'update_point', pointId: p.id, effort: 'persistent' },
+    ],
+  }));
+  const planned = await runner.planGraph({ goalId, instruction: 'plan', harness: 'codex' });
+  assert.match(readFileSync(seenArgs, 'utf8'), /model_reasoning_effort="max"/, 'planner itself never runs in persistent mode');
+  assert.match(readFileSync(seenPrompt, 'utf8'), /"codex":\{"model":"model-long","effort":"persistent","efforts":\["low","medium","high","xhigh","max"\]\}/);
+  assert.deepEqual(planned.ops, [add('ai-persistent'), { op: 'update_point', pointId: p.id, effort: 'max' }]);
+
+  // Under a lower default, AI-suggested persistent is capped to max, while a human-edited persistent in previous is preserved.
+  store.updateSettings({ defaultEfforts: { codex: 'high' } });
+  const humanPrevious = [add('human-kept', { tempId: 'hp', effort: 'persistent' })];
+  writeFileSync(reply, JSON.stringify({
+    summary: 'ok',
+    ops: [
+      add('human-kept', { tempId: 'hp' }),
+      add('ai-capped', { effort: 'persistent', ...why }),
+    ],
+  }));
+  const revised = await runner.planGraph({
+    goalId, instruction: 'revise', harness: 'codex',
+    previous: { instructions: ['first'], summary: 'ok', ops: humanPrevious },
+  });
+  assert.deepEqual(revised.ops, [
+    add('human-kept', { tempId: 'hp', effort: 'persistent' }),
+    add('ai-capped', { effort: 'max', ...why }),
+  ]);
+});
+
 test('a batch that waited for a tool starts only the Points it was asked for', async t => {
   const { goalId, taskId, store, bin, runner, completed } = fixture(t, 'TRIFOLD_AGY_BIN');
   const go = bin + '.go';

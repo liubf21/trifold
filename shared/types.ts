@@ -15,7 +15,7 @@ export function supportsSeparateEffort(harness: HarnessKind): boolean {
 }
 
 /** Every level a model may offer, lowest first. `off`, `none` and `minimal` are real levels, not "no setting". */
-export const EFFORT_LEVELS = ['off', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
+export const EFFORT_LEVELS = ['off', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'persistent'] as const;
 export type ReasoningEffort = (typeof EFFORT_LEVELS)[number];
 
 export function isReasoningEffort(value: unknown): value is ReasoningEffort {
@@ -528,8 +528,10 @@ export function resolveModelChoice(
   const levelOf = (layer: typeof layers[number]) => layer.set ?? (layer === source ? layer.effort : undefined);
   const wanted = layers.map(levelOf).find(Boolean) ?? (harness === 'agy' ? settings?.agyOtherEffort : undefined) ?? cliEffort
     ?? (model ? status?.modelDefaultEfforts?.[model] : undefined) ?? 'high';
-  // Codex and AGY refuse a run at `max` on a model without it, so ask for that only when the model is known to have it.
-  const levels = efforts ?? (harness === 'codex' || harness === 'agy' ? EFFORT_LEVELS.filter(level => level !== 'max') : EFFORT_LEVELS);
+  // Only ask for `persistent` (and `max` on Codex/AGY) when the model is known to have it.
+  const levels = efforts ?? EFFORT_LEVELS.filter(level =>
+    level !== 'persistent' && !(level === 'max' && (harness === 'codex' || harness === 'agy')),
+  );
   return { model, effort: fitEffort(wanted, levels), efforts };
 }
 

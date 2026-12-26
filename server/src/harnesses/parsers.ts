@@ -549,6 +549,20 @@ export function parseCodexStreamLine(line: string, now = new Date().toISOString(
         body, started ? 'running' : failed ? 'error' : 'ok');
       return { toolIds: [string(item.id)], events: [{ ...result, toolName: name }] };
     }
+    case 'sleep': {
+      const durationMs = finiteNumber(item.duration_ms, item.durationMs);
+      const duration = durationMs === undefined ? '' : durationMs >= 1000
+        ? `${Math.round(durationMs / 100) / 10}s`
+        : `${Math.round(durationMs)}ms`;
+      const body = duration ? `Sleeping for ${duration}` : 'Sleeping';
+      return {
+        events: [{
+          ...event(now, started ? 'tool_call' : 'tool_result', started ? (duration ? `sleep: ${duration}` : 'sleep') : 'sleep',
+            body, started ? 'running' : 'ok'),
+          toolName: 'sleep',
+        }],
+      };
+    }
     case 'error': {
       const msg = text(item.message ?? item.text);
       // Codex reports only problems that do not stop the turn this way, mostly about the user's own configuration.

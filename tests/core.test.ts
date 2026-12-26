@@ -4311,7 +4311,7 @@ test('the model and effort of a run come from the run, the Point, the settings, 
   const none = { defaultModels: {}, defaultEfforts: {} };
   const codex = status('codex', {
     currentModel: 'big', currentEffort: 'medium',
-    modelEfforts: { big: ['low', 'medium', 'high'], small: ['high', 'max'], plain: [] },
+    modelEfforts: { big: ['low', 'medium', 'high'], small: ['high', 'max'], long: ['low', 'medium', 'high', 'max', 'persistent'], plain: [] },
   });
   const pick = (...args: Parameters<typeof resolveModelChoice>) => {
     const { model, effort } = resolveModelChoice(...args);
@@ -4328,6 +4328,11 @@ test('the model and effort of a run come from the run, the Point, the settings, 
   assert.deepEqual(pick('codex', codex, settings, { ...point, model: 'default' }), ['big', 'low'], 'an older default is the CLI choice');
   assert.deepEqual(resolveModelChoice('codex', codex, none, null, { model: 'plain' }), { model: 'plain', effort: null, efforts: [] });
   assert.deepEqual(resolveModelChoice('codex', codex, none, null, { model: 'unlisted' }), { model: 'unlisted', effort: 'medium', efforts: null });
+  assert.deepEqual(pick('codex', codex, { defaultModels: { codex: 'long' }, defaultEfforts: { codex: 'persistent' } }), ['long', 'persistent']);
+  assert.deepEqual(pick('codex', codex, { defaultModels: { codex: 'small' }, defaultEfforts: { codex: 'persistent' } }), ['small', 'max'], 'persistent downgrades on models without it');
+  assert.deepEqual(pick('codex', codex, { defaultModels: { codex: 'unlisted' }, defaultEfforts: { codex: 'persistent' } }), ['unlisted', 'xhigh'], 'persistent only where it is known');
+  assert.deepEqual(pick('claude', undefined, { defaultModels: {}, defaultEfforts: { claude: 'persistent' } }), [null, 'max'], 'unknown harness models never receive persistent');
+  assert.deepEqual(pick('codex', { ...codex, currentModel: 'long', currentEffort: 'persistent' }, none), ['long', 'persistent'], 'follows Codex CLI persistent config');
   assert.deepEqual(resolveModelChoice('claude', undefined, none), { model: null, effort: 'high', efforts: null });
 
   const cursor = status('cursor', {
@@ -4352,6 +4357,7 @@ test('the model and effort of a run come from the run, the Point, the settings, 
   assert.deepEqual(effortForAll('xhigh', [codex, cursor, agy, status('dsh', {
     currentModel: 'deep', modelEfforts: { deep: ['off', 'low', 'high', 'max'] },
   })], none), { agy: 'xhigh', claude: 'xhigh', codex: 'high', dsh: 'high' });
+  assert.equal(effortForAll('max', [codex], { defaultModels: { codex: 'long' } }).codex, 'max', 'bulk max never jumps to persistent');
 });
 
 test('effort settings are kept per harness and set all at once', async t => {
@@ -4369,8 +4375,11 @@ test('effort settings are kept per harness and set all at once', async t => {
     { claude: 'medium', codex: 'max', cursor: 'medium', dsh: 'medium' }, 'a cleared harness does not fall back to the last level for all');
   assert.deepEqual((await patch({ defaultEffort: 'xhigh', defaultEfforts: { dsh: 'off' } })).defaultEfforts,
     { agy: 'xhigh', claude: 'xhigh', codex: 'xhigh', cursor: 'xhigh', dsh: 'off' }, 'one named in the same request wins');
+  assert.deepEqual((await patch({ defaultEfforts: { codex: 'persistent' } })).defaultEfforts,
+    { agy: 'xhigh', claude: 'xhigh', codex: 'persistent', cursor: 'xhigh', dsh: 'off' });
   const before = store.getSettings();
   await patch({ defaultEffort: 'off' }, 400);
+  await patch({ defaultEffort: 'persistent' }, 400);
   for (const defaultEfforts of [[], 'low', { codex: 'huge' }, { unknown: 'low' }]) await patch({ defaultHarness: 'agy', defaultEfforts }, 400);
   assert.throws(() => store.updateSettings({ defaultHarness: 'agy', defaultEfforts: { codex: 'huge' as 'low' } }));
   assert.deepEqual(store.getSettings(), before);

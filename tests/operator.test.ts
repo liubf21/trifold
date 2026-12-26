@@ -572,7 +572,7 @@ test('the CLI names the model and effort each harness will use, and sets them fo
   const status = (kind: HarnessKind, more: Partial<HarnessStatus>): HarnessStatus => ({
     kind, available: true, binaryPath: null, version: null, defaultModel: '', defaultEffort: 'none', efforts: [], models: [], ...more });
   t.mock.method(runner(), 'detectHarnesses', async () => [
-    status('codex', { currentModel: 'big', currentEffort: 'medium', modelEfforts: { big: ['low', 'medium', 'high'] } }),
+    status('codex', { currentModel: 'big', currentEffort: 'medium', modelEfforts: { big: ['low', 'medium', 'high'], long: ['low', 'high', 'max', 'persistent'] } }),
     status('cursor', { currentModel: 'auto', modelEfforts: { auto: [], one: ['none', 'low', 'high'] } }),
     status('dsh', { currentModel: 'deep', modelEfforts: { deep: ['off', 'low', 'high', 'max'] } }),
   ]);
@@ -591,14 +591,22 @@ test('the CLI names the model and effort each harness will use, and sets them fo
   assert.deepEqual(one.harnesses.filter((h: { harness: string }) => ['codex', 'cursor'].includes(h.harness))
     .map((h: { model: string; effort: string }) => [h.model, h.effort]), [['big', 'medium'], ['one', 'none']]);
   assert.equal(store.getSettings().defaultEfforts.claude, 'max');
-  for (const value of ['off', 'codex=huge', 'x=low', 'codex=']) assert.equal((await json('settings', '--effort', value)).code, 2, value);
+  for (const value of ['off', 'persistent', 'codex=huge', 'x=low', 'codex=']) assert.equal((await json('settings', '--effort', value)).code, 2, value);
+
+  const persistentSetting = await json('settings', '--model', 'codex=long', '--effort', 'codex=persistent');
+  assert.deepEqual(persistentSetting.harnesses.find((h: { harness: string }) => h.harness === 'codex'),
+    { harness: 'codex', model: 'long', effort: 'persistent', efforts: ['low', 'high', 'max', 'persistent'] });
+  await json('settings', '--model', 'codex=default', '--effort', 'codex=default');
 
   const point = create('A');
   const preview = async (...args: string[]) => { const { code, points: [p] } = await json('run', point, ...args); return [code, p.model, p.effort]; };
   assert.deepEqual(await preview('--effort', 'max'), [3, 'big', 'high'], 'the level it really runs at');
+  assert.deepEqual(await preview('--model', 'long', '--effort', 'persistent'), [3, 'long', 'persistent']);
+  assert.deepEqual(await preview('--effort', 'persistent'), [3, 'big', 'high'], 'downgrades on a model without persistent');
   assert.deepEqual(await preview('--harness', 'dsh', '--effort', 'max'), [3, 'deep', 'max']);
   assert.deepEqual(await preview('--harness', 'cursor', '--effort', 'low'), [3, 'one', 'low']);
   assert.match((await cli(['run', point, '--harness', 'claude'])).stdout, /\[claude, model not known, effort max\]/);
+  assert.equal((await json('edit', point, '--effort', 'persistent')).point.effort, 'persistent');
   assert.equal((await json('edit', point, '--harness', 'dsh', '--effort', 'off')).point.effort, 'off');
   assert.equal((await json('fork', point, '--effort', 'low')).point.effort, 'low');
   assert.equal(store.listRunsForGoal(goalId).length, 0);
