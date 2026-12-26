@@ -9,6 +9,7 @@ import { EffortSelect, ModelSelect, type ModelOverride } from './ModelEffort.tsx
 import { decisionKey, DecisionForm, type AnswerPoint } from './DecisionForm.tsx';
 import { Clamped, PointDecisions } from './PointDecisions.tsx';
 import { diagnostic, EVENT_KIND_LABEL, SOURCE_LABEL, terminalResumeCommand } from '../lib/diagnostics.ts';
+import { findCommitRun, loadPostCommitReply, type PostCommitReply } from '../lib/commit-reply.ts';
 import { displayTasks, goalLabel } from '../lib/starter.ts';
 import { language, tr, type Message } from '../lib/i18n.ts';
 import { memo, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore } from 'react';
@@ -359,6 +360,43 @@ export function PointDrawer({
   const [editingConclusion, setEditingConclusion] = useState(false);
   const [conclusion, sendConclusion, saveConclusion] = useDraft(original.conclusion?.summary ?? '', original.updatedAt);
   const savingConclusion = !!conclusion.saving;
+
+  // An explicit agent_commit records a compact summary and artifacts mid-turn before the worker's
+  // full final reply arrives. Derive that post-commit reply from the committing Run's session log.
+  const commitRun = useMemo(
+    () => findCommitRun(point, runs, liveRunIds),
+    [point, runs, liveRunIds],
+  );
+  const commitReplyKey = commitRun && point.conclusion?.source === 'agent_commit'
+    ? `${point.id}:${commitRun.id}:${point.conclusion.updatedAt}:${point.conclusion.summary}`
+    : '';
+  const [commitReplyState, setCommitReplyState] = useState<{
+    key: string;
+    reply: PostCommitReply | null;
+  }>({ key: '', reply: null });
+
+  useEffect(() => {
+    if (tab !== 'overview' || !commitReplyKey || !commitRun || !point.conclusion || deleting) return;
+    if (commitReplyState.key === commitReplyKey) return;
+    const controller = new AbortController();
+    const committedSummary = point.conclusion.summary;
+    void loadPostCommitReply(
+      fetchPointSession,
+      point.id,
+      commitRun.id,
+      committedSummary,
+      controller.signal,
+    ).then((reply) => {
+      if (!controller.signal.aborted) setCommitReplyState({ key: commitReplyKey, reply });
+    }).catch(() => {
+      // Keep the committed summary and artifacts visible if the session log cannot be read.
+    });
+    return () => {
+      controller.abort();
+    };
+  }, [tab, commitReplyKey, commitRun, point.id, point.conclusion, deleting, commitReplyState.key]);
+
+  const commitReply = commitReplyState.key === commitReplyKey ? commitReplyState.reply : null;
 
   // Upstream / downstream link picker
   const [linkDirection, setLinkDirection] = useState<'upstream' | 'downstream' | null>(null);
@@ -992,6 +1030,15 @@ export function PointDrawer({
             ) : point.conclusion?.summary || point.conclusion?.artifacts.length ? (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                 <ConclusionContent pointId={point.id} conclusion={point.conclusion} />
+                {commitReply && (
+                  <div className="tf-commit-reply">
+                    <div className="tf-commit-reply-head">
+                      <span>{tr('最后一次回复')}</span>
+                      <span className="tf-meta">#{commitReply.index}</span>
+                    </div>
+                    <MarkdownView pointId={point.id} text={commitReply.text} />
+                  </div>
+                )}
               </div>
             ) : (
               <div

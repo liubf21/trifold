@@ -188,6 +188,53 @@ function seed({ store, eventBus }, home) {
       pendingQuestion: { question: 'Proceed?', options: ['Approve'], askedAt: now, runId: prior.id },
     });
   }
+  let commitFinalPointId = null;
+  if (requested.has('commit final reply')) {
+    const commitGoal = store.createGoal({ title: 'Commit reply check', cwd });
+    const commitStep = store.createPoint({
+      goalId: commitGoal.id, taskId: task(commitGoal, 'Delivery').id,
+      title: 'Deploy with structured commit', prompt: 'Deploy service and report verification.', harness: 'agy',
+    }).point;
+    commitFinalPointId = commitStep.id;
+    const commitRun = run(commitStep, 'fixture-commit-reply');
+    const commitSummary = 'Compact commit summary for downstream L0 card.';
+    const commitAt = new Date(Date.parse(commitRun.startedAt) + 50).toISOString();
+    const endedAt = new Date(Date.parse(commitRun.startedAt) + 100).toISOString();
+    const fullReply = [
+      'Full post-commit deployment report opening paragraph.',
+      '',
+      'Detail block: ' + 'verified-section-entry '.repeat(240),
+      '',
+      'Final verified marker: COMMIT_REPLY_TAIL_COMPLETE_5200',
+    ].join('\n');
+    eventBus.appendSessionEvent(commitRun.eventsPath, {
+      timestamp: commitRun.startedAt, kind: 'message', status: 'ok', title: 'Antigravity',
+      text: 'PRE_COMMIT_INTERMEDIATE_CHATTER',
+    });
+    eventBus.appendSessionEvent(commitRun.eventsPath, {
+      timestamp: commitAt, kind: 'graph_op', status: 'ok', title: 'Agent 提交节点结论 (commit)',
+      text: commitSummary,
+    });
+    eventBus.appendSessionEvent(commitRun.eventsPath, {
+      timestamp: endedAt, kind: 'message', status: 'ok', title: 'Antigravity',
+      text: fullReply,
+    });
+    store.updateRun(commitRun.id, { status: 'done', endedAt });
+    // Start as stale so earlier global-inbox recent-completion counts stay untouched; the scenario promotes it to done.
+    store.updatePointRuntime(commitStep.id, {
+      status: 'stale',
+      staleReason: 'Waiting for scenario check',
+      lastRunId: commitRun.id,
+      nativeSessionId: commitRun.nativeSessionId,
+      conclusion: {
+        summary: commitSummary,
+        artifacts: ['src/risk.rs'],
+        highlights: ['Verified rollout'],
+        updatedAt: commitAt,
+        source: 'agent_commit',
+      },
+    });
+  }
   // A worker's question can be answered even while an input is unfinished.
   const askingRun = run(asking, null);
   store.updateRun(askingRun.id, { status: 'done', endedAt: now });
@@ -281,6 +328,7 @@ function seed({ store, eventBus }, home) {
   });
   return {
     target, archive, destination, rich, spawned, interrupted, failed, stale, blocked, gate, session, research, delivery, outsideArchive,
+    commitFinalPointId,
     // The last three Points of the first Task, for splitting it.
     tail: store.listPoints(main.id).filter(p => p.taskId === research.id).slice(-3),
     questionId: store.getGoalGraphSnapshot(main.id, []).points.find(p => p.id === gate.id).questionId,
@@ -5340,6 +5388,42 @@ function createPageChecks(fixture, width, height) {
       await wait(() => !$('.tf-drawer .tf-dot-running-live'), 'worker exit');
       check(!!find('.tf-reply-card[data-role="assistant"]', 'Base case'), 'missing first chunk after worker exit');
     } finally { observer.disconnect(); }
+    await closeDrawer();
+  });
+  scenarios.set('commit final reply', async () => {
+    await fetch(`/api/points/${fixture.commitFinalPointId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: 'done' }),
+    });
+    await goal('Commit reply check');
+    await drawer({ title: 'Deploy with structured commit' });
+    await audit('commit final reply loaded', () =>
+      !!find('.tf-commit-reply', 'COMMIT_REPLY_TAIL_COMPLETE_5200')
+      && !!find('.tf-drawer .tf-file-card', 'risk.rs'));
+    const replyBlock = $('.tf-commit-reply');
+    const text = replyBlock?.textContent ?? '';
+    check(
+      text.includes('最后一次回复')
+      && text.includes('#2')
+      && text.includes('Full post-commit deployment report opening paragraph.')
+      && text.includes('COMMIT_REPLY_TAIL_COMPLETE_5200')
+      && !text.includes('PRE_COMMIT_INTERMEDIATE_CHATTER'),
+      'post-commit final reply must render completely without pre-commit chatter: ' + text.slice(0, 200),
+    );
+    try {
+      choose('.tf-language', 'en');
+      await audit('commit final reply en', () => document.documentElement.lang === 'en' && !!find('.tf-commit-reply-head', 'Final reply'));
+    } finally {
+      choose('.tf-language', 'zh-CN');
+      await wait(() => document.documentElement.lang === 'zh-CN', 'restore zh-CN');
+    }
+    await click('.tf-drawer button', '编辑结论');
+    const editor = $('.tf-drawer section form textarea');
+    setVal(editor, 'Human edited conclusion');
+    await click('.tf-drawer button', '保存结论');
+    await audit('human edit replaces commit final reply', () =>
+      !!find('.tf-drawer .tf-md', 'Human edited conclusion') && !$('.tf-commit-reply'));
     await closeDrawer();
   });
   scenarios.set('move task to another goal', async () => {
