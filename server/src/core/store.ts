@@ -12,6 +12,7 @@ import type {
 import {
   agyModelEffort, AUTO_SPAWNS, CONCURRENCY, FRESH_REASONS, HARNESSES, isAutoSpawnLimit, isBulkEffort, isConcurrencyLimit, isHarness, isReasoningEffort, parseAutoSpawnLimit,
   parseConcurrencyLimit, PERMISSION_MODES, REASONING_EFFORTS, supportsSeparateEffort,
+  validMcpSettings, type McpCatalog, type McpHarness,
   type BulkEffort, type CrossReadRecord, type Edge, type FreshReason, type Goal, type GoalGraphSnapshot, type GoalUsageLedger, type GoalUsageSummary,
   type HarnessKind, type PermissionMode, type Point, type ReasoningEffort, type Run, type StaleCode, type Task, type TrifoldSettings, type UsageSummary,
 } from '../../../shared/types.ts';
@@ -46,7 +47,7 @@ export interface ImportedNativeSessionRef {
 
 const id = (prefix: string) => prefix + '_' + randomBytes(4).toString('hex');
 const now = () => new Date().toISOString();
-const jsonColumns = new Set(['conclusion', 'pendingQuestion', 'decisions', 'answer', 'usage', 'upstreamVersions', 'remote', 'staleCodes']);
+const jsonColumns = new Set(['conclusion', 'pendingQuestion', 'decisions', 'answer', 'usage', 'upstreamVersions', 'remote', 'staleCodes', 'mcpSelection']);
 
 function normalizeStalePatch<T extends { staleReason?: string | null; staleCodes?: StaleCode[] }>(input: T): T {
   if (input.staleCodes !== undefined) {
@@ -262,6 +263,9 @@ export class TrifoldStore implements StoreLike {
         level TEXT NOT NULL CHECK(level IN ('card','index','slice')), query TEXT, createdAt TEXT NOT NULL
       ) STRICT;
       CREATE INDEX IF NOT EXISTS reads_by_caller ON cross_reads(callerPointId);
+      CREATE TABLE IF NOT EXISTS mcp_catalog (
+        harness TEXT PRIMARY KEY, catalog TEXT NOT NULL
+      ) STRICT;
       CREATE TABLE IF NOT EXISTS settings (
         key TEXT PRIMARY KEY, value TEXT NOT NULL, updatedAt TEXT NOT NULL
       ) STRICT;
@@ -336,6 +340,7 @@ export class TrifoldStore implements StoreLike {
     }
     if (runColumns.has('goalVersion')) this.db.exec('ALTER TABLE runs DROP COLUMN goalVersion');
     if (!runColumns.has('effort')) this.db.exec('ALTER TABLE runs ADD COLUMN effort TEXT');
+    if (!runColumns.has('mcpSelection')) this.db.exec('ALTER TABLE runs ADD COLUMN mcpSelection TEXT');
     if (!runColumns.has('answer')) this.db.exec('ALTER TABLE runs ADD COLUMN answer TEXT');
     if (!runColumns.has('sessionStrategy')) {
       this.db.exec('ALTER TABLE runs ADD COLUMN sessionStrategy TEXT');
@@ -558,6 +563,15 @@ export class TrifoldStore implements StoreLike {
     return this.one<T>(`UPDATE ${table} SET ${fields.join(', ')} WHERE id = ? RETURNING *`, ...values, key);
   }
 
+  getMcpCatalog(harness: McpHarness): McpCatalog {
+    const row = this.db.prepare('SELECT catalog FROM mcp_catalog WHERE harness = ?').get(harness);
+    return row ? JSON.parse(String(row.catalog)) : { servers: [], checkedAt: null };
+  }
+
+  saveMcpCatalog(harness: McpHarness, catalog: McpCatalog) {
+    this.db.prepare('INSERT OR REPLACE INTO mcp_catalog VALUES (?, ?)').run(harness, JSON.stringify(catalog));
+  }
+
   getSettings(): TrifoldSettings {
     const rows = this.db.prepare('SELECT key, value FROM settings').all() as { key: string; value: string }[];
     const map = new Map(rows.map(row => [row.key, row.value]));
@@ -593,7 +607,15 @@ export class TrifoldStore implements StoreLike {
       defaultEfforts = legacyEfforts(setEffort, defaultModels.agy);
     }
     const agyOtherEffort = setEffort && !defaultEfforts.agy && agyModelEffort(defaultModels.agy ?? '') ? setEffort : undefined;
-    return { defaultHarness, defaultEffort: setEffort ?? 'high', defaultModels, defaultEfforts, ...(agyOtherEffort && { agyOtherEffort }), permissionMode, maxAutoSpawns, maxConcurrency };
+    let mcpSelection: TrifoldSettings['mcpSelection'];
+    if (map.has('mcpSelection')) {
+      try { mcpSelection = JSON.parse(map.get('mcpSelection')!); } catch { /* Reject below. */ }
+      if (!validMcpSettings(mcpSelection)) throw new Error('Invalid stored mcpSelection');
+    }
+    return {
+      defaultHarness, defaultEffort: setEffort ?? 'high', defaultModels, defaultEfforts, ...(agyOtherEffort && { agyOtherEffort }),
+      ...(mcpSelection && { mcpSelection }), permissionMode, maxAutoSpawns, maxConcurrency,
+    };
   }
 
   updateSettings(input: UpdateSettingsInput & { maxAutoSpawns?: number; maxConcurrency?: number }): TrifoldSettings {
@@ -604,6 +626,15 @@ export class TrifoldStore implements StoreLike {
         INSERT INTO settings (key, value, updatedAt) VALUES (?, ?, ?)
         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updatedAt = excluded.updatedAt
       `);
+      if (input.mcpSelection !== undefined) {
+        if (!validMcpSettings(input.mcpSelection)) throw new Error('Invalid mcpSelection');
+        const next = { ...current.mcpSelection, ...input.mcpSelection };
+        for (const key of ['claude', 'codex'] as const) {
+          const choice = next[key];
+          if (Array.isArray(choice)) next[key] = choice.length ? [...new Set(choice)] : 'none';
+        }
+        upsert.run('mcpSelection', JSON.stringify(next), timestamp);
+      }
       if (input.defaultHarness !== undefined) {
         if (!isHarness(input.defaultHarness)) throw new Error('Invalid defaultHarness');
         upsert.run('defaultHarness', input.defaultHarness, timestamp);
@@ -1039,8 +1070,8 @@ export class TrifoldStore implements StoreLike {
     // Prefer versions used to compile the prompt; otherwise snapshot atomically with the insert.
     return this.one<Run>(`
       INSERT INTO runs (id, pointId, goalId, harness, model, effort, mode, sessionStrategy, freshReason, eventsPath, compiledPrompt, answer,
-                        nativeSessionId, nativeAnchorId, nativeSessionPath, startedAt, pointVersion, upstreamVersions)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                        nativeSessionId, nativeAnchorId, nativeSessionPath, startedAt, mcpSelection, pointVersion, upstreamVersions)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
         coalesce(?, (SELECT version FROM points WHERE id = ?)),
         coalesce(?, (SELECT json_group_object(p.id, p.version)
           FROM edges e JOIN points p ON p.id = e.from_point_id
@@ -1048,7 +1079,7 @@ export class TrifoldStore implements StoreLike {
       ) RETURNING *`, id('r'), input.pointId, input.goalId,
       input.harness, input.model, input.effort ?? null, input.mode, input.sessionStrategy ?? null, input.freshReason ?? null, input.eventsPath, input.compiledPrompt,
       JSON.stringify(input.answer) ?? null,
-      input.nativeSessionId ?? null, input.nativeAnchorId ?? null, input.nativeSessionPath ?? null, now(),
+      input.nativeSessionId ?? null, input.nativeAnchorId ?? null, input.nativeSessionPath ?? null, now(), JSON.stringify(input.mcpSelection) ?? null,
       input.pointVersion ?? null, input.pointId,
       JSON.stringify(input.upstreamVersions) ?? null, input.goalId, input.pointId)!;
   }

@@ -755,14 +755,14 @@ export function runCli(
   bin: string,
   args: string[],
   timeout: number,
-  { input, stdoutOnly, anyExit, probeHome, maxBuffer = 16 * 1024 * 1024 }: {
-    input?: string; stdoutOnly?: boolean; anyExit?: boolean; probeHome?: string; maxBuffer?: number;
+  { cwd = process.cwd(), input, stdoutOnly, anyExit, probeHome, maxBuffer = 16 * 1024 * 1024 }: {
+    cwd?: string; input?: string | ((child: ChildProcess) => void); stdoutOnly?: boolean; anyExit?: boolean; probeHome?: string; maxBuffer?: number;
   } = {},
 ): Promise<string> {
   return new Promise((res, rej) => {
     let launch;
     try {
-      launch = harnessCommand(bin, args, process.cwd());
+      launch = harnessCommand(bin, args, cwd);
     } catch (error) {
       rej(error);
       return;
@@ -785,7 +785,7 @@ export function runCli(
       HOME: probeHome, USERPROFILE: probeHome, CODEX_HOME: probeHome, CLAUDE_CONFIG_DIR: probeHome,
     });
     const child = execFile(launch.file, launch.args, {
-      env,
+      cwd, env,
       windowsVerbatimArguments: launch.windowsVerbatimArguments,
       maxBuffer,
     }, (err, stdout, stderr) => {
@@ -813,7 +813,7 @@ export function runCli(
       }, timeout);
     }
     child.stdin?.on('error', () => { /* The CLI exited before it read its input. */ });
-    if (input === undefined) child.stdin?.end();
+    if (typeof input === 'function') input(child);
     else child.stdin?.end(input);
   });
 }

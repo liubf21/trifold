@@ -8,6 +8,7 @@ type Event = Omit<SessionEvent, 'index'>;
 type Row = Record<string, unknown>;
 interface Frame {
   events: Event[];
+  mcpServers?: string[];
   sessionId?: string;
   /** A new main-thread assistant message supersedes the previous candidate, even without a usable ID. */
   anchorId?: string | null;
@@ -682,6 +683,7 @@ export function parseClaudeStreamLine(line: string, now = new Date().toISOString
       return {
         sessionId: string(row.session_id) || undefined,
         model: string(row.model) || undefined,
+        ...(Array.isArray(row.mcp_servers) && { mcpServers: row.mcp_servers.map(s => string(object(s).name)) }),
         events: [event(now, 'system', 'Claude Code', row.model)],
       };
     case 'assistant': {

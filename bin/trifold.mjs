@@ -62,7 +62,7 @@ const usage = `Usage: trifold [--host <host>] [--port <port>] [--data-dir <dir>]
   fork <pointId> [--title] [--prompt] [--harness] [--model <id|default>] [--effort <level|default>]  Copy a Point with its dependencies
   delete <goalId | taskId | pointId> [--yes]  Show what would be lost, or delete it with --yes
   settings [--model <harness>=<id|default>]... [--effort <level> | <harness>=<level|default>]... [--default-harness <kind>] [--max-auto-spawns N]
-           [--max-concurrency N]
+           [--max-concurrency N] [--mcp <claude|codex>=<all|none|service-id>]...
   graph [--goal <id>]
   read-session <pointId> [--level card|index|slice] [--from 0] [--limit 30] [--query '...']
                          [--max-chars N] [--event-index N] [--include-raw]

@@ -10,6 +10,8 @@ import type {
   PreviousPlan,
   HarnessKind,
   HarnessStatus,
+  McpHarness,
+  McpCatalog,
   NativeSessionSummary,
   OrganizeSessionItem,
   OrganizeSessionsPlan,
@@ -144,6 +146,7 @@ export interface CreateRunInput {
   effort?: ReasoningEffort | null;
   mode: 'fresh' | 'resume';
   sessionStrategy?: Run['sessionStrategy'];
+  mcpSelection?: Run['mcpSelection'];
   freshReason?: Run['freshReason'];
   eventsPath: string;
   compiledPrompt: string;
@@ -186,6 +189,7 @@ export interface EventBusLike {
 }
 
 export interface UpdateSettingsInput {
+  mcpSelection?: TrifoldSettings['mcpSelection'];
   defaultHarness?: HarnessKind;
   /** Sets the harnesses that older versions gave this level. The API sets every harness. */
   defaultEffort?: BulkEffort;
@@ -203,6 +207,7 @@ export interface StoreLike {
   close(): void;
   reconcileOrphanedRuns(): string[];
   getSettings(): TrifoldSettings;
+  getMcpCatalog(harness: McpHarness): McpCatalog;
   updateSettings(input: UpdateSettingsInput): TrifoldSettings;
 
   listGoals(): Goal[];

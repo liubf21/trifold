@@ -13,7 +13,7 @@ import type {
   MoveTaskInput, UpdateGoalInput, UpdatePointInput, UpdateTaskInput,
 } from '../../../shared/interfaces.ts';
 import {
-  ATTACHMENT_NAME, COMMIT_GRAPH_OP_TITLE, IMAGE_FORMATS, MAX_IMAGE_BYTES, AUTO_SPAWNS, CONCURRENCY, EFFORT_LEVELS, HARNESSES, isAutoSpawnLimit, isBulkEffort, isConcurrencyLimit, isHarness, isReasoningEffort, isStaleCode, PERMISSION_MODES, POINT_STATUSES, REASONING_EFFORTS, SESSION_EVENT_KINDS,
+  validMcpSettings, ATTACHMENT_NAME, COMMIT_GRAPH_OP_TITLE, IMAGE_FORMATS, MAX_IMAGE_BYTES, AUTO_SPAWNS, CONCURRENCY, EFFORT_LEVELS, HARNESSES, isAutoSpawnLimit, isBulkEffort, isConcurrencyLimit, isHarness, isReasoningEffort, isStaleCode, PERMISSION_MODES, POINT_STATUSES, REASONING_EFFORTS, SESSION_EVENT_KINDS,
   type Edge, type GraphPatchOp, type Point, type PointConclusion, type PreviousPlan, type PointQuestion, type GoalRemoteConfig, type HarnessKind, type OrganizedGoalDraft, type PointStatus, type ReasoningEffort,
   type Run, type SessionEvent, type SessionEventKind, type SshHostEntry, type SshTestResult, type StaleCode,
 } from '../../../shared/types.ts';
@@ -38,6 +38,7 @@ import {
   ensureActiveTask, InvalidPointEffortError, InvalidEdgeEndpointError, InvalidRemoteConfigError, InvalidTargetTaskError, PointRunConflictError, TargetGoalNotFoundError,
   type TrifoldStore,
 } from '../core/store.ts';
+import { readMcpServices } from '../harnesses/mcp-selection.ts';
 import { cachedAgyAcpForkSupport, checkAgyAcpFork } from '../harnesses/detect.ts';
 import {
   anchorForkSupport, type HarnessRunner, InvalidNativeSessionError, nativeReference, nativeSessionKey, preparePointAnchorFork,
@@ -233,7 +234,7 @@ async function defaultRevealFile(resolvedPath: string, info: { isDirectory: bool
 }
 
 interface RouterDeps {
-  store: TransactionalStore & Pick<TrifoldStore, 'getGoalUsage' | 'listImportedNativeSessionRefs'>;
+  store: TransactionalStore & Pick<TrifoldStore, 'getGoalUsage' | 'listImportedNativeSessionRefs' | 'saveMcpCatalog'>;
   eventBus: EventBusLike & {
     subscribe(goalId: string | null, res: http.ServerResponse): () => void;
   };
@@ -766,6 +767,7 @@ function pointSummary({ id, taskId, title, status, harness, model, effort }: Poi
 
 export function createRequestHandler(deps: RouterDeps): http.RequestListener {
   const { store, eventBus, runner, staticDir } = deps;
+  const refreshing = new Map<string, Promise<void>>();
   const attachments = path.join(store.dataDir, 'attachments');
   // The UI submits a batch with its Point write. Abandoned requests expire without deleting shared files.
   const batches = new Map<string, { files: Map<string, string>; timer: NodeJS.Timeout }>();
@@ -934,6 +936,28 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
         return;
       }
 
+      if (method === 'GET' && pathname === '/api/mcp-servers') {
+        const harness = url.searchParams.get('harness');
+        if (harness !== 'claude' && harness !== 'codex') return sendError(res, 400, 'Expected claude or codex');
+        if (url.searchParams.get('refresh') === 'true') {
+          if (!refreshing.has(harness)) {
+            const before = store.getMcpCatalog(harness);
+            refreshing.set(harness, readMcpServices(harness).then(servers => {
+              const selection = store.getSettings().mcpSelection?.[harness];
+              for (const old of before.servers) {
+                if (Array.isArray(selection) && selection.includes(old.id) && !servers.some(s => s.id === old.id)) {
+                  servers.push({ ...old, connected: false });
+                }
+              }
+              store.saveMcpCatalog(harness, { servers, checkedAt: new Date().toISOString() });
+            }, error => store.saveMcpCatalog(harness, { ...before, error: error.message }))
+              .finally(() => refreshing.delete(harness)));
+          }
+          await refreshing.get(harness);
+        }
+        return sendJson(res, 200, store.getMcpCatalog(harness));
+      }
+
       // GET /api/settings
       if (method === 'GET' && pathname === '/api/settings') {
         sendJson(res, 200, { settings: store.getSettings() });
@@ -943,6 +967,9 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
       // PATCH /api/settings
       if (method === 'PATCH' && pathname === '/api/settings') {
         const body = await readJsonBody<Parameters<TrifoldStore['updateSettings']>[0]>(req);
+        if (body.mcpSelection !== undefined && !validMcpSettings(body.mcpSelection)) {
+          return sendError(res, 400, 'Invalid mcpSelection. Use claude or codex with all, none or an array of service IDs.');
+        }
         validateAutoSpawnLimit(body.maxAutoSpawns);
         validateConcurrencyLimit(body.maxConcurrency);
         if (body.defaultHarness !== undefined && !isHarness(body.defaultHarness)) {
@@ -2018,6 +2045,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             allPoints: store.listPoints(existing.goalId),
             edges: store.listEdges(existing.goalId),
             previousRuns: store.listRunsForPoint(pointId),
+            mcpSettings: store.getSettings().mcpSelection, runsForPoint: (id: string) => store.listRunsForPoint(id),
             apiUrl: deps.apiUrl ?? 'http://127.0.0.1:4319',
             cliPath: deps.cliPath ?? path.resolve(import.meta.dirname, '../../../bin/trifold.mjs'),
             harness,

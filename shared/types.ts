@@ -36,7 +36,32 @@ export const CURSOR_AUTO = 'auto';
 export const PERMISSION_MODES = ['workspace-write', 'full-access'] as const;
 export type PermissionMode = (typeof PERMISSION_MODES)[number];
 
+export type McpHarness = 'claude' | 'codex';
+export type McpSelection = 'all' | 'none' | string[];
+export interface McpService {
+  id: string;
+  name: string;
+  type: 'server' | 'plugin' | 'connector';
+  connected: boolean;
+}
+export interface McpCatalog {
+  servers: McpService[];
+  checkedAt: string | null;
+  error?: string;
+}
+
+export function validMcpSelection(value: unknown): value is McpSelection {
+  return value === 'all' || value === 'none' || (Array.isArray(value) &&
+    value.every(id => typeof id === 'string' && /^[\w:%.-]+$/.test(id)));
+}
+
+export function validMcpSettings(value: unknown): value is NonNullable<TrifoldSettings['mcpSelection']> {
+  return !!value && typeof value === 'object' && !Array.isArray(value) && Object.entries(value).every(
+    ([key, choice]) => (key === 'claude' || key === 'codex') && validMcpSelection(choice));
+}
+
 export interface TrifoldSettings {
+  mcpSelection?: Partial<Record<McpHarness, McpSelection>>;
   defaultHarness: HarnessKind;
   /** The last level set for all harnesses at once. Older versions read it; what a run uses is in `defaultEfforts`. */
   defaultEffort: BulkEffort;
@@ -312,6 +337,8 @@ export interface Run {
   mode: 'fresh' | 'resume';
   /** Strategy used at launch; unknown for legacy runs and native imports. */
   sessionStrategy?: SessionStrategy | null;
+  /** Absent on legacy sessions, which keep all services. */
+  mcpSelection?: McpSelection | null;
   /** Structured cause when sessionStrategy is fresh; null for non-fresh runs or legacy records. */
   freshReason?: FreshReason | null;
   status: RunStatus;
@@ -691,6 +718,8 @@ export interface PointContextPlan {
   harness: HarnessKind;
   requestedMode: 'auto' | 'fresh' | 'resume';
   sessionStrategy: SessionStrategy;
+  mcpSelection?: McpSelection;
+  mcpSelectionChanged?: boolean;
   freshReason: FreshReason | null;
   fallbackReason: string | null;
   inheritFromPointId: string | null;

@@ -10,7 +10,7 @@ import type { EventBusLike, HarnessRunnerLike, ImportGranularity, UpdatePointRun
 import { agyModelEffort, archivedTaskIds, EFFORT_LEVELS, HARNESSES, HARNESS_NAMES, isHarness, isReasoningEffort, resolveModelChoice } from '../../../shared/types.ts';
 import type {
   CommitOrganizedGoalsResult, Edge, Goal, GoalRemoteConfig, GraphPatchOp, HarnessKind, NativeSessionSummary, OrganizeSessionItem,
-  Point, PointConclusion, PointQuestion, ReasoningEffort, Run, RunUsage, SessionEvent, TrifoldSettings,
+  McpCatalog, Point, PointConclusion, PointQuestion, ReasoningEffort, Run, RunUsage, SessionEvent, TrifoldSettings,
 } from '../../../shared/types.ts';
 import { autoResumeCount, expandAttachments, planPointContext, sliceSuffix } from '../core/context-compiler.ts';
 import { newEventsPath, removeRunEvents } from '../core/events.ts';
@@ -40,6 +40,7 @@ import {
   type ParsedNativeTurn, type CumulativeTokenCounts,
 } from './parsers.ts';
 import { readRemoteSession, RemoteSessionChangedError } from './remote-sessions.ts';
+import { prepareMcp, type McpLaunch } from './mcp-selection.ts';
 import { sameGoalRemote, testSshWorkspace } from './ssh.ts';
 
 // Probes must finish before claiming a Point, never during a transaction. An
@@ -112,6 +113,9 @@ type Invocation = {
   onEvent?: (event: Event) => void;
   onDelta?: (text: string) => void;
   settings: TrifoldSettings;
+  mcpSelection?: Run['mcpSelection'];
+  mcp?: McpLaunch;
+  claudeCatalog?: () => McpCatalog;
   dataDir: string;
 };
 
@@ -127,11 +131,12 @@ const CLAUDE_SANDBOX = {
   permissions: { blockWritesOutsideWorkingDirectories: true },
 };
 
-function claudeSettings(planning: boolean, { permissionMode }: TrifoldSettings): string[] {
+function claudeSettings(planning: boolean, { permissionMode }: TrifoldSettings, mcp?: McpLaunch): string[] {
   const settings = {
     // A plan is only a preview, so project hooks must not act on the workspace.
     ...(planning && { disableAllHooks: true }),
     ...(!planning && permissionMode !== 'full-access' && CLAUDE_SANDBOX),
+    ...mcp?.claudeSettings,
   };
   return Object.keys(settings).length ? ['--settings', JSON.stringify(settings)] : [];
 }
@@ -177,7 +182,7 @@ async function cliProbe(
 
 function forkCodexSessionAt(bin: string, args: Invocation, env: NodeJS.ProcessEnv, threadId: string, lastTurnId: string) {
   return forkSession(bin, args, env, threadId, {
-    flags: ['app-server', '--stdio'], name: 'Codex app-server', method: 'thread/fork',
+    flags: ['app-server', '--stdio', ...(args.mcp?.flags ?? [])], name: 'Codex app-server', method: 'thread/fork',
     initialize: { clientInfo: ACP_CLIENT_INFO, capabilities: {} },
     params: { threadId, lastTurnId, excludeTurns: true },
   });
@@ -307,13 +312,15 @@ async function forkSession(
 }
 
 async function claudeWriteGrants(bin: string, args: Invocation, env: NodeJS.ProcessEnv): Promise<string[]> {
-  const error = claudeSandboxError(await cliProbe(bin, args, env, ['--version']));
+  // Restricted launches already checked an exact sandbox-capable version.
+  const error = !args.mcp && claudeSandboxError(await cliProbe(bin, args, env, ['--version']));
   if (error) throw new Error(error + ' Update Claude Code before running this Point.');
   // --settings cannot remove grants merged from other settings files.
   const output = await cliProbe(bin, args, env, [
     '-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose',
     '--no-session-persistence', '--permission-mode', 'bypassPermissions',
-    '--settings', JSON.stringify({ ...CLAUDE_SANDBOX, disableAllHooks: true }),
+    ...(args.mcp?.flags ?? []),
+    '--settings', JSON.stringify({ ...CLAUDE_SANDBOX, disableAllHooks: true, ...args.mcp?.claudeSettings }),
   ], '{"type":"control_request","request_id":"settings","request":{"subtype":"get_settings"}}\n');
   let effective;
   try {
@@ -536,7 +543,7 @@ function command(args: Invocation, plain: boolean, noEphemeral = false) {
     return ['-p', '--output-format', 'stream-json', '--verbose', ...(model ? ['--model', model] : []), ...(effort ? ['--effort', effort] : []),
       ...(planning ? ['--tools', '', '--strict-mcp-config', '--disable-slash-commands', '--no-session-persistence']
         : ['--include-partial-messages', '--permission-mode', 'bypassPermissions']),
-      ...claudeSettings(Boolean(planning), settings),
+      ...(args.mcp?.flags ?? []), ...claudeSettings(Boolean(planning), settings, args.mcp),
       ...(sessionId ? ['--resume', sessionId] : []), ...(forkId ? ['--fork-session'] : []),
       ...(forkId && args.forkAnchorId ? ['--resume-session-at', args.forkAnchorId] : [])];
   }
@@ -552,6 +559,7 @@ function command(args: Invocation, plain: boolean, noEphemeral = false) {
       '-c', 'sandbox_workspace_write.writable_roots=[]',
       ...effortArgs,
     ];
+  if (args.mcp) approval.push(...args.mcp.flags);
   if (forkId) return ['exec', 'fork', ...modelArgs, ...approval, '--skip-git-repo-check', ...(plain ? [] : ['--json']), forkId, '-'];
   if (resumeId) return ['exec', 'resume', ...modelArgs, ...approval, '--skip-git-repo-check', ...(plain ? [] : ['--json']), resumeId, '-'];
   return ['exec', ...modelArgs, ...approval,
@@ -665,6 +673,21 @@ function stream(args: Invocation, markFirstEvent: () => void) {
 
   function line(value: string) {
     const frame = streamParsers[args.harness](value);
+    const mcp = args.mcp;
+    if (mcp) {
+      // Configuration diagnostics can echo overrides, including disabled names.
+      const diagnostic = (text: string) => /mcp|connector|https?:\/\//i.test(text) ? 'MCP diagnostic withheld' : text;
+      if (frame.failure) frame.failure = diagnostic(frame.failure);
+      for (const event of frame.events) {
+        if (event.kind === 'error' || event.title === 'Codex notice') event.text = diagnostic(event.text);
+      }
+    }
+    if (mcp && frame.mcpServers) {
+      if (frame.mcpServers.some(name => !mcp.names.includes(name))) {
+        throw new Error('Claude reported an unexpected MCP service. Stopping this run.');
+      }
+      recordMcp(args, frame.mcpServers);
+    }
     if (args.forkAnchorId && frame.sessionId && (!/^\w[\w-]*$/.test(frame.sessionId) ||
         frame.sessionId === args.forkId || (args.resumeId && frame.sessionId !== args.resumeId) ||
         (sessionId && frame.sessionId !== sessionId))) {
@@ -830,6 +853,11 @@ export function workerExited(run: Pick<Run, 'pid' | 'startedAt'>): boolean {
   }
 }
 
+function recordMcp(args: Invocation, enabled: string[]) {
+  args.onEvent?.({ timestamp: now(), kind: 'system', title: 'MCP & connectors',
+    text: JSON.stringify({ selection: args.mcpSelection, enabled }) });
+}
+
 async function execute(
   args: Invocation,
   retry: { start?: number; plain?: boolean; noEphemeral?: boolean } = {},
@@ -868,6 +896,14 @@ async function execute(
     const error = dshVersionError(await cliProbe(bin, args, env, ['--version']));
     if (error) throw new Error(error);
   }
+  const selection = args.mcpSelection;
+  if (selection && selection !== 'all' && (harness === 'claude' || harness === 'codex')) {
+    const probeEnv = { ...env };
+    for (const key of Object.keys(probeEnv)) if (key.startsWith('TRIFOLD_')) delete probeEnv[key];
+    const mcp = await prepareMcp(harness, selection, cwd, flags => cliProbe(bin, args, probeEnv, flags), args.claudeCatalog);
+    args = { ...args, mcp };
+    if (harness === 'codex') recordMcp(args, mcp.names);
+  }
   if (limitClaude) {
     const grants = await claudeWriteGrants(bin, args, env);
     if (grants.length) {
@@ -877,7 +913,10 @@ async function execute(
   }
   let launchArgs = args;
   if (args.forkId && args.forkAnchorId && harness === 'codex') {
-    const forkedId = await forkCodexSessionAt(bin, args, env, args.forkId, args.forkAnchorId);
+    const forkedId = await forkCodexSessionAt(bin, args, env, args.forkId, args.forkAnchorId).catch(error => {
+      if (args.mcp) throw new Error('Codex anchor fork failed with MCP selection');
+      throw error;
+    });
     const path = findCodexSessionFile(forkedId);
     if (!path || codexRolloutId(path) !== forkedId) throw new Error('Missing or mismatched Codex fork rollout');
     const baseline = readCodexForkBaseline(path, forkedId, args.forkAnchorId, findCodexSessionFile);
@@ -972,6 +1011,10 @@ async function execute(
   if (code && harness === 'codex' && args.planning && !noEphemeral && !failure && !seen &&
       /(?:unexpected|unknown|unrecognized|unsupported)[^\n]*--ephemeral\b|--ephemeral\b[^\n]*not supported/i.test(stderr)) {
     return execute(args, { start, plain, noEphemeral: true });
+  }
+  // A CLI can print blocked services and their transports even on success.
+  if (args.mcp) {
+    stderr = !/mcp|connector/i.test(stderr) && isTransientFailure(stderr) ? 'Temporary transport failure or rate limit' : '';
   }
   if (plain && output.trim()) {
     result.message = output.trim();
@@ -1204,8 +1247,10 @@ export class HarnessRunner implements HarnessRunnerLike {
     if (goal.remote && goal.cwd === join(store.dataDir, 'remote-workspaces', goal.id)) {
       mkdirSync(goal.cwd, { recursive: true });
     }
+    const settings = store.getSettings();
     const compilePlan = (target: Point) => planPointContext({
       goal, task, point: target, allPoints: store.listPoints(goalId), edges: store.listEdges(goalId),
+      mcpSettings: settings.mcpSelection, runsForPoint: id => store.listRunsForPoint(id),
       previousRuns: store.listRunsForPoint(pointId), apiUrl, cliPath, harness, mode, inheritFromPointId, inheritStrategy, extraInstruction,
       ...anchorForkSupport(harness),
       agyForkSupported: harness === 'agy' ? (agyForkSupported ?? cachedAgyAcpForkSupport()) : null,
@@ -1230,7 +1275,6 @@ export class HarnessRunner implements HarnessRunnerLike {
     }
     const decision = applyAnswer?.();
     const point = decision?.point ?? current;
-    const settings = store.getSettings();
     const { model, effort } = resolveModelChoice(harness, lastHarnessModels(harness), settings, point, args);
     const plan = applyAnswer ? compilePlan(point) : preview;
     const { compiledPrompt, sessionStrategy, inheritNativeSessionId: inheritedId } = plan;
@@ -1256,7 +1300,7 @@ export class HarnessRunner implements HarnessRunnerLike {
     this.resumeTimers.delete(pointId);
     let run = store.createRun({
       goalId, pointId, mode: persistedMode, sessionStrategy, freshReason: plan.freshReason, harness, model: model ?? 'default', effort, compiledPrompt, eventsPath: newEventsPath(store.runsDir),
-      answer: decision?.answer,
+      mcpSelection: plan.mcpSelection, answer: decision?.answer,
       pointVersion: point.version,
       upstreamVersions: Object.fromEntries(plan.upstreams.map(u => [u.pointId, u.version])),
       nativeSessionId: initialNativeId, nativeSessionPath: initialNativeId ? point.nativeSessionPath : null,
@@ -1295,7 +1339,9 @@ export class HarnessRunner implements HarnessRunnerLike {
     let liveText = '', liveTimer: NodeJS.Timeout | undefined;
     const clearLive = () => { clearTimeout(liveTimer); liveTimer = undefined; liveText = ''; };
     const execution = execute({
-      harness, model, effort, settings, dataDir: store.dataDir, prompt: expandAttachments(compiledPrompt, join(store.dataDir, 'attachments'), !!goal.remote),
+      harness, model, effort, settings, mcpSelection: plan.mcpSelection, dataDir: store.dataDir,
+      claudeCatalog: () => store.getMcpCatalog('claude'),
+      prompt: expandAttachments(compiledPrompt, join(store.dataDir, 'attachments'), !!goal.remote),
       resumeId: resumeId ?? undefined,
       forkId: forkId ?? undefined, forkAnchorId,
       onCodexFork: counts => { baseline = counts; },
@@ -1906,6 +1952,7 @@ export class HarnessRunner implements HarnessRunnerLike {
           child.once('close', () => { this.plannerProcesses.delete(child); signal?.removeEventListener('abort', cancel); });
           if (this.shutdownPromise || signal?.aborted) terminate(child, 'SIGKILL');
         },
+        mcpSelection: harness === 'codex' ? settings.mcpSelection?.codex : undefined,
         model: choice.model, effort: choice.effort, settings, dataDir: this.options.store.dataDir,
       });
       if (signal?.aborted) throw new Error('Planner cancelled');
