@@ -1,5 +1,5 @@
 import { once } from 'node:events';
-import { mkdirSync, realpathSync } from 'node:fs';
+import { mkdirSync, readlinkSync, statSync } from 'node:fs';
 import http from 'node:http';
 import { isIPv6 } from 'node:net';
 import { homedir } from 'node:os';
@@ -34,21 +34,43 @@ type ServerOptions = {
   revealFile?: (resolvedPath: string, info: { isDirectory: boolean }) => Promise<void>;
 };
 
+/**
+ * Names the directory a path leads to, equal for every path that leads there. The part that exists is named by its
+ * file ID, so links, letter case and mounts do not matter. The rest is named by text: nothing tells yet whether case
+ * matters there, so it never does. Throws when the path cannot be followed, for example through a loop of links.
+ */
+function directoryIdentity(dir: string): string {
+  const found = unlessMissing(() => statSync(dir, { bigint: true }));
+  if (found) return `${found.dev}:${found.ino}`;
+  const parent = path.dirname(dir), name = path.basename(dir);
+  if (parent === dir || name === '..') throw new Error(`Cannot tell which directory ${dir} is`);
+  if (name === '.') return directoryIdentity(parent);
+  // Not path.join: it would drop "link/.." from a target, while the system follows the link first.
+  const target = unlessMissing(() => readlinkSync(parent + path.sep + name));
+  if (target !== undefined) return directoryIdentity(path.isAbsolute(target) ? target : parent + path.sep + target);
+  return `${directoryIdentity(parent)}/${name.normalize('NFD').toUpperCase().normalize('NFC')}`;
+}
+
+function unlessMissing<T>(read: () => T): T | undefined {
+  try { return read(); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw error;
+  }
+}
+
 /** A server started inside a worker must not open the store its parent server most likely uses. */
 function refuseDefaultStoreInWorker(dataDir?: string) {
   if (!process.env.TRIFOLD_RUN_ID) return;
-  // A link or another letter case can name the same directory. While it does not exist, nothing tells whether case
-  // matters there, so case never does.
-  const real = (dir: string): string => {
-    const full = path.resolve(dir), parent = path.dirname(full);
-    try { return realpathSync.native(full); }
-    catch { return parent === full ? full : path.join(real(parent), path.basename(full)); }
-  };
   const defaultDir = path.join(homedir(), '.trifold');
   const chosen = dataDir ?? (process.env.TRIFOLD_DATA_DIR || defaultDir);
-  if (real(chosen).toLowerCase() !== real(defaultDir).toLowerCase()) return;
-  throw new Error('Refusing to open the default data directory (~/.trifold) from inside a Trifold worker (TRIFOLD_RUN_ID is set). ' +
-    'Pass a separate --data-dir or set TRIFOLD_DATA_DIR.');
+  const hint = 'from inside a Trifold worker (TRIFOLD_RUN_ID is set). Pass a separate --data-dir or set TRIFOLD_DATA_DIR.';
+  let same: boolean;
+  try { same = directoryIdentity(path.resolve(chosen)) === directoryIdentity(path.resolve(defaultDir)); }
+  catch (cause) {
+    throw new Error(`Refusing to open ${chosen}: cannot tell whether it is the default data directory (~/.trifold), which is off limits ${hint}`, { cause });
+  }
+  if (same) throw new Error(`Refusing to open the default data directory (~/.trifold) ${hint}`);
 }
 
 export function startServer(options: ServerOptions = {}) {
