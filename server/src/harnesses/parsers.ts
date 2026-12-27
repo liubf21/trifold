@@ -325,6 +325,14 @@ export interface RolloutUsageSnapshot {
 }
 
 function* codexTailWindows(filePath: string) {
+  if (filePath.endsWith('.zst')) {
+    try {
+      yield { lines: readTranscriptText(filePath).split('\n'), start: 0 };
+    } catch (error) {
+      console.warn('Cannot read compressed Codex rollout', error);
+    }
+    return;
+  }
   const fd = openSession(filePath);
   if (fd === null) return;
   try {
@@ -362,7 +370,6 @@ function codexUsageSnapshot(info: Row): RolloutUsageSnapshot | null {
 }
 
 export function readCodexRolloutUsage(filePath: string): RolloutUsageSnapshot | null {
-  if (filePath.endsWith('.zst')) return null;
   for (const { lines } of codexTailWindows(filePath)) {
     for (let i = lines.length - 1; i >= 0; i--) {
       if (!lines[i].includes('total_token_usage')) continue;
@@ -402,10 +409,7 @@ export function readCodexForkBaseline(
 }
 
 export function readCodexLastCompletedTurnId(filePath: string): string | null {
-  const windows = filePath.endsWith('.zst')
-    ? [{ lines: readTranscriptText(filePath).split('\n'), start: 0 }]
-    : codexTailWindows(filePath);
-  for (const { lines, start } of windows) {
+  for (const { lines, start } of codexTailWindows(filePath)) {
     const records = codexRecords(true);
     let last: string | undefined;
     let inTurn = !start;
