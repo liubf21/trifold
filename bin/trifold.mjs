@@ -79,6 +79,8 @@ const usage = `Usage: trifold [--host <host>] [--port <port>] [--data-dir <dir>]
 function commandUsage(command) {
   // serve takes the top-level options, which are described across the first entries.
   if (command === 'serve') return usage;
+  // Parameter names (taskId) and prose (Start) in the usage are not commands.
+  if (!/^[a-z-]+$/.test(command)) return null;
   const entries = usage.split(/\n(?=  \S)/).filter(entry => entry.split(/^  | \| /m).some(part => part.split(/\s/)[0] === command));
   return entries.length ? ['Usage: trifold <command>', ...entries].join('\n') : null;
 }
@@ -296,7 +298,8 @@ function openBrowser(url) {
 
 async function main([command, ...argv]) {
   if (['--help', '-h', 'help'].includes(command)) return console.log(usage);
-  if (argv.includes('--help') || argv.includes('-h')) {
+  const terminator = argv.indexOf('--');
+  if (argv.some((arg, i) => ['--help', '-h'].includes(arg) && (terminator < 0 || i < terminator))) {
     const help = commandUsage(command);
     if (help) return console.log(help);
   }

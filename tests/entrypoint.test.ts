@@ -114,6 +114,29 @@ test('subcommand help shows only its own entries, also as -h and for a worker', 
   assert.match(unknown.stderr, /Usage: trifold/);
 });
 
+test('--help on a word that is only a parameter or description in the usage is an unknown command', () => {
+  for (const word of ['taskId', 'pointId>', 'Start', '']) {
+    const result = spawnSync(process.execPath, [join(import.meta.dirname, '../bin/trifold.mjs'), word, '--help'], {
+      env: { ...process.env, TRIFOLD_API_URL: 'invalid' }, encoding: 'utf8', timeout: 10000,
+    });
+    assert.equal(result.status, 1, word);
+    assert.equal(result.stdout, '', word);
+    assert.match(result.stderr, /Usage: trifold \[--host/, word);
+  }
+});
+
+test('--help after -- is an ordinary argument', () => {
+  const run = (...args: string[]) => spawnSync(process.execPath, [join(import.meta.dirname, '../bin/trifold.mjs'), ...args], {
+    env: { ...process.env, TRIFOLD_API_URL: 'invalid' }, encoding: 'utf8', timeout: 10000,
+  });
+  for (const flag of ['--help', '-h']) {
+    const result = run('commit', '--', flag);
+    assert.equal(result.status, 1, flag);
+    assert.equal(result.stdout, '', flag);
+  }
+  assert.equal(run('commit', '--help', '--').status, 0);
+});
+
 test('serve --watch drains workers and planners, resumes only deferred Goals and survives bad edits',
   { timeout: 30000 }, async t => {
     const { cwd, env } = fixture(t);
