@@ -140,7 +140,7 @@ function slicePrefix(value: string, limit: number): string {
   return value.slice(0, limit).replace(/[\uD800-\uDBFF]$/, '');
 }
 
-function sliceSuffix(value: string, limit: number): string {
+export function sliceSuffix(value: string, limit: number): string {
   return value.slice(-limit).replace(/^[\uDC00-\uDFFF]/, '');
 }
 

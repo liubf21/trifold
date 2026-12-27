@@ -149,3 +149,7 @@ test('graph tree fold labels exist in English dictionary', () => {
     assert.ok(dict[key], `missing English translation for ${key}`);
   }
 });
+
+test('post-commit final reply label exists in English dictionary', () => {
+  assert.equal(dict['最后一次回复'], 'Final reply');
+});

@@ -175,7 +175,9 @@ export interface PointQuestion {
   question: string;
   options: string[];
   askedAt: string;
-  /** Set by ask-human. Manual questions have no asking Run. */
+  /** A candidate result awaiting acceptance. The two options mean accept and continue, in that order. */
+  unconfirmedReply?: string;
+  /** Manual questions have no asking Run. */
   runId?: string | null;
   /** Both are set once a person decides on a Point that no worker ran. The question is kept so it can be asked again. */
   answeredAt?: string;
@@ -348,6 +350,9 @@ export const SESSION_EVENT_KINDS = [
 ] as const;
 
 export type SessionEventKind = (typeof SESSION_EVENT_KINDS)[number];
+
+/** Canonical graph_op title emitted by POST /api/points/:id/agent/commit. */
+export const COMMIT_GRAPH_OP_TITLE = 'Agent 提交节点结论 (commit)';
 
 export interface SessionEvent {
   index: number;
