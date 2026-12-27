@@ -4,14 +4,16 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { SQLInputValue, SQLOutputValue } from 'node:sqlite';
-import { isActiveHumanGate } from '../../../shared/human-gate.ts';
+import {
+  buildOutgoingAdjacency, directInputPoints, downstreamPointIds, selectGlobalInboxCandidates, selectGlobalInboxPoints,
+} from '../../../shared/global-inbox.ts';
 import type {
   CreateGoalInput, CreatePointInput, CreateRunInput, CreateTaskInput, MovePointInput, MovePointResult,
   MoveTaskInput, MoveTaskResult, StoreLike,
   UpdateGoalInput, UpdatePointInput, UpdatePointRuntimeInput, UpdateRunInput, UpdateSettingsInput,
 } from '../../../shared/interfaces.ts';
 import {
-  agyModelEffort, archivedTaskIds, AUTO_SPAWNS, CONCURRENCY, FRESH_REASONS, HARNESSES, isAutoSpawnLimit, isBulkEffort, isConcurrencyLimit, isHarness, isReasoningEffort, parseAutoSpawnLimit,
+  agyModelEffort, AUTO_SPAWNS, CONCURRENCY, FRESH_REASONS, HARNESSES, isAutoSpawnLimit, isBulkEffort, isConcurrencyLimit, isHarness, isReasoningEffort, parseAutoSpawnLimit,
   parseConcurrencyLimit, PERMISSION_MODES, REASONING_EFFORTS, supportsSeparateEffort,
   type BulkEffort, type CrossReadRecord, type Edge, type FreshReason, type GlobalInboxResponse, type Goal, type GoalGraphSnapshot, type GoalInboxSummary, type GoalUsageLedger, type GoalUsageSummary,
   type HarnessKind, type InboxItemSummary, type InboxRunSummary, type PermissionMode, type Point, type ReasoningEffort, type Run, type RunSummary, type StaleCode, type Task, type TrifoldSettings, type UsageSummary,
@@ -94,15 +96,6 @@ function hydrate<T>(row: Record<string, SQLOutputValue>): T {
 
 const edgeFields = 'id, goal_id AS goalId, from_point_id AS fromPointId, to_point_id AS toPointId, created_at AS createdAt';
 const runSummaryFields = 'id, pointId, pointVersion, upstreamVersions, goalId, harness, model, effort, mode, sessionStrategy, freshReason, status, pid, nativeSessionId, nativeAnchorId, nativeSessionPath, eventsPath, answer, error, usage, startedAt, endedAt';
-const INBOX_RECENT_DONE_WINDOW_MS = 2 * 60 * 60 * 1000;
-const INBOX_RANK: Record<Point['status'], number> = {
-  needs_human: 0,
-  failed: 1,
-  running: 2,
-  done: 3,
-  stale: 4,
-  pending: 5,
-};
 
 const crossReadQuery = `
   SELECT cr.*, target.title AS targetTitle FROM cross_reads cr
@@ -1159,63 +1152,18 @@ export class TrifoldStore implements StoreLike {
       }
 
       const live = new Set(liveRunIds);
-      type Candidate = { goal: Goal; point: Point; task: Task; needsRun: boolean };
-      const goalContexts = new Map<string, {
-        tasksById: Map<string, Task>;
-        pointsById: Map<string, Point>;
-        edges: Edge[];
-        adj: Map<string, string[]>;
-        candidates: Candidate[];
-      }>();
       const runLookupPointIds: string[] = [];
-
       for (const goal of goals) {
-        const tasks = tasksByGoal.get(goal.id)!;
-        const points = pointsByGoal.get(goal.id)!;
-        const edges = edgesByGoal.get(goal.id)!;
-        const tasksById = new Map(tasks.map(t => [t.id, t]));
-        const pointsById = new Map(points.map(p => [p.id, p]));
-        const archived = archivedTaskIds(tasks);
-        const childrenByFrom = new Map<string, Point[]>();
-        const adj = new Map<string, string[]>();
-        for (const edge of edges) {
-          const nexts = adj.get(edge.fromPointId);
-          if (nexts) nexts.push(edge.toPointId);
-          else adj.set(edge.fromPointId, [edge.toPointId]);
-          const child = pointsById.get(edge.toPointId);
-          if (!child) continue;
-          const list = childrenByFrom.get(edge.fromPointId);
-          if (list) list.push(child);
-          else childrenByFrom.set(edge.fromPointId, [child]);
-        }
-
-        const candidates: Candidate[] = [];
-        for (const point of points) {
-          const task = tasksById.get(point.taskId);
-          if (!task) continue;
-          if (point.status === 'running' || isActiveHumanGate(point, pointsById, edges) || point.status === 'failed') {
-            const needsRun = point.status === 'failed';
-            candidates.push({ goal, point, task, needsRun });
-            if (needsRun) runLookupPointIds.push(point.id);
-            continue;
+        const candidates = selectGlobalInboxCandidates({
+          points: pointsByGoal.get(goal.id)!,
+          tasks: tasksByGoal.get(goal.id)!,
+          edges: edgesByGoal.get(goal.id)!,
+        });
+        for (const point of candidates) {
+          if (point.status === 'failed' || point.status === 'done') {
+            runLookupPointIds.push(point.id);
           }
-          if (point.status !== 'done' || archived.has(point.taskId)) continue;
-          if (point.conclusion?.source === 'native_import') continue;
-          const children = childrenByFrom.get(point.id);
-          const superseded = children?.some(child =>
-            !archived.has(child.taskId) && (
-              child.status === 'running'
-              || child.status === 'done'
-              || child.status === 'failed'
-              || isActiveHumanGate(child, pointsById, edges)
-            ),
-          );
-          if (superseded) continue;
-          candidates.push({ goal, point, task, needsRun: true });
-          runLookupPointIds.push(point.id);
         }
-
-        goalContexts.set(goal.id, { tasksById, pointsById, edges, adj, candidates });
       }
 
       type ProjectedInboxRun = InboxRunSummary & {
@@ -1223,8 +1171,7 @@ export class TrifoldStore implements StoreLike {
         model: string;
         sessionStrategy: Run['sessionStrategy'];
       };
-      const latestRunByPoint = new Map<string, ProjectedInboxRun>();
-      const latestDoneRunByPoint = new Map<string, ProjectedInboxRun>();
+      const runsByPoint: Record<string, ProjectedInboxRun[]> = {};
       for (let i = 0; i < runLookupPointIds.length; i += 500) {
         const chunk = runLookupPointIds.slice(i, i + 500);
         const placeholders = chunk.map(() => '?').join(', ');
@@ -1234,47 +1181,40 @@ export class TrifoldStore implements StoreLike {
           ...chunk,
         );
         for (const run of rows) {
-          if (!latestRunByPoint.has(run.pointId)) latestRunByPoint.set(run.pointId, run);
-          if (run.status === 'done' && !latestDoneRunByPoint.has(run.pointId)) latestDoneRunByPoint.set(run.pointId, run);
+          const list = runsByPoint[run.pointId];
+          if (!list) {
+            runsByPoint[run.pointId] = [run];
+          } else if (run.status === 'done' && !list.some(r => r.status === 'done')) {
+            list.push(run);
+          }
         }
       }
 
       const result: GoalInboxSummary[] = [];
       for (const goal of goals) {
-        const ctx = goalContexts.get(goal.id)!;
+        const tasks = tasksByGoal.get(goal.id)!;
+        const points = pointsByGoal.get(goal.id)!;
+        const edges = edgesByGoal.get(goal.id)!;
+        const entries = selectGlobalInboxPoints({ points, tasks, edges, runsByPoint }, nowMs);
+        const tasksById = new Map(tasks.map(t => [t.id, t]));
+        const pointsById = new Map(points.map(p => [p.id, p]));
+        let adj: Map<string, string[]> | null = null;
+
         const items: InboxItemSummary[] = [];
-        for (const { point, task } of ctx.candidates) {
-          let doneAt: string | null = null;
-          if (point.status === 'done') {
-            const latestDone = latestDoneRunByPoint.get(point.id);
-            if (latestDone && latestDone.model === 'native' && latestDone.sessionStrategy === null) continue;
-            doneAt = point.conclusion?.updatedAt ?? latestDone?.endedAt ?? point.updatedAt;
-            const ms = doneAt ? Date.parse(doneAt) : Number.NaN;
-            if (Number.isNaN(ms) || nowMs - ms > INBOX_RECENT_DONE_WINDOW_MS) continue;
-          }
+        for (const { point, doneAt } of entries) {
+          const task = tasksById.get(point.taskId);
+          if (!task) continue;
 
           let inputs: Point[] | undefined;
           let downstreamCount: number | undefined;
           if (point.status === 'needs_human') {
-            point.questionId = questionId(point, goal, task.description, ctx.edges, ctx.pointsById);
-            inputs = ctx.edges
-              .filter(e => e.toPointId === point.id)
-              .map(e => ctx.pointsById.get(e.fromPointId))
-              .filter((p): p is Point => p !== undefined);
-            const visited = new Set<string>();
-            const queue = [point.id];
-            while (queue.length > 0) {
-              const cur = queue.shift()!;
-              for (const next of ctx.adj.get(cur) ?? []) {
-                if (next === point.id || visited.has(next)) continue;
-                visited.add(next);
-                queue.push(next);
-              }
-            }
-            downstreamCount = visited.size;
+            point.questionId = questionId(point, goal, task.description, edges, pointsById);
+            inputs = directInputPoints(point.id, edges, pointsById);
+            adj ??= buildOutgoingAdjacency(edges);
+            downstreamCount = downstreamPointIds(point.id, edges, adj).size;
           }
 
-          const latest = point.status === 'failed' ? latestRunByPoint.get(point.id) : undefined;
+          const latest = point.status === 'failed' ? runsByPoint[point.id]?.[0] : undefined;
           const latestRun: InboxRunSummary | null = latest ? {
             id: latest.id,
             status: latest.status,
@@ -1293,15 +1233,6 @@ export class TrifoldStore implements StoreLike {
             ...(downstreamCount !== undefined && { downstreamCount }),
           });
         }
-
-        items.sort((a, b) => {
-          const rankDiff = INBOX_RANK[a.point.status] - INBOX_RANK[b.point.status];
-          if (rankDiff !== 0) return rankDiff;
-          if (a.point.status === 'done' && b.point.status === 'done') {
-            return Date.parse(b.doneAt!) - Date.parse(a.doneAt!);
-          }
-          return 0;
-        });
 
         result.push({ goal, items });
       }

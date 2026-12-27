@@ -40,7 +40,7 @@ import { computeGraphLayout, projectTasks } from '../web/src/lib/layout.ts';
 import { dropItem, keptOps, restoreItem, withTempIds } from '../web/src/lib/plan-preview.ts';
 import {
   isRecentDone, RECENT_DONE_PREVIEW_LIMIT, RECENT_DONE_WINDOW_MS, selectGlobalInboxPoints, sortGlobalInboxSections,
-} from '../web/src/lib/global-inbox.ts';
+} from '../shared/global-inbox.ts';
 
 const conclusion: PointConclusion = {
   summary: 'Validated the data', artifacts: ['report.csv'], highlights: ['OK'],

@@ -1,4 +1,5 @@
 import { tr } from './i18n.ts';
+import { directInputPoints, downstreamPointIds } from '../../../shared/global-inbox.ts';
 import { isActiveHumanGate } from '../../../shared/human-gate.ts';
 import { agyModelEffort, CURSOR_AUTO, HARNESS_NAMES } from '../../../shared/types.ts';
 import type {
@@ -113,9 +114,7 @@ export function runningRunId(point: Point, liveRunIds: string[]): string | null 
 }
 
 export function directInputs(pointId: string, edges: Edge[], points: ReadonlyMap<string, Point>) {
-  return edges.filter(e => e.toPointId === pointId)
-    .map(e => points.get(e.fromPointId))
-    .filter(p => p !== undefined);
+  return directInputPoints(pointId, edges, points);
 }
 
 export interface StatusPresentation {
@@ -240,26 +239,7 @@ export function computeStaleBlastRadius(
   pointId: string,
   edges: Edge[],
 ): Set<string> {
-  const adj = new Map<string, string[]>();
-  for (const e of edges) {
-    const list = adj.get(e.fromPointId);
-    if (list) list.push(e.toPointId);
-    else adj.set(e.fromPointId, [e.toPointId]);
-  }
-
-  const visited = new Set<string>();
-  const queue: string[] = [pointId];
-  while (queue.length > 0) {
-    const cur = queue.shift()!;
-    const nexts = adj.get(cur);
-    if (!nexts) continue;
-    for (const next of nexts) {
-      if (next === pointId || visited.has(next)) continue;
-      visited.add(next);
-      queue.push(next);
-    }
-  }
-  return visited;
+  return downstreamPointIds(pointId, edges);
 }
 
 /**

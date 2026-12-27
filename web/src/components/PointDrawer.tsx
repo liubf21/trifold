@@ -1576,16 +1576,36 @@ function scrollPanel(e: React.WheelEvent<HTMLElement>) {
   e.currentTarget.querySelector('.tf-drawer-body, .tf-session')?.scrollBy(0, e.deltaY);
 }
 
+const RUN_PROMPT_CACHE_LIMIT = 128;
 const runPromptCache = new Map<string, string>();
 const inFlightRunPrompts = new Map<string, Promise<string>>();
 
+function getCachedRunPrompt(runId: string): string | undefined {
+  const value = runPromptCache.get(runId);
+  if (value === undefined) return undefined;
+  runPromptCache.delete(runId);
+  runPromptCache.set(runId, value);
+  return value;
+}
+
+function setCachedRunPrompt(runId: string, prompt: string): void {
+  if (runPromptCache.has(runId)) runPromptCache.delete(runId);
+  runPromptCache.set(runId, prompt);
+  while (runPromptCache.size > RUN_PROMPT_CACHE_LIMIT) {
+    const oldest = runPromptCache.keys().next().value;
+    if (oldest === undefined) break;
+    runPromptCache.delete(oldest);
+  }
+}
+
 function loadRunCompiledPrompt(runId: string): Promise<string> {
-  if (runPromptCache.has(runId)) return Promise.resolve(runPromptCache.get(runId)!);
+  const cached = getCachedRunPrompt(runId);
+  if (cached !== undefined) return Promise.resolve(cached);
   const existing = inFlightRunPrompts.get(runId);
   if (existing) return existing;
   const req = fetchRun(runId)
     .then(({ run }) => {
-      runPromptCache.set(runId, run.compiledPrompt);
+      setCachedRunPrompt(runId, run.compiledPrompt);
       return run.compiledPrompt;
     })
     .finally(() => {
@@ -1599,9 +1619,9 @@ function useRunCompiledPrompt(run: RunSummary | undefined, enabled: boolean) {
   const inline = run?.compiledPrompt;
   const runId = run?.id;
   if (runId && inline !== undefined && !runPromptCache.has(runId)) {
-    runPromptCache.set(runId, inline);
+    setCachedRunPrompt(runId, inline);
   }
-  const cached = inline !== undefined ? inline : (runId && runPromptCache.has(runId) ? runPromptCache.get(runId)! : undefined);
+  const cached = inline !== undefined ? inline : (runId ? getCachedRunPrompt(runId) : undefined);
   const [loaded, setLoaded] = useState<{ runId: string; text: string } | null>(null);
   const [error, setError] = useState<{ runId: string; message: string } | null>(null);
   const [loading, setLoading] = useState(false);

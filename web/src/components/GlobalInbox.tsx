@@ -5,7 +5,7 @@ import { fetchInbox, formatRelativeTime, getErrorMessage } from '../lib/api.ts';
 import { failureMessage } from '../lib/diagnostics.ts';
 import {
   isRecentDone, RECENT_DONE_PREVIEW_LIMIT, selectGlobalInboxPoints, sortGlobalInboxSections,
-} from '../lib/global-inbox.ts';
+} from '../../../shared/global-inbox.ts';
 import { language, tr } from '../lib/i18n.ts';
 import { computeStaleBlastRadius, directInputs, getStatusPresentation, isPointLive } from '../lib/layout.ts';
 import { displayTasks, goalLabel, showEnglishStarter, starterPoint } from '../lib/starter.ts';
