@@ -461,9 +461,9 @@ export function planPointContext(args: {
   const inheritanceReason =
     sessionStrategy === 'fork_upstream'
       ? inheritNativeAnchorId
-        ? '从上游历史锚点分叉（隔离后续回合，尝试复用 KV Cache）'
-        : '分叉继承上下文（隔离不污染上游，尝试在新线程内复用 KV Cache）'
-      : '同线程续接（首轮尝试直接命中上游 KV Cache）';
+        ? '尝试从上游历史锚点分叉（隔离后续回合）'
+        : '尝试通过分叉继承上下文（不改变上游会话）'
+      : '尝试在同一线程续接上游会话';
 
   const upstreams: UpstreamContextItem[] = upstreamPoints.map((u) => {
     const sameTask = u.taskId === point.taskId;
@@ -592,14 +592,12 @@ export function planPointContext(args: {
     .filter(Boolean)
     .join('\n');
 
-  const kvCacheAttempted = hasPriorPrefix;
-  const kvCacheReuse = kvCacheAttempted;
   let strategySummary: string;
   if (isResumeSelf) {
-    strategySummary = '续跑本节点原会话：尝试复用 KV Cache（以运行遥测为准）';
+    strategySummary = '尝试续跑本节点原会话（缓存用量以运行遥测为准）';
     if (selfSyncDelta.hasSyncDelta) strategySummary += '；已注入人工修订增量';
   } else if (inheritBase) {
-    strategySummary = `「${inheritBase.title}」：${inheritanceReason}，以运行遥测为准`;
+    strategySummary = `「${inheritBase.title}」：${inheritanceReason}，缓存用量以运行遥测为准`;
     if (upstreamSyncDelta.hasSyncDelta) strategySummary += '；已注入同步增量';
   } else {
     strategySummary = fallbackReason ? `${fallbackReason}，新建洁净会话` : '新建洁净会话';
@@ -620,8 +618,7 @@ export function planPointContext(args: {
       sessionStrategy === 'resume_self'
         ? point.nativeSessionId
         : inheritBase?.nativeSessionId ?? null,
-    kvCacheReuse,
-    kvCacheAttempted,
+    kvCacheAttempted: hasPriorPrefix,
     hasSelfSyncDelta: selfSyncDelta.hasSyncDelta,
     strategySummary,
     upstreams,

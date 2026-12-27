@@ -697,7 +697,6 @@ export interface PointContextPlan {
   inheritFromTitle: string | null;
   inheritNativeSessionId: string | null;
   inheritNativeAnchorId?: string | null;
-  kvCacheReuse: boolean;
   kvCacheAttempted?: boolean;
   hasSelfSyncDelta?: boolean;
   strategySummary: string;
