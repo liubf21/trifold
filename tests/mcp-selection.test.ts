@@ -10,6 +10,10 @@
 //                             also mcpSelection (what the run would use) and mcpSelectionChanged (true when a kept
 //                             session makes that differ from the settings)
 //   trifold settings --mcp <harness>=<all|none|id>, repeated for several ids
+//   Refreshing also stores how to match each Claude Code service: an address without its user name, password, query
+//   and fragment, or a command. Only a launch reads these rules. No API, event, log or CLI output returns them.
+//   A Claude Code launch reads the stored rules and never lists the servers, because listing connects to all of them.
+//   The CLI versions in connections() are the lowest that may launch with a choice. Later ones may too.
 //
 // mcp-stub.cjs stands in for both CLIs and really starts a harmless process per MCP server, so most tests check what
 // ran, not which arguments were passed.
@@ -17,7 +21,7 @@ import './clean-env.ts';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -31,6 +35,8 @@ import { HarnessRunner } from '../server/src/harnesses/runner.ts';
 
 const cliPath = join(import.meta.dirname, '../bin/trifold.mjs');
 const SECRET = 'SECRET-ADDRESS';
+/** Part of a command. Matching a plugin's server needs the whole command, so it may be stored, but never shown. */
+const ARGUMENT = 'PRIVATE-ARGUMENT';
 const RATE_LIMIT = 'exceeded retry limit, last status: 429 Too Many Requests';
 
 type Harness = 'claude' | 'codex';
@@ -45,7 +51,7 @@ type Stub = {
 const HARNESSES = ['claude', 'codex'] as const;
 const MODES = ['workspace-write', 'full-access'] as const;
 
-const local = (name: string) => ['node', name + '.js', '--key', SECRET];
+const local = (name: string) => ['node', name + '.js', '--profile', ARGUMENT];
 const remote = (name: string) => `https://${name}.example.com/mcp?key=${SECRET}`;
 
 /** What the user has connected. The names overlap on purpose. */
@@ -206,9 +212,9 @@ require(${JSON.stringify(join(import.meta.dirname, 'mcp-stub.cjs'))})(${JSON.str
 
   const rows = (file: string) => existsSync(join(dir, file))
     ? readFileSync(join(dir, file), 'utf8').split('\n').slice(0, -1).map(line => JSON.parse(line)) : [];
-  /** The MCP servers that really started. An inventory or a model check is not part of a worker. */
+  /** The MCP servers that really started since forget(), also by a list command. A model check is not part of a worker. */
   const started = (...phases: string[]): string[] => [...new Set((rows('started.jsonl') as { name: string; phase: string }[])
-    .filter(row => phases.length ? phases.includes(row.phase) : !['list', 'detect'].includes(row.phase)).map(row => row.name))].sort();
+    .filter(row => phases.length ? phases.includes(row.phase) : row.phase !== 'detect').map(row => row.name))].sort();
   const calls = (...phases: string[]) => (rows('calls.jsonl') as { cli: Harness; phase: string; args: string[] }[])
     .filter(row => phases.includes(row.phase));
   const forget = () => { for (const file of ['started.jsonl', 'calls.jsonl', 'worked']) rmSync(join(dir, file), { force: true }); };
@@ -527,7 +533,118 @@ test('MCP launch: two connectors at one address never both reach the worker', as
   else assert.deepEqual(started, ['claude.ai Example Mail']);
 });
 
+/** Services of every type that appear after the last refresh. */
+const connectNew = ({ claude, codex }: Record<Harness, Stub>) => {
+  claude.servers.push(
+    { name: 'example-new', source: 'user', command: local('new') }, { name: 'example-new-web', source: 'user', url: remote('new-web') },
+    { name: 'plugin:example:example-new', source: 'plugin', command: local('plugin-new') },
+    { name: 'claude.ai Example New', source: 'claudeai', url: remote('new') });
+  codex.servers.push({ name: 'example-new' }, { name: 'example-new-plugin', plugin: 'new@sample' });
+  codex.apps.push({ id: 'app_new', name: 'Example New', isAccessible: true });
+};
+
+for (const harness of HARNESSES) for (const permissionMode of MODES) {
+  test(`MCP launch: nothing starts an unchosen or a new service in ${harness} with ${permissionMode}, not even a list command`, async t => {
+    const { choose, connect, http, create, done, calls, restart } = await fixture(t);
+    await http('/api/settings', { permissionMode });
+    const chosen = harness === 'claude' ? ['example-web', 'plugin:example:example-docs', 'claude.ai example-docs']
+      : ['example-docs', 'example-plugin', 'app:app_docs'];
+    await choose(harness, ...chosen);
+    connect(connectNew);
+    // The rules have to survive a restart: nobody refreshes before the next launch.
+    await restart();
+    const root = create(harness);
+    for (const start of [
+      () => done(root), () => done(root, { mode: 'resume' }), () => done(create(harness, root), { inheritStrategy: 'fork' }),
+    ]) {
+      assert.deepEqual((await start()).started, [...chosen].sort());
+      // Codex lists its servers without starting them. Claude Code connects to each one.
+      if (harness === 'claude') assert.deepEqual(calls('list'), [], 'claude mcp list ran before the worker');
+    }
+  });
+}
+
+test('MCP launch: a failed refresh keeps the rules of the last good one', async t => {
+  const { choose, connect, catalog, create, done, calls } = await fixture(t);
+  await choose('claude', 'claude.ai example-docs');
+  connect(state => { connectNew(state); state.claude.listError = 'broken list'; });
+  assert.ok((await catalog('claude', true)).error);
+  assert.deepEqual((await done(create('claude'))).started, ['claude.ai example-docs']);
+  assert.deepEqual(calls('list'), []);
+});
+
+test('MCP launch: two addresses that differ only in the part that is not stored never both reach the worker', async t => {
+  const { choose, create, run, calls } = await fixture(t, ({ claude }) => {
+    claude.servers.find(s => s.name === 'claude.ai example-docs')!.url = remote('mail') + '&account=2';
+  });
+  await choose('claude', 'claude.ai Example Mail');
+  const { status, started } = await run(create('claude'));
+  // As above, refusing to run is also correct.
+  assert.deepEqual(started, status === 'failed' ? [] : ['claude.ai Example Mail']);
+  assert.deepEqual(calls('list'), []);
+});
+
+test('MCP launch: Claude Code does not start when a chosen service has no rule, and says to refresh', async t => {
+  const { set, choose, http, create, run, calls } = await fixture(t);
+  const [known] = await choose('claude', 'claude.ai example-docs');
+  for (const permissionMode of MODES) {
+    await http('/api/settings', { permissionMode });
+    // Leaving out the unknown one silently would start a worker without a service that the user chose.
+    for (const ids of [['some-id'], [known, 'some-id']]) {
+      await set({ claude: ids });
+      const refused = await run(create('claude'));
+      assert.deepEqual([refused.status, refused.started, calls('run', 'list')], ['failed', [], []], ids.join());
+      assert.match(refused.error!, /MCP/);
+      assert.match(refused.error!, /refresh/i);
+    }
+  }
+});
+
 // ---- 5. Checks before the launch
+
+for (const harness of HARNESSES) {
+  const [minimum, below, above] = harness === 'claude'
+    ? ['2.1.358', ['2.1.357', '2.1.99', '1.999.999'], ['2.1.359', '2.1.1000', '2.10.0', '3.0.0']]
+    : ['0.180.0', ['0.179.9', '0.99.0'], ['0.180.1', '0.1000.0', '1.0.0']];
+  const printed = (version: string) => harness === 'claude' ? version + ' (Claude Code)' : 'codex-cli ' + version;
+
+  test(`MCP check: ${harness} launches with a choice from version ${minimum} on, and not before`, async t => {
+    const { connect, choose, http, create, run, done, calls } = await fixture(t);
+    await choose(harness, 'example-docs');
+    const use = (version: string) => connect(state => { state[harness].version = printed(version); });
+    for (const permissionMode of MODES) {
+      await http('/api/settings', { permissionMode });
+      for (const version of below) {
+        use(version);
+        const refused = await run(create(harness));
+        assert.deepEqual([refused.status, refused.started, calls('run')], ['failed', [], []], version);
+        assert.match(refused.error!, /MCP/, version);
+        assert.ok(refused.error!.includes(minimum), 'names the version to update to');
+      }
+      for (const version of [minimum, ...above]) {
+        use(version);
+        assert.deepEqual((await done(create(harness))).started, ['example-docs'], version);
+      }
+    }
+  });
+
+  test(`MCP check: a later ${harness} that ignores the choice is still caught`, async t => {
+    const { dir, connect, choose, set, http, create, run, calls } = await fixture(t);
+    for (const permissionMode of MODES) for (const custom of [false, true]) {
+      connect(state => { state[harness].ignoreFlags = false; });
+      await (custom ? choose(harness, 'example-docs') : set({ [harness]: 'none' }));
+      connect(state => { Object.assign(state[harness], { version: printed(above.at(-1)!), ignoreFlags: true }); });
+      await http('/api/settings', { permissionMode });
+      const caught = await run(create(harness));
+      assert.equal(caught.status, 'failed');
+      assert.match(caught.error!, /MCP/);
+      assert.doesNotMatch(caught.error!, /version/i, 'caught by what it does, not by its version');
+      // Codex is caught by its list before it starts, Claude Code by its first message.
+      assert.equal(calls('run').length, harness === 'claude' ? 1 : 0);
+      assert.equal(existsSync(join(dir, 'worked')), false);
+    }
+  });
+}
 
 for (const harness of HARNESSES) for (const permissionMode of MODES) {
   test(`MCP check: ${harness} with ${permissionMode} refuses a CLI version that is not known to support the choice`, async t => {
@@ -740,4 +857,51 @@ test('MCP records: a run names its choice and what it carries, never what was le
         'plugin:example', 'app_mail', SECRET].join('|')), `${harness} ${outcome}: ${where}`);
     }
   }
+});
+
+test('MCP records: the matching rules stay in the local database, without credentials', async t => {
+  const { data, home, apiUrl, choose, connect, catalog, create, run, http, store, published, logged, goalId, next } = await fixture(t, ({ claude }) => {
+    claude.servers.find(s => s.name === 'example-web')!.url = `https://SECRET-USER:SECRET-PASSWORD@web.example.com/mcp?key=${SECRET}#SECRET-FRAGMENT`;
+  });
+  // A plugin's server needs a command rule, and a connector an address rule.
+  const ids = await choose('claude', 'plugin:example:example-docs', 'claude.ai example-docs');
+  const pointId = create('claude');
+  const seen: Record<string, string> = {};
+  for (const outcome of ['ok', 'silent']) {
+    next(outcome);
+    const { id, status, mcpSelection } = await run(pointId, { mode: 'fresh' });
+    assert.deepEqual([status, mcpSelection], [outcome === 'ok' ? 'done' : 'failed', ids]);
+    seen['run ' + outcome] = JSON.stringify(store().getRun(id));
+  }
+  connect(state => { state.claude.listError = `cannot reach ${remote('docs')} or ${local('docs').join(' ')}`; });
+  seen['failed refresh'] = JSON.stringify(await catalog('claude', true));
+
+  const db = (store() as unknown as { db: { prepare(sql: string): { all(): Record<string, unknown>[] } } }).db;
+  const stored = JSON.stringify(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all()
+    .map(({ name }) => db.prepare(`SELECT * FROM "${name}"`).all()));
+  for (const host of ['docs', 'mail', 'web']) assert.ok(stored.includes(host + '.example.com'), `a rule for ${host} is stored`);
+  assert.doesNotMatch(stored, /SECRET-/);
+
+  const goal = '/api/goals/' + goalId, point = '/api/points/' + pointId;
+  for (const path of [
+    '/api/mcp-servers?harness=claude', '/api/settings', '/api/health', '/api/goals', goal + '/graph', goal + '/status', goal + '/usage',
+    point + '/context', point + '/context?mode=resume', ...['card', 'index', 'slice'].map(level => `${point}/session?level=${level}`),
+  ]) {
+    const { status, text } = await http(path);
+    assert.equal(status, 200, path);
+    seen[path] = text;
+  }
+  for (const args of [['settings'], ['settings', '--json']]) {
+    seen['trifold ' + args.join(' ')] = await new Promise((resolve, reject) => execFile(process.execPath, [cliPath, ...args], {
+      env: { PATH: process.env.PATH, HOME: home, TRIFOLD_API_URL: apiUrl }, timeout: 30_000,
+    }, (error, stdout, stderr) => error ? reject(error) : resolve(stdout + stderr)));
+  }
+  Object.assign(seen, { events: published.join('\n'), logs: logged.join('\n') });
+  for (const entry of readdirSync(data, { recursive: true, withFileTypes: true })) {
+    const file = join(entry.parentPath, entry.name);
+    if (!entry.isFile()) continue;
+    if (entry.name.startsWith('trifold.sqlite')) assert.ok(!readFileSync(file).includes('SECRET-'), entry.name);
+    else seen[entry.name] = readFileSync(file, 'utf8');
+  }
+  for (const [where, text] of Object.entries(seen)) assert.doesNotMatch(text, /SECRET-|PRIVATE-ARGUMENT|\.example\.com/, where);
 });
