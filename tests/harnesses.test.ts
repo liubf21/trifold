@@ -980,6 +980,51 @@ console.log(${JSON.stringify(JSON.stringify({ type: 'turn.completed', usage: aft
   }
 }
 
+for (const { name, harness, file, before, after, rows, expected } of [
+  { name: 'Claude keeps the larger reported counts and drops the incomplete cost', harness: 'claude',
+    file: '.claude/projects/work/lower-bound.jsonl', before: '',
+    after: { type: 'assistant', timestamp: '2099-01-01T00:00:00.000Z', message: { id: 'm1', role: 'assistant', content: [],
+      usage: { input_tokens: 170, output_tokens: 12 } } },
+    rows: [{ type: 'system', subtype: 'init', session_id: 'lower-bound' },
+      { type: 'result', subtype: 'success', result: 'Done', total_cost_usd: 1, usage: { input_tokens: 150, output_tokens: 30 } }],
+    expected: { inputTokens: 170, outputTokens: 30, partial: true } },
+  { name: 'AGY leaves counters its new steps did not report unknown', harness: 'agy',
+    file: '.gemini/antigravity-cli/brain/lower-bound/.system_generated/logs/transcript.jsonl',
+    before: JSON.stringify({ type: 'PLANNER_RESPONSE', input_tokens: 100, cache_read_tokens: 50, output_tokens: 5 }) + '\n',
+    after: { type: 'PLANNER_RESPONSE', input_tokens: 20 },
+    rows: [{ event: 'init', conversation_id: 'lower-bound', init: { model: 'test-model' } }],
+    expected: { inputTokens: 20, partial: true } },
+] as const) {
+  test(`usage of a stopped run is a lower bound: ${name}`, { timeout: 20000 }, async t => {
+    const { store, bin, runner, create } = fixture(t, harness === 'agy' ? 'TRIFOLD_AGY_BIN' : 'TRIFOLD_CLAUDE_BIN');
+    store.updateSettings({ permissionMode: 'full-access' });
+    const path = join(store.dataDir, file);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, before);
+    const ready = join(store.dataDir, 'ready');
+    writePortableNodeStub(bin, `
+if (!process.env.TRIFOLD_RUN_ID) process.exit(0);
+const fs = require('node:fs');
+fs.appendFileSync(${JSON.stringify(path)}, ${JSON.stringify(JSON.stringify(after) + '\n')});
+fs.writeSync(1, ${JSON.stringify(rows.map(row => JSON.stringify(row) + '\n').join(''))});
+setTimeout(() => fs.writeFileSync(${JSON.stringify(ready)}, ''), 200); // Let the server read the rows first.
+setInterval(() => {}, 1000);
+`);
+    const pointId = create('Lower bound');
+    store.updatePoint(pointId, { harness });
+    if (before) store.updatePointRuntime(pointId, { nativeSessionId: 'lower-bound' });
+    const { run } = await runner.startPointRun({ pointId, mode: before ? 'resume' : 'fresh' });
+    const deadline = Date.now() + 10000;
+    while (!existsSync(ready)) {
+      assert.ok(Date.now() < deadline, 'worker did not start');
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    await runner.stopPointRun(pointId);
+    const { contextTokens, contextWindow, durationMs, ttftMs, ...counts } = store.getRun(run.id)!.usage ?? {};
+    assert.deepEqual(counts, expected);
+  });
+}
+
 test('KV benchmark runs matching strategies through an isolated server and preserves missing telemetry', async t => {
   const { bin, store } = fixture(t);
   writeFileSync(bin, `#!/usr/bin/env node

@@ -1448,18 +1448,18 @@ export class HarnessRunner implements HarnessRunnerLike {
         }
       }
       if (cutShort) {
-        const reported = result.usage?.inputTokens ?? 0;
-        if (recovered && recovered.inputTokens - (baseline?.inputTokens ?? 0) > reported) {
-          result.usage = { ...result.usage };
-          delete result.usage.costUsd; // It covers only the turns the CLI reported.
-          for (const key of tokenKeys) {
-            // Only the Codex reader tells a missing counter from a reported 0. For the others a 0 is not proof: leave it unknown.
-            const value = run.harness === 'codex' || recovered[key] ? sinceBaseline(recovered[key], baseline, key) : undefined;
-            if (value === undefined) delete result.usage[key];
-            else result.usage[key] = value;
-          }
+        const counts: RunUsage = { ...result.usage };
+        delete counts.costUsd; // It covers only the turns the CLI reported.
+        for (const key of tokenKeys) {
+          const value = recovered && sinceBaseline(recovered[key], baseline, key);
+          // Only the Codex reader tells a missing counter from a reported 0. For the others a 0 is not proof.
+          if (value === undefined || (value === 0 && run.harness !== 'codex')) continue;
+          // Both sources are lower bounds: the CLI misses the last turn, the session file misses Claude subagents.
+          counts[key] = Math.max(value, counts[key] ?? 0);
         }
-        if (result.usage?.inputTokens !== undefined) result.usage.partial = true;
+        if (counts.inputTokens !== undefined) counts.partial = true;
+        if (Object.keys(counts).length) result.usage = counts;
+        else delete result.usage;
       }
       updated = store.transaction(() => {
         const point = store.getPoint(pointId);
