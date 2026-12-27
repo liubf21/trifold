@@ -153,3 +153,13 @@ test('graph tree fold labels exist in English dictionary', () => {
 test('post-commit final reply label exists in English dictionary', () => {
   assert.equal(dict['最后一次回复'], 'Final reply');
 });
+
+test('MCP settings use the agreed English labels', () => {
+  const labels = {
+    'MCP 与连接器': 'MCP & connectors',
+    '全部启用': 'All', '自定义': 'Custom', '全部停用': 'None', '未选择': 'None selected',
+    '连接器': 'Connector', 'MCP 服务器': 'MCP server', '插件': 'Plugin', '未连接': 'Not connected',
+    '仅对新会话生效。': 'Applies to new sessions only.',
+  };
+  assert.deepEqual(Object.fromEntries(Object.keys(labels).map(key => [key, dict[key]])), labels);
+});
