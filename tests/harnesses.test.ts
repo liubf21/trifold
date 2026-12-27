@@ -868,6 +868,76 @@ console.log(JSON.stringify({type:'turn.completed',usage:{input_tokens:40,output_
   assert.deepEqual(counts, { inputTokens: 40, outputTokens: 3 });
 });
 
+// A stopped or timed-out worker never prints its final usage row, but its native session file already holds the counts.
+for (const [harness, mode, ending] of [
+  ['codex', 'fresh', 'stop'], ['codex', 'resume', 'stop'], ['codex', 'fresh', 'timeout'],
+  ['claude', 'fresh', 'stop'], ['claude', 'resume', 'stop'], ['claude', 'fresh', 'timeout'],
+] as const) {
+  test(`${harness} ${mode} run ended by ${ending} keeps the usage in its native session file`, { timeout: 20000 }, async t => {
+    const { goalId, store, bin, runner, create, completed } = fixture(t, harness === 'codex' ? 'TRIFOLD_CODEX_BIN' : 'TRIFOLD_CLAUDE_BIN');
+    // The Claude Code write limits work only on macOS.
+    store.updateSettings({ permissionMode: 'full-access' });
+    const session = 'partial';
+    const path = harness === 'codex'
+      ? join(store.dataDir, '.codex/sessions/2026/01/01', `rollout-test-${session}.jsonl`)
+      : join(store.dataDir, '.claude/projects/work', session + '.jsonl');
+    // Claude Code writes one row per content block and repeats the message's usage on each: count a message once.
+    const claudeStep = (id: string, input: number, cached: number, written: number, output: number) =>
+      ['thinking', 'text'].map(type => JSON.stringify({ type: 'assistant', uuid: id + type, sessionId: session, message: {
+        id, role: 'assistant', content: [{ type, [type]: 'Working' }],
+        usage: { input_tokens: input, cache_read_input_tokens: cached, cache_creation_input_tokens: written, output_tokens: output },
+      } })).join('\n') + '\n';
+    const codexStep = (input_tokens: number, cached_input_tokens: number, cache_write_tokens: number, output_tokens: number) =>
+      tokenCount({ input_tokens, cached_input_tokens, cache_write_tokens, output_tokens }) + '\n';
+    const earlier = mode === 'fresh' ? '' : harness === 'codex' ? codexStep(1000, 800, 30, 50) : claudeStep('m0', 170, 800, 30, 50);
+    // Codex counts are cumulative over the session, Claude counts are per message. Both add up to the same run.
+    const base = mode === 'fresh' ? [0, 0, 0, 0] : [1000, 800, 30, 50];
+    const total = (...counts: [number, number, number, number]) =>
+      codexStep(...counts.map((n, i) => n + base[i]) as [number, number, number, number]);
+    const written = harness === 'codex'
+      ? total(100, 0, 90, 5) + total(300, 90, 180, 12)
+      : claudeStep('m1', 10, 0, 90, 5) + claudeStep('m2', 20, 90, 90, 7);
+    mkdirSync(dirname(path), { recursive: true });
+    if (earlier) writeFileSync(path, earlier);
+    writePortableNodeStub(bin, `
+// Trifold also probes the CLI for its version and features. Only the worker opens a session and hangs.
+if (!process.argv.includes('${harness === 'codex' ? 'exec' : '--include-partial-messages'}')) process.exit(0);
+require('node:fs').appendFileSync(${JSON.stringify(path)}, ${JSON.stringify(written)});
+console.log(${JSON.stringify(JSON.stringify(harness === 'codex'
+    ? { type: 'thread.started', thread_id: session } : { type: 'system', subtype: 'init', session_id: session }))});
+setInterval(() => {}, 1000);
+`);
+    const pointId = create('Long task');
+    store.updatePoint(pointId, { harness });
+    if (mode === 'resume') store.updatePointRuntime(pointId, { nativeSessionId: session });
+    if (ending === 'timeout') {
+      // Only unattended Goals have a time limit. Long enough for the stub to start on a busy machine.
+      store.updateGoal(goalId, { autoAdvance: true });
+      setEnv(t, 'TRIFOLD_RUN_TIMEOUT_MS', '3000');
+    }
+    const { run } = await runner.startPointRun({ pointId, mode });
+    if (ending === 'stop') {
+      const deadline = Date.now() + 10000;
+      const ready = () => store.getRun(run.id)?.nativeSessionId === session && existsSync(path)
+        && readFileSync(path, 'utf8') === earlier + written;
+      while (!ready() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 25));
+      assert.ok(ready(), 'worker did not open its session');
+      await runner.stopPointRun(pointId);
+    } else {
+      await completed;
+      await runner.shutdown(); // Drop the automatic resume.
+    }
+
+    const saved = store.getRun(run.id)!;
+    assert.deepEqual([saved.status, saved.error, saved.nativeSessionPath],
+      ending === 'stop' ? ['stopped', null, path] : ['failed', 'Run timed out', path]);
+    assert.equal(readFileSync(path, 'utf8'), earlier + written);
+    const { inputTokens, cachedInputTokens, cacheWriteTokens, outputTokens } = saved.usage ?? {};
+    assert.deepEqual({ inputTokens, cachedInputTokens, cacheWriteTokens, outputTokens },
+      { inputTokens: 300, cachedInputTokens: 90, cacheWriteTokens: 180, outputTokens: 12 });
+  });
+}
+
 test('KV benchmark runs matching strategies through an isolated server and preserves missing telemetry', async t => {
   const { bin, store } = fixture(t);
   writeFileSync(bin, `#!/usr/bin/env node
