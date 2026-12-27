@@ -75,6 +75,14 @@ const usage = `Usage: trifold [--host <host>] [--port <port>] [--data-dir <dir>]
   install-skill [--dir <path>]  Write SKILL.md in this directory (default: ~/.agents/skills/trifold)
   mcp`;
 
+/** The usage entries for one subcommand: a line indented by two spaces plus its deeper continuation lines. */
+function commandUsage(command) {
+  // serve takes the top-level options, which are described across the first entries.
+  if (command === 'serve') return usage;
+  const entries = usage.split(/\n(?=  \S)/).filter(entry => entry.split(/^  | \| /m).some(part => part.split(/\s/)[0] === command));
+  return entries.length ? ['Usage: trifold <command>', ...entries].join('\n') : null;
+}
+
 const string = { type: 'string' };
 const strings = { type: 'array', items: string };
 const tool = (name, description, properties, required = []) => ({
@@ -288,6 +296,10 @@ function openBrowser(url) {
 
 async function main([command, ...argv]) {
   if (['--help', '-h', 'help'].includes(command)) return console.log(usage);
+  if (argv.includes('--help') || argv.includes('-h')) {
+    const help = commandUsage(command);
+    if (help) return console.log(help);
+  }
   if (command === '--version' || command === '-v') return console.log(version);
   if (command === undefined || command === 'serve' || command.startsWith('-')) {
     const { values } = parseArgs({

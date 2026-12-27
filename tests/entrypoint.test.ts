@@ -98,6 +98,22 @@ test('every subcommand answers --help with its usage instead of an error', { tim
   assert.deepEqual(failures, []);
 });
 
+test('subcommand help shows only its own entries, also as -h and for a worker', () => {
+  const run = (...args: string[]) => spawnSync(process.execPath, [join(import.meta.dirname, '../bin/trifold.mjs'), ...args], {
+    env: { ...process.env, TRIFOLD_POINT_ID: 'p_worker', TRIFOLD_API_URL: 'invalid' }, encoding: 'utf8', timeout: 10000,
+  });
+  assert.equal(run('commit', '-h').stdout,
+    "Usage: trifold <command>\n  commit --summary '...' [--artifacts 'a,b'] [--highlights 'h1|h2']\n");
+  const edit = run('edit', '--help').stdout;
+  for (const target of ['goalId', 'taskId', 'pointId']) assert.match(edit, new RegExp(`^  edit <${target}>`, 'm'));
+  assert.doesNotMatch(edit, /^  (?!edit )\S/m);
+  assert.match(run('restore-task', '--help').stdout, /restore-task <taskId>/);
+  assert.match(run('mcp', '--help').stdout, /^  mcp$/m);
+  const unknown = run('bogus', '--help');
+  assert.equal(unknown.status, 1);
+  assert.match(unknown.stderr, /Usage: trifold/);
+});
+
 test('serve --watch drains workers and planners, resumes only deferred Goals and survives bad edits',
   { timeout: 30000 }, async t => {
     const { cwd, env } = fixture(t);
