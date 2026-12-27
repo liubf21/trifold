@@ -3381,8 +3381,9 @@ for (const order of [['commit', 'ask-human'], ['ask-human', 'commit']] as const)
     assert.equal(saved.activeRunId, runId);
     assert.equal(store.getRun(runId)?.status, 'running');
     const { error } = await post(order[1], 409);
-    assert.match(error, /commit and ask-human are mutually exclusive/);
-    assert.ok(error.includes(saved.status));
+    assert.equal(error, order[1] === 'ask-human'
+      ? 'The question was not saved: this Run already committed a conclusion. A Run can use commit or ask-human, once. Write the question in your final reply and end your turn.'
+      : 'The conclusion was not saved: this Run already asked a question. A Run can use commit or ask-human, once. End your turn.');
     assert.deepEqual(store.getPoint(worker.id), saved);
   });
 }

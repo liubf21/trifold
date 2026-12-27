@@ -18,6 +18,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - A run that ends on a tool call or only reports progress now asks whether to use its last text or continue, instead of finishing the Point. The previous conclusion stays until you decide. The planner rejects a draft that ends this way. The timeline also shows failed AGY tools and their errors.
 - When a worker adds a prerequisite to its own Point, auto-advance now runs the prerequisite and then reruns the Point with the new input. Previously the Goal could stall.
 - Opening a plan's details right as a new plan arrives keeps them open and moves the keyboard focus into them. On a slow machine they could close again or leave the focus on the button.
+- When a worker uses both `commit` and `ask-human` in one run, the second call is still refused, but the error now says that nothing was saved, why, and what to do next. Before, it wrongly said the run no longer matched.
 
 ## [0.13.0] - 2026-12-22
 

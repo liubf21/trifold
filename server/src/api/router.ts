@@ -405,7 +405,13 @@ function requireRunningPoint(store: TransactionalStore, pointId: string, runId: 
     throw new WorkerConflictError(`Active run is missing or no longer matches ${action}`);
   }
   if (point.status !== 'running') {
-    throw new WorkerConflictError(`Cannot use ${action} while Point is ${point.status}. In one Run, commit and ask-human are mutually exclusive. Use ask-human for a blocking decision or commit for a structured result.`);
+    const committed = point.conclusion?.source === 'agent_commit' && point.conclusion.updatedAt >= run.startedAt;
+    const reason = committed ? 'this Run already committed a conclusion'
+      : point.pendingQuestion?.runId === runId ? 'this Run already asked a question'
+      : `the Point is now ${point.status}`;
+    const [lost, next] = action === 'commit'
+      ? ['conclusion', 'End your turn.'] : ['question', 'Write the question in your final reply and end your turn.'];
+    throw new WorkerConflictError(`The ${lost} was not saved: ${reason}. A Run can use commit or ask-human, once. ${next}`);
   }
   return { point, run };
 }
