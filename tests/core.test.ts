@@ -3368,21 +3368,22 @@ test('a past run does not open a manual gate or let a PATCH claim a worker quest
 });
 
 for (const order of [['commit', 'ask-human'], ['ask-human', 'commit']] as const) {
-  test(`same active Run preserves conclusion and question after ${order.join(' then ')}`, async t => {
+  test(`same active Run explains conflict and preserves first action: ${order.join(' then ')}`, async t => {
     const { store, point, run, request } = apiFixture(t);
     const worker = point('Worker');
     const { id: runId } = run(worker);
     store.updatePointRuntime(worker.id, { status: 'running', activeRunId: runId });
-    for (const action of order) {
-      assert.equal(store.getPoint(worker.id)?.activeRunId, runId);
-      assert.equal(store.getRun(runId)?.status, 'running');
-      await request('POST', `points/${worker.id}/agent/${action}`,
-        action === 'commit' ? { runId, summary: 'Ready' } : { runId, question: 'Ship?' });
-    }
+    const post = (action: typeof order[number], status: number) =>
+      request('POST', `points/${worker.id}/agent/${action}`,
+        action === 'commit' ? { runId, summary: 'Ready' } : { runId, question: 'Ship?' }, status);
+    await post(order[0], 200);
     const saved = store.getPoint(worker.id)!;
-    assert.equal(saved.status, 'needs_human');
-    assert.equal(saved.pendingQuestion?.question, 'Ship?');
-    assert.equal(saved.conclusion?.summary, 'Ready');
+    assert.equal(saved.activeRunId, runId);
+    assert.equal(store.getRun(runId)?.status, 'running');
+    const { error } = await post(order[1], 409);
+    assert.match(error, /commit and ask-human are mutually exclusive/);
+    assert.ok(error.includes(saved.status));
+    assert.deepEqual(store.getPoint(worker.id), saved);
   });
 }
 
