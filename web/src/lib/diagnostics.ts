@@ -1,3 +1,4 @@
+import { COMMIT_GRAPH_OP_TITLE } from '../../../shared/types.ts';
 import type { PointConclusion, Run, SessionEventKind } from '../../../shared/types.ts';
 import { language, tr, type Message } from './i18n.ts';
 
@@ -49,7 +50,7 @@ const explanations = new Map([
   ['Agent 新建任务泳道 (create-task)', 'Agent created a task (create-task)'],
   ['Agent 归档任务泳道 (archive-task)', 'Agent archived a task (archive-task)'],
   ['Agent 恢复任务泳道 (restore-task)', 'Agent restored a task (restore-task)'],
-  ['Agent 提交节点结论 (commit)', 'Agent submitted a result (commit)'],
+  [COMMIT_GRAPH_OP_TITLE, 'Agent submitted a result (commit)'],
   ['发起人类拍板请求 (ask-human)', 'Decision requested (ask-human)'],
   ['节点指令已更新', 'Brief changed'],
   ['节点指令已更新，建议重跑本节点', 'Brief changed. Rerun this point.'],

@@ -18,6 +18,10 @@ interface Frame {
   contextWindows?: Record<string, number>;
   step?: { index: number; done: boolean };
   failure?: string;
+  /** From a subagent: its tool calls say nothing about the main agent's reply. */
+  subagent?: boolean;
+  /** IDs of the tool calls and results in `events`, in order. */
+  toolIds?: (string | number)[];
   /** Live answer text. Empty for output that is not answer text, such as thinking. */
   delta?: string;
 }
@@ -511,7 +515,8 @@ export function parseCodexStreamLine(line: string, now = new Date().toISOString(
   switch (item.type) {
     case 'agent_message':
       if (!started && string(item.text)) {
-        return { finalMessage: string(item.text), events: [event(now, 'message', 'Codex', item.text)] };
+        // Codex marks progress text itself. Older versions send no phase.
+        return { finalMessage: item.phase === 'commentary' ? undefined : string(item.text), events: [event(now, 'message', 'Codex', item.text)] };
       }
       break;
     case 'reasoning':
@@ -519,6 +524,7 @@ export function parseCodexStreamLine(line: string, now = new Date().toISOString(
       break;
     case 'command_execution':
     case 'file_change':
+    case 'collab_tool_call':
     case 'mcp_tool_call': {
       const name = string(item.tool) || item.type;
       const failed = item.status === 'failed' || Boolean(item.error) || Boolean(item.exit_code);
@@ -526,7 +532,7 @@ export function parseCodexStreamLine(line: string, now = new Date().toISOString(
         : item.error ?? item.aggregated_output ?? item.result ?? item.changes;
       const result = event(now, started ? 'tool_call' : 'tool_result', string(item.command) || (started ? nativeToolTitle(name, body) : name),
         body, started ? 'running' : failed ? 'error' : 'ok');
-      return { events: [{ ...result, toolName: name }] };
+      return { toolIds: [string(item.id)], events: [{ ...result, toolName: name }] };
     }
     case 'error': {
       const msg = text(item.message ?? item.text);
@@ -566,11 +572,14 @@ export function parseAgyStreamLine(line: string, now = new Date().toISOString())
       const stepUsage = agyUsage(data, row);
       const contextTokens = stepUsage?.inputTokens && stepUsage.inputTokens > 0 ? stepUsage.inputTokens : undefined;
       if (type === 'tool') {
-        const kind: Event['kind'] = done ? 'tool_result' : 'tool_call';
-        const body = done ? (toolInfo.output ?? toolInfo.result ?? toolInfo.parameters) : (toolInfo.parameters ?? data.tool_call);
-        const e = event(now, kind, done ? name || 'tool' : nativeToolTitle(name, body), body, done ? 'ok' : 'running');
+        const failed = data.state === 'ERROR', ended = done || failed;
+        const kind: Event['kind'] = ended ? 'tool_result' : 'tool_call';
+        const error = toolInfo.error ?? data.error;
+        const body = failed ? object(error).message ?? error
+          : done ? (toolInfo.output ?? toolInfo.result ?? toolInfo.parameters) : (toolInfo.parameters ?? data.tool_call);
+        const e = event(now, kind, ended ? name || 'tool' : nativeToolTitle(name, body), body, failed ? 'error' : done ? 'ok' : 'running');
         if (name) e.toolName = name;
-        return { sessionId, usage: stepUsage, ...(contextTokens !== undefined ? { contextTokens } : {}), events: [e] };
+        return { sessionId, toolIds: [data.step_index], usage: stepUsage, ...(contextTokens !== undefined ? { contextTokens } : {}), events: [e] };
       }
       const kind = stepKinds.get(type) ?? 'system';
       const body = data.text_delta || data.text || data.tool_call || data.tool_result;
@@ -678,17 +687,20 @@ export function parseClaudeStreamLine(line: string, now = new Date().toISOString
     case 'assistant': {
       // The result row reports API errors. Do not also record them as an answer.
       if (row.is_api_error_message || !Array.isArray(blocks)) break;
-      const contextTokens = !row.parent_tool_use_id && !row.isSidechain
+      const subagent = Boolean(row.parent_tool_use_id || row.isSidechain);
+      const contextTokens = !subagent
         ? claudeMessageContextTokens(object(row.message).usage)
         : undefined;
       return {
         ...(!row.parent_tool_use_id && claudeMessage(row) && { anchorId: claudeAnchor(row) ?? null }),
         ...(contextTokens !== undefined ? { contextTokens } : {}),
+        ...(subagent ? { subagent } : {}),
+        toolIds: blocks.map(object).filter(block => block.type === 'tool_use').map(block => string(block.id)),
         events: blocks.map(object).flatMap((block): Event[] => {
           const name = string(block.name);
           switch (block.type) {
             // A subagent's text is not this Point's answer.
-            case 'text': return string(block.text) && !row.parent_tool_use_id
+            case 'text': return string(block.text) && !subagent
               ? [event(now, 'message', 'Claude Code', block.text)] : [];
             case 'thinking': return string(block.thinking) ? [event(now, 'thinking', 'Thinking', block.thinking)] : [];
             case 'tool_use': return [{ ...event(now, 'tool_call', nativeToolTitle(name, block.input), block.input, 'running'), toolName: name }];
@@ -699,13 +711,18 @@ export function parseClaudeStreamLine(line: string, now = new Date().toISOString
     }
     case 'stream_event': {
       const { type, delta } = object(row.event);
-      if (type !== 'content_block_delta' || row.parent_tool_use_id) break;
+      if (type !== 'content_block_delta' || row.parent_tool_use_id || row.isSidechain) break;
       return { events: [], delta: string(object(delta).text) };
     }
-    case 'user':
+    case 'user': {
       if (!Array.isArray(blocks)) break;
-      return { events: blocks.map(object).filter(block => block.type === 'tool_result')
-        .map(block => event(now, 'tool_result', 'Tool output', block.content, block.is_error ? 'error' : 'ok')) };
+      const results = blocks.map(object).filter(block => block.type === 'tool_result');
+      return {
+        ...(row.parent_tool_use_id || row.isSidechain ? { subagent: true } : {}),
+        toolIds: results.map(block => string(block.tool_use_id)),
+        events: results.map(block => event(now, 'tool_result', 'Tool output', block.content, block.is_error ? 'error' : 'ok')),
+      };
+    }
     case 'result': {
       const { usage: counts, contextWindows } = claudeUsage(row);
       if (row.is_error) {
@@ -746,7 +763,7 @@ export function parseCursorStreamLine(line: string, now = new Date().toISOString
       const name = key.replace(/ToolCall$/, '');
       const body = done ? object(value).result : object(value).args;
       const failed = object(body).failure || object(body).error || object(body).rejected;
-      return { events: [{ ...event(now, done ? 'tool_result' : 'tool_call', done ? name : nativeToolTitle(name, body),
+      return { toolIds: [string(row.call_id)], events: [{ ...event(now, done ? 'tool_result' : 'tool_call', done ? name : nativeToolTitle(name, body),
         body ?? value, done ? failed ? 'error' : 'ok' : 'running'), toolName: name }] };
     }
     case 'error':
@@ -810,11 +827,11 @@ export function parseDshStreamLine(line: string, now = new Date().toISOString())
       return { events: body ? [{ ...event(now, row.type === 'thinking' ? 'thinking' : 'message', 'DSH', body), ...truncated }] : [] };
     case 'tool_call': {
       const name = string(row.tool);
-      return { events: [{ ...event(now, 'tool_call', nativeToolTitle(name, row.input), row.input),
+      return { toolIds: [string(row.callId)], events: [{ ...event(now, 'tool_call', nativeToolTitle(name, row.input), row.input),
         toolName: name, raw: row, ...truncated }] };
     }
     case 'tool_result':
-      return { events: [{ ...event(now, 'tool_result', 'Tool output', row.result || row.error,
+      return { toolIds: [string(row.callId)], events: [{ ...event(now, 'tool_result', 'Tool output', row.result || row.error,
         row.status === 'error' ? 'error' : 'ok'), raw: row, ...truncated }] };
     case 'final': {
       const reason = object(row.reason);

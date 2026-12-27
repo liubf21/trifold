@@ -36,7 +36,8 @@ function formatGoal(view: GoalAttention) {
     ...list('Needs a decision', view.needsHuman, p => detail(p.question) +
       p.options.map(o => '\n    - ' + o).join('') +
       detail(p.askedAgain && `Asked again: ${p.askedAgain}`) + detail(p.previousAnswer && `Previous decision: ${p.previousAnswer}`) + `\n    Question ID: ${p.questionId}` + '\n    After the answer: ' +
-      (p.rerunsAfterAnswer ? 'this Point runs again and uses quota' : 'the decision is recorded') +
+      (p.rerunsAfterAnswer === null ? 'only the second option reruns this Point and uses quota'
+        : p.rerunsAfterAnswer ? 'this Point runs again and uses quota' : 'the decision is recorded') +
       (goal.autoAdvance ? '; auto-advance may start more Points' : '')),
     ...list('Failed', view.failed, p => detail(p.error)),
     ...list('Running', view.running, p => ` [${p.harness}]` + (p.startedAt ? ` since ${p.startedAt}` : ''), MAX_ITEMS),
@@ -197,12 +198,19 @@ async function answer(argv: string[]) {
     throw new CliError(point.status === 'needs_human' ? 'The question has changed. Read it again before answering.'
       : 'This Point is not waiting for a decision. It may already have been answered.', EXIT.conflict);
   }
-  const rerunPoint = values.rerun ?? Boolean(graph.runsByPoint[pointId]?.length);
-  const result = await request<{ point: Point; staledPointIds: string[]; run?: Run }>(
+  const question = point.pendingQuestion;
+  const rerunPoint = values.rerun ?? (question?.unconfirmedReply
+    ? text === question.options[1] : Boolean(graph.runsByPoint[pointId]?.length));
+  const result = await request<{ point: Point; staledPointIds: string[]; run?: Run; replyOutdated?: boolean }>(
     `points/${id(pointId)}/answer`, { answer: text, questionId: values['question-id'], rerunPoint }, undefined, LAUNCH,
   );
   if (values.json) {
-    return printJson({ point: summary(result.point), runId: result.run?.id ?? null, staledPointIds: result.staledPointIds });
+    return printJson({ point: summary(result.point), runId: result.run?.id ?? null, staledPointIds: result.staledPointIds,
+      ...(result.replyOutdated && { replyOutdated: true }) });
+  }
+  if (result.replyOutdated) {
+    return console.log(`The text for ${result.point.title} (${pointId}) was outdated, so it was not used. The newer edit was kept.\n` +
+      'Later steps stay blocked until this Point runs again.');
   }
   console.log(`Recorded the answer for ${result.point.title} (${pointId}).` +
     (result.run ? ` It is running again (${result.run.id}).` : '') +
