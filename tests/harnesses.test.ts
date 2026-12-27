@@ -3261,6 +3261,61 @@ test('compressed Codex rollout: an unreadable or oversized baseline warns once a
   }
 });
 
+test('large Codex rollout: resume and compaction checks reach past 128 MiB, and report corrupt data', async t => {
+  const { store, bin, apiUrl, create, runner } = await httpFixture(t);
+  const plain = writeCodexRollout(store.dataDir, 'large', '', '.jsonl');
+  const header = zstdCompressSync(readFileSync(plain));
+  rmSync(plain);
+  const block = zstdCompressSync(codexRow('response_item', { text: 'x'.repeat(4096) }).repeat(256));
+  const path = plain + '.zst';
+  writeFileSync(path, Buffer.concat([header, ...Array(128).fill(block), zstdCompressSync(codexTurn('one'))]));
+  const parent = create('Parent');
+  store.updatePointRuntime(parent, {
+    status: 'done', nativeSessionId: 'large', nativeSessionPath: plain, nativeAnchorId: 'one',
+  });
+  const child = create('Child', parent);
+  const preview = async () => (await fetch(apiUrl + '/api/points/' + child + '/context')).json();
+  const resume = () => fetch(apiUrl + '/api/points/' + parent + '/run', {
+    method: 'POST', body: JSON.stringify({ mode: 'resume' }),
+  });
+  const plan = await preview();
+  const warn = t.mock.method(console, 'warn', () => {});
+  writePortableNodeStub(bin, `
+if (process.argv[2] !== 'exec') process.exit(0);
+require('node:fs').writeFileSync(${JSON.stringify(plain)}, ${JSON.stringify(codexTurn('two'))});
+console.log(JSON.stringify({type:'thread.started',thread_id:'large'}));
+console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'OK'}}));
+`);
+  const response = await resume();
+  const body = await response.json();
+  assert.deepEqual([plan.sessionStrategy, response.status], ['append_upstream', 200], body.error ?? plan.fallbackReason);
+  await runner.waitForRunExit(parent, body.run.id);
+  const saved = store.getRun(body.run.id)!;
+  assert.deepEqual([saved.status, saved.sessionStrategy], ['done', 'resume_self'], saved.error ?? '');
+  assert.ok(warn.mock.calls.some(call => String(call.arguments[0]).includes('compressed Codex rollout')));
+
+  rmSync(plain);
+  fs.appendFileSync(path, zstdCompressSync(codexRow('compacted')));
+  assert.equal(nativeSessionCompacted(store.getPoint(parent)!), true);
+  writeFileSync(path, 'not zstd');
+  const rejected = await resume();
+  assert.equal(rejected.status, 409);
+  assert.match((await rejected.json()).error, /zstd/i);
+});
+
+test('duplicate Codex rollout: prefer plain history and usage even with a saved compressed path', t => {
+  const { store } = fixture(t);
+  const path = writeCodexRollout(store.dataDir, 'duplicate',
+    codexRow('compacted') + tokenCount({ input_tokens: 100 }), '.jsonl.zst');
+  const plain = path.slice(0, -4);
+  writeFileSync(plain, codexRow('session_meta', { id: 'duplicate' }) + codexTurn('one')
+    + tokenCount({ input_tokens: 500 }));
+  const selected = findCodexSessionFile('duplicate')!;
+  assert.equal(readCodexCumulativeUsage(selected)?.inputTokens, 500);
+  assert.equal(selected, plain);
+  assert.equal(nativeSessionCompacted({ harness: 'codex', nativeSessionPath: path }, 'one'), false);
+});
+
 test('AGY two-step fork calls ACP session/fork, then runs print mode on the isolated forked conversation', async t => {
   const { goalId, taskId, store, bus, bin, runner } = fixture(t, 'TRIFOLD_AGY_BIN');
   const log = bin + '.log';
