@@ -4,7 +4,6 @@ import { closeSync, mkdirSync, mkdtempSync, openSync, realpathSync, rmSync, stat
 import { blockedPointIds, SHUT_DOWN, stoppedByPerson } from '../../../shared/ready-points.ts';
 import { tmpdir, uptime } from 'node:os';
 import { basename, dirname, join } from 'node:path';
-import { createInterface } from 'node:readline';
 import { isDeepStrictEqual } from 'node:util';
 import type { EventBusLike, HarnessRunnerLike, ImportGranularity, UpdatePointRuntimeInput } from '../../../shared/interfaces.ts';
 import { agyModelEffort, archivedTaskIds, EFFORT_LEVELS, HARNESSES, HARNESS_NAMES, isHarness, isReasoningEffort, resolveModelChoice } from '../../../shared/types.ts';
@@ -18,6 +17,7 @@ import {
   gateNotDueReason, getReadyPoints, graphPatchFields, graphPatchProblem, mergeReason, mergeStaleCodes, propagateStale,
   runConclusionPatch, type TransactionalStore,
 } from '../core/graph.ts';
+import { onLines } from '../core/lines.ts';
 import { buildDeterministicOrganizePlan, buildOrganizePrompt, validateOrganizePlan } from '../core/session-organizer.ts';
 import { ensureActiveTask, TargetGoalNotFoundError } from '../core/store.ts';
 import {
@@ -216,7 +216,6 @@ async function forkSession(
     await closed;
     throw error;
   }
-  const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
   const send = (payload: unknown) => {
     if (!child.stdin.destroyed && child.stdin.writable) {
       child.stdin.write(JSON.stringify(payload) + '\n');
@@ -243,7 +242,7 @@ async function forkSession(
           ? `${label} exited early: ${detail}`
           : label + ' exited before returning a session ID'));
       }));
-      lines.on('line', line => {
+      onLines(child.stdout, line => {
         if (done) return;
         const trimmed = line.trim();
         if (!trimmed) return;
@@ -289,8 +288,6 @@ async function forkSession(
     });
   } finally {
     clearTimeout(timer);
-    lines.close();
-    child.stdout.resume();
     child.stdin.end();
     const term = setTimeout(() => terminate(child, 'SIGTERM'), 3000);
     const kill = setTimeout(() => terminate(child, 'SIGKILL'), 4500);
@@ -940,8 +937,7 @@ async function execute(
   child.on('error', error => { failure = error.message; });
   child.stdin.on('error', (error: NodeJS.ErrnoException) => { if (error.code !== 'EPIPE') failure = error.message; });
   child.stderr.setEncoding('utf8').on('data', chunk => { stderr = (stderr + chunk).slice(-8192); });
-  const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
-  lines.on('line', line => {
+  onLines(child.stdout, line => {
     if (failure) return;
     try {
       if (plain) {
