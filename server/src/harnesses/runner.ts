@@ -950,6 +950,7 @@ async function execute(
     clearTimeout(timeout);
     pipeTimer = setTimeout(() => {
       pipesCut = true;
+      if (planning) terminate(child, 'SIGKILL');
       closePipes(child);
     }, args.stopped?.() ? STOP_PIPE_WAIT_MS : 5000);
   });

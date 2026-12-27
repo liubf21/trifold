@@ -599,7 +599,8 @@ export function parseAgyStreamLine(line: string, now = new Date().toISOString())
         return { sessionId, usage: agyUsage(data, row), failure, events: [event(now, 'error', 'Antigravity error', failure, 'error')] };
       }
       const finalMessage = string(data.response);
-      return { sessionId, finalMessage, usage: agyUsage(data, row),
+      const turnComplete = data.status === 'SUCCESS' || (data.status === undefined && typeof data.response === 'string');
+      return { sessionId, finalMessage, turnComplete, usage: agyUsage(data, row),
         events: finalMessage ? [event(now, 'message', 'Antigravity', finalMessage, 'ok')] : [] };
     }
   }
@@ -733,7 +734,8 @@ export function parseClaudeStreamLine(line: string, now = new Date().toISOString
         return { usage: counts, contextWindows, failure, events: [event(now, 'error', 'Claude Code error', failure, 'error')] };
       }
       const finalMessage = string(row.result);
-      return { finalMessage, usage: counts, contextWindows, events: [
+      const turnComplete = row.subtype === 'success' || (row.subtype === undefined && typeof row.result === 'string');
+      return { finalMessage, turnComplete, usage: counts, contextWindows, events: [
         ...(finalMessage ? [event(now, 'message', 'Claude Code', finalMessage, 'ok')] : []),
         event(now, 'usage', 'Turn completed', row.usage, 'ok'),
       ] };
