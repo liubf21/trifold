@@ -6,10 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- Branch from an earlier Codex or Claude Code Point when its completed turn and the installed CLI support it. The new session excludes later turns, but the workspace is not rolled back.
+- Fold all trees on the graph or fold one branch by hovering over a Point or focusing it with the keyboard. Click **+N** to expand the branch or the card to open details. Fold a Task with its arrow to keep progress and alerts in one row. **Settings → Appearance → Default graph folding** sets the browser default; choices saved for a Goal take precedence. Opening a hidden Point or previewing a plan reveals the affected paths.
+
 ### Changed
+- Native imports now create a chain of Points, one per user query. Choose **Single snapshot** or send `granularity: "single"` to keep one Point per session. Session totals are recorded once, on the last Run.
 - Overview's Recently done list now covers the last 2 hours instead of the last hour.
 
 ### Fixed
+- A run that ends on a tool call or only reports progress now asks whether to use its last text or continue, instead of finishing the Point. The previous conclusion stays until you decide. The planner rejects a draft that ends this way. The timeline also shows failed AGY tools and their errors.
 - When a worker adds a prerequisite to its own Point, auto-advance now runs the prerequisite and then reruns the Point with the new input. Previously the Goal could stall.
 - Opening a plan's details right as a new plan arrives keeps them open and moves the keyboard focus into them. On a slow machine they could close again or leave the focus on the button.
 

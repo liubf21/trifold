@@ -106,18 +106,26 @@ Cross-Goal Point moves keep the Point ID and Run history but drop incident edges
 
 For `auto`, `inheritStrategy` (`auto`, `append`, or `fork`; invalid values return `400`) applies the first matching row for the selected direct upstream:
 
-| Selected direct upstream | Claude Code / Codex / AGY | DSH / Cursor |
-| --- | --- | --- |
-| No matching native session, or another Point besides the source and target shares its ID | `fresh` | `fresh` |
-| Explicit `append` | `append_upstream` | `append_upstream` |
-| Explicit `fork` | `fork_upstream` | `fresh` |
-| Automatic inheritance after detected lossy compaction | `fresh` | `fresh` |
-| Same Task and exactly one outgoing edge | `append_upstream` | `append_upstream` |
-| Fan-out or cross-Task | `fork_upstream` | `fresh` |
+| Selected direct upstream | Codex / Claude Code | AGY | DSH / Cursor |
+| --- | --- | --- | --- |
+| No matching native session, or another Point sharing its session is currently running | `fresh` | `fresh` | `fresh` |
+| Non-tail position in a shared session (or verified non-tail `nativeAnchorId`) with a valid `nativeAnchorId`, clean prefix before the anchor, and supported CLI probe | `fork_upstream` (anchor fork) | `fresh` (`anchor_fork_unsupported`) | `fresh` (`anchor_fork_unsupported`) |
+| Shared session conflict without a usable `nativeAnchorId` | `fresh` (`session_conflict`) | `fresh` (`session_conflict`) | `fresh` (`session_conflict`) |
+| Explicit `append` | `append_upstream` | `append_upstream` | `append_upstream` |
+| Explicit `fork` | `fork_upstream` | `fork_upstream` | `fresh` |
+| Automatic inheritance after detected lossy compaction (through `nativeAnchorId` when anchor-forking, else full session) | `fresh` (`compaction_fallback`) | `fresh` (`compaction_fallback`) | `fresh` (`compaction_fallback`) |
+| Same Task and exactly one outgoing edge (at native tail) | `append_upstream` | `append_upstream` | `append_upstream` |
+| Fan-out or cross-Task (at native tail) | `fork_upstream` | `fork_upstream` | `fresh` |
 
-AGY forks use a two-step flow: a short-lived `agy acp` process executes ACP `session/fork` against the local conversation store to obtain an isolated conversation ID, then Trifold runs the turn via `agy --conversation <forkedId> -p=...`. Trifold probes and caches ACP `session/fork` capability per AGY binary: under automatic inheritance (`inheritStrategy: 'auto'`), an older AGY without ACP fork degrades cleanly to `fresh` (`freshReason: 'fork_unsupported'`); an explicit `inheritStrategy: 'fork'` fails closed.
+**Mid-session anchor warm-forking (`nativeAnchorId`).** Each `Point` and `Run` can record a completed native turn anchor (`nativeAnchorId`: Codex completed `turn_id` or Claude main-thread closing assistant `uuid`; `null` means a session-tail binding). Anchors are populated both when importing native sessions as query chains (`granularity: "turns"`, the default) and automatically at the end of live Codex/Claude Runs, so even a linear `append_upstream` chain supports branching from an earlier Point later.
 
-Completed ancestors sharing one continuous append chain ending at the source are safe; a sibling, later writer or unfinished competing owner is not. See the [selection logic](../server/src/core/context-compiler.ts).
+- **Codex:** Probes `codex app-server generate-json-schema` in an isolated temporary home and caches per binary whether `thread/fork` exposes `threadId`, `lastTurnId` and `excludeTurns`. At dispatch, Trifold starts a short-lived `codex app-server --stdio` JSON-RPC session (`initialize` → `initialized` → `thread/fork` with `lastTurnId` and `excludeTurns: true`), verifies a distinct `result.thread.id` and clean exit, then checks the **new forked rollout** before `codex exec resume <forkedId>`. Its first header must identify the fork, its history must stop at the requested anchor, and its cumulative usage must be readable. A missing, corrupt or mismatched rollout fails the Run before the worker starts. The source session's tail totals are never used for this deduction.
+- **Claude Code:** Probes `claude --resume-session-at` in an isolated temporary home and caches per binary. Before launch, Trifold verifies fail-closed that `nativeAnchorId` exists on the source `.jsonl` main thread (non-sidechain, non-error), then launches `claude --resume <sourceId> --fork-session --resume-session-at <anchorId>`. A rejected anchor or a missing or unchanged session ID fails the Run; there is no retry at the session tail.
+- **Degradation & guards:** Compaction checks (`hasNativeCompactionBefore`) scan only through `nativeAnchorId`: later compaction does not block forking a clean prefix, while a missing or unreadable anchor fails closed (`compaction_unverifiable`). An active writer on the same `nativeSessionId` blocks inheritance (`session_conflict`). Unsupported harnesses (AGY, Cursor, DSH) or failed/inconclusive probes degrade cleanly to `fresh` with `freshReason: "anchor_fork_unsupported"` (and L0 cards + `read-session`). A later query, even an unfinished one, or a later compaction means the anchor is no longer the native tail. In that case self-resume (`mode: "resume"`) previews `session_conflict` and dispatch returns `409`; it never silently starts fresh. Whenever `inheritNativeAnchorId` is set, `compiledPrompt` injects `[BRANCH NOTICE]` reminding the worker that later turns in the original session may have modified workspace files.
+
+AGY tail forks use a two-step flow: a short-lived `agy acp` process executes ACP `session/fork` against the local conversation store to obtain an isolated conversation ID, then Trifold runs the turn via `agy --conversation <forkedId> -p=...`. Trifold probes and caches ACP `session/fork` capability per AGY binary: under automatic inheritance (`inheritStrategy: 'auto'`), an older AGY without ACP fork degrades cleanly to `fresh` (`freshReason: 'fork_unsupported'`); an explicit `inheritStrategy: 'fork'` fails closed.
+
+Completed ancestors sharing one continuous append chain ending at the source are safe for tail inheritance; a sibling, later writer or unfinished competing owner requires a verified `nativeAnchorId` fork or starts fresh. See the [selection logic](../server/src/core/context-compiler.ts).
 
 An inherited prefix replaces that input's card. Human decisions without session history are inline; other inputs use [cards and bounded reads](#23-progressive-l0--l1--l2-session-zoom). Fresh prompts and imported prefixes send the Goal, cwd and Task (and one CLI fallback line when the Skill is absent); otherwise append/fork/resume omit unchanged Goal/Task context unless `Point.staleCodes` records a `goal_description_changed`, `goal_cwd_changed`, `goal_remote_changed` or `task_description_changed` code (`staleReason` is display-only prose), and self-resume omits unchanged briefs and cards while preserving sync deltas, extra instructions and recovery info. `sessionVersion` tracks what the native session saw, not later edits. A `[SYNC DELTA]` overrides conflicting history.
 
@@ -125,9 +133,9 @@ An inherited prefix replaces that input's card. Human decisions without session 
 
 Use `trifold status --goal "$goal" --json` for `usage` and `graph` for `runsByPoint`. The UI also shows [Task and Point totals](http-api.md#goal-status-and-accounting).
 
-- `Run.sessionStrategy` records the launch, not the next preview; `Run.freshReason` records the structured cause when `sessionStrategy` is `fresh` (`explicit_fresh`, `no_upstream`, `no_inheritable_session`, `cross_harness`, `compaction_fallback`, `compaction_unverifiable`, `session_conflict`, or `fork_unsupported`). Legacy Runs and imports can have neither. `kvCacheAttempted` means intent, not a hit.
+- `Run.sessionStrategy` records the launch, not the next preview; `Run.freshReason` records the structured cause when `sessionStrategy` is `fresh` (`explicit_fresh`, `no_upstream`, `no_inheritable_session`, `cross_harness`, `compaction_fallback`, `compaction_unverifiable`, `session_conflict`, `fork_unsupported`, or `anchor_fork_unsupported`). Legacy Runs and imports can have neither. `kvCacheAttempted` means intent, not a hit.
 - `hitRate` is total cached input divided by total input for comparable observations, not a mean of per-Run percentages. `null` means unknown. Check `observed` counts before comparing cost or tokens. Reasoning tokens may be included in output. `compactionFallbacks` is a subset of fresh starts (derived from `Run.freshReason`—or legacy `Run.usage.compactionFallbacks`—and left unobserved when `freshReason` is absent or `compaction_unverifiable`); `freshReasons` breaks down all `fresh` runs by cause.
-- Use persisted `Run.usage`. Codex and AGY resume, append and fork deduct a captured pre-launch baseline once when reported input covers it. Never subtract it again or add cumulative stream totals. Claude, AGY, Cursor and DSH normalize `inputTokens` to include cache reads and writes; Claude cost uses reported per-turn data, not session totals.
+- Use persisted `Run.usage`. Codex and AGY resume, append and fork deduct a captured pre-launch baseline once when reported input covers it (for Codex mid-session anchor forks, the baseline is read from the newly forked rollout, never the source rollout tail). Never subtract it again or add cumulative stream totals. For chained native imports (`granularity: "turns"`), cumulative session-level usage is attached only to the tail Run so Goal totals are not multiplied across turns. Claude, AGY, Cursor and DSH normalize `inputTokens` to include cache reads and writes; Claude cost uses reported per-turn data, not session totals.
 - `Run.usage.contextTokens` records the input tokens of the latest single main-thread model request when reported (Codex rollout `last_token_usage`, Claude main-thread `assistant` usage, DSH final `step_end`, AGY native transcript); `contextWindow` is recorded only when explicitly reported by the harness (never guessed from model names). Both are per-Run snapshots and are never summed into Goal, Task or Point ledgers.
 
 #### Harness limits
@@ -225,7 +233,7 @@ trifold answer <pointId> --question-id <id> --text '...' [--rerun | --no-rerun] 
 
 Pass on only an answer the user gave. `status` and `wait` print the question ID and what happens after the answer. The ID is required, so an answer meant for an older question is refused. `--text -` reads standard input.
 
-By default, a Point that has run before runs again with the answer, and a gate without runs only records it. The command submits your answer without a preview. Even a finish-only decision can release paid downstream work with auto-advance on. A rerun waits for the asking worker to exit before applying the answer. If the worker is still running 30 seconds after it asks, Trifold sends a termination signal even if nobody has answered. If the server still cannot confirm exit within 45 seconds of submission, it returns 409 and the answer remains unapplied. If the asking Run’s inputs have drifted or are unfinished, a finish-only answer with the latest ID records the decision but leaves the Point `stale`. Its dependents stay blocked. An outdated ID still returns 409. Never rerun without approval.
+By default, a Point that has run before runs again with the answer, and a gate without runs only records it. The command submits your answer without a preview. Even a finish-only decision can release paid downstream work with auto-advance on. A rerun waits for the asking worker to exit before applying the answer. If the worker is still running 30 seconds after it asks, Trifold sends a termination signal even if nobody has answered. If the server still cannot confirm exit within 45 seconds of submission, it returns 409 and the answer remains unapplied. If the asking Run’s inputs have drifted or are unfinished, a finish-only answer with the latest ID records the decision but leaves the Point `stale`. Its dependents stay blocked. An outdated ID still returns 409. Never rerun without approval. When a Run ended without a clear reply, pass the exact option the person picked to `--text`: the first keeps its text, the second continues the session.
 
 A planned gate opens when all direct inputs are done. A worker question opens immediately. A decision recorded without a worker after the upgrade reopens if the work it was based on changes. Both `status` and `wait` report worker questions and due reopened decisions even in archived Tasks. Review the previous answer and the reason before keeping or replacing it. A direct `run` cannot take over a human gate. Exit code `4` means the Point was already answered or its question changed: check `status` again instead of retrying.
 
@@ -288,7 +296,7 @@ node "$TRIFOLD_CLI" read-session "$upstream" --level index --query 'test' --limi
 node "$TRIFOLD_CLI" read-session "$upstream" --event-index "$index" --max-chars 2000
 ```
 
-The card reports the conclusion and event count. Index searches signals (220-character previews, 4,000-character budget); `--level slice` searches all event kinds including tool output (8,000). Advance `--from` by `events.length`, not the last index. CLI pages default to 30, maximum 200. Exact zero-based `--event-index` bypasses filters, paging and default budgets. `--max-chars` bounds text in UTF-16 units, not metadata or optional `--include-raw` payloads. Worker reads of other Points are recorded.
+The card reports the conclusion and event count. Index searches signal kinds—`user`, `tool_call`, `cross_read`, `graph_op`, `message`, `error`, and `usage`—(220-character previews, 4,000-character budget), so downstream workers also see upstream user queries when inspecting single-node imports or fresh fallbacks; `--level slice` searches all event kinds including tool output (8,000). Advance `--from` by `events.length`, not the last index. CLI pages default to 30, maximum 200. Exact zero-based `--event-index` bypasses filters, paging and default budgets. `--max-chars` bounds text in UTF-16 units, not metadata or optional `--include-raw` payloads. Worker reads of other Points are recorded.
 
 ### 2.4 MCP Stdio Server Contract
 
@@ -296,7 +304,7 @@ The card reports the conclusion and event count. Index searches signals (220-cha
 
 ### 2.5 Worker Completion & Lock Rules
 
-Reply directly for ordinary conclusions (`stream_extract`). Only for structured output use `node "$TRIFOLD_CLI" commit --summary "$summary" --artifacts 'a,b' --highlights 'one|two'`. This is not Git. Verify `point.status`; report `staleReason` instead of claiming success when stale. If the brief includes recovery instructions, inspect the failed Run first.
+Reply directly for ordinary conclusions (`stream_extract`). Finish with that reply: when a Run ends on a tool call or progress text, Trifold asks a person whether that text is the result. Only for structured output use `node "$TRIFOLD_CLI" commit --summary "$summary" --artifacts 'a,b' --highlights 'one|two'`. This is not Git. Verify `point.status`; report `staleReason` instead of claiming success when stale. If the brief includes recovery instructions, inspect the failed Run first.
 
 ## 3. RSI (Recursive Self-Improvement) Safety Protocol
 

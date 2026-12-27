@@ -51,6 +51,7 @@ function normalizeStalePatch<T extends { staleReason?: string | null; staleCodes
   return input;
 }
 const goalFlags = ['autoAdvance', 'pinned', 'archived'] as const;
+const anchorColumn = 'nativeAnchorId TEXT CHECK(nativeAnchorId IS NULL OR nativeSessionId IS NOT NULL)';
 const harnessCheck = `CHECK(harness IN (${HARNESSES.map(kind => `'${kind}'`).join(',')}))`;
 const spawnLimitColumn = `maxAutoSpawns INTEGER NOT NULL DEFAULT ${AUTO_SPAWNS.default}
   CHECK(maxAutoSpawns BETWEEN ${AUTO_SPAWNS.min} AND ${AUTO_SPAWNS.max})`;
@@ -92,7 +93,7 @@ function hydrate<T>(row: Record<string, SQLOutputValue>): T {
 }
 
 const edgeFields = 'id, goal_id AS goalId, from_point_id AS fromPointId, to_point_id AS toPointId, created_at AS createdAt';
-const runSummaryFields = 'id, pointId, pointVersion, upstreamVersions, goalId, harness, model, effort, mode, sessionStrategy, freshReason, status, pid, nativeSessionId, nativeSessionPath, eventsPath, answer, error, usage, startedAt, endedAt';
+const runSummaryFields = 'id, pointId, pointVersion, upstreamVersions, goalId, harness, model, effort, mode, sessionStrategy, freshReason, status, pid, nativeSessionId, nativeAnchorId, nativeSessionPath, eventsPath, answer, error, usage, startedAt, endedAt';
 const INBOX_RECENT_DONE_WINDOW_MS = 2 * 60 * 60 * 1000;
 const INBOX_RANK: Record<Point['status'], number> = {
   needs_human: 0,
@@ -317,6 +318,7 @@ export class TrifoldStore implements StoreLike {
     if (!pointColumns.has('sessionVersion')) {
       this.db.exec('ALTER TABLE points ADD COLUMN sessionVersion INTEGER');
     }
+    if (!pointColumns.has('nativeAnchorId')) this.db.exec(`ALTER TABLE points ADD COLUMN ${anchorColumn}`);
     if (!pointColumns.has('staleCodes')) {
       this.db.exec("ALTER TABLE points ADD COLUMN staleCodes TEXT NOT NULL DEFAULT '[]'");
       this.backfillLegacyStaleCodes();
@@ -326,6 +328,7 @@ export class TrifoldStore implements StoreLike {
     }
     if (pointColumns.has('sessionGoalVersion')) this.db.exec('ALTER TABLE points DROP COLUMN sessionGoalVersion');
     const runColumns = this.columns('runs');
+    if (!runColumns.has('nativeAnchorId')) this.db.exec(`ALTER TABLE runs ADD COLUMN ${anchorColumn}`);
     if (!runColumns.has('pointVersion')) {
       this.db.exec('ALTER TABLE runs ADD COLUMN pointVersion INTEGER NOT NULL DEFAULT 0');
     }
@@ -352,7 +355,7 @@ export class TrifoldStore implements StoreLike {
     `);
     // A failed resume can echo the requested ID. Prefer the last successful owner of this session.
     this.db.exec(`
-      UPDATE points SET nativeSessionId = NULL, nativeSessionPath = NULL, sessionVersion = NULL
+      UPDATE points SET nativeSessionId = NULL, nativeAnchorId = NULL, nativeSessionPath = NULL, sessionVersion = NULL
       WHERE activeRunId IS NULL AND nativeSessionId IS NOT NULL AND harness <> (
         SELECT r.harness FROM runs r
         WHERE r.pointId = points.id AND r.nativeSessionId = points.nativeSessionId
@@ -529,8 +532,10 @@ export class TrifoldStore implements StoreLike {
         continue;
       }
       // Neither synchronization nor transcript evidence belongs to a replacement session.
-      if (table === 'points' && name === 'nativeSessionId') {
-        for (const field of ['sessionVersion', 'nativeSessionPath'] as const) {
+      if (name === 'nativeSessionId') {
+        const dependent = table === 'points'
+          ? ['sessionVersion', 'nativeSessionPath', 'nativeAnchorId'] as const : ['nativeAnchorId'] as const;
+        for (const field of dependent) {
           if ((input as Partial<Point>)[field] !== undefined) continue;
           fields.push(`${field} = CASE WHEN nativeSessionId IS ? THEN ${field} END`);
           values.push(value as SQLInputValue);
@@ -794,7 +799,7 @@ export class TrifoldStore implements StoreLike {
         // silently inherits the old Goal's brief/cwd, while Run history stays intact for read-session.
         this.db.prepare(`
           UPDATE points
-          SET goalId = ?, nativeSessionId = NULL, nativeSessionPath = NULL, sessionVersion = NULL,
+          SET goalId = ?, nativeSessionId = NULL, nativeAnchorId = NULL, nativeSessionPath = NULL, sessionVersion = NULL,
               updatedAt = MAX(?, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', updatedAt, '+0.001 seconds'), ''))
           WHERE taskId = ?
         `).run(targetGoalId, timestamp, taskId);
@@ -901,8 +906,8 @@ export class TrifoldStore implements StoreLike {
         }
         return this.update<Point>('points', key, {
           ...input, model: input.model ?? null, effort: input.effort ?? null,
-          nativeSessionId: null, nativeSessionPath: null, sessionVersion: null,
-        }, [...fields, 'nativeSessionId', 'nativeSessionPath', 'sessionVersion'], input.bumpVersion);
+          nativeSessionId: null, nativeAnchorId: null, nativeSessionPath: null, sessionVersion: null,
+        }, [...fields, 'nativeSessionId', 'nativeAnchorId', 'nativeSessionPath', 'sessionVersion'], input.bumpVersion);
       }
       const next = current && input.taskId !== undefined && input.taskId !== current.taskId && current.nativeSessionId
         ? {
@@ -948,8 +953,8 @@ export class TrifoldStore implements StoreLike {
       this.db.exec('PRAGMA defer_foreign_keys = ON');
       const moved = this.update<Point>('points', pointId, {
         goalId: targetGoalId, taskId,
-        nativeSessionId: null, nativeSessionPath: null, sessionVersion: null,
-      }, ['goalId', 'taskId', 'nativeSessionId', 'nativeSessionPath', 'sessionVersion'])!;
+        nativeSessionId: null, nativeAnchorId: null, nativeSessionPath: null, sessionVersion: null,
+      }, ['goalId', 'taskId', 'nativeSessionId', 'nativeAnchorId', 'nativeSessionPath', 'sessionVersion'])!;
       this.db.prepare('UPDATE runs SET goalId = ? WHERE pointId = ?').run(targetGoalId, pointId);
       return { point: moved, sourceGoalId, targetGoalId, removedEdgeCount: Number(removed.changes), staledPointIds };
     });
@@ -958,7 +963,7 @@ export class TrifoldStore implements StoreLike {
   updatePointRuntime(key: string, rawPatch: UpdatePointRuntimeInput): Point | null {
     const patch = normalizeStalePatch(rawPatch);
     return this.update<Point>('points', key, patch, [
-      'activeRunId', 'lastRunId', 'nativeSessionId', 'nativeSessionPath', 'sessionVersion',
+      'activeRunId', 'lastRunId', 'nativeSessionId', 'nativeAnchorId', 'nativeSessionPath', 'sessionVersion',
       'status', 'conclusion', 'pendingQuestion', 'staleReason', 'staleCodes',
     ], patch.bumpVersion);
   }
@@ -1019,8 +1024,8 @@ export class TrifoldStore implements StoreLike {
     // Prefer versions used to compile the prompt; otherwise snapshot atomically with the insert.
     return this.one<Run>(`
       INSERT INTO runs (id, pointId, goalId, harness, model, effort, mode, sessionStrategy, freshReason, eventsPath, compiledPrompt, answer,
-                        nativeSessionId, nativeSessionPath, startedAt, pointVersion, upstreamVersions)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                        nativeSessionId, nativeAnchorId, nativeSessionPath, startedAt, pointVersion, upstreamVersions)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
         coalesce(?, (SELECT version FROM points WHERE id = ?)),
         coalesce(?, (SELECT json_group_object(p.id, p.version)
           FROM edges e JOIN points p ON p.id = e.from_point_id
@@ -1028,14 +1033,14 @@ export class TrifoldStore implements StoreLike {
       ) RETURNING *`, id('r'), input.pointId, input.goalId,
       input.harness, input.model, input.effort ?? null, input.mode, input.sessionStrategy ?? null, input.freshReason ?? null, input.eventsPath, input.compiledPrompt,
       JSON.stringify(input.answer) ?? null,
-      input.nativeSessionId ?? null, input.nativeSessionPath ?? null, now(),
+      input.nativeSessionId ?? null, input.nativeAnchorId ?? null, input.nativeSessionPath ?? null, now(),
       input.pointVersion ?? null, input.pointId,
       JSON.stringify(input.upstreamVersions) ?? null, input.goalId, input.pointId)!;
   }
 
   updateRun(key: string, input: UpdateRunInput): Run | null {
     return this.update<Run>('runs', key, input, [
-      'model', 'effort', 'status', 'pid', 'nativeSessionId', 'nativeSessionPath', 'error', 'usage', 'endedAt',
+      'model', 'effort', 'status', 'pid', 'nativeSessionId', 'nativeAnchorId', 'nativeSessionPath', 'error', 'usage', 'endedAt',
     ]);
   }
 

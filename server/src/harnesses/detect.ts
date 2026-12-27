@@ -4,7 +4,7 @@ import {
   accessSync, constants, copyFileSync, chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync,
   rmSync, statSync, symlinkSync,
 } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import pkg from '../../../package.json' with { type: 'json' };
 import type { HarnessDetectionOptions } from '../../../shared/interfaces.ts';
@@ -755,7 +755,9 @@ export function runCli(
   bin: string,
   args: string[],
   timeout: number,
-  { input, stdoutOnly, anyExit, maxBuffer = 16 * 1024 * 1024 }: { input?: string; stdoutOnly?: boolean; anyExit?: boolean; maxBuffer?: number } = {},
+  { input, stdoutOnly, anyExit, probeHome, maxBuffer = 16 * 1024 * 1024 }: {
+    input?: string; stdoutOnly?: boolean; anyExit?: boolean; probeHome?: string; maxBuffer?: number;
+  } = {},
 ): Promise<string> {
   return new Promise((res, rej) => {
     let launch;
@@ -779,13 +781,16 @@ export function runCli(
     // A server started inside a worker has that worker's API address and IDs. A probe must not act with them.
     const env = withHarnessPath(process.env, bin);
     for (const key of Object.keys(env)) if (key.startsWith('TRIFOLD_')) delete env[key];
+    if (probeHome) Object.assign(env, {
+      HOME: probeHome, USERPROFILE: probeHome, CODEX_HOME: probeHome, CLAUDE_CONFIG_DIR: probeHome,
+    });
     const child = execFile(launch.file, launch.args, {
       env,
       windowsVerbatimArguments: launch.windowsVerbatimArguments,
       maxBuffer,
     }, (err, stdout, stderr) => {
       settle(() => {
-        if (err && !(anyExit && !timedOut && stdout)) rej(timedOut ? new Error('CLI probe timed out') : err);
+        if (err && !(anyExit && !timedOut && (stdout || (!stdoutOnly && stderr)))) rej(timedOut ? new Error('CLI probe timed out') : err);
         else res(stdoutOnly ? stdout.trim() : stdout.trim() || stderr.trim());
       });
     });
@@ -918,6 +923,59 @@ export async function checkAgyAcpFork(): Promise<boolean | null> {
   agyForkInflight.set(key, promise);
   return promise;
 }
+
+type AnchorHarness = 'codex' | 'claude';
+const anchorCache = new Map<string, boolean>();
+const anchorInflight = new Map<string, Promise<boolean>>();
+
+function cachedAnchorSupport(kind: AnchorHarness): boolean | null {
+  const bin = resolveHarnessBin(kind);
+  return bin ? anchorCache.get(cacheKey(kind, bin)) ?? null : null;
+}
+
+async function probeAnchorSupport(kind: AnchorHarness, bin: string) {
+  // Both probes stop at argument parsing/schema generation. Isolate even CLI
+  // startup logs and config migrations from the user's actual state.
+  const probeHome = mkdtempSync(join(tmpdir(), 'trifold-anchor-'));
+  try {
+    if (kind === 'claude') {
+      const output = await runCli(bin, ['--resume-session-at'], 5000, { anyExit: true, probeHome });
+      return /--resume-session-at[^\n]*(?:argument missing|missing argument|requires (?:an? )?argument)/i.test(output)
+        && !/(?:unknown|unrecognized) option/i.test(output);
+    }
+    const dir = join(probeHome, 'schema');
+    await runCli(bin, ['app-server', 'generate-json-schema', '--out', dir], 5000, { probeHome });
+    const client = JSON.parse(readFileSync(join(dir, 'ClientRequest.json'), 'utf8'));
+    const properties = client.definitions?.ThreadForkParams?.properties;
+    return !!properties && ['threadId', 'lastTurnId', 'excludeTurns'].every(k => Object.hasOwn(properties, k))
+      && client.oneOf?.some((request: { properties?: { method?: { enum?: string[] } } }) =>
+        request.properties?.method?.enum?.includes('thread/fork')) === true;
+  } finally {
+    rmSync(probeHome, { recursive: true, force: true });
+  }
+}
+
+async function checkAnchorSupport(kind: AnchorHarness): Promise<boolean> {
+  const bin = resolveHarnessBin(kind);
+  if (!bin) return false;
+  const key = cacheKey(kind, bin);
+  const cached = anchorCache.get(key);
+  if (cached !== undefined) return cached;
+  const pending = anchorInflight.get(key);
+  if (pending) return pending;
+  const promise = probeAnchorSupport(kind, bin).then(supported => {
+    if (anchorCache.size >= 16) anchorCache.clear();
+    anchorCache.set(key, supported);
+    return supported;
+  }, () => false).finally(() => anchorInflight.delete(key));
+  anchorInflight.set(key, promise);
+  return promise;
+}
+
+export const checkCodexAppServerFork = () => checkAnchorSupport('codex');
+export const cachedCodexAppServerForkSupport = () => cachedAnchorSupport('codex');
+export const checkClaudeResumeAtSupport = () => checkAnchorSupport('claude');
+export const cachedClaudeResumeAtSupport = () => cachedAnchorSupport('claude');
 
 function fileStamp(path: string | null): string {
   if (!path) return '';

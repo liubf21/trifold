@@ -9,6 +9,7 @@ import { EffortSelect, ModelSelect, type ModelOverride } from './ModelEffort.tsx
 import { decisionKey, DecisionForm, type AnswerPoint } from './DecisionForm.tsx';
 import { Clamped, PointDecisions } from './PointDecisions.tsx';
 import { diagnostic, EVENT_KIND_LABEL, SOURCE_LABEL, terminalResumeCommand } from '../lib/diagnostics.ts';
+import { findCommitRun, loadPostCommitReply, type PostCommitReply } from '../lib/commit-reply.ts';
 import { displayTasks, goalLabel } from '../lib/starter.ts';
 import { language, tr, type Message } from '../lib/i18n.ts';
 import { memo, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore } from 'react';
@@ -67,7 +68,7 @@ import {
   formatRelativeTime,
   getErrorMessage,
 } from '../lib/api.ts';
-import { COST_NOTE, formatCompactTokens, formatCost, FRESH_REASON_LABEL, SESSION_STRATEGY_LABEL, UsagePanel, zeroOutput } from './UsagePanel.tsx';
+import { COST_NOTE, formatCompactTokens, formatCost, FRESH_REASON_DETAIL, FRESH_REASON_LABEL, SESSION_STRATEGY_LABEL, UsagePanel, zeroOutput } from './UsagePanel.tsx';
 import { markdownPreview, MarkdownView, MessagePreview } from './MarkdownView.tsx';
 import { ConclusionContent, ReviewInputs } from './ReviewInputs.tsx';
 import { RunProgress } from './RunProgress.tsx';
@@ -247,10 +248,10 @@ export function PointDrawer({
     return () => observer.disconnect();
   }, [questionKey]);
   const backToQuestion = () => {
-    const form = detailsBody.current?.querySelector<HTMLFormElement>('.tf-point-decision');
+    const form = detailsBody.current?.querySelector<HTMLElement>('.tf-point-decision');
     const smooth = !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     form?.scrollIntoView({ block: 'start', behavior: smooth ? 'smooth' : 'auto' });
-    form?.querySelector('textarea')?.focus({ preventScroll: true });
+    form?.querySelector<HTMLElement>('textarea, .tf-decision-footer button')?.focus({ preventScroll: true });
   };
   const statusMeta = getStatusPresentation(point.status, live, notDue);
 
@@ -360,6 +361,44 @@ export function PointDrawer({
   const [editingConclusion, setEditingConclusion] = useState(false);
   const [conclusion, sendConclusion, saveConclusion] = useDraft(original.conclusion?.summary ?? '', original.updatedAt);
   const savingConclusion = !!conclusion.saving;
+
+  // An explicit agent_commit records a compact summary and artifacts mid-turn before the worker's
+  // full final reply arrives. Derive that post-commit reply from the committing Run's session log.
+  const commitRun = useMemo(
+    () => findCommitRun(point, runs, liveRunIds),
+    [point, runs, liveRunIds],
+  );
+  const commitReplyKey = commitRun && point.conclusion?.source === 'agent_commit'
+    ? `${point.id}:${commitRun.id}:${point.conclusion.updatedAt}:${point.conclusion.summary}`
+    : '';
+  const [commitReplyState, setCommitReplyState] = useState<{
+    key: string;
+    reply: PostCommitReply | null;
+  }>({ key: '', reply: null });
+
+  useEffect(() => {
+    if (tab !== 'overview' || !commitReplyKey || !commitRun || !point.conclusion || deleting) return;
+    if (commitReplyState.key === commitReplyKey) return;
+    const controller = new AbortController();
+    const committedSummary = point.conclusion.summary;
+    void loadPostCommitReply(
+      fetchPointSession,
+      point.id,
+      commitRun.id,
+      committedSummary,
+      controller.signal,
+    ).then((reply) => {
+      if (!controller.signal.aborted) setCommitReplyState({ key: commitReplyKey, reply });
+    }).catch(() => {
+      // Keep the committed summary and artifacts visible and avoid retrying on every SSE snapshot.
+      if (!controller.signal.aborted) setCommitReplyState({ key: commitReplyKey, reply: null });
+    });
+    return () => {
+      controller.abort();
+    };
+  }, [tab, commitReplyKey, commitRun, point.id, point.conclusion, deleting, commitReplyState.key]);
+
+  const commitReply = commitReplyState.key === commitReplyKey ? commitReplyState.reply : null;
 
   // Upstream / downstream link picker
   const [linkDirection, setLinkDirection] = useState<'upstream' | 'downstream' | null>(null);
@@ -519,7 +558,7 @@ export function PointDrawer({
         setActionBusy('answer');
         try {
           const saved = await onAnswerPoint(id, body);
-          if (saved) setSavedDecision({
+          if (saved && !point.pendingQuestion?.unconfirmedReply) setSavedDecision({
             runId: saved.activeRunId ?? saved.lastRunId,
             prompt: saved.prompt,
             updatedAt: saved.conclusion?.updatedAt,
@@ -993,6 +1032,15 @@ export function PointDrawer({
             ) : point.conclusion?.summary || point.conclusion?.artifacts.length ? (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                 <ConclusionContent pointId={point.id} conclusion={point.conclusion} />
+                {commitReply && (
+                  <div className="tf-commit-reply">
+                    <div className="tf-commit-reply-head">
+                      <span>{tr('最后一次回复')}</span>
+                      <span className="tf-meta">#{commitReply.index}</span>
+                    </div>
+                    <MarkdownView pointId={point.id} text={commitReply.text} />
+                  </div>
+                )}
               </div>
             ) : (
               <div
@@ -1093,15 +1141,36 @@ export function PointDrawer({
                 <div className="tf-context" role="group" aria-label={tr('下次运行预编译')}>
                   <div className="tf-context-head">
                     <span>{tr('下次运行预编译')}</span>
-                    <strong>{tr(SESSION_STRATEGY_LABEL[contextPlan.sessionStrategy])}</strong>
+                    <strong>
+                      {contextPlan.sessionStrategy === 'fork_upstream' && contextPlan.inheritNativeAnchorId
+                        ? tr('锚点热分叉')
+                        : tr(SESSION_STRATEGY_LABEL[contextPlan.sessionStrategy])}
+                    </strong>
                   </div>
+                  {contextPlan.inheritNativeAnchorId && (
+                    <div className="tf-context-anchor" role="note">
+                      <p className="tf-context-reason" data-tone="accent">
+                        <strong>{tr('从上游历史锚点热分叉（尝试复用 KV Cache）')}</strong>
+                        {' · '}
+                        <span className="tf-mono" title={contextPlan.inheritNativeAnchorId}>
+                          {contextPlan.inheritNativeAnchorId.slice(0, 12)}
+                        </span>
+                      </p>
+                      <p className="tf-context-reason">
+                        {tr('原会话后续回合可能已改动工作区文件，运行时将自动注入工作区核对提示（[BRANCH NOTICE]）。')}
+                      </p>
+                    </div>
+                  )}
                   {/* Each input below gives its own reason, and a clean session needs none. */}
                   {!contextPlan.upstreams.length && contextPlan.sessionStrategy !== 'fresh' && (
                     <p className="tf-context-reason">{diagnostic(contextPlan.strategySummary)}</p>
                   )}
                   {contextPlan.fallbackReason && (
                     <p className="tf-context-reason" data-tone="warning">
-                      <strong>{tr('下次降级为洁净新会话')}</strong>{' '}
+                      <strong>
+                        {tr('下次降级为洁净新会话')}
+                        {contextPlan.freshReason === 'anchor_fork_unsupported' && ` · ${tr(FRESH_REASON_LABEL.anchor_fork_unsupported)}`}
+                      </strong>{' '}
                       {diagnostic(contextPlan.fallbackReason)}{tr('。将重新注入目标和任务要求，使用上游 L0 卡片并按需跨读。')}
                     </p>
                   )}
@@ -1121,7 +1190,9 @@ export function PointDrawer({
                               </button>
                               <span>
                                 {up.delivery === 'inherited_prefix'
-                                  ? tr(SESSION_STRATEGY_LABEL[contextPlan.sessionStrategy])
+                                  ? (contextPlan.sessionStrategy === 'fork_upstream' && contextPlan.inheritNativeAnchorId
+                                    ? tr('锚点热分叉')
+                                    : tr(SESSION_STRATEGY_LABEL[contextPlan.sessionStrategy]))
                                   : up.delivery === 'inline_text' ? tr('直接内联文本') : tr('摘要 + 按需跨读')}
                               </span>
                             </div>
@@ -1150,6 +1221,11 @@ export function PointDrawer({
                         ` · ${tr(FRESH_REASON_LABEL[latestRun.freshReason])}`}
                     </strong>
                   </div>
+                  {latestRun.sessionStrategy === 'fresh' && latestRun.freshReason && FRESH_REASON_DETAIL[latestRun.freshReason] && (
+                    <p className="tf-context-reason" data-tone="warning">
+                      {tr(FRESH_REASON_DETAIL[latestRun.freshReason]!)}
+                    </p>
+                  )}
                   {latestRun.usage && <RunTelemetry run={latestRun} />}
                   <PromptText key={`last-${latestRun.id}`} label={tr('查看实际发送的 Prompt')} run={latestRun} />
                   <UsagePanel key={point.id} usage={usage} runs={runs} point />

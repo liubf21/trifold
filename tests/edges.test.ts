@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { Edge, Point, Task } from '../shared/types.ts';
+import { expandAll, resolveGraphFold, type GoalFoldState } from '../web/src/lib/graph-fold.ts';
 import {
   BADGE_CLEARANCE,
   CANVAS_PAD,
   COL_GAP,
+  COLLAPSED_LANE_WIDTH,
+  LANE_GAP,
   LANE_HEADER_HEIGHT,
   LANE_PADDING_X,
   NODE_WIDTH,
@@ -341,4 +344,134 @@ test('same-row spine edges stay dead straight when a card fans out, and bottom r
   const skipY = Number(skip.path.match(/ L [\d.-]+ ([\d.-]+) /)![1]);
   const a1 = nodesById.get('a1')!;
   assert.ok(skipY <= a1.y - BADGE_CLEARANCE - 6 || skipY >= a1.y + a1.height + 6, `skip y=${skipY} slices a1 top outgoing badge`);
+});
+
+function foldFixture() {
+  const tasks = ['t0', 't1', 't2'].map((id, position) => ({ id, position }) as Task);
+  const points = [['a', 'b', 'c'], ['h', 'i', 'j'], ['x', 'y', 'z', 'q']].flatMap((ids, index) =>
+    ids.map(id => ({ id, taskId: tasks[index].id, createdAt: id, status: id === 'b' || id === 'i' ? 'done' : 'pending' }) as Point));
+  const edges = [
+    ['a', 'b'], ['b', 'c'], ['h', 'i'], ['x', 'y'], ['y', 'z'], ['z', 'q'],
+    ['b', 'h'], ['h', 'x'], ['b', 'q'], ['c', 'x'],
+  ].map(([fromPointId, toPointId]) => ({ id: fromPointId + '>' + toPointId, fromPointId, toPointId }) as Edge);
+  const archived = new Map([['c', [points[0]]]]);
+  const draw = (state?: GoalFoldState) => computeGraphLayout(tasks, points, edges, [], archived,
+    state && resolveGraphFold(tasks, points, edges, [], state, 'trees'));
+  return draw;
+}
+
+test('fully expanded layout is unchanged; folded lanes and trees keep full counts but no empty grid space', () => {
+  const draw = foldFixture();
+  assert.deepEqual(draw(expandAll()), draw());
+  const trees = draw({ ...expandAll(), baseMode: 'trees' });
+  const oneColumn = NODE_WIDTH + 2 * LANE_PADDING_X;
+  assert.equal(trees.width, oneColumn + 2 * CANVAS_PAD);
+  assert.ok(trees.lanes.every(l => l.width === oneColumn));
+  assert.ok(trees.nodes.every(n => n.col === 0));
+  assert.equal(trees.nodesById.get('a')?.foldSummary?.total, 2);
+  assert.equal(trees.nodesById.get('j')?.foldSummary, undefined);
+  assert.equal(trees.lanes[0].pointCount, 3);
+  assert.equal(trees.lanes[0].doneCount, 1);
+  const layout = draw({ ...expandAll(), baseMode: 'trees', collapsedTaskIds: ['t1'] });
+  const [a, folded, last] = layout.lanes;
+  assert.equal(folded.collapsed, true);
+  assert.equal(folded.height, LANE_HEADER_HEIGHT);
+  assert.equal(folded.width, COLLAPSED_LANE_WIDTH);
+  assert.equal(folded.width, 560);
+  assert.equal(folded.treeCount, 2);
+  assert.equal(folded.foldSummary?.total, 3);
+  assert.equal(folded.foldSummary?.done, 1);
+  assert.equal(folded.y, a.y + a.height + LANE_GAP);
+  assert.equal(last.y, folded.y + folded.height + LANE_GAP);
+  assert.equal(layout.width, folded.width + 2 * CANVAS_PAD);
+  assert.equal(layout.height, last.y + last.height + CANVAS_PAD);
+  assert.deepEqual(layout.nodes.map(n => n.point.id), ['a', 'x']);
+  assert.equal(layout.edges.length, 1);
+  assert.equal(layout.edges[0].crossTaskReturn, true);
+  assert.equal(layout.edges[0].proxyFor?.fromPointId, 'b');
+  const closed = draw({ ...expandAll(), collapsedTaskIds: ['t0', 't1', 't2'] });
+  assert.equal(closed.nodes.length, 0);
+  assert.equal(closed.edges.length, 0);
+  assert.equal(closed.height, 2 * CANVAS_PAD + 3 * LANE_HEADER_HEIGHT + 2 * LANE_GAP);
+});
+
+test('forward proxies use visible ports, clear unrelated cards and keep horizontal trunks out of folded headers', () => {
+  const draw = foldFixture();
+  const { edges, lanes, nodes, nodesById } = draw({ ...expandAll(), collapsedPointIds: ['a'], collapsedTaskIds: ['t1'] });
+  const forward = edges.find(l => l.proxyFor && !l.crossTaskReturn)!;
+  assert.deepEqual([forward.edge.fromPointId, forward.edge.toPointId], ['a', 'q']);
+  const source = nodesById.get('a')!;
+  assert.ok(forward.path.startsWith('M ' + (source.x + source.width) + ' '));
+  const y = Number(forward.path.match(/ L [\d.-]+ ([\d.-]+) /)![1]);
+  const header = lanes[1];
+  assert.ok(y <= header.y - 6 || y >= header.y + header.height + 6);
+  for (const { edge, path, crossTaskReturn } of edges) {
+    assert.ok(nodesById.has(edge.fromPointId) && nodesById.has(edge.toPointId));
+    if (crossTaskReturn) continue;
+    for (const p of along(path)) {
+      assert.ok(!nodes.some(n => n.point.id !== edge.fromPointId && n.point.id !== edge.toPointId
+        && p.x > n.x && p.x < n.x + n.width && p.y > n.y && p.y < n.y + n.height), edge.id);
+    }
+  }
+  assert.deepEqual(computeFocusLineage('a', edges, []).downstreamBlastIds, new Set(['x', 'y', 'z', 'q']));
+});
+
+test('same-Task folded branch projects a dashed proxy edge into a visible join, without inventing sibling proxies', () => {
+  const task = { id: 't', title: 'T', position: 0 } as unknown as Task;
+  const pt = (id: string, i: number) => ({ id, taskId: 't', title: id, status: 'pending', createdAt: String(i).padStart(2, '0') }) as unknown as Point;
+  const link = (from: string, to: string) => ({ id: `${from}>${to}`, fromPointId: from, toPointId: to }) as unknown as Edge;
+
+  // Chain 1: r -> a (folded, hides b and b2) -> b/b2 -> m -> d; Chain 2: x -> m -> d (open, keeps m visible).
+  const points = [pt('r', 0), pt('a', 1), pt('b', 2), pt('b2', 3), pt('x', 4), pt('m', 5), pt('d', 6)];
+  const edges = [link('r', 'a'), link('a', 'b'), link('b', 'm'), link('a', 'b2'), link('b2', 'm'), link('x', 'm'), link('m', 'd')];
+  const reads = [{ id: 'read', callerPointId: 'm', targetPointId: 'a', level: 'card' as const, createdAt: '' }];
+  const draw = (collapsedPointIds: string[], extraEdges: Edge[] = []) => {
+    const allEdges = [...edges, ...extraEdges];
+    const fold = resolveGraphFold([task], points, allEdges, [], { ...expandAll(), collapsedPointIds }, 'expanded');
+    return computeGraphLayout([task], points, allEdges, reads, new Map(), fold);
+  };
+
+  const oneFolded = draw(['a']);
+  const proxies = oneFolded.edges.filter(e => e.proxyFor);
+  assert.equal(proxies.length, 1, 'multiple hidden paths between a and m deduplicate to one proxy');
+  const [proxy] = proxies;
+  assert.deepEqual([proxy!.edge.fromPointId, proxy!.edge.toPointId], ['a', 'm']);
+  assert.equal(proxy!.proxyFor?.fromPointId, 'b');
+  assert.equal(proxy!.proxyFor?.toPointId, 'm');
+  assert.equal(proxy!.crossTaskReturn, undefined);
+  assert.equal(proxy!.crossReadCount, 0);
+  assert.equal(oneFolded.unlinkedCrossReadArcs.length, 1, 'a same-Task proxy does not absorb an unlinked read');
+  assert.ok(oneFolded.nodesById.get('m')!.col > oneFolded.nodesById.get('a')!.col, 'visible join stays strictly right of folded upstream');
+  for (const p of along(proxy!.path)) {
+    assert.ok(!oneFolded.nodes.some(n => n.point.id !== 'a' && n.point.id !== 'm'
+      && p.x > n.x && p.x < n.x + n.width && p.y > n.y && p.y < n.y + n.height), 'same-Task proxy passes behind a card');
+  }
+  assert.deepEqual(computeFocusLineage('a', oneFolded.edges, []).downstreamBlastIds, new Set(['m', 'd']));
+  assert.ok(computeFocusLineage('m', oneFolded.edges, []).upstreamIds.has('a'));
+
+  // A direct real edge a -> m takes precedence over the hidden proxy b -> m.
+  const withDirect = draw(['a'], [link('a', 'm')]);
+  assert.equal(withDirect.edges.filter(e => e.edge.fromPointId === 'a' && e.edge.toPointId === 'm').length, 1);
+  assert.equal(withDirect.edges.find(e => e.edge.fromPointId === 'a' && e.edge.toPointId === 'm')?.proxyFor, undefined);
+
+  // A cycle back to the folded representative never emits a self-loop proxy.
+  const withCycle = draw(['a'], [link('b', 'a')]);
+  assert.equal(withCycle.edges.some(e => e.edge.fromPointId === e.edge.toPointId), false);
+
+  // When both chains are folded so m itself is hidden, no bogus proxy edge is invented between a and x.
+  const bothFolded = draw(['a', 'x']);
+  assert.equal(bothFolded.edges.some(e => e.proxyFor), false, 'folding both converging chains must not link sibling roots');
+  assert.equal(bothFolded.edges.some(e => e.edge.fromPointId === 'a' && e.edge.toPointId === 'x'), false);
+  assert.equal(bothFolded.edges.some(e => e.edge.fromPointId === 'x' && e.edge.toPointId === 'a'), false);
+});
+
+test('unassigned Points keep their full lane counts while a stale Task fold cannot hide them', () => {
+  const points = ['a', 'b'].map(id => ({ id, createdAt: id, taskId: 'missing', status: id === 'a' ? 'pending' : 'done' }) as Point);
+  const edges = [{ id: 'a>b', fromPointId: 'a', toPointId: 'b' } as Edge];
+  const projection = resolveGraphFold([], points, edges, [], { ...expandAll(), baseMode: 'trees', collapsedTaskIds: ['missing'] }, 'expanded');
+  const { lanes, nodes } = computeGraphLayout([], points, edges, [], new Map(), projection);
+  assert.equal(lanes[0].isVirtual, true);
+  assert.equal(lanes[0].pointCount, 2);
+  assert.equal(lanes[0].doneCount, 1);
+  assert.deepEqual(nodes.map(n => n.point.id), ['a']);
 });

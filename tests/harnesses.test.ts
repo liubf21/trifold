@@ -23,10 +23,10 @@ import { HARNESSES } from '../shared/types.ts';
 import { createRequestHandler, removeStagedAttachments } from '../server/src/api/router.ts';
 import { expandAttachments, planPointContext } from '../server/src/core/context-compiler.ts';
 import { applyGraphPatch, getReadyPoints } from '../server/src/core/graph.ts';
-import { HarnessRunner } from '../server/src/harnesses/runner.ts';
+import { HarnessRunner, nativeSessionKey, nativeSessionPoints } from '../server/src/harnesses/runner.ts';
 import { cursorWorkspaceSlug, extractNativeSessionDigest, findAgySessionFile, findCodexSessionFile, findCursorSessionFile } from '../server/src/harnesses/native-sessions.ts';
 import { TrifoldStore } from '../server/src/core/store.ts';
-import { TrifoldEventBus } from '../server/src/core/events.ts';
+import { nativeSessionCompacted, TrifoldEventBus } from '../server/src/core/events.ts';
 import {
   cursorSandboxError, detectHarnesses, discoverCodexModels, HARNESS_PROBE_TIMEOUT_MS, harnessCommand, harnessPath,
   parseAgyModels, parseCursorModels, resolveAgyBin, resolveCodexBin, resolveCursorBin, resolveDshBin, runCli,
@@ -34,8 +34,8 @@ import {
 } from '../server/src/harnesses/detect.ts';
 import {
   decodeZstdTranscript, extractJsonFromText, extractUsageFromEvents, parseAgyNativeTranscript, parseAgyStreamLine, parseClaudeNativeTranscript,
-  parseClaudeStreamLine, parseCodexNativeRollout, parseCodexStreamLine, parseNativeTranscript, readAgyTranscriptUsage, readCodexCumulativeUsage,
-  readCodexRolloutUsage,
+  parseClaudeStreamLine, parseCodexNativeRollout, parseCodexStreamLine, parseNativeSessionTurns, parseNativeTranscript, readAgyTranscriptUsage,
+  readCodexCumulativeUsage, readCodexForkBaseline, readCodexRolloutUsage,
 } from '../server/src/harnesses/parsers.ts';
 
 const now = '2026-12-14T00:00:00Z';
@@ -2247,7 +2247,8 @@ send({event:'step_update',step_update:{step_index:4,state:'DONE',step_type:'agen
 send({event:'result',result:{status:'SUCCESS',response:'Release blocked.\\nTests passed.\\n'}});
 `);
   assert.deepEqual(trailingTool.messages, ['Release blocked.\n', 'Tests passed.\n', '   \n']);
-  assert.equal(trailingTool.point.conclusion?.summary, 'Release blocked.\nTests passed.');
+  assert.equal(trailingTool.point.status, 'needs_human');
+  assert.equal(trailingTool.point.pendingQuestion?.unconfirmedReply, 'Release blocked.\nTests passed.');
 
   // Earlier pre-tool progress is still dropped when a multi-part final answer is followed by a trailing tool.
   const preAndTrailingTool = await runCase(`
@@ -2261,7 +2262,7 @@ send({event:'step_update',step_update:{step_index:5,state:'DONE',step_type:'tool
 send({event:'result',result:{status:'SUCCESS',response:'Checking...\\nRelease blocked.\\nTests passed.\\n'}});
 `);
   assert.deepEqual(preAndTrailingTool.messages, ['Checking...\n', 'Release blocked.\n', 'Tests passed.\n']);
-  assert.equal(preAndTrailingTool.point.conclusion?.summary, 'Release blocked.\nTests passed.');
+  assert.equal(preAndTrailingTool.point.pendingQuestion?.unconfirmedReply, 'Release blocked.\nTests passed.');
 
   // Interleaved AGY trailing tool starting before an earlier response step finishes flushing preserves both parts.
   const interleavedDone = await runCase(`
@@ -2275,7 +2276,7 @@ send({event:'step_update',step_update:{step_index:3,state:'DONE',step_type:'tool
 send({event:'result',result:{status:'SUCCESS',response:'Release blocked.\\nTests passed.\\n'}});
 `);
   assert.deepEqual(interleavedDone.messages, ['Release blocked.\n', 'Tests passed.\n']);
-  assert.equal(interleavedDone.point.conclusion?.summary, 'Release blocked.\nTests passed.');
+  assert.equal(interleavedDone.point.pendingQuestion?.unconfirmedReply, 'Release blocked.\nTests passed.');
 
   // Same interleaved sequence where step 2 remains pending until flushed by the terminal result frame.
   const interleavedPending = await runCase(`
@@ -2288,7 +2289,7 @@ send({event:'step_update',step_update:{step_index:3,state:'DONE',step_type:'tool
 send({event:'result',result:{status:'SUCCESS',response:'Release blocked.\\nTests passed.\\n'}});
 `);
   assert.deepEqual(interleavedPending.messages, ['Release blocked.\n', 'Tests passed.\n']);
-  assert.equal(interleavedPending.point.conclusion?.summary, 'Release blocked.\nTests passed.');
+  assert.equal(interleavedPending.point.pendingQuestion?.unconfirmedReply, 'Release blocked.\nTests passed.');
 
   // A pre-tool response can finish after the post-tool answer has already been published.
   const lateProgress = await runCase(`
@@ -2316,7 +2317,7 @@ send({event:'step_update',step_update:{step_index:3,state:'DONE',step_type:'agen
 send({event:'result',result:{status:'SUCCESS',response:'Checking...\\nRelease blocked.\\nTests passed.\\n'}});
 `);
   assert.deepEqual(reverseCompletion.messages, ['Checking...\n', 'Tests passed.\n', 'Release blocked.\n']);
-  assert.equal(reverseCompletion.point.conclusion?.summary, 'Release blocked.\nTests passed.');
+  assert.equal(reverseCompletion.point.pendingQuestion?.unconfirmedReply, 'Release blocked.\nTests passed.');
 
   // Planner responses split across multiple response steps must keep the complete JSON object.
   writePortableNodeStub(bin, `
@@ -2382,6 +2383,336 @@ send({event:'result',result:{status:'SUCCESS',response:'Step 1\\nStep 2\\nExtra'
 `);
   assert.deepEqual(extra.messages, ['Step 1\n', 'Step 2\n', 'Step 1\nStep 2\nExtra']);
   assert.equal(extra.point.conclusion?.summary, 'Step 1\nStep 2\nExtra');
+});
+
+test('a run that ends on a tool call keeps its text and asks a person whether that is the result', { timeout: 30000 }, async t => {
+  const { goalId, taskId, store, bus, bin, runner, apiUrl } = await httpFixture(t);
+  isolateHome(t, store.dataDir);
+  for (const name of ['AGY', 'CLAUDE', 'DSH', 'CURSOR']) setEnv(t, `TRIFOLD_${name}_BIN`, bin);
+  store.updateSettings({ permissionMode: 'full-access' });
+  const runCase = async (harness: HarnessKind, rows: unknown[], call?: { path: string; body: object }) => {
+    writePortableNodeStub(bin, `
+if (process.argv[2] === '--version') { console.log('0.3.0-rc.2'); process.exit(0); }
+if (process.argv[2] === '--help') { console.log('Cursor Agent --print --output-format stream-json --sandbox --mode --resume'); process.exit(0); }
+const rows = ${JSON.stringify(rows)}, call = ${JSON.stringify(call ?? null)};
+const { TRIFOLD_API_URL, TRIFOLD_POINT_ID, TRIFOLD_RUN_ID } = process.env;
+(async () => {
+  for (const row of rows) console.log(JSON.stringify(row));
+  if (!call) return;
+  const res = await fetch(TRIFOLD_API_URL + '/api/points/' + TRIFOLD_POINT_ID + '/agent/' + call.path, {
+    method: 'POST', body: JSON.stringify({ ...call.body, runId: TRIFOLD_RUN_ID }),
+  });
+  if (!res.ok) process.exitCode = 1;
+})();
+`);
+    const { point } = store.createPoint({ goalId, taskId, title: harness, prompt: 'Review', harness });
+    const { run } = await runner.startPointRun({ pointId: point.id });
+    while (runner.getLiveRunIds().length) await new Promise(resolve => setTimeout(resolve, 10));
+    return { run: store.getRun(run.id)!, point: store.getPoint(point.id)!, events: bus.readSessionEvents(run.eventsPath) };
+  };
+
+  const agyInit = { event: 'init', conversation_id: 'agy-reply', init: {} };
+  const agyStep = (step_index: number, state: string, step_type: string, rest: object = {}) =>
+    ({ event: 'step_update', step_update: { step_index, state, step_type, ...rest } });
+  const agyTool = (index: number, state: string, info: object = {}) =>
+    agyStep(index, state, 'tool', { tool_name: 'run_command', tool_info: { name: 'run_command', parameters: { CommandLine: 'npm test' }, ...info } });
+  // AGY ends the turn at a refused permission, exits 0 and reports SUCCESS with the earlier progress as `response`.
+  const refused = [
+    agyInit, agyStep(1, 'DONE', 'agent_response', { text_delta: 'Reading the diff.\n' }),
+    agyTool(2, 'ACTIVE'), agyTool(2, 'DONE', { output: 'ok' }), agyStep(3, 'DONE', 'agent_response'),
+    agyTool(4, 'ACTIVE'), agyTool(4, 'ERROR', { error: { type: 'TOOL_ERROR', message: 'user denied permission to run command' } }),
+    { event: 'result', result: { status: 'SUCCESS', response: 'Reading the diff.\n', denied_actions: [{ action: 'command' }] } },
+  ];
+  const claudeRows = (last: string) => [
+    { type: 'system', subtype: 'init', session_id: 'claude-reply', model: 'stub' },
+    { type: 'assistant', message: { content: [{ type: 'text', text: 'Reading the diff.' }, { type: 'tool_use', id: 't1', name: 'Bash', input: { command: 'npm test' } }] } },
+    { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }] } },
+    ...(last ? [{ type: 'assistant', message: { content: [{ type: 'text', text: last }] } }] : []),
+    { type: 'result', subtype: 'success', is_error: false, result: last },
+  ];
+  const claudeSay = (text: string) => ({ type: 'assistant', message: { content: [{ type: 'text', text }] } });
+  const claudeCall = (id: string) => ({ type: 'assistant', message: { content: [{ type: 'tool_use', id, name: 'Bash', input: {} }] } });
+  const claudeResults = (...ids: string[]) =>
+    ({ type: 'user', message: { content: ids.map(tool_use_id => ({ type: 'tool_result', tool_use_id, content: 'ok' })) } });
+  const claudeEnd = (text: string) => ({ type: 'result', subtype: 'success', is_error: false, result: text });
+  const codexSay = (text: string, phase?: string) => ({ type: 'item.completed', item: { type: 'agent_message', text, phase } });
+  const codexTool = ['started', 'completed'].map(state =>
+    ({ type: 'item.' + state, item: { type: 'command_execution', command: 'npm test', aggregated_output: 'ok', status: state } }));
+  const codexStart = { type: 'thread.started', thread_id: 'codex-reply' }, codexEnd = { type: 'turn.completed', usage: {} };
+
+  // DSH repeats its last text as the final one. Cursor joins every text of the turn.
+  const dshRows = [
+    { type: 'session', sessionId: 'dsh-reply' }, { type: 'text', text: 'Reading the diff.' },
+    { type: 'tool_call', callId: '1', tool: 'bash', input: {} }, { type: 'tool_result', callId: '1', status: 'completed', result: 'ok' },
+    { type: 'final', sessionId: 'dsh-reply', reason: { kind: 'completed' }, text: 'Reading the diff.' },
+  ];
+  const cursorRows = [
+    { type: 'system', subtype: 'init' }, { type: 'assistant', message: { content: [{ type: 'text', text: 'Reading the diff.' }] } },
+    ...['started', 'completed'].map(subtype => ({ type: 'tool_call', subtype, tool_call: { shellToolCall: { args: {}, result: {} } } })),
+    { type: 'result', subtype: 'success', is_error: false, result: 'Reading the diff.' },
+  ].map(row => ({ session_id: 'cursor-reply', ...row }));
+
+  const answer = (id: string, body: object) =>
+    fetch(`${apiUrl}/api/points/${id}/answer`, { method: 'POST', body: JSON.stringify(body) });
+  const progress = [codexStart, codexSay('Checking.', 'commentary'), codexEnd];
+  const say = (i: number, text: string) => agyStep(i, 'DONE', 'agent_response', { text_delta: text });
+  const result = (response: string) => ({ event: 'result', result: { status: 'SUCCESS', response } });
+  for (const [name, harness, rows] of [
+    ['AGY recap with changed whitespace', 'agy', [...refused.slice(0, -1), result('Reading  the diff.')]],
+    ['AGY recap without the line break', 'agy', [agyInit, say(1, '正在检查\n代码'), ...refused.slice(5, -1), result('正在检查代码')]],
+    ['AGY recap of only the last messages, reflowed', 'agy', [agyInit, say(1, 'Reading.'), say(2, 'Checking\nthe code.'), say(3, 'Wait.'), ...refused.slice(5, -1),
+      result('Checking the code. Wait.')]],
+    ['AGY recap of several messages', 'agy', [agyInit, say(1, 'Reading.'), say(2, 'Checking.'), ...refused.slice(5, -1), result('Reading. Checking.')]],
+    ['AGY recap across tool calls', 'agy', [agyInit, say(1, 'Reading.'), agyTool(2, 'ACTIVE'), agyTool(2, 'DONE'), say(3, 'Checking.'), ...refused.slice(5, -1),
+      result('Reading. Checking.')]],
+    ['DSH completion without start', 'dsh', dshRows.filter((_, i) => i !== 2)],
+    ['AGY refusal without ACTIVE', 'agy', [agyInit, refused[1], refused[6], refused[7]]],
+    ['AGY completion without ACTIVE', 'agy', [agyInit, refused[1], refused[3], refused[7]]],
+    ['Codex completion without start', 'codex', [codexStart, codexSay('Checking.'), codexTool[1], codexEnd]],
+    ['Cursor completion without start', 'cursor', cursorRows.filter((_, i) => i !== 2)],
+    ['Codex commentary after unlabelled text', 'codex', [codexStart, codexSay('Earlier'), ...progress.slice(1)]],
+    ['Codex collaboration tool', 'codex', [codexStart, codexSay('Checking.'),
+      { type: 'item.started', item: { type: 'collab_tool_call', tool: 'spawn_agent' } }, codexEnd]],
+    ['Claude tool and text in one turn', 'claude', [claudeRows('')[0],
+      { type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Read' }, { type: 'text', text: 'Checking.' }] } }, claudeRows('')[3]]],
+    // A result whose call was never reported comes after the text, so the text is only progress.
+    ['AGY step result without a call', 'agy', [agyInit, say(1, 'Checking.'), agyStep(2, 'DONE', 'tool_result'), result('Checking.')]],
+    ['AGY second step result for one call', 'agy', [agyInit, agyStep(1, 'DONE', 'tool_call'), agyStep(2, 'DONE', 'tool_result'), say(3, 'Checking.'),
+      agyStep(4, 'DONE', 'tool_result'), result('Checking.')]],
+    ['AGY step result after a call that ended in its own step', 'agy', [agyInit, agyStep(1, 'ACTIVE', 'tool_call'), agyStep(1, 'DONE', 'tool_result'),
+      say(2, 'Checking.'), agyStep(3, 'DONE', 'tool_result'), result('Checking.')]],
+    ['Claude result without its call', 'claude', [claudeRows('')[0], claudeSay('Checking.'), claudeResults('t1'), claudeEnd('Checking.')]],
+    ['Claude results of which one has no call', 'claude', [claudeRows('')[0], claudeCall('t1'), claudeSay('Checking.'), claudeResults('t2', 't1'),
+      claudeEnd('Checking.')]],
+  ] as const) await t.test(name, async () => {
+    const { point } = await runCase(harness, [...rows]);
+    assert.equal(point.status, 'needs_human');
+    assert.equal(point.conclusion, null);
+    const next = store.createPoint({ goalId, taskId, title: 'Next', prompt: 'Next', dependsOn: [point.id] }).point;
+    assert.ok(!getReadyPoints(store.listPoints(goalId), store.listEdges(goalId)).some(p => p.id === next.id));
+  });
+
+  await t.test('continue still works when the text is not the end of the session', async () => {
+    const { point } = await runCase('claude', [claudeRows('')[0], { ...claudeSay('Checking.'), uuid: 'checking' }, claudeResults('t1'), claudeEnd('Checking.')]);
+    // Only the last message of a session can be continued as a completed turn.
+    assert.equal(point.nativeAnchorId, null);
+    const res = await answer(point.id, { answer: point.pendingQuestion!.options[1], rerunPoint: true });
+    assert.deepEqual([res.status, (await res.json()).run?.sessionStrategy], [200, 'resume_self']);
+    while (runner.getLiveRunIds().length) await new Promise(resolve => setTimeout(resolve, 10));
+  });
+  await t.test('a reply keeps its indentation, however the recap joins it', async () => {
+    const code = 'def f():\n    return 42';
+    const steps = [agyInit, say(1, 'Checking.'), agyTool(2, 'ACTIVE'), agyTool(2, 'DONE')];
+    for (const [rows, recap] of [
+      [[...steps, say(3, 'def f():'), say(4, '    return 42')], 'Checking. ' + code],
+      [[...steps, say(3, 'def f():'), say(4, '    return 42')], 'Checking.\ndef f():\nreturn 42'],
+      [[...steps, say(3, 'def f():\n'), say(4, '    return 42')], 'Checking. def f(): return 42'],
+      [[agyInit, say(1, 'def f():'), say(2, '    return 42')], 'def f():\nreturn 42'],
+      [[agyInit, say(1, code)], 'def f(): return 42'],
+    ] as const) {
+      const { point } = await runCase('agy', [...rows, result(recap)]);
+      assert.deepEqual([point.status, point.conclusion?.summary], ['done', code], recap);
+    }
+  });
+
+  await t.test('a recap keeps all its text for the person', async () => {
+    const { point, events } = await runCase('agy', [agyInit, say(1, 'Reading.'), say(2, 'Checking.'), ...refused.slice(5, -1), result('Reading. Checking.')]);
+    assert.equal(point.pendingQuestion?.unconfirmedReply, 'Reading. Checking.');
+    assert.deepEqual(events.filter(e => e.kind === 'message').map(e => e.text), ['Reading.', 'Checking.']);
+  });
+  await t.test('new final text completes the Point, streamed or only in the recap', async () => {
+    const steps = [agyInit, say(1, 'Reading.'), say(2, 'Checking.'), agyTool(3, 'ACTIVE'), agyTool(3, 'DONE')];
+    const streamed = await runCase('agy', [...steps, say(4, 'Approved.'), result('Reading. Checking. Approved.')]);
+    assert.deepEqual([streamed.point.status, streamed.point.conclusion?.summary], ['done', 'Approved.']);
+    const unstreamed = await runCase('agy', [...steps, result('Reading. Checking. Approved.')]);
+    assert.deepEqual([unstreamed.point.status, unstreamed.point.conclusion?.summary], ['done', 'Reading. Checking. Approved.']);
+    // Every part of the reply is kept when the recap also reflows it.
+    const parts = await runCase('agy', [...steps, say(4, 'Approved,\nwith'), say(5, 'one note.'), result('Reading. Checking. Approved, with one note.')]);
+    assert.deepEqual([parts.point.status, parts.point.conclusion?.summary], ['done', 'Approved,\nwith\none note.']);
+  });
+  await t.test('late tool results do not split an answer', async () => {
+    const { point } = await runCase('agy', [agyInit, say(1, 'Checking.'), agyTool(2, 'ACTIVE'), say(3, 'Blocked.'),
+      agyTool(2, 'DONE'), say(4, 'Tests passed.'), result('Checking.\nBlocked.\nTests passed.')]);
+    assert.equal(point.conclusion?.summary, 'Blocked.\nTests passed.');
+  });
+  await t.test('repeated updates of a running tool are not new calls', async () => {
+    const { point } = await runCase('agy', [agyInit, agyTool(1, 'ACTIVE'), say(2, 'Done'),
+      agyTool(1, 'ACTIVE'), agyTool(1, 'DONE'), result('Done')]);
+    assert.equal(point.status, 'done');
+  });
+  await t.test('Claude sidechain cannot clear the main reply', async () => {
+    const { point } = await runCase('claude', [...claudeRows('Done'),
+      { type: 'assistant', isSidechain: true, message: { content: [{ type: 'tool_use', name: 'Read' }] } }]);
+    assert.equal(point.status, 'done');
+  });
+  await t.test('AGY reports step errors outside tool_info', () => {
+    const row = agyStep(2, 'ERROR', 'tool', { error: { message: 'Denied' } });
+    assert.equal(parseAgyStreamLine(JSON.stringify(row)).events[0].text, 'Denied');
+  });
+  await t.test('no invented tool call for commentary alone', async () => {
+    const { point } = await runCase('codex', progress);
+    assert.doesNotMatch(point.pendingQuestion!.question, /ended on a tool call/);
+  });
+  await t.test('quote does not split supplementary characters', async () => {
+    const text = '🧪' + 'x'.repeat(299);
+    const { point } = await runCase('codex', [codexStart, codexSay(text, 'commentary'), codexEnd]);
+    assert.doesNotMatch(point.pendingQuestion!.question, /[\uD800-\uDFFF]/u);
+  });
+  await t.test('the event log marks an automatic question', async () => {
+    const { events } = await runCase('agy', refused);
+    assert.ok(events.some(e => e.kind === 'graph_op' && e.title.endsWith('(ask-human)')));
+  });
+  const trifold = async (...args: string[]) => (await promisify(execFile)(process.execPath, ['bin/trifold.mjs', ...args], {
+    env: { TRIFOLD_API_URL: apiUrl, TRIFOLD_GOAL_ID: goalId },
+  })).stdout;
+  const cli = async (...args: string[]) => JSON.parse(await trifold(...args, '--json'));
+  await t.test('CLI says when an outdated text was not used', async () => {
+    const { point } = await runCase('codex', progress);
+    store.updatePoint(point.id, { prompt: 'Newer brief', bumpVersion: true });
+    const status = await cli('status', '--goal', goalId);
+    const q = status.needsHuman.find((item: { id: string }) => item.id === point.id);
+    const said = await trifold('answer', point.id, '--question-id', q.questionId, '--text', q.options[0]);
+    assert.match(said, /was outdated, so it was not used\. The newer edit was kept/);
+    assert.doesNotMatch(said, /Recorded the answer/);
+    assert.equal(store.getPoint(point.id)?.conclusion, null);
+  });
+  await t.test('CLI accept does not rerun', async () => {
+    const { point } = await runCase('codex', progress);
+    const status = await cli('status', '--goal', goalId);
+    const q = status.needsHuman.find((item: { id: string }) => item.id === point.id);
+    await cli('answer', point.id, '--question-id', q.questionId, '--text', q.options[0]);
+    while (runner.getLiveRunIds().length) await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(store.listRunsForPoint(point.id).length, 1);
+    assert.equal(q.rerunsAfterAnswer, null);
+  });
+  await t.test('reject conflicting actions before dispatch', async () => {
+    const { point } = await runCase('codex', progress);
+    assert.equal((await answer(point.id, { answer: point.pendingQuestion!.options[1], rerunPoint: false })).status, 400);
+    assert.equal((await answer(point.id, { answer: point.pendingQuestion!.options[0], rerunPoint: true })).status, 400);
+    assert.equal(store.getPoint(point.id)?.status, 'needs_human');
+  });
+  await t.test('accept does not inject a permanent instruction', async () => {
+    const { point } = await runCase('codex', progress);
+    assert.equal((await answer(point.id, { answer: point.pendingQuestion!.options[0] })).status, 200);
+    const saved = store.getPoint(point.id)!;
+    assert.deepEqual([saved.decisions, saved.conclusion?.highlights, saved.lockedByHuman], [[], [], false]);
+    assert.equal(saved.conclusion?.summary, 'Checking.');
+  });
+  await t.test('continue only versions the actual result', async () => {
+    const { point } = await runCase('codex', progress);
+    const child = store.createPoint({ goalId, taskId, title: 'Next', prompt: 'Next', dependsOn: [point.id] }).point;
+    store.updatePoint(child.id, { status: 'done' });
+    writePortableNodeStub(bin, `
+console.log(JSON.stringify({ type: 'thread.started', thread_id: 'codex-reply' }));
+console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'Verified.', phase: 'final_answer' } }));
+`);
+    const res = await answer(point.id, { answer: point.pendingQuestion!.options[1], rerunPoint: true });
+    const data = await res.json();
+    while (runner.getLiveRunIds().length) await new Promise(resolve => setTimeout(resolve, 10));
+    const saved = store.getPoint(point.id)!;
+    assert.deepEqual(data.staledPointIds, []);
+    assert.doesNotMatch(data.run.compiledPrompt, /Checking\.|human_edit/);
+    assert.equal(data.run.sessionStrategy, 'resume_self');
+    assert.deepEqual([saved.decisions, saved.version, saved.lockedByHuman, saved.conclusion?.summary], [[], 2, false, 'Verified.']);
+    assert.equal(store.getPoint(child.id)?.status, 'stale');
+  });
+  for (const concurrent of [false, true]) await t.test(concurrent ? 'protect concurrent edits' : 'preserve prior report', async () => {
+    const { point } = store.createPoint({ goalId, taskId, title: 'Retry', prompt: 'Retry', harness: 'codex' });
+    const conclusion = { summary: 'Earlier', artifacts: ['report.md'], highlights: ['Detail'], updatedAt: now, source: 'human_edit' as const };
+    if (!concurrent) store.updatePoint(point.id, { status: 'stale', conclusion });
+    writePortableNodeStub(bin, `for (const row of ${JSON.stringify(progress)}) console.log(JSON.stringify(row));`);
+    await runner.startPointRun({ pointId: point.id });
+    if (concurrent) store.updatePoint(point.id, { conclusion, bumpVersion: true });
+    while (runner.getLiveRunIds().length) await new Promise(resolve => setTimeout(resolve, 10));
+    const pending = store.getPoint(point.id)!;
+    assert.deepEqual(pending.conclusion, conclusion);
+    assert.equal(pending.status, 'needs_human');
+    if (concurrent) {
+      const next = store.createPoint({ goalId, taskId, title: 'Next', prompt: 'Next', dependsOn: [point.id] }).point;
+      const child = store.updatePoint(next.id, { status: 'done' })!;
+      const res = await answer(point.id, { answer: pending.pendingQuestion!.options[0] });
+      assert.equal(res.status, 200);
+      // The newer edit stays, so nothing was revised: no new version, and nothing after it is outdated again.
+      const { staledPointIds, replyOutdated } = await res.json();
+      assert.deepEqual([staledPointIds, replyOutdated], [[], true]);
+      const kept = store.getPoint(point.id)!;
+      assert.deepEqual([kept.status, kept.version, kept.pendingQuestion], ['stale', pending.version, null]);
+      assert.deepEqual(kept.conclusion, conclusion);
+      assert.deepEqual(store.getPoint(child.id), child);
+      // Work that has not started still waits for this Point.
+      const waiting = store.createPoint({ goalId, taskId, title: 'Later', prompt: 'Later', dependsOn: [point.id] }).point;
+      assert.ok(!getReadyPoints(store.listPoints(goalId), store.listEdges(goalId)).some(p => p.id === waiting.id));
+    }
+  });
+  await t.test('planner rejects a progress-only draft', async () => {
+    const rows = [codexStart, codexSay('{"summary":"draft","ops":[]}', 'commentary'), ...codexTool, codexEnd];
+    writePortableNodeStub(bin, `for (const row of ${JSON.stringify(rows)}) console.log(JSON.stringify(row));`);
+    await assert.rejects(runner.planGraph({ goalId, instruction: 'Plan', harness: 'codex' }), /final reply/);
+  });
+
+  for (const [harness, rows] of [
+    ['dsh', dshRows],
+    ['cursor', cursorRows],
+    ['agy', refused],
+    ['claude', claudeRows('')],
+    ['codex', [codexStart, codexSay('Reading the diff.', 'commentary'), ...codexTool, codexSay('', 'final_answer'), codexEnd]],
+    // Codex names its progress text, so no tool call has to follow it.
+    ['codex', [codexStart, ...codexTool, codexSay('Tests ran.', 'commentary'), codexSay('', 'final_answer'), codexEnd]],
+    // An older Codex sends no phase.
+    ['codex', [codexStart, codexSay('Reading the diff.'), ...codexTool, codexEnd]],
+  ] as const) {
+    const { run, point } = await runCase(harness, [...rows]);
+    assert.deepEqual([run.status, run.error, point.status], ['done', null, 'needs_human'], harness);
+    assert.equal(point.conclusion, null);
+    const text = point.pendingQuestion!.unconfirmedReply!;
+    assert.match(text, /^(Reading the diff|Tests ran)\.$/, harness);
+    assert.equal(point.pendingQuestion?.runId, run.id);
+    assert.ok(point.pendingQuestion.question.endsWith(text), harness);
+    // Nothing is settled yet, so later work neither starts nor goes stale.
+    assert.equal(point.version, 1);
+  }
+
+  const { events, point: open } = await runCase('agy', refused);
+  assert.deepEqual(events.filter(e => e.kind === 'tool_result').map(e => [e.status, e.text]),
+    [['ok', 'ok'], ['error', 'user denied permission to run command']]);
+  assert.equal((await answer(open.id, { answer: 'Use this text as the result', rerunPoint: false })).status, 200);
+  assert.deepEqual([store.getPoint(open.id)?.status, store.getPoint(open.id)?.conclusion?.summary], ['done', 'Reading the diff.']);
+
+  // The other answer continues the same session.
+  const { point: again } = await runCase('codex', [codexStart, codexSay('Reading the diff.', 'commentary'), codexEnd]);
+  writePortableNodeStub(bin, `
+if (!process.argv.includes('resume') || !process.argv.includes('codex-reply')) process.exit(2);
+console.log(JSON.stringify({ type: 'thread.started', thread_id: 'codex-reply' }));
+console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'LGTM', phase: 'final_answer' } }));
+`);
+  assert.equal((await answer(again.id, { answer: again.pendingQuestion!.options[1], rerunPoint: true })).status, 200);
+  while (runner.getLiveRunIds().length) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.deepEqual([store.getPoint(again.id)?.status, store.getPoint(again.id)?.conclusion?.summary], ['done', 'LGTM']);
+
+  // Short replies count, also when a background tool finishes while or after they are written.
+  for (const [harness, rows] of [
+    ['agy', [agyInit, agyTool(1, 'ACTIVE'), agyStep(2, 'ACTIVE', 'agent_response', { text_delta: 'LG' }), agyTool(1, 'DONE', { output: 'ok' }),
+      agyStep(2, 'DONE', 'agent_response', { text_delta: 'TM' }), { event: 'result', result: { status: 'SUCCESS', response: 'LGTM' } }]],
+    ['claude', claudeRows('LGTM')],
+    // A background subagent can go on after the main agent has replied.
+    ['claude', [...claudeRows('LGTM'), { type: 'assistant', parent_tool_use_id: 't1', message: { content: [{ type: 'tool_use', id: 't2', name: 'Bash', input: {} }] } }]],
+    ['claude', [...claudeRows('LGTM'), { ...claudeResults('t2'), parent_tool_use_id: 't1' }]],
+    ['claude', [claudeRows('')[0], claudeCall('t1'), claudeCall('t2'), claudeSay('LGTM'), claudeResults('t2', 't1'), claudeEnd('LGTM')]],
+    // Older AGY steps have no tool ID. The result has a step of its own, or shares the one of the call.
+    ['agy', [agyInit, agyStep(1, 'DONE', 'tool_call'), say(2, 'LGTM'), agyStep(3, 'ACTIVE', 'tool_result'), agyStep(3, 'DONE', 'tool_result'), result('LGTM')]],
+    ['agy', [agyInit, agyStep(1, 'ACTIVE', 'tool_call'), say(2, 'LGTM'), agyStep(1, 'ACTIVE', 'tool_result'), agyStep(1, 'DONE', 'tool_result'), result('LGTM')]],
+    ['codex', [codexStart, codexTool[0], codexSay('LGTM', 'final_answer'), codexTool[1], codexEnd]],
+    ['codex', [codexStart, ...codexTool, codexSay('LGTM'), codexEnd]],
+  ] as const) {
+    const { run, point } = await runCase(harness, [...rows]);
+    assert.deepEqual([run.status, run.error, point.status, point.conclusion?.summary], ['done', null, 'done', 'LGTM'], harness);
+  }
+
+  // A committed conclusion or an open question already settles the Point.
+  const committed = await runCase('agy', refused, { path: 'commit', body: { summary: 'Approved' } });
+  assert.deepEqual([committed.run.status, committed.point.status, committed.point.conclusion?.summary], ['done', 'done', 'Approved']);
+  const asked = await runCase('agy', refused, { path: 'ask-human', body: { question: 'Run it outside the sandbox?' } });
+  assert.deepEqual([asked.run.status, asked.point.status, asked.point.pendingQuestion?.question], ['done', 'needs_human', 'Run it outside the sandbox?']);
 });
 
 test('Claude multi-block assistant answers preserve full conclusion while deduplicating result', async t => {
@@ -2521,7 +2852,7 @@ emit({type:'result', subtype:'success', is_error:false, result:${JSON.stringify(
   assert.deepEqual(concat.messages, ['Checking\n', 'Done\n']);
   assert.equal(concat.point.conclusion?.summary, 'Done');
 
-  // Cursor multi-part answer followed by a trailing tool keeps both parts in conclusion.
+  // A trailing tool leaves both parts awaiting confirmation.
   writePortableNodeStub(bin, `
 const args = process.argv.slice(2);
 if (args[0] === '--help') { console.log('Cursor Agent --print --output-format stream-json --sandbox --mode --resume'); process.exit(0); }
@@ -2551,7 +2882,8 @@ emit({type:'result', subtype:'success', is_error:false, result:'Release blocked.
     bus.readSessionEvents(trailingRun.eventsPath).filter(e => e.kind === 'message').map(e => e.text),
     ['Release blocked.\n', 'Tests passed.\n'],
   );
-  assert.equal(store.getPoint(trailingPointId)?.conclusion?.summary, 'Release blocked.\nTests passed.');
+  assert.equal(store.getPoint(trailingPointId)?.status, 'needs_human');
+  assert.equal(store.getPoint(trailingPointId)?.pendingQuestion?.unconfirmedReply, 'Release blocked.\nTests passed.');
 
   const empty = await runCase('');
   assert.equal(empty.run.status, 'failed');
@@ -2603,6 +2935,166 @@ function nextRunCompleted(bus: TrifoldEventBus): Promise<void> {
     };
   });
 }
+
+function codexTurn(id: string) {
+  return [
+    { type: 'task_started', turn_id: id }, { type: 'user_message', message: 'Ask ' + id },
+    { type: 'agent_message', message: 'Answer ' + id }, { type: 'task_complete', turn_id: id },
+  ].map(payload => JSON.stringify({ type: 'event_msg', payload })).join('\n') + '\n';
+}
+
+test('anchor fork: live Codex A → B append, then A → C forks through A and charges only new usage', async t => {
+  const { store, bin, apiUrl, create, runner } = await httpFixture(t);
+  const home = store.dataDir;
+  const source = writeNative(home, 'origin', home).path;
+  const fork = writeNative(home, 'branch', home).path;
+  writeFileSync(source, '');
+  rmSync(fork);
+  const log = bin + '.log';
+  writePortableNodeStub(bin, `
+const fs = require('node:fs'), path = require('node:path');
+const args = process.argv.slice(2);
+const log = entry => fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(entry) + '\\n');
+const send = row => console.log(JSON.stringify(row));
+const branch = ${JSON.stringify(fork)};
+if (args[0] === 'app-server') {
+  if (args[1] === 'generate-json-schema') {
+    log('probe');
+    const dir = args[args.indexOf('--out') + 1];
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'ClientRequest.json'), JSON.stringify({
+      oneOf: [{ properties: { method: { enum: ['thread/fork'] } } }],
+      definitions: { ThreadForkParams: { properties: { threadId:{}, lastTurnId:{}, excludeTurns:{} } } },
+    }));
+    return;
+  }
+  log(args);
+  require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+    const {id, method, params} = JSON.parse(line);
+    if (method === 'initialize') return send({id, result:{userAgent:'stub'}});
+    if (method !== 'thread/fork') return;
+    log(params);
+    fs.writeFileSync(branch, ${JSON.stringify('{"type":"session_meta","payload":{"id":"branch"}}\n'
+      + '{"type":"session_meta","payload":{"id":"origin"}}\n'
+      + codexTurn('A') + tokenCount({input_tokens: 100, cached_input_tokens: 40, output_tokens: 9}) + '\n')});
+    send({id, result:{thread:{id:'branch'}}});
+  }).on('close', () => log('closed'));
+  return;
+}
+if (args[0] !== 'exec') return;
+log(args);
+const id = args[1] === 'resume' ? args.at(-2) : 'origin';
+const [turn, total] = id === 'branch' ? ['C', 160] : args[1] === 'resume' ? ['B', 150] : ['A', 100];
+const pathOut = id === 'branch' ? branch : ${JSON.stringify(source)};
+const usage = {input_tokens:total, cached_input_tokens:60, output_tokens:14};
+fs.appendFileSync(pathOut, ${JSON.stringify({ A: codexTurn('A'), B: codexTurn('B'), C: codexTurn('C') })}[turn]
+  + JSON.stringify({type:'event_msg', payload:{type:'token_count', info:{total_token_usage:usage}}}) + '\\n');
+send({type:'thread.started', thread_id:id});
+send({type:'item.completed', item:{type:'agent_message', text:'Done ' + turn}});
+send({type:'turn.completed', usage});
+`);
+  async function start(pointId: string) {
+    const { run } = await runner.startPointRun({ pointId, effort: 'high' });
+    await runner.waitForRunExit(pointId, run.id);
+    const finished = store.getRun(run.id)!;
+    assert.equal(finished.status, 'done', finished.error ?? '');
+    assert.equal(store.getPoint(pointId)?.nativeAnchorId, finished.nativeAnchorId);
+    return finished;
+  }
+  const a = create('A');
+  assert.equal((await start(a)).nativeAnchorId, 'A');
+  const b = create('B', a);
+  const second = await start(b);
+  assert.deepEqual([second.sessionStrategy, second.nativeAnchorId], ['append_upstream', 'B']);
+  const c = create('C', a);
+  const preview = async () => (await fetch(apiUrl + '/api/points/' + c + '/context?inheritStrategy=append')).json();
+  const plan = await preview();
+  assert.deepEqual([plan.sessionStrategy, plan.inheritNativeAnchorId], ['fork_upstream', 'A']);
+  const third = await start(c);
+  assert.match(third.compiledPrompt, /\[BRANCH NOTICE\].*workspace/);
+  assert.deepEqual([third.sessionStrategy, third.nativeSessionId, third.nativeAnchorId], ['fork_upstream', 'branch', 'C']);
+  assert.deepEqual([third.usage?.inputTokens, third.usage?.cachedInputTokens, third.usage?.outputTokens], [60, 20, 5]);
+  const calls = readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  assert.equal(calls.filter(v => v === 'probe').length, 1);
+  const [server, params, closed, exec] = calls.slice(-4);
+  assert.deepEqual(server, ['app-server', '--stdio']);
+  assert.deepEqual(params, { threadId: 'origin', lastTurnId: 'A', excludeTurns: true, cwd: fs.realpathSync(home) });
+  assert.equal(closed, 'closed');
+  assert.deepEqual(exec.slice(0, 2), ['exec', 'resume']);
+  assert.deepEqual(exec.slice(-2), ['branch', '-']);
+  for (const arg of ['--json', '--skip-git-repo-check', 'sandbox_mode="workspace-write"', 'approval_policy="never"', 'model_reasoning_effort="high"']) {
+    assert.ok(exec.includes(arg), arg);
+  }
+  store.updatePointRuntime(b, { status: 'running' });
+  assert.equal((await preview()).freshReason, 'session_conflict');
+  store.updatePointRuntime(b, { status: 'done' });
+  store.updatePointRuntime(b, { nativeSessionId: null });
+  assert.equal((await preview()).inheritNativeAnchorId, 'A', 'a detached later writer does not rewind the native file');
+  await assert.rejects(runner.startPointRun({ pointId: a, mode: 'resume' }), /historical anchor/i);
+  assert.equal(store.getPoint(a)?.nativeAnchorId, 'A');
+});
+
+test('turn import: an unanswered middle query stays read-only without breaking normal inheritance from the tail', async t => {
+  const { store, goalId, taskId, runner, create } = fixture(t);
+  const item = writeNative(store.dataDir, 'mixed', store.dataDir);
+  writeFileSync(item.path, codexTurn('one') + '{"type":"event_msg","payload":{"type":"user_message","message":"pending"}}\n'
+    + '{"type":"event_msg","payload":{"type":"turn_aborted"}}\n' + codexTurn('last'));
+  const { points, runs, point } = await runner.importNativeSession({ ...item, goalId, taskId });
+  assert.deepEqual(points.map(p => p.nativeAnchorId), ['one', null, 'last']);
+  assert.deepEqual([points[1].nativeSessionId, runs[1].nativeSessionId, runs[1].nativeSessionPath], [null, null, item.path]);
+  const next = store.getPoint(create('next', point.id))!;
+  const plan = planPointContext({ goal: store.getGoal(goalId)!, task: store.getTask(taskId)!, point: next,
+    allPoints: store.listPoints(goalId), edges: store.listEdges(goalId), previousRuns: [], apiUrl: '', cliPath: '',
+    codexAnchorForkSupported: false });
+  assert.deepEqual([plan.sessionStrategy, plan.inheritNativeAnchorId], ['append_upstream', null]);
+});
+
+test('anchor fork: only compaction through the anchor matters, and a missing anchor fails closed', async t => {
+  const { store, goalId, taskId, runner, create } = fixture(t);
+  const item = writeNative(store.dataDir, 'chain', store.dataDir);
+  const compact = '{"type":"compacted"}\n';
+  writeFileSync(item.path, codexTurn('one') + compact + codexTurn('two') + codexTurn('three'));
+  const { points } = await runner.importNativeSession({ ...item, goalId, taskId });
+  assert.equal(points?.length, 3);
+  const plan = (upstream: string, supported = true) => {
+    const point = store.getPoint(create('child', upstream))!;
+    return planPointContext({ goal: store.getGoal(goalId)!, task: store.getTask(taskId)!, point,
+      allPoints: store.listPoints(goalId), edges: store.listEdges(goalId), previousRuns: [], apiUrl: '', cliPath: '',
+      codexAnchorForkSupported: supported });
+  };
+  assert.equal(plan(points[0].id).inheritNativeAnchorId, 'one');
+  assert.equal(plan(points[1].id).freshReason, 'compaction_fallback');
+  assert.equal(plan(points[0].id, false).freshReason, 'anchor_fork_unsupported');
+  store.updatePointRuntime(points[0].id, { nativeAnchorId: 'missing' });
+  assert.equal(plan(points[0].id).freshReason, 'compaction_unverifiable');
+  assert.equal(plan(points[0].id, false).freshReason, 'compaction_unverifiable');
+});
+
+test('anchor fork: a later open turn or compaction invalidates a native tip even without a graph successor', async t => {
+  const { store, goalId, taskId, runner, create } = fixture(t);
+  const item = writeNative(store.dataDir, 'incomplete', store.dataDir);
+  writeFileSync(item.path, codexTurn('one'));
+  const { point: parent } = await runner.importNativeSession({ ...item, goalId, taskId });
+  const point = store.getPoint(create('branch', parent.id))!;
+  const plan = (supported?: boolean) => planPointContext({
+    goal: store.getGoal(goalId)!, task: store.getTask(taskId)!, point,
+    allPoints: store.listPoints(goalId), edges: store.listEdges(goalId), previousRuns: [], apiUrl: '', cliPath: '',
+    codexAnchorForkSupported: supported,
+  });
+  assert.equal(plan().sessionStrategy, 'append_upstream');
+  for (const later of [
+    { type: 'event_msg', payload: { type: 'task_started', turn_id: 'two' } },
+    { type: 'event_msg', payload: { type: 'user_message', message: 'new request' } },
+    { type: 'compacted' },
+  ]) {
+    writeFileSync(item.path, codexTurn('one') + JSON.stringify(later));
+    assert.equal(plan(true).inheritNativeAnchorId, 'one');
+    assert.equal(plan().freshReason, 'anchor_fork_unsupported');
+    await assert.rejects(runner.startPointRun({ pointId: parent.id, mode: 'resume' }), /historical anchor/i);
+  }
+  writeFileSync(item.path, '{"broken":\n' + codexTurn('one'));
+  assert.equal(plan(true).freshReason, 'compaction_unverifiable');
+});
 
 test('AGY two-step fork calls ACP session/fork, then runs print mode on the isolated forked conversation', async t => {
   const { goalId, taskId, store, bus, bin, runner } = fixture(t, 'TRIFOLD_AGY_BIN');
@@ -3083,6 +3575,74 @@ for (const since of ${JSON.stringify(turns)}) {
     assert.deepEqual([usage.inputTokens, usage.costUsd], [tokens, cost], JSON.stringify(turns));
   }
 });
+
+for (const supported of [true, false]) {
+  test('anchor fork: Claude validates the main-thread UUID and respects CLI support: ' + supported, async t => {
+    const { store, goalId, taskId, bin, apiUrl, runner } = await httpFixture(t);
+    setEnv(t, 'TRIFOLD_CLAUDE_BIN', bin);
+    store.updateSettings({ permissionMode: 'full-access' });
+    const dir = join(store.dataDir, '.claude/projects/workspace');
+    mkdirSync(dir, { recursive: true });
+    const path = join(dir, 'original.jsonl');
+    const pair = (uuid: string) => [
+      { type: 'user', message: { role: 'user', content: 'Ask ' + uuid } },
+      { type: 'assistant', uuid, message: { role: 'assistant', content: [{ type: 'text', text: 'Answer ' + uuid }] } },
+    ];
+    writeFileSync(path, [...pair('first'), ...pair('second')].map(row => JSON.stringify(row)).join('\n'));
+    const log = bin + '.calls';
+    writePortableNodeStub(bin, `
+const fs = require('node:fs'), args = process.argv.slice(2);
+if (args[0] === '--resume-session-at') {
+  console.error(${JSON.stringify(supported ? "error: option '--resume-session-at <message id>' argument missing" : "unknown option '--resume-session-at'")});
+  process.exit(1);
+}
+if (!args.includes('-p') || args.includes('--no-session-persistence')) return;
+fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + '\\n');
+if (fs.existsSync(${JSON.stringify(log + '.reject')})) { console.error('anchor refused'); process.exit(1); }
+if (fs.existsSync(${JSON.stringify(log + '.no-init')})) {
+  console.log(JSON.stringify({type:'result',is_error:false,result:'Unverified fork'}));
+  return;
+}
+for (const row of [{type:'system',subtype:'init',session_id:'new-id'}, ${JSON.stringify(pair('child')[1])},
+  {...${JSON.stringify(pair('side')[1])}, parent_tool_use_id:'tool'}, {type:'result',is_error:false,result:'Done'}]) console.log(JSON.stringify(row));
+`);
+    const { points } = await runner.importNativeSession({ goalId, taskId, harness: 'claude', sessionId: 'original', path });
+    assert.equal(points?.length, 2);
+    const start = async () => {
+      const pointId = store.createPoint({ goalId, taskId, harness: 'claude', title: 'C', prompt: 'C', dependsOn: [points[0].id] }).point.id;
+      const preview = await (await fetch(apiUrl + '/api/points/' + pointId + '/context')).json();
+      assert.equal(preview.inheritNativeAnchorId, supported ? 'first' : null);
+      const { run } = await runner.startPointRun({ pointId });
+      await runner.waitForRunExit(pointId, run.id);
+      assert.equal(preview.sessionStrategy, run.sessionStrategy);
+      const finished = store.getRun(run.id)!;
+      assert.equal(store.getPoint(pointId)?.nativeAnchorId, finished.nativeAnchorId);
+      return finished;
+    };
+    const run = await start();
+    assert.equal(run.status, 'done', run.error ?? '');
+    assert.equal(run.nativeAnchorId, 'child');
+    const args = JSON.parse(readFileSync(log, 'utf8'));
+    if (!supported) {
+      assert.equal(run.freshReason, 'anchor_fork_unsupported');
+      assert.ok(!args.includes('--resume'));
+      return;
+    }
+    assert.deepEqual(args.slice(-5), ['--resume', 'original', '--fork-session', '--resume-session-at', 'first']);
+    writeFileSync(log + '.no-init', '');
+    assert.match((await start()).error ?? '', /session ID/i);
+    rmSync(log + '.no-init');
+    writeFileSync(log + '.reject', '');
+    assert.match((await start()).error ?? '', /anchor refused/);
+    // The ID now resolves to a different file from the valid prefix recorded on the Point.
+    const replacement = join(store.dataDir, 'saved.jsonl');
+    fs.renameSync(path, replacement);
+    store.updatePointRuntime(points[0].id, { nativeSessionPath: replacement });
+    writeFileSync(path, JSON.stringify({ ...pair('first')[1], isSidechain: true }));
+    assert.match((await start()).error ?? '', /anchor/i);
+    assert.equal(readFileSync(log, 'utf8').trim().split('\n').length, 3, 'no retries or unvalidated worker');
+  });
+}
 
 test('Claude Code runs fresh, append and fork with the matching session flags, and plans without tools', async t => {
   const { goalId, taskId, store, bus, bin, runner } = fixture(t, 'TRIFOLD_CLAUDE_BIN');
@@ -3657,6 +4217,121 @@ async function nativeApi(t: TestContext) {
 }
 
 type SessionPreview = { plan: OrganizeSessionsPlan; digests: NativeSessionSummary[] };
+
+test('turn import: HTTP returns separate indexed slices and a compatible tail; single is explicit', async t => {
+  const { store, apiUrl, goalId, taskId, bus, sessions: [a, b] } = await nativeApi(t);
+  const post = (session: OrganizeSessionItem, granularity?: string) =>
+    fetch(apiUrl + '/api/goals/' + goalId + '/import-native-session', {
+      method: 'POST', body: JSON.stringify({ ...session, taskId, granularity }),
+    });
+  const transcript = codexTurn('first') + codexTurn('second') + tokenCount({ input_tokens: 81, output_tokens: 5 });
+  for (const session of [a, b]) writeFileSync(session.path, transcript);
+  assert.equal((await post(a, 'unknown')).status, 400);
+  const imported = await post(a);
+  assert.equal(imported.status, 201);
+  const { point, run, points, runs, edges } = await imported.json();
+  assert.deepEqual(point, points[1]);
+  assert.deepEqual(run, runs[1]);
+  assert.deepEqual([edges.length, edges[0].fromPointId, edges[0].toPointId], [1, points[0].id, point.id]);
+  for (const [i, id] of ['first', 'second'].entries()) {
+    const p = points[i], r = runs[i];
+    assert.deepEqual([p.status, p.conclusion.source, p.prompt, p.conclusion.summary, p.version, p.sessionVersion],
+      ['done', 'native_import', 'Ask ' + id, 'Answer ' + id, 1, 0]);
+    assert.deepEqual([p.nativeSessionId, p.nativeAnchorId, r.nativeSessionId, r.nativeAnchorId], [a.sessionId, id, a.sessionId, id]);
+    assert.equal(r.usage?.inputTokens, i ? 81 : undefined);
+    const events = bus.readSessionEvents(r.eventsPath);
+    assert.deepEqual(events.map(e => e.index), events.map((_, j) => j));
+    assert.deepEqual(events.filter(e => e.kind === 'user').map(e => e.text), [p.prompt]);
+  }
+  assert.notEqual(runs[0].eventsPath, run.eventsPath);
+  const single = await (await post(b, 'single')).json();
+  assert.deepEqual([single.points.length, single.edges.length, single.point.prompt, single.point.conclusion.summary],
+    [1, 0, 'Ask first', 'Answer second']);
+  assert.equal(store.listRunsForGoal(goalId).length, 3);
+});
+
+test('turn import: creating the named first Task and saving every slice is one transaction', async t => {
+  const { store, apiUrl, sessions: [item] } = await nativeApi(t);
+  const goal = store.createGoal({ title: 'Empty' });
+  writeFileSync(item.path, codexTurn('A') + codexTurn('B'));
+  const post = () => fetch(apiUrl + '/api/goals/' + goal.id + '/import-native-session', {
+    method: 'POST', body: JSON.stringify({ ...item, newTaskTitle: 'Imported history' }),
+  });
+  const fail = t.mock.method(store, 'createEdge', () => { throw new Error('rollback'); });
+  assert.equal((await post()).status, 500);
+  fail.mock.restore();
+  assert.deepEqual(store.listTasks(goal.id), []);
+  assert.deepEqual(readdirSync(store.runsDir), []);
+  assert.equal((await post()).status, 201);
+  assert.deepEqual(store.listTasks(goal.id).map(task => task.title), ['Imported history']);
+});
+
+test('turn import: native IDs are scoped by harness in listings and batch dependencies', async t => {
+  const { store, request, goalId, taskId, runner, sessions: [a] } = await nativeApi(t);
+  const other = writeNative(store.dataDir, a.sessionId, store.dataDir, 'agy');
+  await runner.importNativeSession({ ...other, goalId, taskId });
+  const { sessions } = await request<{ sessions: NativeSessionSummary[] }>('');
+  assert.equal(sessions.find(s => s.path === a.path)?.alreadyImported, false);
+  assert.equal(sessions.find(s => s.path === other.path)?.alreadyImported, true);
+  const result = await request<CommitOrganizedGoalsResult>('/commit-goals', {
+    sessions: [a], goals: [{ targetGoalId: goalId, tasks: [{ sessionIds: [a.sessionId] }] }],
+  }, 201);
+  assert.equal(result.totalImportedPoints, 1);
+});
+
+test('turn import: dependencies on an existing live append chain follow Run order, not Point creation order', async t => {
+  const { store, request, goalId, create, sessions: [a, b] } = await nativeApi(t);
+  const tail = create('Tail'), head = create('Head');
+  store.createEdge({ goalId, fromPointId: head, toPointId: tail });
+  for (const pointId of [head, tail]) {
+    const native = { nativeSessionId: a.sessionId, nativeSessionPath: a.path };
+    const run = store.createRun({ goalId, pointId, ...native, harness: 'codex', model: 'default', mode: 'fresh',
+      compiledPrompt: pointId, eventsPath: join(store.runsDir, pointId, 'events.jsonl') });
+    store.updateRun(run.id, { status: 'done' });
+    store.updatePointRuntime(pointId, { status: 'done', lastRunId: run.id, ...native });
+  }
+  const task = { sessionIds: [a.sessionId, b.sessionId], edges: [{ from: a.sessionId, to: b.sessionId }] };
+  await request('/commit-goals', { sessions: [a, b], goals: [{ targetGoalId: goalId, tasks: [task] }] }, 201);
+  const imported = store.listPoints(goalId).find(p => p.nativeSessionId === b.sessionId)!;
+  assert.equal(store.listEdges(goalId).find(e => e.toPointId === imported.id)?.fromPointId, tail);
+});
+
+test('turn import: batch links tails to heads, skips retries and cleans up every slice on rollback', async t => {
+  const { store, request, sessions: [a, , b], goalId } = await nativeApi(t);
+  const meta = { type: 'session_meta', timestamp: now, payload: { id: a.sessionId, cwd: store.dataDir } };
+  writeFileSync(a.path, JSON.stringify(meta) + '\n' + codexTurn('one') + codexTurn('two'));
+  writeFileSync(b.path, ['first', 'second'].flatMap(content => [
+    { type: 'USER_INPUT', created_at: now, content }, { type: 'PLANNER_RESPONSE', content: 'Done ' + content },
+  ]).map(row => JSON.stringify(row)).join('\n'));
+  const task = { sessionIds: [a.sessionId, b.sessionId], edges: [{ from: a.sessionId, to: b.sessionId }],
+    followUps: [{ title: 'Next', prompt: 'Next', dependsOn: [b.sessionId] }] };
+  const body = { sessions: [a, b], goals: [{ targetGoalId: goalId, tasks: [task] }] };
+  const before = readdirSync(store.runsDir);
+  const fail = t.mock.method(store, 'createEdge', () => { throw new Error('chain failure'); });
+  await request('/commit-goals', body, 500);
+  fail.mock.restore();
+  assert.deepEqual(store.listPoints(goalId), []);
+  assert.deepEqual(readdirSync(store.runsDir), before);
+  const batch = await request<CommitOrganizedGoalsResult>('/commit-goals', body, 201);
+  assert.deepEqual([batch.totalImportedPoints, batch.goals[0].createdEdgeCount, batch.totalFollowUpPoints], [4, 4, 1]);
+  const [one, two, first, second, follow] = store.listPoints(goalId);
+  assert.deepEqual([first.nativeSessionId, first.nativeAnchorId, first.nativeSessionPath], [null, null, b.path]);
+  assert.deepEqual([second.nativeSessionId, second.nativeAnchorId], [b.sessionId, null]);
+  assert.deepEqual(store.listEdges(goalId).map(e => [e.fromPointId, e.toPointId]),
+    [[one.id, two.id], [first.id, second.id], [two.id, first.id], [second.id, follow.id]]);
+  store.updatePointRuntime(one.id, { nativeSessionId: null });
+  const tracked = nativeSessionPoints(store, goalId);
+  assert.deepEqual(tracked.get(nativeSessionKey(a)), { headPointId: one.id, tailPointId: two.id });
+  assert.deepEqual(tracked.get(nativeSessionKey(b)), { headPointId: first.id, tailPointId: second.id });
+  const retry = await request<CommitOrganizedGoalsResult>('/commit-goals', body, 201);
+  assert.deepEqual(retry.goals[0].skippedSessionIds, task.sessionIds);
+  assert.equal(retry.totalImportedPoints, 0);
+  assert.equal(readdirSync(store.runsDir).length, 4);
+  const single = await request<CommitOrganizedGoalsResult>('/commit-goals', {
+    sessions: [a, b], goals: [{ title: 'Snapshots', tasks: [task] }], granularity: 'single',
+  }, 201);
+  assert.deepEqual([single.totalImportedPoints, single.goals[0].createdEdgeCount], [2, 2]);
+});
 
 test('DELETE point removes all its run logs but keeps native history, workspace files and other imports', async t => {
   const { apiUrl, goalId, taskId, runner, store, bus, request, sessions: [session] } = await nativeApi(t);
@@ -4981,6 +5656,19 @@ exec /bin/sh -c "$7"
   assert.equal(agyImport.point.taskId, taskId);
   assert.equal(agyImport.point.nativeSessionId, null);
   assert.match(agyImport.point.conclusion.summary, /Completed   remote-agy/);
+  fs.appendFileSync(a.path, '\n' + codexTurn('remote-tip'));
+  const updated = (await request()).sessions.find((s: RemoteSessionSummary) => s.sessionId === a.sessionId);
+  const endpoint = '/' + updated.key + '/import';
+  const chain = await request(endpoint, { taskId });
+  assert.deepEqual([chain.points.length, chain.runs.length, chain.edges.length], [2, 2, 1]);
+  assert.equal(chain.point.prompt, 'Ask remote-tip');
+  assert.deepEqual(chain.run, chain.runs[1]);
+  for (const snapshot of [...chain.points, ...chain.runs]) {
+    assert.deepEqual([snapshot.nativeSessionId, snapshot.nativeAnchorId, snapshot.nativeSessionPath], [null, null, null]);
+  }
+  const single = await request(endpoint, { taskId, granularity: 'single' });
+  assert.equal(single.points.length, 1);
+  assert.equal(single.point.conclusion.summary, 'Answer remote-tip');
   fs.truncateSync(b.path, 33 * 1024 * 1024);
   const large = (await request()).sessions.find((s: RemoteSessionSummary) => s.harness === 'agy');
   assert.equal(large.importable, false);
@@ -6387,4 +7075,125 @@ console.log(JSON.stringify({event:'result',conversation_id:${JSON.stringify(sess
   assert.deepEqual(extractUsageFromEvents(parseAgyNativeTranscript(altPath)), {
     inputTokens: 225, cachedInputTokens: 100, outputTokens: 13, contextTokens: 125,
   });
+});
+
+test('Codex reference-backed history_base rollouts verify baselines, chained forks, archived parents, and fail closed on invalid refs', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'trifold-codex-histbase-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  setEnv(t, 'CODEX_HOME', dir);
+
+  const sessionsDir = join(dir, 'sessions', '2026', '12', '25');
+  const archivedDir = join(dir, 'archived_sessions');
+  mkdirSync(sessionsDir, { recursive: true });
+  mkdirSync(archivedDir, { recursive: true });
+
+  const turnLines = (turnId: string, prompt: string, reply: string, input: number, cached: number, output: number, startOrd: number) => [
+    JSON.stringify({ timestamp: now, ordinal: startOrd, type: 'event_msg', payload: { type: 'task_started', turn_id: turnId } }),
+    JSON.stringify({ timestamp: now, ordinal: startOrd + 1, type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: prompt }] } }),
+    JSON.stringify({ timestamp: now, ordinal: startOrd + 2, type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: reply }] } }),
+    JSON.stringify({ timestamp: now, ordinal: startOrd + 3, type: 'event_msg', payload: { type: 'token_count', info: { total_token_usage: { input_tokens: input, cached_input_tokens: cached, output_tokens: output } } } }),
+    JSON.stringify({ timestamp: now, ordinal: startOrd + 4, type: 'event_msg', payload: { type: 'task_complete', turn_id: turnId } }),
+  ];
+
+  // Parent rollout S1 stored under archived_sessions with 2 turns.
+  const s1Id = 'codex-base-s1';
+  const s1Path = join(archivedDir, `rollout-2026-12-25T10-00-00-${s1Id}.jsonl`);
+  const s1Header = JSON.stringify({ timestamp: now, ordinal: 0, type: 'session_meta', payload: { id: s1Id } });
+  const s1Prefix = [s1Header, ...turnLines('turn-1', 'Remember ALPHA', 'ACK-1', 1000, 200, 10, 1)].join('\n') + '\n';
+  const s1PrefixBytes = Buffer.byteLength(s1Prefix, 'utf8');
+  const s1Full = s1Prefix + turnLines('turn-2', 'Remember BETA', 'ACK-2', 2500, 1000, 25, 6).join('\n') + '\n';
+  writeFileSync(s1Path, s1Full);
+  assert.equal(findCodexSessionFile(s1Id), s1Path);
+
+  // Reference-backed fork S2 from S1 after turn-1 (only session_meta + thread_settings_applied on disk).
+  const s2Id = 'codex-fork-s2';
+  const s2Path = join(sessionsDir, `rollout-2026-12-25T10-01-00-${s2Id}.jsonl`);
+  const s2Head = [
+    JSON.stringify({
+      timestamp: now, ordinal: 6, type: 'session_meta',
+      payload: { id: s2Id, forked_from_id: s1Id, history_base: { thread_id: s1Id, end_ordinal_exclusive: 6, end_byte_offset: s1PrefixBytes } },
+    }),
+    JSON.stringify({ timestamp: now, ordinal: 7, type: 'event_msg', payload: { type: 'thread_settings_applied', thread_id: s2Id } }),
+  ].join('\n') + '\n';
+  writeFileSync(s2Path, s2Head);
+
+  // Baseline reads turn-1 from S1 via archived_sessions and excludes turn-2.
+  assert.deepEqual(readCodexForkBaseline(s2Path, s2Id, 'turn-1', findCodexSessionFile), {
+    inputTokens: 1000, cachedInputTokens: 200, cacheWriteTokens: 0, outputTokens: 10,
+  });
+
+  // Append a new turn-3 to S2, then create a chained reference-backed fork S3 from S2 after turn-3.
+  const s2WithTurn3 = s2Head + turnLines('turn-3', 'Branch question', 'ALPHA only', 2400, 1000, 30, 8).join('\n') + '\n';
+  writeFileSync(s2Path, s2WithTurn3);
+  const s3Id = 'codex-fork-s3';
+  const s3Path = join(sessionsDir, `rollout-2026-12-25T10-02-00-${s3Id}.jsonl`);
+  writeFileSync(s3Path, [
+    JSON.stringify({
+      timestamp: now, ordinal: 13, type: 'session_meta',
+      payload: { id: s3Id, forked_from_id: s2Id, history_base: { thread_id: s2Id, end_ordinal_exclusive: 13, end_byte_offset: Buffer.byteLength(s2WithTurn3, 'utf8') } },
+    }),
+    JSON.stringify({ timestamp: now, ordinal: 14, type: 'event_msg', payload: { type: 'thread_settings_applied', thread_id: s3Id } }),
+  ].join('\n') + '\n');
+
+  assert.deepEqual(readCodexForkBaseline(s3Path, s3Id, 'turn-3', findCodexSessionFile), {
+    inputTokens: 2400, cachedInputTokens: 1000, cacheWriteTokens: 0, outputTokens: 30,
+  });
+
+  // Importing a reference-backed Codex rollout expands inherited turns cleanly (turn-1 + turn-3, excluding S1's turn-2).
+  const importedTurns = parseNativeSessionTurns('codex', s2Path, findCodexSessionFile);
+  assert.deepEqual(importedTurns.map(turn => [turn.prompt, turn.nativeAnchorId]), [
+    ['Remember ALPHA', 'turn-1'],
+    ['Branch question', 'turn-3'],
+  ]);
+
+  // Compaction inside an inherited history_base prefix is detected via nativeSessionCompacted.
+  const compactedParentId = 'codex-compacted-parent';
+  const compactedParentPath = join(sessionsDir, `rollout-2026-12-25T10-03-00-${compactedParentId}.jsonl`);
+  const compactedPrefix = [
+    JSON.stringify({ timestamp: now, ordinal: 0, type: 'session_meta', payload: { id: compactedParentId } }),
+    JSON.stringify({ timestamp: now, ordinal: 1, type: 'event_msg', payload: { type: 'context_compacted' } }),
+    ...turnLines('turn-c1', 'After compact', 'Done', 500, 0, 5, 2),
+  ].join('\n') + '\n';
+  writeFileSync(compactedParentPath, compactedPrefix);
+  const compactedForkId = 'codex-compacted-fork';
+  const compactedForkPath = join(sessionsDir, `rollout-2026-12-25T10-04-00-${compactedForkId}.jsonl`);
+  writeFileSync(compactedForkPath, JSON.stringify({
+    timestamp: now, ordinal: 7, type: 'session_meta',
+    payload: { id: compactedForkId, history_base: { thread_id: compactedParentId, end_ordinal_exclusive: 7, end_byte_offset: Buffer.byteLength(compactedPrefix, 'utf8') } },
+  }) + '\n');
+  assert.equal(nativeSessionCompacted({ harness: 'codex', nativeSessionPath: compactedForkPath }, 'turn-c1'), true);
+  assert.throws(() => readCodexForkBaseline(compactedForkPath, compactedForkId, 'turn-c1', findCodexSessionFile), /Cannot verify Codex fork cutoff/);
+
+  // Fail closed on missing base, mid-line offset, out-of-range offset, ordinal overflow, and cycle.
+  const badPath = join(sessionsDir, 'rollout-2026-12-25T10-05-00-codex-bad.jsonl');
+  writeFileSync(badPath, JSON.stringify({
+    timestamp: now, ordinal: 6, type: 'session_meta',
+    payload: { id: 'codex-bad', history_base: { thread_id: 'missing-thread', end_ordinal_exclusive: 6, end_byte_offset: 100 } },
+  }) + '\n');
+  assert.throws(() => readCodexForkBaseline(badPath, 'codex-bad', 'turn-1', findCodexSessionFile), /Cannot resolve Codex history_base/);
+
+  writeFileSync(badPath, JSON.stringify({
+    timestamp: now, ordinal: 6, type: 'session_meta',
+    payload: { id: 'codex-bad', history_base: { thread_id: s1Id, end_ordinal_exclusive: 6, end_byte_offset: s1PrefixBytes - 5 } },
+  }) + '\n');
+  assert.throws(() => readCodexForkBaseline(badPath, 'codex-bad', 'turn-1', findCodexSessionFile), /line boundary/);
+
+  writeFileSync(badPath, JSON.stringify({
+    timestamp: now, ordinal: 6, type: 'session_meta',
+    payload: { id: 'codex-bad', history_base: { thread_id: s1Id, end_ordinal_exclusive: 6, end_byte_offset: Buffer.byteLength(s1Full, 'utf8') + 10 } },
+  }) + '\n');
+  assert.throws(() => readCodexForkBaseline(badPath, 'codex-bad', 'turn-1', findCodexSessionFile), /exceeds file size/);
+
+  writeFileSync(badPath, JSON.stringify({
+    timestamp: now, ordinal: 6, type: 'session_meta',
+    payload: { id: 'codex-bad', history_base: { thread_id: s1Id, end_ordinal_exclusive: 3, end_byte_offset: s1PrefixBytes } },
+  }) + '\n');
+  assert.throws(() => readCodexForkBaseline(badPath, 'codex-bad', 'turn-1', findCodexSessionFile), /end_ordinal_exclusive/);
+
+  const cycPath = join(sessionsDir, 'rollout-2026-12-25T10-06-00-codex-cycle.jsonl');
+  writeFileSync(cycPath, JSON.stringify({
+    timestamp: now, ordinal: 1, type: 'session_meta',
+    payload: { id: 'codex-cycle', history_base: { thread_id: 'codex-cycle', end_ordinal_exclusive: 1, end_byte_offset: 10 } },
+  }) + '\n');
+  assert.throws(() => readCodexForkBaseline(cycPath, 'codex-cycle', 'turn-1', findCodexSessionFile), /Cycle in Codex history_base/);
 });

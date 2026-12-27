@@ -9,11 +9,11 @@ import { promisify } from 'node:util';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath, pathToFileURL, URL } from 'node:url';
 import type {
-  CreateGoalInput, CreatePointInput, EventBusLike, HarnessRunnerLike, InheritStrategy, MovePointInput,
+  CreateGoalInput, CreatePointInput, EventBusLike, HarnessRunnerLike, ImportGranularity, InheritStrategy, MovePointInput,
   MoveTaskInput, UpdateGoalInput, UpdatePointInput, UpdateTaskInput,
 } from '../../../shared/interfaces.ts';
 import {
-  ATTACHMENT_NAME, IMAGE_FORMATS, MAX_IMAGE_BYTES, AUTO_SPAWNS, CONCURRENCY, EFFORT_LEVELS, HARNESSES, isAutoSpawnLimit, isBulkEffort, isConcurrencyLimit, isHarness, isReasoningEffort, isStaleCode, PERMISSION_MODES, POINT_STATUSES, REASONING_EFFORTS, SESSION_EVENT_KINDS,
+  ATTACHMENT_NAME, COMMIT_GRAPH_OP_TITLE, IMAGE_FORMATS, MAX_IMAGE_BYTES, AUTO_SPAWNS, CONCURRENCY, EFFORT_LEVELS, HARNESSES, isAutoSpawnLimit, isBulkEffort, isConcurrencyLimit, isHarness, isReasoningEffort, isStaleCode, PERMISSION_MODES, POINT_STATUSES, REASONING_EFFORTS, SESSION_EVENT_KINDS,
   type Edge, type GraphPatchOp, type Point, type PointConclusion, type PreviousPlan, type PointQuestion, type GoalRemoteConfig, type HarnessKind, type OrganizedGoalDraft, type PointStatus, type ReasoningEffort,
   type Run, type SessionEvent, type SessionEventKind, type SshHostEntry, type SshTestResult, type StaleCode,
 } from '../../../shared/types.ts';
@@ -40,7 +40,8 @@ import {
 } from '../core/store.ts';
 import { cachedAgyAcpForkSupport, checkAgyAcpFork } from '../harnesses/detect.ts';
 import {
-  type HarnessRunner, InvalidNativeSessionError, nativeSessionPoints, SessionPlannerError, SshPrecheckError, WorkerConflictError,
+  anchorForkSupport, type HarnessRunner, InvalidNativeSessionError, nativeSessionKey, nativeSessionPoints, preparePointAnchorFork,
+  SessionPlannerError, SshPrecheckError, WorkerConflictError,
 } from '../harnesses/runner.ts';
 import {
   listRemoteSessions, readRemoteSession, RemoteSessionChangedError, RemoteSessionTooLargeError,
@@ -1000,14 +1001,14 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
         const limit = Math.min(1000, Math.max(1, Number(url.searchParams.get('limit') || '50')));
         if (!Number.isFinite(limit)) return sendError(res, 400, 'Invalid limit');
         const sessions = await runner.listNativeSessions({ harness, limit });
-        const imported = new Map(sessions.map(s => [s.sessionId, new Map<string, string>()]));
+        const imported = new Map(sessions.map(s => [nativeSessionKey(s), new Map<string, string>()]));
         for (const goal of store.listGoals()) {
           for (const id of nativeSessionPoints(store, goal.id).keys()) {
             imported.get(id)?.set(goal.id, goal.title);
           }
         }
         for (const session of sessions) {
-          const goals = imported.get(session.sessionId)!;
+          const goals = imported.get(nativeSessionKey(session))!;
           session.importable = !session.path.endsWith('.db');
           session.alreadyImported = goals.size > 0;
           session.importedGoalIds = [...goals.keys()];
@@ -1019,7 +1020,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
 
       if (method === 'POST' && (pathname === '/api/native-sessions/organize' ||
           pathname === '/api/native-sessions/commit-goals')) {
-        type Request = Parameters<HarnessRunner['organizeNativeSessions']>[0] & { goals?: OrganizedGoalDraft[] };
+        type Request = Parameters<HarnessRunner['organizeNativeSessions']>[0] & { goals?: OrganizedGoalDraft[]; granularity?: ImportGranularity };
         let body: Request;
         try {
           body = await readJsonBody<Request>(req);
@@ -1033,7 +1034,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
         }
         if (!Array.isArray(body.goals)) return sendError(res, 400, 'goals must be an array');
         const result = await runner.commitOrganizedGoals({
-          sessions: body.sessions, plan: { goals: body.goals, mode: 'deterministic', warnings: [] },
+          sessions: body.sessions, granularity: body.granularity, plan: { goals: body.goals, mode: 'deterministic', warnings: [] },
         });
         return sendJson(res, 201, result);
       }
@@ -1150,15 +1151,15 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             }
             return sendJson(res, 200, await readRemoteSession(remote, { key, before }));
           }
-          const body = await readJsonBody<{ taskId?: string; newTaskTitle?: string }>(req);
+          const body = await readJsonBody<{ taskId?: string; newTaskTitle?: string; granularity?: ImportGranularity }>(req);
           if (!body || typeof body !== 'object' || Array.isArray(body) ||
-              Object.keys(body).some(k => k !== 'taskId' && k !== 'newTaskTitle') ||
+              Object.keys(body).some(k => k !== 'taskId' && k !== 'newTaskTitle' && k !== 'granularity') ||
               (body.taskId !== undefined && (typeof body.taskId !== 'string' || store.getTask(body.taskId)?.goalId !== goalId)) ||
               (body.newTaskTitle !== undefined && typeof body.newTaskTitle !== 'string') || goal.archived) {
             return sendError(res, 400, 'Invalid SSH snapshot destination');
           }
           return sendJson(res, 201, await runner.importRemoteSession({
-            goalId, remote, key, taskId: body.taskId, newTaskTitle: body.newTaskTitle,
+            goalId, remote, key, taskId: body.taskId, newTaskTitle: body.newTaskTitle, granularity: body.granularity,
           }));
         }
 
@@ -1488,24 +1489,26 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           if (!store.getGoal(goalId)) return sendError(res, 404, 'Goal not found');
           const body = await readJsonBody<{
             taskId?: string;
+            newTaskTitle?: string;
             harness?: HarnessKind;
             sessionId?: string;
+            granularity?: ImportGranularity;
             path?: string;
             title?: string;
           }>(req);
           if (!body.harness || !body.sessionId || !body.path) {
             return sendError(res, 400, 'harness, sessionId, and path are required');
           }
-          const taskId = body.taskId || ensureActiveTask(store, goalId, '导入会话').id;
           const imported = await runner.importNativeSession({
             goalId,
-            taskId,
+            taskId: body.taskId,
+            newTaskTitle: body.newTaskTitle,
+            granularity: body.granularity,
             harness: body.harness,
             sessionId: body.sessionId,
             path: body.path,
             title: body.title,
           });
-          eventBus.publish({ type: 'graph.changed', goalId, pointId: imported.point.id });
           sendJson(res, 201, imported);
           return;
         }
@@ -1778,7 +1781,11 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
               const sameQuestion = asked !== null &&
                 asked.question === question &&
                 sameStringArray(asked.options, options);
+              if (asked?.unconfirmedReply && !sameQuestion) {
+                throw new InvalidRequestError('Answer the pending reply confirmation before changing the question');
+              }
               pendingQuestion = {
+                ...(asked?.unconfirmedReply && { unconfirmedReply: asked.unconfirmedReply }),
                 question, options,
                 askedAt: questionInput.askedAt ??
                   (sameQuestion && typeof asked.askedAt === 'string' ? asked.askedAt : new Date().toISOString()),
@@ -1878,7 +1885,15 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           };
           const selected = openGate();
           const answer = body.answer.trim();
+          const confirmation = selected.pendingQuestion?.unconfirmedReply;
+          if (confirmation) {
+            const option = selected.pendingQuestion!.options.indexOf(answer);
+            if (option < 0 || (option === 1) !== Boolean(body.rerunPoint)) {
+              return sendError(res, 400, 'Choose the first option to accept, or the second with rerunPoint: true to continue');
+            }
+          }
           let staledPointIds: string[] = [];
+          let replyOutdated = false;
           const applyAnswer = () => store.transaction(() => {
             // A decision can change during SSH preflight.
             const existing = openGate();
@@ -1889,8 +1904,30 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             const asked = existing.pendingQuestion;
             const question = asked?.question;
             const askedBy = asked?.runId;
+            if (confirmation !== asked?.unconfirmedReply || (confirmation && askedBy !== selected.pendingQuestion?.runId)) {
+              throw new WorkerConflictError('The question has changed. Read it again before answering');
+            }
+            const askingRun = askedBy ? store.getRun(askedBy) : null;
+            if (confirmation) {
+              // Continuing is a launch, not a revision. The launch clears the question after preflight.
+              const record = { text: answer, runId: askedBy };
+              if (body.rerunPoint) return { point: existing, answer: record };
+              if (!askingRun) throw new WorkerConflictError('The run awaiting confirmation no longer exists');
+              const patch = runConclusionPatch(store, existing, askingRun, {
+                summary: confirmation, artifacts: [], highlights: [], updatedAt: now, source: 'stream_extract',
+              });
+              // Never overwrite a newer edit with an answer to an older version. Nothing is saved then, so nothing is revised.
+              replyOutdated = existing.version !== askingRun.pointVersion;
+              if (replyOutdated) {
+                delete patch.conclusion;
+                patch.bumpVersion = false;
+              }
+              const point = store.updatePointRuntime(pointId, patch)!;
+              if (!replyOutdated) staledPointIds = propagateStale(store, pointId, `Updated: ${point.title} (v${point.version})`);
+              return { point, answer: record };
+            }
             // A decision about old inputs is kept but must not release later work.
-            const drift = body.rerunPoint ? null : runDriftReason(store, existing, askedBy ? store.getRun(askedBy) : null);
+            const drift = body.rerunPoint ? null : runDriftReason(store, existing, askingRun);
             // Answering a kept question again replaces its record, so later steps never read both. Highlights keep the history.
             // The brief and the result are a person's text and stay whole, even where an old version added a decision to them.
             const corrects = asked?.answeredAt && existing.decisions.at(-1)?.question === (question ?? '');
@@ -1934,6 +1971,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             const started = await runner.startPointRun({
               pointId,
               mode: target.nativeSessionId ? 'resume' : 'fresh',
+              ...(confirmation && { extraInstruction: 'Check the previous work and finish with a final reply. Respect any denied permissions.' }),
             }, applyAnswer);
             run = started.run;
           } else {
@@ -1942,7 +1980,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           }
 
           eventBus.publish({ type: 'graph.changed', goalId: selected.goalId, pointId });
-          sendJson(res, 200, { point: store.getPoint(pointId), staledPointIds, run });
+          sendJson(res, 200, { point: store.getPoint(pointId), staledPointIds, run, replyOutdated: replyOutdated || undefined });
           return;
         }
 
@@ -1984,7 +2022,12 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           if (!validInheritStrategy(inheritStrategy)) {
             return sendError(res, 400, 'inheritStrategy must be one of: auto, append, fork');
           }
+          if (mode === 'auto') {
+            const probe = preparePointAnchorFork(store, existing, harness);
+            if (probe) await probe;
+          }
           const planArgs = {
+            ...anchorForkSupport(harness),
             goal,
             task,
             point: existing,
@@ -2172,7 +2215,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           });
           if (!committed) return sendError(res, 409, 'Active run is missing or no longer matches commit');
           const { point: updated, staledPointIds, run } = committed;
-          publishGraphOp(run, { title: 'Agent 提交节点结论 (commit)', text: summary }, now);
+          publishGraphOp(run, { title: COMMIT_GRAPH_OP_TITLE, text: summary }, now);
           eventBus.publish({ type: 'graph.changed', goalId: existing.goalId, pointId });
           if (updated.status === 'done') void runner.maybeAutoAdvance(updated.goalId);
           sendJson(res, 200, { point: updated, staledPointIds });
