@@ -35,9 +35,9 @@ import {
 import {
   addDshUsage, compactionEvent, extractJsonFromText, extractUsageFromEvents, hasClaudeMainThreadMessage,
   isTransientFailure, parseAgyStreamLine, parseClaudeStreamLine, parseCodexStreamLine, parseCursorStreamLine,
-  parseDshStreamLine, parseNativeSessionTurns, readAgyTranscriptUsage, readAgyUsageSince, readCodexCumulativeUsage,
+  parseDshStreamLine, parseNativeSessionTurns, agyTranscriptPrefix, readAgyTranscriptUsage, readCodexCumulativeUsage,
   readCodexForkBaseline, readClaudeUsageSince, readCodexLastCompletedTurnId, readCodexRolloutUsage, RUN_TIMED_OUT, splitNativeEventsIntoTurns,
-  type ParsedNativeTurn, type CumulativeTokenCounts,
+  tokenKeys, type ParsedNativeTurn, type CumulativeTokenCounts,
 } from './parsers.ts';
 import { readRemoteSession, RemoteSessionChangedError } from './remote-sessions.ts';
 import { sameGoalRemote, testSshWorkspace } from './ssh.ts';
@@ -103,7 +103,7 @@ type Invocation = {
   /** Null: not known, so the CLI is left to its own. */
   model: string | null; effort: ReasoningEffort | null;
   cwd: string; prompt: string; resumeId?: string; forkId?: string; forkAnchorId?: string;
-  onCodexFork?: (baseline: CumulativeTokenCounts) => void;
+  onCodexFork?: (path: string, baseline: CumulativeTokenCounts) => void;
   env?: NodeJS.ProcessEnv; planning?: { timeoutMs: number }; timeoutMs?: number;
   stopped?: () => boolean;
   onSpawn?: (child: ChildProcess) => void;
@@ -337,12 +337,24 @@ async function claudeWriteGrants(bin: string, args: Invocation, env: NodeJS.Proc
   ].filter(name => typeof name === 'string');
 }
 
-const tokenKeys = ['inputTokens', 'cachedInputTokens', 'cacheWriteTokens', 'outputTokens'] as const;
+interface UsageBaseline {
+  codex?: { path: string; bytes: number; counts: CumulativeTokenCounts };
+  agy?: ReturnType<typeof agyTranscriptPrefix>;
+}
 
-/** What one run added to a session counter. Unknown when the session's earlier total did not report that counter. */
-function sinceBaseline(value: number | undefined, baseline: CumulativeTokenCounts | null, key: typeof tokenKeys[number]) {
-  const before = baseline ? baseline[key] : 0;
-  return value === undefined || before === undefined ? undefined : Math.max(0, value - before);
+function tokenDelta(total: CumulativeTokenCounts, before: CumulativeTokenCounts): CumulativeTokenCounts {
+  const delta: CumulativeTokenCounts = {};
+  for (const key of tokenKeys) {
+    const value = total[key], prior = before[key];
+    if (value !== undefined && prior !== undefined && value >= prior) delta[key] = value - prior;
+  }
+  return delta;
+}
+
+// A smaller input count identifies a turn-local Codex result. Without both inputs the scope is unknown.
+function inheritedCliTokens(usage: RunUsage, before?: CumulativeTokenCounts): CumulativeTokenCounts {
+  if (before?.inputTokens === undefined || usage.inputTokens === undefined) return {};
+  return usage.inputTokens < before.inputTokens ? usage : tokenDelta(usage, before);
 }
 
 const now = () => new Date().toISOString();
@@ -887,7 +899,7 @@ async function execute(
     const path = findCodexSessionFile(forkedId);
     if (!path || codexRolloutId(path) !== forkedId) throw new Error('Missing or mismatched Codex fork rollout');
     const baseline = readCodexForkBaseline(path, forkedId, args.forkAnchorId, findCodexSessionFile);
-    args.onCodexFork?.(baseline);
+    args.onCodexFork?.(path, baseline);
     args.onSession?.(forkedId);
     launchArgs = { ...args, resumeId: forkedId, forkId: undefined };
   } else if (args.forkId && args.forkAnchorId && harness === 'claude') {
@@ -1247,11 +1259,17 @@ export class HarnessRunner implements HarnessRunnerLike {
     // only the new rollout, after app-server exits and before exec resumes it.
     const baselinePath = (harness === 'codex' || harness === 'agy') && inheritedId && !forkAnchorId
       ? nativeFile(harness, inheritedId) : null;
-    let baseline = baselinePath
-      ? harness === 'codex'
-        ? readCodexCumulativeUsage(baselinePath)
-        : readAgyTranscriptUsage(baselinePath)?.cumulative ?? null
-      : null;
+    const baseline: UsageBaseline = {};
+    if (baselinePath) {
+      try {
+        if (harness === 'codex') {
+          const counts = readCodexCumulativeUsage(baselinePath);
+          if (counts) baseline.codex = { path: baselinePath, bytes: statSync(baselinePath).size, counts };
+        } else baseline.agy = agyTranscriptPrefix(baselinePath);
+      } catch (error) {
+        console.warn('Cannot read native usage baseline for point', pointId, error);
+      }
+    }
     const priorAnchor = harness === 'codex' && inheritedId
       ? (plan.inheritFromPointId ? store.getPoint(plan.inheritFromPointId)?.nativeAnchorId : point.nativeAnchorId)
       : null;
@@ -1304,7 +1322,7 @@ export class HarnessRunner implements HarnessRunnerLike {
       harness, model, effort, settings, dataDir: store.dataDir, prompt: expandAttachments(compiledPrompt, join(store.dataDir, 'attachments'), !!goal.remote),
       resumeId: resumeId ?? undefined,
       forkId: forkId ?? undefined, forkAnchorId,
-      onCodexFork: counts => { baseline = counts; },
+      onCodexFork: (path, counts) => { baseline.codex = { path, bytes: statSync(path).size, counts }; },
       cwd: goal.cwd,
       // Nobody watches an unattended Goal, so a hung worker must not hold it forever. Other Goals keep no limit.
       timeoutMs: goal.autoAdvance ? runTimeoutMs() : undefined,
@@ -1361,17 +1379,6 @@ export class HarnessRunner implements HarnessRunnerLike {
     const finished = execution.catch((error): Result => ({ message: '', error: String(error) }))
       .then(result => {
         clearLive();
-        const usage = result.usage;
-        if (baseline && usage?.inputTokens !== undefined && usage.inputTokens >= baseline.inputTokens) {
-          for (const key of tokenKeys) {
-            const value = sinceBaseline(usage[key], baseline, key);
-            if (value === undefined) delete usage[key];
-            else usage[key] = value;
-          }
-        } else if (baseline && usage && usage.inputTokens === undefined) {
-          // Without the input count, session totals cannot be told from this run's own counts.
-          for (const key of tokenKeys) delete usage[key];
-        }
         // The leader is gone, but a tool child in its group may not be: clean the group before `finish` releases it.
         if (active) terminate(active.child, 'SIGKILL');
         this.finish(run, point, result, active, baseline, priorAnchor);
@@ -1385,7 +1392,7 @@ export class HarnessRunner implements HarnessRunnerLike {
 
   private finish(
     run: Run, initial: Point, result: Result, active: Active | undefined,
-    baseline: CumulativeTokenCounts | null, priorAnchor?: string | null,
+    baseline: UsageBaseline, priorAnchor?: string | null,
   ) {
     const { stopping: stopped = false, shutdown = false, interrupted = false } = active ?? {};
     const { store, eventBus } = this.options;
@@ -1421,48 +1428,53 @@ export class HarnessRunner implements HarnessRunnerLike {
           console.warn('Cannot check DSH compaction for run', run.id, error);
         }
       }
-      // A worker that was cut short never printed its final usage. Its session file holds what it had used so far.
       const cutShort = stopped || shutdown || interrupted || result.error === RUN_TIMED_OUT;
+      const inherited = run.mode === 'resume';
+      const before = baseline.codex;
+      if (inherited && result.usage && (run.harness === 'codex' || run.harness === 'agy')) {
+        // AGY reports per-step counts in the transcript. Its CLI totals can include unobserved earlier steps.
+        const local = inheritedCliTokens(result.usage, before?.counts);
+        for (const key of tokenKeys) {
+          if (local[key] === undefined) delete result.usage[key];
+          else result.usage[key] = local[key];
+        }
+      }
       let recovered: RunUsage | undefined;
-      if (cutShort && run.harness === 'claude' && path) {
+      if (path) {
         try {
-          recovered = readClaudeUsageSince(path, run.startedAt);
+          if (cutShort && run.harness === 'claude') recovered = readClaudeUsageSince(path, run.startedAt);
+          let snapshot;
+          if (run.harness === 'agy') {
+            snapshot = readAgyTranscriptUsage(path, inherited ? baseline.agy ?? null : undefined);
+            if (inherited || cutShort) recovered = snapshot?.cumulative;
+          }
+          if (run.harness === 'codex' && (!inherited || before)) {
+            snapshot = readCodexRolloutUsage(path, before?.path === path ? before.bytes : 0);
+            if (snapshot && before) {
+              const delta = tokenDelta(snapshot.cumulative, before.counts);
+              // A fork can start with a copy of the parent's last record.
+              if (before.path !== path && !tokenKeys.some(key => delta[key])) snapshot = null;
+              else if (cutShort) recovered = delta;
+            } else if (cutShort) recovered = snapshot?.cumulative;
+          }
+          if (snapshot?.contextTokens !== undefined) (result.usage ??= {}).contextTokens ??= snapshot.contextTokens;
+          if (snapshot?.contextWindow !== undefined) (result.usage ??= {}).contextWindow ??= snapshot.contextWindow;
         } catch (error) {
           console.warn('Cannot read native usage for run', run.id, error);
         }
       }
-      if ((run.harness === 'codex' || run.harness === 'agy') && path) {
-        try {
-          const snapshot = run.harness === 'codex' ? readCodexRolloutUsage(path) : readAgyTranscriptUsage(path);
-          const grew = snapshot !== null && (!baseline || snapshot.cumulative.inputTokens > baseline.inputTokens);
-          if (snapshot && grew && (snapshot.contextTokens !== undefined || snapshot.contextWindow !== undefined)) {
-            result.usage = {
-              ...result.usage,
-              ...(result.usage?.contextTokens === undefined && snapshot.contextTokens !== undefined
-                ? { contextTokens: snapshot.contextTokens } : {}),
-              ...(result.usage?.contextWindow === undefined && snapshot.contextWindow !== undefined
-                ? { contextWindow: snapshot.contextWindow } : {}),
-            };
-          }
-          // Without a baseline, an inherited session's total also covers earlier runs.
-          if (cutShort && snapshot && grew && (baseline || run.mode === 'fresh')) {
-            recovered = run.harness === 'agy' ? readAgyUsageSince(path, baseline)
-              : Object.fromEntries(tokenKeys.map(key => [key, sinceBaseline(snapshot.cumulative[key], baseline, key)]));
-          }
-        } catch (error) {
-          console.warn('Cannot read native context usage for run', run.id, error);
+      if (recovered) {
+        const counts = result.usage ??= {};
+        for (const key of tokenKeys) {
+          const value = recovered[key];
+          // Both sources are lower bounds: the CLI misses the last turn, the session file misses Claude subagents.
+          if (value !== undefined) counts[key] = Math.max(value, counts[key] ?? 0);
         }
       }
       if (cutShort) {
         const counts: RunUsage = { ...result.usage };
         delete counts.costUsd; // It covers only the turns the CLI reported.
-        for (const key of tokenKeys) {
-          const value = recovered?.[key];
-          if (value === undefined) continue;
-          // Both sources are lower bounds: the CLI misses the last turn, the session file misses Claude subagents.
-          counts[key] = Math.max(value, counts[key] ?? 0);
-        }
-        if (counts.inputTokens !== undefined) counts.partial = true;
+        if (tokenKeys.some(key => counts[key] !== undefined)) counts.partial = true;
         if (Object.keys(counts).length) result.usage = counts;
         else delete result.usage;
       }
