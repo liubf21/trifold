@@ -77,6 +77,27 @@ test('importing the server entry point does not start a listener', t => {
   assert.equal(result.status, 0, result.stderr);
 });
 
+test('every subcommand answers --help with its usage instead of an error', { timeout: 60000 }, t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'trifold-help-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true, maxRetries: 5 }));
+  // Help must work without a server, so the API address is unusable. HOME keeps install-skill out of the real one.
+  const env = {
+    ...process.env, HOME: cwd, USERPROFILE: cwd, TRIFOLD_API_URL: 'invalid', TRIFOLD_PORT: '0', TRIFOLD_DATA_DIR: join(cwd, 'data'),
+  };
+  const failures = [
+    'serve', 'doctor', 'reload', 'status', 'wait', 'answer', 'run', 'run-ready', 'auto', 'stop', 'create-goal', 'apply', 'edit',
+    'archive-task', 'restore-task', 'unlink', 'move', 'fork', 'delete', 'settings', 'graph', 'read-session', 'create-task',
+    'spawn-point', 'link', 'ask-human', 'commit', 'install-skill',
+  ].flatMap(command => {
+    const { status, stdout, stderr } = spawnSync(process.execPath, [join(import.meta.dirname, '../bin/trifold.mjs'), command, '--help'], {
+      cwd, env, encoding: 'utf8', timeout: 10000,
+    });
+    return status === 0 && !stderr && /usage/i.test(stdout) && stdout.includes(command) ? []
+      : [`${command} --help: exit ${status}, ${(stderr || stdout).split('\n')[0]}`];
+  });
+  assert.deepEqual(failures, []);
+});
+
 test('serve --watch drains workers and planners, resumes only deferred Goals and survives bad edits',
   { timeout: 30000 }, async t => {
     const { cwd, env } = fixture(t);
