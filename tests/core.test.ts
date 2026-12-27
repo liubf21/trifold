@@ -545,6 +545,23 @@ test('resume omits Recovery when a successful run follows a failure', t => {
   assert.doesNotMatch(plan.compiledPrompt, /^Recovery:/m);
 });
 
+test('resume reports the latest interrupted run in Recovery instead of an older failure', t => {
+  const { goal, task, point, store, run } = fixture(t);
+  const p = point('Analyze');
+  const current = store.updatePointRuntime(p.id, { nativeSessionId: 'self', sessionVersion: p.version })!;
+  const interrupted = run(p);
+  const plan = planPointContext({
+    goal, task, point: current, mode: 'resume', allPoints: [current], edges: [], apiUrl: '', cliPath: '',
+    previousRuns: [
+      { ...run(p), status: 'failed', nativeSessionId: 'self', startedAt: '2026-01-01', error: 'CSV missing' },
+      { ...interrupted, status: 'interrupted', nativeSessionId: 'self', startedAt: '2026-01-02', error: 'Server restart' },
+    ],
+  });
+  assert.equal(plan.sessionStrategy, 'resume_self');
+  assert.ok(plan.compiledPrompt.includes(`Recovery: run ${interrupted.id} interrupted (Server restart)`));
+  assert.doesNotMatch(plan.compiledPrompt, /CSV missing/);
+});
+
 test('resume compares direct inputs to the latest run of this session and replays all without a match', t => {
   const { goal, task, point, store, run } = fixture(t);
   const stable = point('Stable'), changed = point('Changed'), added = point('Added');
