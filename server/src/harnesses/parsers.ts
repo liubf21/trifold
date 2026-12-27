@@ -422,7 +422,24 @@ export function readCodexLastCompletedTurnId(filePath: string): string | null {
 }
 
 export function readCodexCumulativeUsage(filePath: string): CumulativeTokenCounts | null {
-  return readCodexRolloutUsage(filePath)?.cumulative ?? null;
+  const snapshot = readCodexRolloutUsage(filePath);
+  if (snapshot) return snapshot.cumulative;
+  if (filePath.endsWith('.zst')) return null;
+
+  // Only an intact, non-fork rollout with no token_count establishes a zero baseline.
+  let seenMeta = false;
+  for (const line of jsonlLines(filePath)) {
+    if (!line.trim()) continue;
+    const row = decode(line);
+    const payload = object(row.payload);
+    if (!seenMeta && row.type !== 'session_meta') return null;
+    if (row.type === 'session_meta') {
+      if (!string(payload.id) || payload.forked_from_id != null || payload.history_base != null) return null;
+      seenMeta = true;
+    }
+    if (!string(row.type) || (row.type === 'event_msg' && payload.type === 'token_count')) return null;
+  }
+  return seenMeta ? { inputTokens: 0, cachedInputTokens: 0, cacheWriteTokens: 0, outputTokens: 0 } : null;
 }
 
 function agyUsage(row: Row, fallback?: Row): RunUsage | undefined {

@@ -71,7 +71,12 @@ test('Codex baseline uses the last complete cumulative record, not the last turn
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const file = join(dir, 'rollout.jsonl');
   assert.equal(readCodexCumulativeUsage(file), null);
-  writeFileSync(file, JSON.stringify({ type: 'event_msg', payload: { type: 'token_count', info: null } }));
+  const meta = JSON.stringify({ type: 'session_meta', payload: { id: 'child' } });
+  for (const tail of ['{', tokenCount({}), JSON.stringify({ type: 'event_msg', payload: { type: 'token_count', info: null } })]) {
+    writeFileSync(file, meta + '\n' + tail);
+    assert.equal(readCodexCumulativeUsage(file), null);
+  }
+  writeFileSync(file, JSON.stringify({ type: 'session_meta', payload: { id: 'child', forked_from_id: 'parent' } }));
   assert.equal(readCodexCumulativeUsage(file), null);
   writeFileSync(file, [
     tokenCount({ input_tokens: 100 }),
@@ -981,6 +986,9 @@ setInterval(() => {}, 1000);
 // A counter the session never reported is unknown. A reported 0 is a real 0.
 for (const ending of ['stop', 'exit'] as const) {
   for (const [name, before, after, expected, printed = after] of [
+    ['aborted before first usage', 'aborted',
+      { input_tokens: 1300, cached_input_tokens: 890, cache_write_tokens: 0, output_tokens: 62 },
+      { inputTokens: 1300, cachedInputTokens: 890, cacheWriteTokens: 0, outputTokens: 62 }],
     ['baseline without cache reads', { input_tokens: 1000, output_tokens: 50 },
       { input_tokens: 1300, cached_input_tokens: 890, output_tokens: 62 }, { inputTokens: 300, outputTokens: 12 }],
     ['reported zero', null,
@@ -1012,7 +1020,11 @@ for (const ending of ['stop', 'exit'] as const) {
       const path = join(store.dataDir, '.codex/sessions/2026/01/01', `rollout-test-${session}.jsonl`);
       const ready = join(store.dataDir, 'ready');
       mkdirSync(dirname(path), { recursive: true });
-      if (before) writeFileSync(path, [before].flat().map(tokenCount).join('\n') + '\n');
+      if (before === 'aborted') writeFileSync(path, [
+        JSON.stringify({ type: 'session_meta', payload: { id: session } }),
+        JSON.stringify({ type: 'event_msg', payload: { type: 'turn_aborted' } }),
+      ].join('\n') + '\n');
+      else if (before) writeFileSync(path, [before].flat().map(tokenCount).join('\n') + '\n');
       writePortableNodeStub(bin, `
 if (!process.argv.includes('exec')) process.exit(0);
 require('node:fs').appendFileSync(${JSON.stringify(path)}, ${JSON.stringify(after ? tokenCount(after) + '\n' : '')});
