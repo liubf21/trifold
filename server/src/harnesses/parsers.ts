@@ -316,7 +316,9 @@ function usage(row: Row, fallback?: Row): RunUsage | undefined {
   return Object.keys(result).length ? result : undefined;
 }
 
-export type CumulativeTokenCounts = Required<Pick<RunUsage, 'inputTokens' | 'cachedInputTokens' | 'cacheWriteTokens' | 'outputTokens'>>;
+/** A missing counter was not reported, which is not the same as 0. */
+export type CumulativeTokenCounts = Required<Pick<RunUsage, 'inputTokens'>>
+  & Pick<RunUsage, 'cachedInputTokens' | 'cacheWriteTokens' | 'outputTokens'>;
 
 export interface RolloutUsageSnapshot {
   cumulative: CumulativeTokenCounts;
@@ -344,17 +346,17 @@ function* codexTailWindows(filePath: string) {
 }
 
 function codexUsageSnapshot(info: Row): RolloutUsageSnapshot | null {
-  const counts = usage({ usage: info.total_token_usage });
-  if (counts?.inputTokens === undefined) return null;
+  const { inputTokens, cachedInputTokens, cacheWriteTokens, outputTokens } = usage({ usage: info.total_token_usage }) ?? {};
+  if (inputTokens === undefined) return null;
   const lastCounts = usage({ usage: info.last_token_usage });
   const contextTokens = positiveNumber(lastCounts?.inputTokens);
   const contextWindow = positiveNumber(info.model_context_window);
   return {
     cumulative: {
-      inputTokens: counts.inputTokens,
-      cachedInputTokens: counts.cachedInputTokens ?? 0,
-      cacheWriteTokens: counts.cacheWriteTokens ?? 0,
-      outputTokens: counts.outputTokens ?? 0,
+      inputTokens,
+      ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
+      ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
+      ...(outputTokens !== undefined ? { outputTokens } : {}),
     },
     ...(contextTokens !== undefined ? { contextTokens } : {}),
     ...(contextWindow !== undefined ? { contextWindow: Math.round(contextWindow) } : {}),

@@ -80,7 +80,7 @@ test('Codex baseline uses the last complete cumulative record, not the last turn
     tokenCount({ input_tokens: 900 }).slice(0, -1),
   ].join('\n'));
   assert.deepEqual(readCodexCumulativeUsage(file),
-    { inputTokens: 500, cachedInputTokens: 320, cacheWriteTokens: 0, outputTokens: 50 });
+    { inputTokens: 500, cachedInputTokens: 320, outputTokens: 50 });
 });
 
 test('agy: nested step updates preserve whitespace, result is authoritative', () => {
@@ -936,6 +936,48 @@ setInterval(() => {}, 1000);
     assert.deepEqual({ inputTokens, cachedInputTokens, cacheWriteTokens, outputTokens, partial },
       { inputTokens: 300, cachedInputTokens: 90, cacheWriteTokens: 180, outputTokens: 12, partial: true });
   });
+}
+
+// A counter the session never reported is unknown. A reported 0 is a real 0.
+for (const ending of ['stop', 'exit'] as const) {
+  for (const [name, before, after, expected] of [
+    ['baseline without cache reads', { input_tokens: 1000, output_tokens: 50 },
+      { input_tokens: 1300, cached_input_tokens: 890, output_tokens: 62 }, { inputTokens: 300, outputTokens: 12 }],
+    ['reported zero', null,
+      { input_tokens: 300, cached_input_tokens: 0, output_tokens: 12 }, { inputTokens: 300, cachedInputTokens: 0, outputTokens: 12 }],
+  ] as const) {
+    test(`codex usage after ${ending} keeps missing and zero apart: ${name}`, { timeout: 20000 }, async t => {
+      const { store, bin, runner, create, completed } = fixture(t);
+      const session = 'counters';
+      const path = join(store.dataDir, '.codex/sessions/2026/01/01', `rollout-test-${session}.jsonl`);
+      mkdirSync(dirname(path), { recursive: true });
+      if (before) writeFileSync(path, tokenCount(before) + '\n');
+      writePortableNodeStub(bin, `
+if (!process.argv.includes('exec')) process.exit(0);
+require('node:fs').appendFileSync(${JSON.stringify(path)}, ${JSON.stringify(tokenCount(after) + '\n')});
+console.log(${JSON.stringify(JSON.stringify({ type: 'thread.started', thread_id: session }))});
+${ending === 'stop' ? 'setInterval(() => {}, 1000);' : `
+console.log(${JSON.stringify(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'Done' } }))});
+console.log(${JSON.stringify(JSON.stringify({ type: 'turn.completed', usage: after }))});`}
+`);
+      const pointId = create('Counters');
+      if (before) store.updatePointRuntime(pointId, { nativeSessionId: session });
+      const { run } = await runner.startPointRun({ pointId, mode: before ? 'resume' : 'fresh' });
+      if (ending === 'stop') {
+        const deadline = Date.now() + 10000;
+        while (store.getRun(run.id)?.nativeSessionId !== session || !existsSync(path)
+          || !readFileSync(path, 'utf8').includes(tokenCount(after))) {
+          assert.ok(Date.now() < deadline, 'worker did not open its session');
+          await new Promise(resolve => setTimeout(resolve, 25));
+        }
+        // A resumed run knows its session before the worker starts, so the file is what shows it is up.
+        await runner.stopPointRun(pointId);
+      } else await completed;
+      const { contextTokens, durationMs, ttftMs, partial, ...counts } = store.getRun(run.id)!.usage ?? {};
+      assert.deepEqual(counts, expected);
+      assert.equal(partial, ending === 'stop' ? true : undefined);
+    });
+  }
 }
 
 test('KV benchmark runs matching strategies through an isolated server and preserves missing telemetry', async t => {
@@ -6929,7 +6971,7 @@ test('Codex contextTokens and contextWindow come from rollout last_token_usage a
 
   const snap = readCodexRolloutUsage(rollout);
   assert.deepEqual(snap, {
-    cumulative: { inputTokens: 120000, cachedInputTokens: 96000, cacheWriteTokens: 0, outputTokens: 40 },
+    cumulative: { inputTokens: 120000, cachedInputTokens: 96000, outputTokens: 40 },
     contextTokens: 46231,
     contextWindow: 258400,
   });
@@ -7189,7 +7231,7 @@ test('Codex reference-backed history_base rollouts verify baselines, chained for
 
   // Baseline reads turn-1 from S1 via archived_sessions and excludes turn-2.
   assert.deepEqual(readCodexForkBaseline(s2Path, s2Id, 'turn-1', findCodexSessionFile), {
-    inputTokens: 1000, cachedInputTokens: 200, cacheWriteTokens: 0, outputTokens: 10,
+    inputTokens: 1000, cachedInputTokens: 200, outputTokens: 10,
   });
 
   // Append a new turn-3 to S2, then create a chained reference-backed fork S3 from S2 after turn-3.
@@ -7206,7 +7248,7 @@ test('Codex reference-backed history_base rollouts verify baselines, chained for
   ].join('\n') + '\n');
 
   assert.deepEqual(readCodexForkBaseline(s3Path, s3Id, 'turn-3', findCodexSessionFile), {
-    inputTokens: 2400, cachedInputTokens: 1000, cacheWriteTokens: 0, outputTokens: 30,
+    inputTokens: 2400, cachedInputTokens: 1000, outputTokens: 30,
   });
 
   // Importing a reference-backed Codex rollout expands inherited turns cleanly (turn-1 + turn-3, excluding S1's turn-2).

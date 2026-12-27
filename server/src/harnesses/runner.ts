@@ -339,6 +339,12 @@ async function claudeWriteGrants(bin: string, args: Invocation, env: NodeJS.Proc
 
 const tokenKeys = ['inputTokens', 'cachedInputTokens', 'cacheWriteTokens', 'outputTokens'] as const;
 
+/** What one run added to a session counter. Unknown when the session's earlier total did not report that counter. */
+function sinceBaseline(value: number | undefined, baseline: CumulativeTokenCounts | null, key: typeof tokenKeys[number]) {
+  const before = baseline ? baseline[key] : 0;
+  return value === undefined || before === undefined ? undefined : Math.max(0, value - before);
+}
+
 const now = () => new Date().toISOString();
 
 const sessionFinders = { codex: findCodexSessionFile, agy: findAgySessionFile, claude: findClaudeSessionFile, dsh: findDshSessionFile, cursor: findCursorSessionFile };
@@ -1357,9 +1363,10 @@ export class HarnessRunner implements HarnessRunnerLike {
         clearLive();
         const usage = result.usage;
         if (baseline && usage?.inputTokens !== undefined && usage.inputTokens >= baseline.inputTokens) {
-          for (const key of ['inputTokens', 'cachedInputTokens', 'cacheWriteTokens', 'outputTokens'] as const) {
-            const value = usage[key];
-            if (value !== undefined) usage[key] = Math.max(0, value - baseline[key]);
+          for (const key of tokenKeys) {
+            const value = sinceBaseline(usage[key], baseline, key);
+            if (value === undefined) delete usage[key];
+            else usage[key] = value;
           }
         }
         // The leader is gone, but a tool child in its group may not be: clean the group before `finish` releases it.
@@ -1446,9 +1453,10 @@ export class HarnessRunner implements HarnessRunnerLike {
           result.usage = { ...result.usage };
           delete result.usage.costUsd; // It covers only the turns the CLI reported.
           for (const key of tokenKeys) {
-            // These readers count a missing counter as 0, so a 0 is not proof: leave it unknown.
-            if (recovered[key]) result.usage[key] = Math.max(0, recovered[key] - (baseline?.[key] ?? 0));
-            else delete result.usage[key];
+            // Only the Codex reader tells a missing counter from a reported 0. For the others a 0 is not proof: leave it unknown.
+            const value = run.harness === 'codex' || recovered[key] ? sinceBaseline(recovered[key], baseline, key) : undefined;
+            if (value === undefined) delete result.usage[key];
+            else result.usage[key] = value;
           }
         }
         if (result.usage?.inputTokens !== undefined) result.usage.partial = true;
