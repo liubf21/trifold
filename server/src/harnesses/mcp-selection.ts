@@ -154,13 +154,26 @@ type Probe = (flags: string[]) => Promise<string>;
 export interface McpLaunch {
   flags: string[];
   names: string[];
+  claudeSelected?: { name: string; ambiguousCommand: boolean }[];
   claudeSettings?: object;
 }
 
 class McpConfigurationError extends Error {}
 
-function projectClaudeRules(cwd: string, env: NodeJS.ProcessEnv) {
-  const project = new Map<string, ClaudeMatch>();
+function projectClaudeUrl(url: string, env: NodeJS.ProcessEnv) {
+  const expanded = url.replace(/\$\{([A-Za-z_]\w*)(?::-([^}]*))?\}/g, (_: string, key: string, fallback?: string) => {
+    const value = env[key] ?? fallback;
+    if (value === undefined) throw new McpConfigurationError('Missing environment variable in a project MCP URL. Check .mcp.json and the worker environment.');
+    return value;
+  });
+  if (expanded.includes('${')) throw new McpConfigurationError('Invalid environment variable in a project MCP URL. Check .mcp.json.');
+  return claudeUrl(expanded);
+}
+
+type LaunchRule = ClaudeMatch | { projectUrl: string };
+
+function projectClaudeRules(cwd: string) {
+  const project = new Map<string, LaunchRule>();
   for (let dir = resolve(cwd); ; dir = dirname(dir)) {
     const path = join(dir, '.mcp.json');
     if (existsSync(path)) {
@@ -168,14 +181,8 @@ function projectClaudeRules(cwd: string, env: NodeJS.ProcessEnv) {
       for (const name of Object.keys(servers)) {
         if (project.has(name)) continue;
         const { url, command, args = [] } = servers[name];
-        if (url) {
-          const expanded = url.replace(/\$\{([A-Za-z_]\w*)(?::-([^}]*))?\}/g, (_: string, key: string, fallback?: string) => {
-            const value = env[key] ?? fallback;
-            if (value === undefined) throw new McpConfigurationError('Missing environment variable in a project MCP URL. Check .mcp.json and the worker environment.');
-            return value;
-          });
-          if (expanded.includes('${')) throw new McpConfigurationError('Invalid environment variable in a project MCP URL. Check .mcp.json.');
-          project.set(name, claudeUrl(expanded));
+        if (typeof url === 'string' && url) {
+          project.set(name, { projectUrl: url });
         } else if (typeof command === 'string' && Array.isArray(args) && args.every(arg => typeof arg === 'string')) {
           project.set(name, { serverCommand: [command, ...args] });
         } else throw new Error('Invalid project MCP server');
@@ -189,22 +196,25 @@ function projectClaudeRules(cwd: string, env: NodeJS.ProcessEnv) {
 function claudeLaunch(choice: Exclude<McpSelection, 'all'>, cwd: string, env: NodeJS.ProcessEnv, readRules?: () => ClaudeRules): McpLaunch {
   if (choice === 'none' || !choice.length) return { flags: ['--strict-mcp-config'], names: [] };
   const rules = readRules?.() ?? {};
-  const keep = projectClaudeRules(cwd, env);
-  for (const id of choice) {
+  const keep = projectClaudeRules(cwd);
+  const claudeSelected = choice.map(id => {
     if (!Object.hasOwn(rules, id)) throw new Error('Missing Claude MCP rule');
     const { name, match } = rules[id];
     if (match !== null) keep.set(name, match);
-  }
+    const ambiguousCommand = id.startsWith('plugin:') && match !== null && 'serverCommand' in match && match.serverCommand.length > 1;
+    return { name, ambiguousCommand };
+  });
 
-  if (!keep.size) return { flags: ['--strict-mcp-config'], names: [] };
+  if (!keep.size) return { flags: ['--strict-mcp-config'], names: [], claudeSelected };
 
   // A connector or plugin name cannot be a serverName. Once matching by URL or command,
   // Claude requires that form for every server of the same transport, even project servers.
   const simple = /^[\w-]+$/;
-  const transport = (match: ClaudeMatch) => 'serverUrl' in match ? 'url' : 'command';
+  const transport = (match: LaunchRule) => 'serverUrl' in match || 'projectUrl' in match ? 'url' : 'command';
   const strict = new Set([...keep].filter(([name]) => !simple.test(name)).map(([, match]) => transport(match)));
   const allowedMcpServers = [...keep].map(([name, match]) => {
     if (!strict.has(transport(match))) return { serverName: name };
+    if ('projectUrl' in match) return projectClaudeUrl(match.projectUrl, env);
     if ('serverName' in match) {
       throw new McpConfigurationError('Claude MCP requires exact commands for this combination. A command contains a URL or sensitive arguments. Select the local service and plugin separately.');
     }
@@ -212,7 +222,7 @@ function claudeLaunch(choice: Exclude<McpSelection, 'all'>, cwd: string, env: No
   });
   // Deny known aliases too: two accounts can share the same sanitized address or command.
   const deniedMcpServers = Object.values(rules).filter(s => !keep.has(s.name)).map(s => ({ serverName: s.name }));
-  return { flags: [], names: [...keep.keys()], claudeSettings: { allowedMcpServers, deniedMcpServers } };
+  return { flags: [], names: [...keep.keys()], claudeSelected, claudeSettings: { allowedMcpServers, deniedMcpServers } };
 }
 
 async function codexLaunch(choice: Exclude<McpSelection, 'all'>, cwd: string, probe: Probe): Promise<McpLaunch> {

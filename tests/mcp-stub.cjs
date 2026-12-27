@@ -65,9 +65,11 @@ module.exports = async (cli, dir) => {
     if (args[0] === '--resume-session-at') fail("unknown option '--resume-session-at'");
     // The last --settings wins. Two of them would drop the sandbox or the selection.
     const settings = args.includes('--settings') ? JSON.parse(args[args.lastIndexOf('--settings') + 1]) : {};
+    const user = readJson(path.join(process.env.HOME, '.claude/settings.json'));
     const project = Object.entries(readJson('.mcp.json')?.mcpServers ?? {})
+      .filter(([name]) => !user?.disabledMcpjsonServers?.includes(name))
       .map(([name, { command, args = [], url }]) => ({ name, source: 'project',
-        url: url?.replace(/\$\{(\w+)\}/g, (_, key) => process.env[key]), command: command && [command, ...args] }));
+        url: url?.replace(/\$\{(\w+)\}/g, (_, key) => user?.env?.[key] ?? process.env[key]), command: command && [command, ...args] }));
     const servers = [...project, ...state.servers];
     // https://code.claude.com/docs/en/managed-mcp: an allowlist serverName takes only letters, digits, - and _, so it
     // cannot name a connector or a plugin's server. A serverUrl entry makes every remote server match by address, and a
@@ -87,7 +89,8 @@ module.exports = async (cli, dir) => {
       const strict = list.filter(entry => entry[key] !== undefined);
       return (strict.length ? strict : list.filter(entry => entry.serverName !== undefined)).some(entry => matches(entry, server));
     };
-    const live = servers.filter(server => allowed(server) && !server.needsAuth);
+    const status = s => s.needsAuth ? 'needs-auth' : s.status ?? 'connected';
+    const live = servers.filter(server => allowed(server) && status(server) === 'connected');
     const startAll = phase => Promise.all(live.map(server => start(dir, phase, server.name)));
 
     if (args.includes('mcp')) {
@@ -119,7 +122,7 @@ module.exports = async (cli, dir) => {
     fs.mkdirSync(transcripts, { recursive: true });
     fs.writeFileSync(path.join(transcripts, id + '.jsonl'), '{}');
     send({ type: 'system', subtype: 'init', session_id: id, model: 'stub',
-      mcp_servers: state.omitMcp ? undefined : servers.filter(allowed).map(s => ({ name: s.name, status: s.needsAuth ? 'needs-auth' : 'connected', source: s.source })) });
+      mcp_servers: state.omitMcp ? undefined : servers.filter(allowed).map(s => ({ name: s.name, status: status(s), source: s.source })) });
     if (state.ignoreFlags) {
       // Long enough to be stopped as soon as the row above shows a server nobody chose.
       await sleep(3000);

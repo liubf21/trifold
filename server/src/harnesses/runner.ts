@@ -692,14 +692,13 @@ function stream(args: Invocation, markFirstEvent: () => void) {
       if (reported.size !== frame.mcpServers.length || frame.mcpServers.some(s => !mcp.names.includes(s.name))) {
         throw new Error('Claude reported an unexpected MCP service. Refresh the service list to check for accounts sharing an address before retrying.');
       }
-      if (mcp.names.some(name => !reported.has(name))) {
-        throw new Error('Claude did not start a required MCP service. Check the command for arguments containing spaces and refresh the service list.');
-      }
-      if (frame.mcpServers.some(s => s.status !== 'connected')) {
-        throw new Error('Claude could not confirm an MCP connection. Check authentication and service availability.');
-      }
       checkedMcp = true;
-      recordMcp(args, mcp.names);
+      const enabled = frame.mcpServers.filter(s => s.status === 'connected').map(s => s.name);
+      recordMcp(args, enabled);
+      // A missing command plugin may have lost argument boundaries in the CLI list. Let Claude finish its reply.
+      if (mcp.claudeSelected?.some(s => s.ambiguousCommand && !reported.has(s.name))) {
+        result.error ||= 'Claude did not report a selected MCP plugin. Check its command for arguments containing spaces and refresh the service list.';
+      }
     }
     if (args.forkAnchorId && frame.sessionId && (!/^\w[\w-]*$/.test(frame.sessionId) ||
         frame.sessionId === args.forkId || (args.resumeId && frame.sessionId !== args.resumeId) ||
@@ -870,8 +869,9 @@ export function workerExited(run: Pick<Run, 'pid' | 'startedAt'>): boolean {
 }
 
 function recordMcp(args: Invocation, enabled: string[]) {
+  const notEnabledAtInit = args.mcp?.claudeSelected?.filter(s => !enabled.includes(s.name)).map(s => s.name);
   args.onEvent?.({ timestamp: now(), kind: 'system', title: 'MCP & connectors',
-    text: JSON.stringify({ selection: args.mcpSelection, enabled }) });
+    text: JSON.stringify({ selection: args.mcpSelection, enabled, ...(notEnabledAtInit?.length && { notEnabledAtInit }) }) });
 }
 
 async function execute(

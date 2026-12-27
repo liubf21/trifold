@@ -45,7 +45,8 @@ type Catalog = { servers: Service[]; checkedAt: string | null; error?: string };
 type Selection = 'all' | 'none' | string[];
 type Stub = {
   version: string; ignoreFlags?: boolean; listError?: string;
-  servers: { name: string; source?: string; url?: string; command?: string[]; plugin?: string; enabled?: boolean; needsAuth?: boolean }[];
+  servers: { name: string; source?: string; url?: string; command?: string[]; plugin?: string; enabled?: boolean; needsAuth?: boolean;
+    status?: 'pending' | 'failed' | 'disabled' }[];
   apps: { id: string; name: string; isAccessible: boolean }[];
 };
 const HARNESSES = ['claude', 'codex'] as const;
@@ -981,13 +982,83 @@ test('MCP rework: a plugin argument containing spaces cannot silently drop the p
   }
 });
 
+function mcpRecord(run: Run) {
+  const events = readFileSync(run.eventsPath, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  return JSON.parse(events.find(e => e.title === 'MCP & connectors').text);
+}
+
+test('MCP rework: a missing command plugin is recorded separately from a disabled one', async t => {
+  const { choose, connect, create, done, run } = await fixture(t);
+  const plugin = 'plugin:example:example-docs';
+  const selection = await choose('claude', plugin, 'example-docs');
+  connect(({ claude }) => { claude.servers[3].status = 'disabled'; });
+  const disabled = await done(create('claude'));
+  assert.deepEqual(disabled.started, ['example-docs']);
+  assert.deepEqual(mcpRecord(disabled), { selection, enabled: ['example-docs'], notEnabledAtInit: [plugin] });
+
+  connect(({ claude }) => {
+    delete claude.servers[3].status;
+    claude.servers[3].command = ['node', 'My Tools/docs.js'];
+  });
+  await choose('claude', plugin, 'example-docs');
+  const missing = await run(create('claude'));
+  assert.deepEqual(missing.started, ['example-docs']);
+  assert.deepEqual(mcpRecord(missing), { selection, enabled: ['example-docs'], notEnabledAtInit: [plugin] });
+  assert.equal(missing.status, 'failed');
+  assert.match(readFileSync(missing.eventsPath, 'utf8'), /"Done"/, 'the worker could finish its reply');
+});
+
 test('MCP rework: a selected service that fails authentication is not reported as enabled', async t => {
-  const { choose, connect, create, run } = await fixture(t);
-  await choose('claude', 'example-docs');
+  const { choose, connect, create, done } = await fixture(t);
+  const selection = await choose('claude', 'example-docs');
   connect(({ claude }) => { claude.servers[0].needsAuth = true; });
-  const result = await run(create('claude'));
-  assert.equal(result.status, 'failed');
-  assert.match(result.error!, /auth/i);
+  const result = await done(create('claude'));
+  assert.deepEqual(result.started, []);
+  assert.deepEqual(mcpRecord(result), { selection, enabled: [], notEnabledAtInit: ['example-docs'] });
+});
+
+for (const status of ['pending', 'failed', 'disabled'] as const) {
+  test('MCP rework: Claude continues with a selected service marked ' + status, async t => {
+    const { choose, connect, create, done } = await fixture(t);
+    const selection = await choose('claude', 'example-docs', 'example-mail');
+    connect(({ claude }) => { claude.servers[1].status = status; });
+    const result = await done(create('claude'));
+    assert.deepEqual(result.started, ['example-docs']);
+    assert.deepEqual(mcpRecord(result), { selection, enabled: ['example-docs'], notEnabledAtInit: ['example-mail'] });
+  });
+}
+
+test('MCP rework: Claude resumes with expired authentication after switching to all', async t => {
+  const { choose, connect, create, done, set } = await fixture(t);
+  const selection = await choose('claude', 'example-docs', 'example-mail');
+  const root = create('claude');
+  await done(root);
+  await set({ claude: 'all' });
+  connect(({ claude }) => { claude.servers[1].needsAuth = true; });
+  const result = await done(root, { mode: 'resume' });
+  assert.equal(result.sessionStrategy, 'resume_self');
+  assert.deepEqual(result.started, ['example-docs']);
+  assert.deepEqual(mcpRecord(result), { selection, enabled: ['example-docs'], notEnabledAtInit: ['example-mail'] });
+});
+
+test('MCP rework: Claude can omit a rejected project server', async t => {
+  const { home, addProjectServer, choose, create, done } = await fixture(t);
+  addProjectServer();
+  writeFileSync(join(home, '.claude/settings.json'), JSON.stringify({ disabledMcpjsonServers: [PROJECT] }));
+  const selection = await choose('claude', 'example-docs');
+  const result = await done(create('claude'));
+  assert.deepEqual(result.started, ['example-docs']);
+  assert.deepEqual(mcpRecord(result), { selection, enabled: ['example-docs'] });
+});
+
+test('MCP rework: Claude resolves a project URL from its own settings when matching by name', async t => {
+  const { home, work, choose, create, done } = await fixture(t);
+  writeFileSync(join(home, '.claude/settings.json'), JSON.stringify({ env: { EXAMPLE_CLAUDE_BASE: remote('project') } }));
+  writeFileSync(join(work, '.mcp.json'), JSON.stringify({ mcpServers: { [PROJECT]: { url: '${EXAMPLE_CLAUDE_BASE}' } } }));
+  const selection = await choose('claude', 'example-docs');
+  const result = await done(create('claude'));
+  assert.deepEqual(result.started, ['example-docs', PROJECT]);
+  assert.deepEqual(mcpRecord(result), { selection, enabled: [PROJECT, 'example-docs'] });
 });
 
 test('MCP rework: Codex records the enabled application display name', async t => {
