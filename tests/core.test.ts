@@ -1441,9 +1441,8 @@ function apiFixture(
   const { store } = setup;
   const eventBus = new TrifoldEventBus();
   const runner = new HarnessRunner({ store, eventBus, cliPath: 'trifold', apiUrl: 'http://localhost' });
-  const operatorToken = 'test-operator-token';
   const handle = createRequestHandler({
-    store, eventBus, runner, staticDir: store.dataDir, operatorToken,
+    store, eventBus, runner, staticDir: store.dataDir,
     pickDirectory: overrides?.pickDirectory,
     revealFile: overrides?.revealFile,
     testSsh: overrides?.testSsh,
@@ -1452,7 +1451,6 @@ function apiFixture(
     const req = new IncomingMessage(new Socket());
     req.method = method;
     req.url = '/api/' + path;
-    req.headers = { authorization: `Bearer ${operatorToken}` };
     req.push(Buffer.from(JSON.stringify(body)));
     req.push(null);
     const res = new ServerResponse(req);
@@ -1462,7 +1460,7 @@ function apiFixture(
     assert.equal(res.statusCode, status, JSON.stringify(json));
     return json;
   }
-  return { ...setup, request, runner, eventBus, handle, operatorToken };
+  return { ...setup, request, runner, eventBus, handle };
 }
 
 test('usage ledger weights comparable inputs and counts every persisted Run in its current Task and Goal', async t => {
@@ -1587,12 +1585,12 @@ async function serveApi(t: TestContext, handle: ReturnType<typeof createRequestH
 }
 
 test('status CLI returns only the selected Goal summary with the measured cache ratio', async t => {
-  const { store, goalId, goal, point, run, handle, request, operatorToken } = apiFixture(t);
+  const { store, goalId, goal, point, run, handle, request } = apiFixture(t);
   const p = point('Read');
   store.updateRun(run(p).id, { status: 'done', usage: { inputTokens: 20, cachedInputTokens: 15 } });
   const apiUrl = await serveApi(t, handle);
   const { stdout } = await promisify(execFile)(process.execPath, ['bin/trifold.mjs', 'status', '--goal', goalId, '--json'], {
-    env: { TRIFOLD_API_URL: apiUrl, TRIFOLD_GOAL_ID: 'wrong', TRIFOLD_OPERATOR_TOKEN: operatorToken },
+    env: { TRIFOLD_API_URL: apiUrl, TRIFOLD_GOAL_ID: 'wrong' },
   });
   const { usage } = await request('GET', 'goals/' + goalId + '/usage');
   assert.equal(usage.hitRate, 0.75);
@@ -1607,16 +1605,15 @@ test('status CLI returns only the selected Goal summary with the measured cache 
 test('API rejects cross-origin and DNS-rebinding requests but keeps local clients working', async t => {
   const { store } = fixture(t);
   const eventBus = new TrifoldEventBus();
-  const operatorToken = 'test-operator-token';
   const call = async (headers: Record<string, string>, method = 'GET', apiUrl = 'http://127.0.0.1:4319') => {
     const runner = new HarnessRunner({ store, eventBus, cliPath: 'trifold', apiUrl });
     const req = new IncomingMessage(new Socket());
-    Object.assign(req, { method, url: '/api/goals', headers: { authorization: `Bearer ${operatorToken}`, ...headers } });
+    Object.assign(req, { method, url: '/api/goals', headers });
     req.push(method === 'POST' ? '{"title":"Probe"}' : null);
     if (method === 'POST') req.push(null);
     const res = new ServerResponse(req);
     t.mock.method(res, 'end', () => res);
-    await createRequestHandler({ store, eventBus, runner, staticDir: store.dataDir, apiUrl, operatorToken })(req, res);
+    await createRequestHandler({ store, eventBus, runner, staticDir: store.dataDir, apiUrl })(req, res);
     assert.equal(res.getHeader('access-control-allow-origin'), undefined);
     return res.statusCode;
   };
@@ -1807,12 +1804,12 @@ test('invalid maxAutoSpawns rejects the entire settings patch', async t => {
 });
 
 test('settings CLI reads and updates the global spawn limit', async t => {
-  const { handle, runner, store, operatorToken } = apiFixture(t);
+  const { handle, runner, store } = apiFixture(t);
   t.mock.method(runner, 'detectHarnesses', async () => []);
   const apiUrl = await serveApi(t, handle);
   const settings = async (...args: string[]) => {
     const { stdout } = await promisify(execFile)(process.execPath, ['bin/trifold.mjs', 'settings', '--json', ...args], {
-      env: { TRIFOLD_API_URL: apiUrl, TRIFOLD_OPERATOR_TOKEN: operatorToken },
+      env: { TRIFOLD_API_URL: apiUrl },
     });
     return JSON.parse(stdout).settings;
   };
@@ -1826,7 +1823,7 @@ test('settings CLI reads and updates the global spawn limit', async t => {
 });
 
 test('maxConcurrency migrates to 3, follows the settings default and rejects invalid values without partial writes', async t => {
-  const { goal, store, request, runner, handle, operatorToken } = apiFixture(t);
+  const { goal, store, request, runner, handle } = apiFixture(t);
   t.mock.method(runner, 'detectHarnesses', async () => []);
   assert.deepEqual([goal.maxConcurrency, store.getSettings().maxConcurrency], [3, 3]);
   const path = 'goals/' + goal.id;
@@ -1848,7 +1845,7 @@ test('maxConcurrency migrates to 3, follows the settings default and rejects inv
 
   const apiUrl = await serveApi(t, handle);
   const cli = async (...args: string[]) => JSON.parse((await promisify(execFile)(
-    process.execPath, ['bin/trifold.mjs', 'settings', '--json', ...args], { env: { TRIFOLD_API_URL: apiUrl, TRIFOLD_OPERATOR_TOKEN: operatorToken } })).stdout).settings;
+    process.execPath, ['bin/trifold.mjs', 'settings', '--json', ...args], { env: { TRIFOLD_API_URL: apiUrl } })).stdout).settings;
   assert.equal((await cli('--max-concurrency', '7')).maxConcurrency, 7);
   for (const invalid of ['', '0', '1.5', '17']) await assert.rejects(cli('--max-concurrency', invalid), /from 1 to 16/);
   assert.equal(store.getSettings().maxConcurrency, 7);
@@ -2368,7 +2365,7 @@ test('Task move handles empty tasks, archived tasks, same-goal no-op, rollback a
 });
 
 test('Task PATCH notifies destination Goal and Task DELETE refuses with 409 when racing a cross-goal move', async t => {
-  const { store, goalId, task, request, runner, eventBus, handle, operatorToken } = apiFixture(t);
+  const { store, goalId, task, request, runner, eventBus, handle } = apiFixture(t);
   const targetGoalId = store.createGoal({ title: 'Moved Destination' }).id;
   const published: string[] = [];
   const origPublish = eventBus.publish.bind(eventBus);
@@ -2381,7 +2378,6 @@ test('Task PATCH notifies destination Goal and Task DELETE refuses with 409 when
   const patchReq = new IncomingMessage(new Socket());
   patchReq.method = 'PATCH';
   patchReq.url = `/api/tasks/${task.id}`;
-  patchReq.headers = { authorization: `Bearer ${operatorToken}` };
   const patchRes = new ServerResponse(patchReq);
   const patchEnd = t.mock.method(patchRes, 'end', () => patchRes);
   const pendingPatch = handle(patchReq, patchRes);
@@ -3576,13 +3572,11 @@ test('settings default to high effort, persist updates, and validate API inputs'
   const { store } = fixture(t);
   const eventBus = new TrifoldEventBus();
   const runner = new HarnessRunner({ store, eventBus, cliPath: 'trifold', apiUrl: 'http://localhost' });
-  const operatorToken = 'test-operator-token';
-  const handle = createRequestHandler({ store, eventBus, runner, staticDir: store.dataDir, operatorToken });
+  const handle = createRequestHandler({ store, eventBus, runner, staticDir: store.dataDir });
   async function request(method: string, path: string, body?: object, status = 200) {
     const req = new IncomingMessage(new Socket());
     req.method = method;
     req.url = '/api/' + path;
-    req.headers = { authorization: `Bearer ${operatorToken}` };
     if (body !== undefined) req.push(Buffer.from(JSON.stringify(body)));
     req.push(null);
     const res = new ServerResponse(req);
@@ -4187,9 +4181,9 @@ test('operator gates reject early, replayed, moved and outdated decisions', asyn
 });
 
 test('operator CLI covers editing, effort, settings, guarded deletion and worker restrictions', async t => {
-  const { store, goalId, task, point, handle, runner, request, operatorToken } = apiFixture(t);
+  const { store, goalId, task, point, handle, runner, request } = apiFixture(t);
   t.mock.method(runner, 'detectHarnesses', async () => []);
-  const env = { TRIFOLD_API_URL: await serveApi(t, handle), TRIFOLD_GOAL_ID: goalId, TRIFOLD_OPERATOR_TOKEN: operatorToken };
+  const env = { TRIFOLD_API_URL: await serveApi(t, handle), TRIFOLD_GOAL_ID: goalId };
   const cli = async (...args: string[]) => JSON.parse((await promisify(execFile)(process.execPath,
     ['bin/trifold.mjs', ...args, ...(args[0] === 'spawn-point' ? [] : ['--json'])], { env })).stdout);
   const { point: p } = await cli('spawn-point', '--task', task.id, '--title', 'Start', '--prompt', 'Start', '--effort', 'low');
@@ -4413,9 +4407,8 @@ test('POST /api/server/reload returns 501 without supervision, drains synchronou
 
   let requested = 0;
   let lastError: string | null = 'previous error';
-  const supervisedToken = 'test-supervised-token';
   const supervisedHandle = createRequestHandler({
-    store, eventBus, runner, staticDir: store.dataDir, operatorToken: supervisedToken,
+    store, eventBus, runner, staticDir: store.dataDir,
     reload: {
       generation: 2,
       request() { requested++; lastError = null; },
@@ -4426,7 +4419,6 @@ test('POST /api/server/reload returns 501 without supervision, drains synchronou
     const req = new IncomingMessage(new Socket());
     req.method = method;
     req.url = '/api/' + path;
-    req.headers = { authorization: `Bearer ${supervisedToken}` };
     req.push(Buffer.from('{}'));
     req.push(null);
     const res = new ServerResponse(req);
@@ -4458,9 +4450,9 @@ test('POST /api/server/reload returns 501 without supervision, drains synchronou
 });
 
 test('trifold reload CLI rejects unsupervised servers with exit 4 and validates flags', async t => {
-  const { handle, operatorToken } = apiFixture(t);
+  const { handle } = apiFixture(t);
   const url = await serveApi(t, handle);
-  const env = { ...process.env, TRIFOLD_API_URL: url, TRIFOLD_OPERATOR_TOKEN: operatorToken };
+  const env = { ...process.env, TRIFOLD_API_URL: url };
   await assert.rejects(
     promisify(execFile)(process.execPath, ['bin/trifold.mjs', 'reload'], { env }),
     (err: { code?: number; stderr?: string }) => err.code === 4 && /--supervised/.test(err.stderr ?? ''),
@@ -4686,16 +4678,12 @@ test('PATCH point validates inputs without partial writes and commits update + s
 });
 
 test('PATCH point with baseUpdatedAt refuses an edit made on an older Point and writes nothing', async t => {
-  const { store, point, request, handle, eventBus, operatorToken } = apiFixture(t);
+  const { store, point, request, handle, eventBus } = apiFixture(t);
   const api = await serveApi(t, handle);
   const a = point('Source'), b = point('Downstream', a);
   store.updatePoint(b.id, { status: 'done', conclusion });
   const patch = async (body: object) => {
-    const res = await fetch(api + '/api/points/' + a.id, {
-      method: 'PATCH',
-      headers: { Authorization: `Bearer ${operatorToken}` },
-      body: JSON.stringify(body),
-    });
+    const res = await fetch(api + '/api/points/' + a.id, { method: 'PATCH', body: JSON.stringify(body) });
     return { status: res.status, json: await res.json() as { point: Point; error?: string } };
   };
   const publish = t.mock.method(eventBus, 'publish');
@@ -4779,13 +4767,12 @@ test('DELETE edge scopes graph.changed SSE notifications to the deleted edge goa
 });
 
 test('Point files stay inside the local Goal and only stream bounded regular files', async t => {
-  const { goalId, goal, store, point, handle, operatorToken } = apiFixture(t);
+  const { goalId, goal, store, point, handle } = apiFixture(t);
   const cwd = join(goal.cwd, 'project');
   mkdirSync(cwd);
   store.updateGoal(goalId, { cwd });
   const base = await serveApi(t, handle) + '/api/points/' + point('Files').id + '/file?path=';
-  const auth = { Authorization: `Bearer ${operatorToken}` };
-  const get = (path: string, headers?: Record<string, string>) => fetch(base + encodeURIComponent(path), { headers: { ...auth, ...headers } });
+  const get = (path: string, headers?: Record<string, string>) => fetch(base + encodeURIComponent(path), { headers });
   const source = join(cwd, 'report 1.js');
   writeFileSync(source, 'report');
   for (const name of ['report 1.js', source, fs.realpathSync(source), pathToFileURL(source).href + '#L10']) {
@@ -4811,7 +4798,7 @@ test('Point files stay inside the local Goal and only stream bounded regular fil
     assert.equal(response.status, 403);
     assert.deepEqual(await response.json(), { error: 'Outside workspace' });
   }
-  assert.equal((await fetch(base + '%2e%2e%2fprivate', { headers: auth })).status, 403);
+  assert.equal((await fetch(base + '%2e%2e%2fprivate')).status, 403);
   mkdirSync(join(cwd, 'folder'));
   assert.equal((await get('folder')).status, 403);
   symlinkSync(goal.cwd, join(cwd, 'outside'), 'junction');
@@ -4849,7 +4836,7 @@ test('Point files stay inside the local Goal and only stream bounded regular fil
 test('Point reveal-file opens local files and directories in the OS file manager with safe validation', async t => {
   const revealed: Array<{ path: string; isDirectory: boolean }> = [];
   let unavailable = false;
-  const { goalId, goal, store, point, handle, operatorToken } = apiFixture(t, {
+  const { goalId, goal, store, point, handle } = apiFixture(t, {
     revealFile: async (resolvedPath, info) => {
       if (unavailable) throw new FileManagerUnavailableError('File manager is unavailable in this environment.');
       revealed.push({ path: resolvedPath, isDirectory: info.isDirectory });
@@ -4862,7 +4849,7 @@ test('Point reveal-file opens local files and directories in the OS file manager
   const url = await serveApi(t, handle) + '/api/points/' + p.id + '/reveal-file';
   const post = (body: unknown, headers?: Record<string, string>) => fetch(url, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${operatorToken}`, ...headers },
+    headers: { 'Content-Type': 'application/json', ...headers },
     body: JSON.stringify(body),
   });
 
@@ -5143,101 +5130,6 @@ test('selectGlobalInboxPoints keeps recent unarchived completion frontiers and o
   assert.equal(isRecentDone(iso(120 + 1), now, RECENT_DONE_WINDOW_MS), false);
 });
 
-test('API enforces separate operator and worker bearer tokens, worker route allowlist, goal/point scoping, and revocation', async t => {
-  const { store, goalId, task, runner, handle, operatorToken } = apiFixture(t);
-  const server = createServer(handle).listen(0, '127.0.0.1');
-  t.after(() => server.close());
-  await once(server, 'listening');
-  const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
-
-  const otherGoal = store.createGoal({ title: 'Other Goal', cwd: store.dataDir });
-  const otherTask = store.createTask({ goalId: otherGoal.id, title: 'Other Task' });
-  const workerPoint = store.createPoint({ goalId, taskId: task.id, title: 'Worker', prompt: 'Work' }).point;
-  const siblingPoint = store.createPoint({ goalId, taskId: task.id, title: 'Sibling', prompt: 'Other work' }).point;
-  const run = store.createRun({
-    goalId, pointId: workerPoint.id, harness: 'codex', model: 'default', mode: 'fresh',
-    eventsPath: join(store.runsDir, 'worker-auth.jsonl'), compiledPrompt: 'Work',
-  });
-  store.updatePointRuntime(workerPoint.id, { status: 'running', activeRunId: run.id });
-  const workerToken = runner.issueWorkerToken({ runId: run.id, pointId: workerPoint.id, goalId });
-
-  const send = (method: string, path: string, body?: object, token?: string) =>
-    fetch(`${baseUrl}${path}`, {
-      method,
-      headers: {
-        ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
-        ...(token ? { authorization: `Bearer ${token}` } : {}),
-      },
-      body: body !== undefined ? JSON.stringify(body) : undefined,
-    });
-
-  // 1. GET /api/health is public and never leaks tokens.
-  const health = await send('GET', '/api/health');
-  assert.equal(health.status, 200);
-  const healthText = await health.text();
-  assert.equal((JSON.parse(healthText) as { ok: boolean }).ok, true);
-  assert.ok(!healthText.includes(operatorToken));
-  assert.ok(!healthText.includes(workerToken));
-
-  // 2. Unauthenticated loopback requests to API endpoints return 401.
-  for (const [method, path, body] of [
-    ['GET', '/api/goals', undefined],
-    ['PATCH', '/api/settings', { permissionMode: 'full-access' }],
-    ['POST', '/api/goals', { title: 'Unauthed' }],
-    ['POST', `/api/goals/${goalId}/points`, { taskId: task.id, title: 'Unauthed', prompt: 'x' }],
-    ['POST', `/api/points/${siblingPoint.id}/run`, {}],
-  ] as const) {
-    const res = await send(method, path, body);
-    assert.equal(res.status, 401, `${method} ${path} should require authentication`);
-  }
-
-  // 3. Worker token is rejected with 403 on all operator-only routes.
-  for (const [method, path, body] of [
-    ['PATCH', '/api/settings', { permissionMode: 'full-access' }],
-    ['POST', '/api/goals', { title: 'Escalated' }],
-    ['POST', `/api/points/${siblingPoint.id}/run`, {}],
-    ['POST', `/api/goals/${goalId}/run-ready`, {}],
-    ['POST', `/api/points/${siblingPoint.id}/answer`, { answer: 'Yes' }],
-    ['POST', `/api/points/${siblingPoint.id}/reveal-file`, { path: 'README.md' }],
-    ['POST', '/api/server/reload', {}],
-    ['GET', '/api/native-sessions', undefined],
-    ['PATCH', `/api/tasks/${task.id}`, { title: 'Renamed by worker' }],
-    ['PATCH', `/api/tasks/${task.id}`, { description: 'Edited by worker' }],
-  ] as const) {
-    const res = await send(method, path, body, workerToken);
-    assert.equal(res.status, 403, `worker token must be forbidden on ${method} ${path}`);
-  }
-
-  // 4. Worker token derives identity from token even when runId/callerPointId are omitted:
-  //    enforces maxAutoSpawns, goal binding, and point binding.
-  store.updateGoal(goalId, { maxAutoSpawns: 1 });
-  const firstSpawn = await send('POST', `/api/goals/${goalId}/points`, {
-    taskId: task.id, title: 'Child 1', prompt: 'Work 1',
-  }, workerToken);
-  assert.equal(firstSpawn.status, 201);
-  assert.equal(store.countAutoSpawnedPoints(goalId), 1);
-  const secondSpawn = await send('POST', `/api/goals/${goalId}/points`, {
-    taskId: task.id, title: 'Child 2', prompt: 'Work 2',
-  }, workerToken);
-  assert.equal(secondSpawn.status, 409);
-
-  // Cross-goal and cross-point mutations are rejected with 403.
-  assert.equal((await send('GET', `/api/goals/${otherGoal.id}/graph`, undefined, workerToken)).status, 403);
-  assert.equal((await send('POST', `/api/goals/${otherGoal.id}/tasks`, { title: 'Cross' }, workerToken)).status, 403);
-  assert.equal((await send('PATCH', `/api/tasks/${otherTask.id}`, { archived: true }, workerToken)).status, 403);
-  assert.equal((await send('POST', `/api/points/${siblingPoint.id}/agent/commit`, { summary: 'spoof' }, workerToken)).status, 403);
-  assert.equal((await send('POST', `/api/points/${siblingPoint.id}/agent/ask-human`, { question: 'spoof?' }, workerToken)).status, 403);
-
-  // Same-goal allowlisted operations succeed.
-  assert.equal((await send('GET', `/api/goals/${goalId}/graph`, undefined, workerToken)).status, 200);
-  assert.equal((await send('PATCH', `/api/tasks/${task.id}`, { archived: true }, workerToken)).status, 200);
-  assert.equal((await send('POST', `/api/points/${workerPoint.id}/agent/commit`, { summary: 'done' }, workerToken)).status, 200);
-
-  // 5. Revoking the worker token immediately invalidates it (401).
-  runner.revokeWorkerToken(run.id);
-  assert.equal((await send('GET', `/api/goals/${goalId}/graph`, undefined, workerToken)).status, 401);
-});
-
 test('malformed request URL returns HTTP 400 on raw socket without crashing the server', async t => {
   const { handle } = apiFixture(t);
   const server = createServer(handle).listen(0, '127.0.0.1');
@@ -5291,4 +5183,3 @@ test('centralized model ID validation rejects invalid models across all 6 API en
   const cleared = await request('PATCH', `points/${created.point.id}`, { model: null }, 200) as { point: Point };
   assert.equal(cleared.point.model, null);
 });
-

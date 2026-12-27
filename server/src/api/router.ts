@@ -1,4 +1,4 @@
-import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -41,7 +41,7 @@ import {
 import { cachedAgyAcpForkSupport, checkAgyAcpFork } from '../harnesses/detect.ts';
 import {
   anchorForkSupport, type HarnessRunner, InvalidNativeSessionError, nativeSessionKey, nativeSessionPoints, preparePointAnchorFork,
-  SessionPlannerError, SshPrecheckError, WorkerConflictError, type WorkerTokenIdentity,
+  SessionPlannerError, SshPrecheckError, WorkerConflictError,
 } from '../harnesses/runner.ts';
 import {
   listRemoteSessions, readRemoteSession, RemoteSessionChangedError, RemoteSessionTooLargeError,
@@ -58,63 +58,6 @@ export interface PickDirectoryResult {
 export class PickerUnavailableError extends Error {}
 export class FileManagerUnavailableError extends Error {}
 class InvalidRequestError extends Error {}
-class ForbiddenError extends Error {}
-
-type CallerAuth = { role: 'operator' } | { role: 'worker'; worker: WorkerTokenIdentity };
-const OPERATOR_COOKIE = 'trifold_operator';
-
-function constantTimeEqual(a: string, b: string): boolean {
-  const digestA = createHash('sha256').update(a).digest();
-  const digestB = createHash('sha256').update(b).digest();
-  return timingSafeEqual(digestA, digestB);
-}
-
-function extractBearerToken(req: http.IncomingMessage): string | null {
-  const raw = req.headers.authorization;
-  if (typeof raw !== 'string') return null;
-  const match = /^Bearer\s+(\S+)$/i.exec(raw.trim());
-  return match ? match[1] : null;
-}
-
-function extractCookieToken(req: http.IncomingMessage, name: string): string | null {
-  const raw = req.headers.cookie;
-  if (typeof raw !== 'string' || !raw) return null;
-  for (const part of raw.split(';')) {
-    const idx = part.indexOf('=');
-    if (idx === -1) continue;
-    if (part.slice(0, idx).trim() === name) {
-      const val = part.slice(idx + 1).trim();
-      return val || null;
-    }
-  }
-  return null;
-}
-
-function isWorkerAllowedRoute(method: string, pathname: string): boolean {
-  if (method === 'GET' && /^\/api\/goals\/[^/]+\/graph$/.test(pathname)) return true;
-  if (method === 'GET' && /^\/api\/points\/[^/]+\/session$/.test(pathname)) return true;
-  if (method === 'POST' && /^\/api\/goals\/[^/]+\/(?:tasks|points|edges)$/.test(pathname)) return true;
-  if (method === 'PATCH' && /^\/api\/tasks\/[^/]+$/.test(pathname)) return true;
-  if (method === 'POST' && /^\/api\/points\/[^/]+\/agent\/(?:commit|ask-human)$/.test(pathname)) return true;
-  return false;
-}
-
-function authenticateRequest(
-  req: http.IncomingMessage,
-  operatorToken: string,
-  verifyWorkerToken?: (token: string) => WorkerTokenIdentity | null,
-): CallerAuth | null {
-  const bearer = extractBearerToken(req);
-  if (bearer !== null) {
-    if (constantTimeEqual(bearer, operatorToken)) return { role: 'operator' };
-    const worker = verifyWorkerToken?.(bearer) ?? null;
-    if (worker) return { role: 'worker', worker };
-    return null;
-  }
-  const cookie = extractCookieToken(req, OPERATOR_COOKIE);
-  if (cookie && constantTimeEqual(cookie, operatorToken)) return { role: 'operator' };
-  return null;
-}
 
 type GraphCaller = { runId?: unknown; callerPointId?: unknown };
 
@@ -297,11 +240,8 @@ interface RouterDeps {
   runner: Pick<
     HarnessRunner,
     keyof HarnessRunnerLike | 'selectWave' | 'isLaunching' | 'getActivePlannerCount' | 'getLaunchingCount' | 'isReloading' | 'beginDrain' | 'waitForRunExit' | 'scheduleAskHumanStop'
-  > & {
-    verifyWorkerToken?: (token: string) => WorkerTokenIdentity | null;
-  };
+  >;
   staticDir: string;
-  operatorToken?: string;
   apiUrl?: string;
   cliPath?: string;
   reload?: { readonly generation: number; request: () => void; lastError?: () => string | null };
@@ -458,31 +398,7 @@ function requireRunId(req: http.IncomingMessage, value: unknown): string {
   return runId;
 }
 
-function graphWorkerRun(
-  store: TransactionalStore,
-  goalId: string,
-  req: http.IncomingMessage,
-  body: GraphCaller,
-  auth: CallerAuth,
-): Run | null {
-  if (auth.role === 'worker') {
-    if (goalId !== auth.worker.goalId) {
-      throw new ForbiddenError('Worker token is scoped to a different goal');
-    }
-    const bodyRunId = readRunId(req, body.runId);
-    if (bodyRunId && bodyRunId !== auth.worker.runId) {
-      throw new ForbiddenError('Worker token does not match runId');
-    }
-    if (body.callerPointId !== undefined && body.callerPointId !== auth.worker.pointId) {
-      throw new ForbiddenError('Worker token does not match callerPointId');
-    }
-    const run = store.getRun(auth.worker.runId);
-    if (!run || run.goalId !== goalId || run.pointId !== auth.worker.pointId || run.status !== 'running' ||
-        store.getPoint(run.pointId)?.activeRunId !== run.id) {
-      throw new WorkerConflictError('Active run is missing or no longer matches this goal and caller');
-    }
-    return run;
-  }
+function graphWorkerRun(store: TransactionalStore, goalId: string, req: http.IncomingMessage, body: GraphCaller): Run | null {
   const runId = readRunId(req, body.runId);
   if (!runId) {
     if (body.callerPointId !== undefined) {
@@ -642,23 +558,9 @@ async function revealPointFile(
   }
 }
 
-function injectOperatorBootstrapHtml(html: string, operatorToken: string): string {
-  const meta = `<meta name="trifold-operator-token" content="${operatorToken}">`;
-  return /<\/head>/i.test(html) ? html.replace(/<\/head>/i, `${meta}</head>`) : `${meta}${html}`;
-}
-
-function serveStatic(
-  res: http.ServerResponse,
-  staticDir: string,
-  pathname: string,
-  operatorToken: string,
-  trusted: boolean,
-): void {
-  const operatorCookieHeader = `${OPERATOR_COOKIE}=${operatorToken}; HttpOnly; SameSite=Strict; Path=/`;
+function serveStatic(res: http.ServerResponse, staticDir: string, pathname: string): void {
   if (!fs.existsSync(staticDir)) {
-    const headers: http.OutgoingHttpHeaders = { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' };
-    if (trusted) headers['Set-Cookie'] = operatorCookieHeader;
-    res.writeHead(200, headers);
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     res.end(
       '<!doctype html><html><body style="font-family:system-ui;padding:32px;color:#171717">' +
         '<h2>Trifold API running</h2><p>Web UI build not found yet. Run <code>npm run build:web</code> or open Vite dev server.</p></body></html>',
@@ -721,27 +623,6 @@ function serveStatic(
   }
 
   const ext = path.extname(realFile).toLowerCase();
-  if (ext === '.html') {
-    let html: string;
-    try {
-      html = fs.readFileSync(realFile, 'utf8');
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      sendError(res, code === 'ENOENT' ? 404 : 500, code === 'ENOENT' ? 'Not found' : 'Failed to read static file');
-      return;
-    }
-    const headers: http.OutgoingHttpHeaders = {
-      'Content-Type': MIME_TYPES[ext],
-      'Cache-Control': 'no-store',
-    };
-    if (trusted) {
-      headers['Set-Cookie'] = operatorCookieHeader;
-      html = injectOperatorBootstrapHtml(html, operatorToken);
-    }
-    res.writeHead(200, headers);
-    res.end(html);
-    return;
-  }
   const stream = fs.createReadStream(realFile);
   stream.on('error', (error: NodeJS.ErrnoException) => {
     if (!res.headersSent) {
@@ -903,7 +784,6 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
     }
   }
   const configuredHostname = parseUrl(deps.apiUrl ?? '')?.hostname;
-  const operatorToken = deps.operatorToken?.trim() || randomBytes(32).toString('hex');
 
   const withoutAutoAdvance = <T>(goalId: string, work: () => Promise<T>) =>
     runner.withoutAutoAdvance ? runner.withoutAutoAdvance(goalId, work) : work();
@@ -950,7 +830,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
       const idleOnly = url.searchParams.get('refuseLive') === 'true';
 
       if (!pathname.startsWith('/api')) {
-        serveStatic(res, staticDir, pathname, operatorToken, isTrustedRequest(req.headers, configuredHostname));
+        serveStatic(res, staticDir, pathname);
         return;
       }
 
@@ -967,46 +847,6 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
 
       if (!isTrustedRequest(req.headers, configuredHostname)) {
         sendError(res, 403, 'Cross-origin request or untrusted Host rejected');
-        return;
-      }
-
-      // GET /api/health — public liveness endpoint (never includes tokens)
-      if (method === 'GET' && pathname === '/api/health') {
-        const settings = store.getSettings();
-        const harnesses = await runner.detectHarnesses(settings, { forceRefresh: url.searchParams.get('refresh') === 'true' });
-        const liveRunIds = runner.getLiveRunIds();
-        const activeRunGoalIds = new Set<string>();
-        for (const id of liveRunIds) {
-          const goalId = store.getRun(id)?.goalId;
-          if (goalId) activeRunGoalIds.add(goalId);
-        }
-        const lastReloadError = deps.reload?.lastError?.() ?? null;
-        sendJson(res, 200, {
-          ok: true, harnesses, settings, dataDir: store.dataDir,
-          activeRunCount: liveRunIds.length,
-          activeRunGoalIds: [...activeRunGoalIds].sort(),
-          activePlannerCount: runner.getActivePlannerCount(),
-          launchingCount: runner.getLaunchingCount(),
-          reloadable: Boolean(deps.reload),
-          reloading: runner.isReloading(),
-          ...(deps.reload && { generation: deps.reload.generation }),
-          ...(lastReloadError && { lastReloadError }),
-        });
-        return;
-      }
-
-      const auth = authenticateRequest(
-        req,
-        operatorToken,
-        runner.verifyWorkerToken ? token => runner.verifyWorkerToken!(token) : undefined,
-      );
-      if (!auth) {
-        res.setHeader('WWW-Authenticate', 'Bearer');
-        sendError(res, 401, 'Authentication required');
-        return;
-      }
-      if (auth.role === 'worker' && !isWorkerAllowedRoute(method, pathname)) {
-        sendError(res, 403, 'Worker token is not authorized for this endpoint');
         return;
       }
 
@@ -1053,6 +893,31 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
         res.write(`data: ${JSON.stringify({ type: 'heartbeat', timestamp: new Date().toISOString() })}\n\n`);
         const unsubscribe = eventBus.subscribe(goalId, res);
         req.on('close', () => unsubscribe());
+        return;
+      }
+
+      // GET /api/health
+      if (method === 'GET' && pathname === '/api/health') {
+        const settings = store.getSettings();
+        const harnesses = await runner.detectHarnesses(settings, { forceRefresh: url.searchParams.get('refresh') === 'true' });
+        const liveRunIds = runner.getLiveRunIds();
+        const activeRunGoalIds = new Set<string>();
+        for (const id of liveRunIds) {
+          const goalId = store.getRun(id)?.goalId;
+          if (goalId) activeRunGoalIds.add(goalId);
+        }
+        const lastReloadError = deps.reload?.lastError?.() ?? null;
+        sendJson(res, 200, {
+          ok: true, harnesses, settings, dataDir: store.dataDir,
+          activeRunCount: liveRunIds.length,
+          activeRunGoalIds: [...activeRunGoalIds].sort(),
+          activePlannerCount: runner.getActivePlannerCount(),
+          launchingCount: runner.getLaunchingCount(),
+          reloadable: Boolean(deps.reload),
+          reloading: runner.isReloading(),
+          ...(deps.reload && { generation: deps.reload.generation }),
+          ...(lastReloadError && { lastReloadError }),
+        });
         return;
       }
 
@@ -1389,9 +1254,6 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
         }
 
         if (sub === 'graph' && method === 'GET') {
-          if (auth.role === 'worker' && auth.worker.goalId !== goalId) {
-            return sendError(res, 403, 'Worker token is scoped to a different goal');
-          }
           const snapshot = store.getGoalGraphSnapshot(goalId, runner.getLiveRunIds());
           if (!snapshot) return sendError(res, 404, 'Goal not found');
           sendJson(res, 200, { ...snapshot, resumingPointIds: runner.getResumingPointIds(goalId) });
@@ -1408,7 +1270,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           const description = typeof body.description === 'string' ? body.description.trim() : '';
           const { task, run } = store.transaction(() => {
             if (!store.getGoal(goalId)) throw new TargetGoalNotFoundError('Goal not found');
-            const run = graphWorkerRun(store, goalId, req, body, auth);
+            const run = graphWorkerRun(store, goalId, req, body);
             const task = store.createTask({ goalId, title, description });
             return { task, run };
           });
@@ -1452,7 +1314,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           const { created, run } = store.transaction(() => {
             const goal = store.getGoal(goalId);
             if (!goal) throw new TargetGoalNotFoundError('Goal not found');
-            const run = graphWorkerRun(store, goalId, req, body, auth);
+            const run = graphWorkerRun(store, goalId, req, body);
             if (run) {
               const count = store.countAutoSpawnedPoints(goalId);
               if (count >= goal.maxAutoSpawns) {
@@ -1485,7 +1347,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           }
           const { edge, run, staledPointIds } = store.transaction(() => {
             if (!store.getGoal(goalId)) throw new TargetGoalNotFoundError('Goal not found');
-            const run = graphWorkerRun(store, goalId, req, body, auth);
+            const run = graphWorkerRun(store, goalId, req, body);
             const prevStatus = new Map(store.listPoints(goalId).map(p => [p.id, p.status]));
             const edge = store.createEdge({ goalId, fromPointId, toPointId });
             const staledPointIds = store.listPoints(goalId)
@@ -1717,11 +1579,9 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             const result = store.transaction(() => {
               const current = store.getTask(taskId);
               if (!current) return null;
-              const run = graphWorkerRun(store, current.goalId, req, body, auth);
+              const run = graphWorkerRun(store, current.goalId, req, body);
               if (run && (body.title !== undefined || body.description !== undefined)) {
-                throw auth.role === 'worker'
-                  ? new ForbiddenError('Workers may only archive or restore a task')
-                  : new InvalidRequestError('Workers may only archive or restore a task');
+                throw new InvalidRequestError('Workers may only archive or restore a task');
               }
               if (run && patch.archived && !current.archived && store.getGoal(current.goalId)?.autoAdvance &&
                   store.listPoints(current.goalId).some(p => p.taskId === taskId && p.status === 'failed')) {
@@ -2239,9 +2099,6 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
         }
 
         if (sub === 'session' && method === 'GET') {
-          if (auth.role === 'worker' && existing.goalId !== auth.worker.goalId) {
-            return sendError(res, 403, 'Worker token is scoped to a different goal');
-          }
           const maxChars = url.searchParams.has('maxChars') ? Number(url.searchParams.get('maxChars')) : undefined;
           const previewChars = url.searchParams.has('previewChars') ? Number(url.searchParams.get('previewChars')) : undefined;
           const index = url.searchParams.get('eventIndex');
@@ -2269,7 +2126,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             kinds = [...new Set(parsed)] as SessionEventKind[];
           }
           const runId = url.searchParams.get('runId');
-          const callerPointId = auth.role === 'worker' ? auth.worker.pointId : url.searchParams.get('callerPointId');
+          const callerPointId = url.searchParams.get('callerPointId');
 
           const runs = store.listRunsForPoint(pointId);
           const run = (runId ? runs.find((r) => r.id === runId) : runs[0]) || null;
@@ -2340,19 +2197,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           }>(req);
           const summary = body.summary?.trim();
           if (!summary) return sendError(res, 400, 'summary is required');
-          let requestedRunId: string;
-          if (auth.role === 'worker') {
-            if (pointId !== auth.worker.pointId) {
-              return sendError(res, 403, 'Worker token does not match target point');
-            }
-            const bodyRunId = readRunId(req, body.runId);
-            if (bodyRunId && bodyRunId !== auth.worker.runId) {
-              return sendError(res, 403, 'Worker token does not match runId');
-            }
-            requestedRunId = auth.worker.runId;
-          } else {
-            requestedRunId = requireRunId(req, body.runId);
-          }
+          const requestedRunId = requireRunId(req, body.runId);
           const now = new Date().toISOString();
           const committed = store.transaction(() => {
             const point = store.getPoint(pointId);
@@ -2384,19 +2229,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
         if (sub === 'agent/ask-human' && method === 'POST') {
           const body = await readJsonBody<{ question?: string; options?: string[]; runId?: unknown }>(req);
           if (!body.question?.trim()) return sendError(res, 400, 'question is required');
-          let requestedRunId: string;
-          if (auth.role === 'worker') {
-            if (pointId !== auth.worker.pointId) {
-              return sendError(res, 403, 'Worker token does not match target point');
-            }
-            const bodyRunId = readRunId(req, body.runId);
-            if (bodyRunId && bodyRunId !== auth.worker.runId) {
-              return sendError(res, 403, 'Worker token does not match runId');
-            }
-            requestedRunId = auth.worker.runId;
-          } else {
-            requestedRunId = requireRunId(req, body.runId);
-          }
+          const requestedRunId = requireRunId(req, body.runId);
           const now = new Date().toISOString();
           const asked = store.transaction(() => {
             const point = store.getPoint(pointId);
@@ -2431,7 +2264,6 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
         return;
       }
       const message = err instanceof Error ? err.message : String(err);
-      if (err instanceof ForbiddenError) return sendError(res, 403, message);
       if (err instanceof TargetGoalNotFoundError) return sendError(res, 404, message);
       if (err instanceof InvalidRequestError || err instanceof InvalidPatchError || err instanceof InvalidPointEffortError || err instanceof InvalidEdgeEndpointError ||
           err instanceof InvalidTargetTaskError || err instanceof InvalidNativeSessionError ||

@@ -1,6 +1,5 @@
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { closeSync, mkdirSync, mkdtempSync, openSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { blockedPointIds, SHUT_DOWN, stoppedByPerson } from '../../../shared/ready-points.ts';
 import { tmpdir, uptime } from 'node:os';
@@ -67,12 +66,6 @@ export function anchorForkSupport(harness: HarnessKind) {
 
 export class SshPrecheckError extends Error {}
 export class WorkerConflictError extends Error {}
-
-export interface WorkerTokenIdentity {
-  runId: string;
-  pointId: string;
-  goalId: string;
-}
 
 type Event = Omit<SessionEvent, 'index'>;
 type RunnerOptions = {
@@ -155,11 +148,8 @@ const AGY_LIMITS = JSON.stringify({
 
 function spawnHarness(bin: string, flags: string[], options: { cwd: string; env: NodeJS.ProcessEnv }) {
   const launch = harnessCommand(bin, flags, options.cwd);
-  // Never leak the operator bearer token into worker, planner, or probe child processes.
-  const env = { ...options.env };
-  delete env.TRIFOLD_OPERATOR_TOKEN;
   return spawn(launch.file, launch.args, {
-    ...options, env, detached: processGroups, windowsVerbatimArguments: launch.windowsVerbatimArguments,
+    ...options, detached: processGroups, windowsVerbatimArguments: launch.windowsVerbatimArguments,
   });
 }
 
@@ -1112,42 +1102,11 @@ export class HarnessRunner implements HarnessRunnerLike {
   /** Points waiting for an automatic resume. They stay `failed` meanwhile, so a lost timer only leaves a failed Point. */
   private readonly resumeTimers = new Map<string, ResumeTimer>();
   private readonly resumeDelays: number[];
-  /** Active per-run worker bearer tokens, keyed by SHA-256 hex digest. Revoked immediately on run exit. */
-  private readonly workerTokens = new Map<string, WorkerTokenIdentity>();
-  private readonly runTokenHashes = new Map<string, string>();
 
   constructor(options: RunnerOptions) {
     this.options = options;
     sweepCursorConfigs(options.store.dataDir);
     this.resumeDelays = options.autoResumeDelaysMs ?? [60_000, 300_000];
-  }
-
-  issueWorkerToken(identity: WorkerTokenIdentity): string {
-    const token = randomBytes(32).toString('hex');
-    const hash = createHash('sha256').update(token).digest('hex');
-    this.workerTokens.set(hash, identity);
-    this.runTokenHashes.set(identity.runId, hash);
-    return token;
-  }
-
-  revokeWorkerToken(runId: string): void {
-    const hash = this.runTokenHashes.get(runId);
-    if (!hash) return;
-    this.runTokenHashes.delete(runId);
-    this.workerTokens.delete(hash);
-  }
-
-  verifyWorkerToken(token: string): WorkerTokenIdentity | null {
-    if (!token || !this.workerTokens.size) return null;
-    const candidate = createHash('sha256').update(token).digest();
-    let matched: WorkerTokenIdentity | null = null;
-    for (const [storedHex, identity] of this.workerTokens) {
-      const stored = Buffer.from(storedHex, 'hex');
-      if (stored.length === candidate.length && timingSafeEqual(stored, candidate)) {
-        matched = identity;
-      }
-    }
-    return matched;
   }
 
   detectHarnesses: HarnessRunnerLike['detectHarnesses'] = (settings, opts) =>
@@ -1371,7 +1330,6 @@ export class HarnessRunner implements HarnessRunnerLike {
       pendingQuestion: null, staleReason: null, staleCodes: [],
     });
     const ids = { goalId, pointId, runId: run.id };
-    const workerToken = this.issueWorkerToken(ids);
     let active: Active | undefined;
     let liveText = '', liveTimer: NodeJS.Timeout | undefined;
     const clearLive = () => { clearTimeout(liveTimer); liveTimer = undefined; liveText = ''; };
@@ -1385,7 +1343,7 @@ export class HarnessRunner implements HarnessRunnerLike {
       timeoutMs: goal.autoAdvance ? runTimeoutMs() : undefined,
       env: {
         TRIFOLD_API_URL: apiUrl, TRIFOLD_POINT_ID: pointId, TRIFOLD_RUN_ID: run.id,
-        TRIFOLD_GOAL_ID: goalId, TRIFOLD_CLI: cliPath, TRIFOLD_WORKER_TOKEN: workerToken,
+        TRIFOLD_GOAL_ID: goalId, TRIFOLD_CLI: cliPath,
         ...(goal.remote ? {
           TRIFOLD_SSH_TARGET: goal.remote.sshTarget,
           TRIFOLD_REMOTE_CWD: goal.remote.remoteCwd,
@@ -1462,7 +1420,6 @@ export class HarnessRunner implements HarnessRunnerLike {
     const { store, eventBus } = this.options;
     const { goalId, pointId, id: runId } = run;
     const ids = { goalId, pointId, runId };
-    this.revokeWorkerToken(runId);
     this.activeProcesses.delete(pointId);
     let updated: Run | null = null;
     let advanceAfterExit = false;
