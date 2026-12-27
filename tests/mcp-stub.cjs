@@ -66,7 +66,8 @@ module.exports = async (cli, dir) => {
     // The last --settings wins. Two of them would drop the sandbox or the selection.
     const settings = args.includes('--settings') ? JSON.parse(args[args.lastIndexOf('--settings') + 1]) : {};
     const project = Object.entries(readJson('.mcp.json')?.mcpServers ?? {})
-      .map(([name, { command, args = [], url }]) => ({ name, source: 'project', url, command: command && [command, ...args] }));
+      .map(([name, { command, args = [], url }]) => ({ name, source: 'project',
+        url: url?.replace(/\$\{(\w+)\}/g, (_, key) => process.env[key]), command: command && [command, ...args] }));
     const servers = [...project, ...state.servers];
     // https://code.claude.com/docs/en/managed-mcp: an allowlist serverName takes only letters, digits, - and _, so it
     // cannot name a connector or a plugin's server. A serverUrl entry makes every remote server match by address, and a
@@ -118,7 +119,7 @@ module.exports = async (cli, dir) => {
     fs.mkdirSync(transcripts, { recursive: true });
     fs.writeFileSync(path.join(transcripts, id + '.jsonl'), '{}');
     send({ type: 'system', subtype: 'init', session_id: id, model: 'stub',
-      mcp_servers: servers.filter(allowed).map(s => ({ name: s.name, status: s.needsAuth ? 'needs-auth' : 'connected', source: s.source })) });
+      mcp_servers: state.omitMcp ? undefined : servers.filter(allowed).map(s => ({ name: s.name, status: s.needsAuth ? 'needs-auth' : 'connected', source: s.source })) });
     if (state.ignoreFlags) {
       // Long enough to be stopped as soon as the row above shows a server nobody chose.
       await sleep(3000);

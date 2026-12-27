@@ -577,10 +577,9 @@ export class TrifoldStore implements StoreLike {
 
   saveMcpCatalog(harness: McpHarness, catalog: McpCatalog, rules?: ClaudeRules) {
     if (rules) {
-      // Keep the last rule for a selected service missing from the new inventory.
-      const previous = this.getClaudeMcpRules();
-      for (const { id } of catalog.servers) {
-        if (!rules[id] && previous[id]) rules[id] = previous[id];
+      // Old sessions can still select a removed ID. Never reuse its address for a different account.
+      for (const [id, { name }] of Object.entries(this.getClaudeMcpRules())) {
+        rules[id] ??= { name, match: null };
       }
     }
     this.db.prepare(`INSERT INTO mcp_catalog (harness, catalog, rules) VALUES (?, ?, ?)

@@ -905,3 +905,113 @@ test('MCP records: the matching rules stay in the local database, without creden
   }
   for (const [where, text] of Object.entries(seen)) assert.doesNotMatch(text, /SECRET-|PRIVATE-ARGUMENT|\.example\.com/, where);
 });
+
+test('MCP rework: removed Claude account does not block an older session after a settings change', async t => {
+  const { choose, create, done, connect, catalog, restart } = await fixture(t);
+  const gone = 'claude.ai Example Mail';
+  const ids = await choose('claude', gone, 'example-docs');
+  const root = create('claude');
+  await done(root);
+  await choose('claude', 'example-mail');
+  connect(({ claude }) => { claude.servers = claude.servers.filter(s => s.name !== gone); });
+  await catalog('claude', true);
+  await restart();
+  const resumed = await done(root, { mode: 'resume' });
+  assert.deepEqual([resumed.mcpSelection, resumed.started], [ids, ['example-docs']]);
+  assert.deepEqual((await done(create('claude', root), { inheritStrategy: 'append' })).started, ['example-docs']);
+});
+
+test('MCP rework: a new same-address account stops the run and suggests refresh', async t => {
+  const { choose, connect, create, run, catalog, done } = await fixture(t);
+  await choose('claude', 'claude.ai Example Mail');
+  connect(({ claude }) => claude.servers.push({ name: 'claude.ai example-other', source: 'claudeai', url: remote('mail') }));
+  const result = await run(create('claude'));
+  assert.equal(result.status, 'failed');
+  assert.match(result.error!, /refresh/i);
+  assert.doesNotMatch(result.error!, /example-other|https:/);
+  await catalog('claude', true);
+  assert.deepEqual((await done(create('claude'))).started, ['claude.ai Example Mail']);
+});
+
+test('MCP rework: incompatible local command and plugin explain how to change the selection', async t => {
+  const { choose, create, run, done } = await fixture(t, ({ claude }) => {
+    claude.servers[0].command = ['node', '--api-key', SECRET];
+  });
+  await choose('claude', 'example-docs', 'plugin:example:example-docs');
+  const result = await run(create('claude'));
+  assert.deepEqual([result.status, result.started], ['failed', []]);
+  assert.match(result.error!, /command.*(separately|deselect|remove)/i);
+  assert.doesNotMatch(result.error!, /refresh|SECRET/);
+  await choose('claude', 'example-docs');
+  assert.deepEqual((await done(create('claude'))).started, ['example-docs']);
+});
+
+for (const url of ['${EXAMPLE_BASE}/mcp', 'https://project.example.com/${EXAMPLE_PATH}']) {
+  test('MCP rework: project URL expands ' + url, async t => {
+    const { work, choose, create, done } = await fixture(t);
+    setEnv(t, { EXAMPLE_BASE: 'https://project.example.com', EXAMPLE_PATH: 'mcp' });
+    writeFileSync(join(work, '.mcp.json'), JSON.stringify({ mcpServers: { [PROJECT]: { type: 'http', url } } }));
+    await choose('claude', 'claude.ai example-docs');
+    assert.deepEqual((await done(create('claude'))).started, ['claude.ai example-docs', PROJECT]);
+  });
+}
+
+test('MCP rework: missing project URL variable fails before launching', async t => {
+  const { work, choose, create, run } = await fixture(t);
+  const url = 'https://project.example.com/${EXAMPLE_MISSING_MCP_PATH}';
+  writeFileSync(join(work, '.mcp.json'), JSON.stringify({ mcpServers: { [PROJECT]: { url } } }));
+  await choose('claude', 'claude.ai example-docs');
+  const result = await run(create('claude'));
+  assert.deepEqual([result.status, result.started], ['failed', []]);
+  assert.match(result.error!, /environment variable/i);
+});
+
+test('MCP rework: a plugin argument containing spaces cannot silently drop the plugin', async t => {
+  const { choose, create, run } = await fixture(t, ({ claude }) => {
+    claude.servers[3].command = ['node', 'My Tools/docs.js'];
+  });
+  const plugin = 'plugin:example:example-docs';
+  await choose('claude', plugin);
+  const result = await run(create('claude'));
+  if (result.status === 'done') assert.deepEqual(result.started, [plugin]);
+  else {
+    assert.equal(result.status, 'failed');
+    assert.match(result.error!, /MCP.*command.*spaces/i);
+    assert.doesNotMatch(result.error!, /My Tools/);
+  }
+});
+
+test('MCP rework: a selected service that fails authentication is not reported as enabled', async t => {
+  const { choose, connect, create, run } = await fixture(t);
+  await choose('claude', 'example-docs');
+  connect(({ claude }) => { claude.servers[0].needsAuth = true; });
+  const result = await run(create('claude'));
+  assert.equal(result.status, 'failed');
+  assert.match(result.error!, /auth/i);
+});
+
+test('MCP rework: Codex records the enabled application display name', async t => {
+  const { choose, create, done } = await fixture(t);
+  await choose('codex', 'example-docs', 'app:app_mail');
+  const result = await done(create('codex'));
+  assert.deepEqual(result.started, ['app:app_mail', 'example-docs']);
+  const events = readFileSync(result.eventsPath, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  const record = events.find(e => e.title === 'MCP & connectors');
+  assert.deepEqual(JSON.parse(record.text).enabled.sort(), ['Example Mail', 'example-docs']);
+});
+
+test('MCP rework: Codex prerelease refusal calls for a stable release', async t => {
+  const { set, create, run } = await fixture(t, ({ codex }) => { codex.version = 'codex-cli 0.181.0-alpha.2'; });
+  await set({ codex: 'none' });
+  const result = await run(create('codex'));
+  assert.equal(result.status, 'failed');
+  assert.match(result.error!, /stable/i);
+});
+
+test('MCP rework: missing Claude init inventory cannot confirm a restricted launch', async t => {
+  const { choose, create, run } = await fixture(t, ({ claude }) => Object.assign(claude, { omitMcp: true }));
+  await choose('claude', 'example-docs');
+  const result = await run(create('claude'));
+  assert.equal(result.status, 'failed');
+  assert.match(result.error!, /MCP.*initialization/i);
+});

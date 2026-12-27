@@ -16,7 +16,7 @@ function service(type: McpService['type'], name: string, connected: boolean, key
 }
 
 type ClaudeMatch = { serverUrl: string } | { serverCommand: string[] } | { serverName: string };
-export type ClaudeRules = Record<string, { name: string; match: ClaudeMatch }>;
+export type ClaudeRules = Record<string, { name: string; match: ClaudeMatch | null }>;
 
 function claudeUrl(address: string) {
   const url = new URL(address);
@@ -157,7 +157,9 @@ export interface McpLaunch {
   claudeSettings?: object;
 }
 
-function projectClaudeRules(cwd: string) {
+class McpConfigurationError extends Error {}
+
+function projectClaudeRules(cwd: string, env: NodeJS.ProcessEnv) {
   const project = new Map<string, ClaudeMatch>();
   for (let dir = resolve(cwd); ; dir = dirname(dir)) {
     const path = join(dir, '.mcp.json');
@@ -166,8 +168,15 @@ function projectClaudeRules(cwd: string) {
       for (const name of Object.keys(servers)) {
         if (project.has(name)) continue;
         const { url, command, args = [] } = servers[name];
-        if (url) project.set(name, claudeUrl(url));
-        else if (typeof command === 'string' && Array.isArray(args) && args.every(arg => typeof arg === 'string')) {
+        if (url) {
+          const expanded = url.replace(/\$\{([A-Za-z_]\w*)(?::-([^}]*))?\}/g, (_: string, key: string, fallback?: string) => {
+            const value = env[key] ?? fallback;
+            if (value === undefined) throw new McpConfigurationError('Missing environment variable in a project MCP URL. Check .mcp.json and the worker environment.');
+            return value;
+          });
+          if (expanded.includes('${')) throw new McpConfigurationError('Invalid environment variable in a project MCP URL. Check .mcp.json.');
+          project.set(name, claudeUrl(expanded));
+        } else if (typeof command === 'string' && Array.isArray(args) && args.every(arg => typeof arg === 'string')) {
           project.set(name, { serverCommand: [command, ...args] });
         } else throw new Error('Invalid project MCP server');
       }
@@ -177,15 +186,17 @@ function projectClaudeRules(cwd: string) {
   return project;
 }
 
-function claudeLaunch(choice: Exclude<McpSelection, 'all'>, cwd: string, readRules?: () => ClaudeRules): McpLaunch {
+function claudeLaunch(choice: Exclude<McpSelection, 'all'>, cwd: string, env: NodeJS.ProcessEnv, readRules?: () => ClaudeRules): McpLaunch {
   if (choice === 'none' || !choice.length) return { flags: ['--strict-mcp-config'], names: [] };
   const rules = readRules?.() ?? {};
-  const keep = projectClaudeRules(cwd);
+  const keep = projectClaudeRules(cwd, env);
   for (const id of choice) {
     if (!Object.hasOwn(rules, id)) throw new Error('Missing Claude MCP rule');
     const { name, match } = rules[id];
-    keep.set(name, match);
+    if (match !== null) keep.set(name, match);
   }
+
+  if (!keep.size) return { flags: ['--strict-mcp-config'], names: [] };
 
   // A connector or plugin name cannot be a serverName. Once matching by URL or command,
   // Claude requires that form for every server of the same transport, even project servers.
@@ -194,7 +205,9 @@ function claudeLaunch(choice: Exclude<McpSelection, 'all'>, cwd: string, readRul
   const strict = new Set([...keep].filter(([name]) => !simple.test(name)).map(([, match]) => transport(match)));
   const allowedMcpServers = [...keep].map(([name, match]) => {
     if (!strict.has(transport(match))) return { serverName: name };
-    if ('serverName' in match) throw new Error('Missing Claude MCP command');
+    if ('serverName' in match) {
+      throw new McpConfigurationError('Claude MCP requires exact commands for this combination. A command contains a URL or sensitive arguments. Select the local service and plugin separately.');
+    }
     return match;
   });
   // Deny known aliases too: two accounts can share the same sanitized address or command.
@@ -239,18 +252,19 @@ async function codexLaunch(choice: Exclude<McpSelection, 'all'>, cwd: string, pr
 }
 
 export async function prepareMcp(
-  harness: McpHarness, choice: Exclude<McpSelection, 'all'>, cwd: string, probe: Probe, readRules?: () => ClaudeRules,
+  harness: McpHarness, choice: Exclude<McpSelection, 'all'>, cwd: string, probe: Probe, env: NodeJS.ProcessEnv, readRules?: () => ClaudeRules,
 ) {
   const output = await probe(['--version']);
   const minimum = harness === 'claude' ? '2.1.358' : '0.180.0';
   const format = harness === 'claude' ? /^(\d+\.\d+\.\d+)(?: \(Claude Code\))?$/ : /^codex-cli (\d+\.\d+\.\d+)$/;
   const version = format.exec(output)?.[1];
   if (!version || version.localeCompare(minimum, 'en', { numeric: true }) < 0) {
-    throw new Error('MCP selection requires ' + harness + ' version ' + minimum + ' or later.');
+    throw new Error('MCP selection requires ' + harness + ' version ' + minimum + ' or later (stable releases only).');
   }
   try {
-    return harness === 'claude' ? claudeLaunch(choice, cwd, readRules) : await codexLaunch(choice, cwd, probe);
-  } catch {
+    return harness === 'claude' ? claudeLaunch(choice, cwd, env, readRules) : await codexLaunch(choice, cwd, probe);
+  } catch (error) {
+    if (error instanceof McpConfigurationError) throw error;
     throw new Error('Could not verify the ' + harness + ' MCP selection. Check the CLI configuration and refresh the service list.');
   }
 }

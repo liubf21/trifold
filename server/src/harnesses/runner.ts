@@ -10,7 +10,7 @@ import type { EventBusLike, HarnessRunnerLike, ImportGranularity, UpdatePointRun
 import { agyModelEffort, archivedTaskIds, EFFORT_LEVELS, HARNESSES, HARNESS_NAMES, isHarness, isReasoningEffort, resolveModelChoice } from '../../../shared/types.ts';
 import type {
   CommitOrganizedGoalsResult, Edge, Goal, GoalRemoteConfig, GraphPatchOp, HarnessKind, NativeSessionSummary, OrganizeSessionItem,
-  Point, PointConclusion, PointQuestion, ReasoningEffort, Run, RunUsage, SessionEvent, TrifoldSettings,
+  McpCatalog, Point, PointConclusion, PointQuestion, ReasoningEffort, Run, RunUsage, SessionEvent, TrifoldSettings,
 } from '../../../shared/types.ts';
 import { autoResumeCount, expandAttachments, planPointContext, sliceSuffix } from '../core/context-compiler.ts';
 import { newEventsPath, removeRunEvents } from '../core/events.ts';
@@ -116,6 +116,7 @@ type Invocation = {
   mcpSelection?: Run['mcpSelection'];
   mcp?: McpLaunch;
   claudeRules?: TrifoldStore['getClaudeMcpRules'];
+  codexCatalog?: () => McpCatalog;
   dataDir: string;
 };
 
@@ -603,6 +604,7 @@ function stream(args: Invocation, markFirstEvent: () => void) {
   let lastContextWindow: number | undefined;
   let lastError = '';
   let seen = false;
+  let checkedMcp = false;
   let unpriced = false;
   const requiresFinal = args.harness === 'dsh' || args.harness === 'cursor';
   let finalMessage: string | undefined;
@@ -682,11 +684,22 @@ function stream(args: Invocation, markFirstEvent: () => void) {
         if (event.kind === 'error' || event.title === 'Codex notice') event.text = diagnostic(event.text);
       }
     }
+    if (args.harness === 'claude' && mcp && !checkedMcp && frame.sessionId && !frame.mcpServers) {
+      throw new Error('Claude did not report MCP services during initialization.');
+    }
     if (mcp && frame.mcpServers) {
-      if (frame.mcpServers.some(name => !mcp.names.includes(name))) {
-        throw new Error('Claude reported an unexpected MCP service. Stopping this run.');
+      const reported = new Set(frame.mcpServers.map(s => s.name));
+      if (reported.size !== frame.mcpServers.length || frame.mcpServers.some(s => !mcp.names.includes(s.name))) {
+        throw new Error('Claude reported an unexpected MCP service. Refresh the service list to check for accounts sharing an address before retrying.');
       }
-      recordMcp(args, frame.mcpServers);
+      if (mcp.names.some(name => !reported.has(name))) {
+        throw new Error('Claude did not start a required MCP service. Check the command for arguments containing spaces and refresh the service list.');
+      }
+      if (frame.mcpServers.some(s => s.status !== 'connected')) {
+        throw new Error('Claude could not confirm an MCP connection. Check authentication and service availability.');
+      }
+      checkedMcp = true;
+      recordMcp(args, mcp.names);
     }
     if (args.forkAnchorId && frame.sessionId && (!/^\w[\w-]*$/.test(frame.sessionId) ||
         frame.sessionId === args.forkId || (args.resumeId && frame.sessionId !== args.resumeId) ||
@@ -806,6 +819,9 @@ function stream(args: Invocation, markFirstEvent: () => void) {
         emit({ kind: 'usage', title: 'DSH', timestamp: now(), text: JSON.stringify(result.usage) });
       }
     }
+    if (args.harness === 'claude' && args.mcp && !checkedMcp && result.message) {
+      result.error ||= 'Claude did not report MCP services during initialization.';
+    }
     return { result, lastError, seen, missingFinal, sessionId };
   } };
 }
@@ -900,9 +916,14 @@ async function execute(
   if (selection && selection !== 'all' && (harness === 'claude' || harness === 'codex')) {
     const probeEnv = { ...env };
     for (const key of Object.keys(probeEnv)) if (key.startsWith('TRIFOLD_')) delete probeEnv[key];
-    const mcp = await prepareMcp(harness, selection, cwd, flags => cliProbe(bin, args, probeEnv, flags), args.claudeRules);
+    const mcp = await prepareMcp(harness, selection, cwd, flags => cliProbe(bin, args, probeEnv, flags), env, args.claudeRules);
     args = { ...args, mcp };
-    if (harness === 'codex') recordMcp(args, mcp.names);
+    if (harness === 'codex') {
+      const apps = Array.isArray(selection) && selection.some(id => id.startsWith('connector:'))
+        ? args.codexCatalog?.().servers.filter(s => s.type === 'connector' && s.connected && selection.includes(s.id)) ?? []
+        : [];
+      recordMcp(args, [...mcp.names, ...apps.map(s => s.name)]);
+    }
   }
   if (limitClaude) {
     const grants = await claudeWriteGrants(bin, args, env);
@@ -1341,6 +1362,7 @@ export class HarnessRunner implements HarnessRunnerLike {
     const execution = execute({
       harness, model, effort, settings, mcpSelection: plan.mcpSelection, dataDir: store.dataDir,
       claudeRules: () => store.getClaudeMcpRules(),
+      codexCatalog: () => store.getMcpCatalog('codex'),
       prompt: expandAttachments(compiledPrompt, join(store.dataDir, 'attachments'), !!goal.remote),
       resumeId: resumeId ?? undefined,
       forkId: forkId ?? undefined, forkAnchorId,
