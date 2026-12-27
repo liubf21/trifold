@@ -2,7 +2,7 @@ import './clean-env.ts';
 import assert from 'node:assert/strict';
 import { fork, spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { appendFileSync, cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -63,6 +63,35 @@ test('worker isolation: reject another letter case of a default data directory t
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /Refusing to open the default data directory/);
 });
+
+// Each layout lists links as [path, target], in a home where the target of the last hop does not exist yet.
+const danglingDefaults: { name: string; links: [string, string][]; dir: string; allowed?: boolean; skip?: boolean }[] = [
+  { name: 'a dangling link', links: [['.trifold', 'store/trifold']], dir: 'store/trifold' },
+  { name: 'a chain of links', links: [['.trifold', 'one'], ['one', 'two/'], ['two', 'store/trifold']], dir: 'store/trifold' },
+  { name: 'a link below a dangling link', links: [['.trifold', 'one/trifold'], ['one', 'store']], dir: 'store/trifold' },
+  { name: 'the first link of the chosen directory', links: [['alias', '.trifold']], dir: 'alias' },
+  // The system applies ".." after following "shelf". Windows junctions resolve it when they are created.
+  { name: 'a target with ".." after a link', links: [['shelf', 'real/deep'], ['.trifold', 'shelf/../trifold']], dir: 'real/trifold',
+    skip: process.platform === 'win32' },
+  { name: 'a loop, which names no directory', links: [['.trifold', 'one'], ['one', '.trifold']], dir: 'store/trifold' },
+  { name: 'a dangling link to another directory', links: [['.trifold', 'store/trifold']], dir: 'store/other', allowed: true },
+];
+for (const { name, links, dir, allowed = false, skip = false } of danglingDefaults) {
+  test(`worker isolation: ${allowed ? 'allow' : 'reject'} a data directory when links involve ${name}`, { skip }, t => {
+    const { cwd, env } = fixture(t);
+    mkdirSync(join(cwd, 'real/deep'), { recursive: true });
+    for (const [link, target] of links) symlinkSync(target, join(cwd, link), 'junction');
+    const result = spawnSync(process.execPath, ['--experimental-strip-types', '--input-type=module', '-e', `
+      import { startServer } from './server/src/index.ts';
+      startServer({ seed: false }).store.close();
+    `], { cwd, encoding: 'utf8', env: { ...env, HOME: cwd, USERPROFILE: cwd, TRIFOLD_RUN_ID: 'worker', TRIFOLD_DATA_DIR: join(cwd, dir) } });
+    assert.ifError(result.error);
+    assert.equal(existsSync(join(cwd, dir, 'trifold.sqlite')), allowed, result.stderr);
+    if (allowed) return assert.equal(result.status, 0, result.stderr);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /Refusing to open/);
+  });
+}
 
 test('direct execution serves /api/health from a path containing spaces and #', async t => {
   const options = fixture(t);
