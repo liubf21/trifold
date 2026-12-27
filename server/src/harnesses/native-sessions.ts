@@ -67,15 +67,17 @@ function* archivedRollouts(dir = codexArchivedRoot(), depth = 0): Generator<stri
 
 export function findCodexSessionFile(threadId: string): string | null {
   if (!/^[\w-]+$/.test(threadId)) return null;
+  let compressed: string | null = null;
   for (const [root, iter] of [[codexRoot(), rollouts()], [codexArchivedRoot(), archivedRollouts()]] as const) {
     for (const path of iter) {
       if ((path.endsWith(`-${threadId}.jsonl`) || path.endsWith(`-${threadId}.jsonl.zst`))
           && safeFile(root, path)) {
-        return path;
+        if (path.endsWith('.jsonl')) return path;
+        compressed ??= path;
       }
     }
   }
-  return null;
+  return compressed;
 }
 
 export function findAgySessionFile(id: string): string | null {
@@ -885,6 +887,7 @@ export async function listNativeSessions({ harness = 'all', limit = 50 }: {
     for (const path of rollouts()) {
       if (++scanned > Math.max(count * 6, 4000) || performance.now() >= deadline) break;
       if (!safeFile(codexRoot(), path)) continue;
+      if (path.endsWith('.zst') && safeFile(codexRoot(), path.slice(0, -4))) continue;
       const id = codexRolloutId(path) ?? basename(path).replace(/\.jsonl(?:\.zst)?$/, '');
       const meta = codexMetaById.get(id);
       // Skip Codex internal subagent/guardian threads and Trifold internal planner calls.

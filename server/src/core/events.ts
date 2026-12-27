@@ -85,7 +85,7 @@ type NativeSessionFile = Pick<Point, 'harness' | 'nativeSessionPath'>;
 
 export function nativeSessionLines({ harness, nativeSessionPath }: NativeSessionFile) {
   if (harness === 'codex' && nativeSessionPath && (nativeSessionPath.endsWith('.jsonl') || nativeSessionPath.endsWith('.jsonl.zst'))) {
-    if (!lstatSync(nativeSessionPath, { throwIfNoEntry: false })) {
+    if (nativeSessionPath.endsWith('.zst') || !lstatSync(nativeSessionPath, { throwIfNoEntry: false })) {
       const id = codexRolloutId(nativeSessionPath);
       if (id) nativeSessionPath = findCodexSessionFile(id) ?? nativeSessionPath;
     }

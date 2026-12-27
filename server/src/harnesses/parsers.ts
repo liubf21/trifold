@@ -1,6 +1,8 @@
-import { closeSync, constants, fstatSync, openSync, readFileSync, readSync, realpathSync } from 'node:fs';
+import { once } from 'node:events';
+import { closeSync, constants, createReadStream, fstatSync, openSync, readFileSync, readSync, realpathSync } from 'node:fs';
 import { StringDecoder } from 'node:string_decoder';
-import { zstdDecompressSync } from 'node:zlib';
+import { Worker, workerData } from 'node:worker_threads';
+import { createZstdDecompress, zstdDecompressSync } from 'node:zlib';
 import { HARNESS_NAMES } from '../../../shared/types.ts';
 import type { HarnessKind, RunUsage, SessionEvent } from '../../../shared/types.ts';
 
@@ -325,14 +327,6 @@ export interface RolloutUsageSnapshot {
 }
 
 function* codexTailWindows(filePath: string) {
-  if (filePath.endsWith('.zst')) {
-    try {
-      yield { lines: readTranscriptText(filePath).split('\n'), start: 0 };
-    } catch (error) {
-      console.warn('Cannot read compressed Codex rollout', error);
-    }
-    return;
-  }
   const fd = openSession(filePath);
   if (fd === null) return;
   try {
@@ -370,14 +364,26 @@ function codexUsageSnapshot(info: Row): RolloutUsageSnapshot | null {
 }
 
 export function readCodexRolloutUsage(filePath: string): RolloutUsageSnapshot | null {
+  function snapshot(line: string) {
+    if (!line.includes('total_token_usage')) return null;
+    const row = decode(line);
+    const payload = object(row.payload);
+    return row.type === 'event_msg' && payload.type === 'token_count' ? codexUsageSnapshot(object(payload.info)) : null;
+  }
+  if (filePath.endsWith('.zst')) {
+    let last: RolloutUsageSnapshot | null = null;
+    try {
+      for (const line of zstdLines(filePath, undefined, CODEX_TRANSCRIPT_LIMIT)) last = snapshot(line) ?? last;
+      return last;
+    } catch (error) {
+      console.warn('Cannot read compressed Codex rollout', error);
+      return null;
+    }
+  }
   for (const { lines } of codexTailWindows(filePath)) {
     for (let i = lines.length - 1; i >= 0; i--) {
-      if (!lines[i].includes('total_token_usage')) continue;
-      const row = decode(lines[i]);
-      const payload = object(row.payload);
-      if (row.type !== 'event_msg' || payload.type !== 'token_count') continue;
-      const snapshot = codexUsageSnapshot(object(payload.info));
-      if (snapshot) return snapshot;
+      const result = snapshot(lines[i]);
+      if (result) return result;
     }
   }
   return null;
@@ -409,7 +415,8 @@ export function readCodexForkBaseline(
 }
 
 export function readCodexLastCompletedTurnId(filePath: string): string | null {
-  for (const { lines, start } of codexTailWindows(filePath)) {
+  const windows = filePath.endsWith('.zst') ? [{ lines: zstdLines(filePath), start: 0 }] : codexTailWindows(filePath);
+  for (const { lines, start } of windows) {
     const records = codexRecords(true);
     let last: string | undefined;
     let inTurn = !start;
@@ -882,18 +889,92 @@ export function openSession(path: string): number | null {
   }
 }
 
-export function* jsonlLines(path: string, maxBytes?: number): Generator<string> {
-  if (maxBytes !== undefined) {
-    if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) throw new Error('Invalid JSONL prefix byte limit');
-    if (path.endsWith('.zst')) {
-      const buf = Buffer.from(readTranscriptText(path), 'utf8');
-      if (maxBytes > buf.length) throw new Error('JSONL prefix exceeds file size');
-      if (maxBytes > 0 && maxBytes < buf.length && buf[maxBytes - 1] !== 0x0a) {
-        throw new Error('JSONL prefix does not end at a line boundary');
-      }
-      yield* buf.subarray(0, maxBytes).toString('utf8').split('\n');
-      return;
+const CODEX_TRANSCRIPT_LIMIT = 128 * 1024 * 1024;
+
+// The planner is synchronous. Hand off one decoded chunk at a time with backpressure.
+// The shared length is zero while empty, positive for data, -1 for EOF or lower for an error.
+async function streamZstd(path: string, shared: SharedArrayBuffer) {
+  const length = new Int32Array(shared, 0, 1);
+  const bytes = Buffer.from(shared, 4);
+  function publish(size: number) {
+    Atomics.store(length, 0, size);
+    Atomics.notify(length, 0);
+  }
+  try {
+    const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    try {
+      const size = fstatSync(fd).size;
+      let start = 0;
+      do {
+        const decoder = createZstdDecompress({ chunkSize: bytes.length });
+        const input = createReadStream(path, { fd, autoClose: false, start });
+        input.on('error', error => decoder.destroy(error));
+        decoder.on('data', (chunk: Buffer) => {
+          bytes.set(chunk);
+          publish(chunk.length);
+          Atomics.wait(length, 0, chunk.length);
+        });
+        input.pipe(decoder);
+        await once(decoder, 'end');
+        // Older Node versions can stop at the first frame.
+        if (!decoder.bytesWritten) throw new Error('No Zstd input consumed');
+        start += decoder.bytesWritten;
+      } while (start < size);
+    } finally {
+      closeSync(fd);
     }
+    publish(-1);
+  } catch (error) {
+    publish(-1 - bytes.write(error instanceof Error ? error.message : String(error)));
+  }
+}
+
+if (workerData?.trifoldZstd) void streamZstd(workerData.trifoldZstd, workerData.shared);
+
+function* zstdLines(path: string, prefix?: number, limit = Infinity) {
+  const shared = new SharedArrayBuffer(4 + 64 * 1024);
+  const length = new Int32Array(shared, 0, 1);
+  const bytes = Buffer.from(shared, 4);
+  const worker = new Worker(new URL(import.meta.url), { workerData: { trifoldZstd: path, shared }, execArgv: [] });
+  worker.on('error', error => console.warn('Zstd decoder worker failed', error));
+  const decoder = new TextDecoder();
+  let pending = '';
+  let total = 0;
+  try {
+    for (;;) {
+      if (Atomics.wait(length, 0, 0, 30000) === 'timed-out') throw new Error('Zstd decoder timed out');
+      const size = Atomics.load(length, 0);
+      if (size === -1) break;
+      if (size < 0) throw new Error('Cannot decode Zstd rollout: ' + bytes.toString('utf8', 0, -1 - size));
+      const take = prefix === undefined ? size : Math.min(size, prefix - total);
+      total += take;
+      if (total > limit) throw new Error('Codex rollout exceeds 128 MiB');
+      const atBoundary = total === 0 || bytes[take - 1] === 0x0a;
+      if (take < size && !atBoundary) throw new Error('JSONL prefix does not end at a line boundary');
+      const lines = decoder.decode(bytes.subarray(0, take), { stream: true }).split(/\n+/);
+      lines[0] = pending + lines[0];
+      pending = lines.pop()!;
+      // A missing newline must not turn a streamed scan into a whole-file allocation.
+      if (pending.length > 64 * 1024 * 1024 && limit === Infinity) throw new Error('Codex JSONL record exceeds 64 Mi characters');
+      yield* lines;
+      if (total === prefix && atBoundary) break;
+      Atomics.store(length, 0, 0);
+      Atomics.notify(length, 0);
+    }
+    if (prefix !== undefined && total < prefix) throw new Error('JSONL prefix exceeds file size');
+    yield pending + decoder.decode();
+  } finally {
+    void worker.terminate();
+  }
+}
+
+export function* jsonlLines(path: string, maxBytes?: number): Generator<string> {
+  if (maxBytes !== undefined && (!Number.isSafeInteger(maxBytes) || maxBytes < 0)) {
+    throw new Error('Invalid JSONL prefix byte limit');
+  }
+  if (path.endsWith('.zst')) {
+    yield* zstdLines(path, maxBytes);
+    return;
   }
   const fd = openSession(path);
   if (fd === null) {
@@ -952,11 +1033,10 @@ export function* codexRolloutLines(
   try { canonical = realpathSync(path); } catch { /* Missing file is handled below. */ }
   if (seen.has(canonical)) throw new Error('Cycle in Codex history_base');
   seen.add(canonical);
+  const iter = path.endsWith('.zst') && opts.strictBase === false
+    ? zstdLines(path, opts.maxBytes, CODEX_TRANSCRIPT_LIMIT)
+    : jsonlLines(path, opts.maxBytes);
   try {
-    const source: Iterable<string> = path.endsWith('.zst') && opts.maxBytes === undefined
-      ? readTranscriptText(path).split('\n')
-      : jsonlLines(path, opts.maxBytes);
-    const iter = source[Symbol.iterator]();
     let firstLine: string | undefined;
     for (;;) {
       const step = iter.next();
@@ -1008,12 +1088,9 @@ export function* codexRolloutLines(
     } else {
       yield firstLine;
     }
-    for (;;) {
-      const step = iter.next();
-      if (step.done) break;
-      yield step.value;
-    }
+    yield* iter;
   } finally {
+    iter.return(undefined);
     seen.delete(canonical);
   }
 }
@@ -1024,7 +1101,7 @@ function readTranscriptText(filePath: string): string {
     const raw = readFileSync(fd);
     if (filePath.endsWith('.zstd')) return decodeZstdTranscript(raw, 64 * 1024 * 1024);
     return filePath.endsWith('.zst')
-      ? decodeZstdTranscript(raw, 128 * 1024 * 1024)
+      ? decodeZstdTranscript(raw, CODEX_TRANSCRIPT_LIMIT)
       : raw.toString('utf8');
   } finally {
     closeSync(fd);
