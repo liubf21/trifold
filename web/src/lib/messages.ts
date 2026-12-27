@@ -582,6 +582,7 @@ export const english = {
   '关闭': 'Close',
   '当前结论': 'Current result',
   'L0 · 当前结论': 'L0 · Current result',
+  '最后一次回复': 'Final reply',
   '{0} 的探索点': 'Points in {0}',
   '拖动调整宽度，双击恢复默认': 'Drag to change the width, double-click to reset',
   '调整侧边栏宽度': 'Resize the sidebar',

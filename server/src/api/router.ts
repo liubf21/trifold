@@ -13,7 +13,7 @@ import type {
   MoveTaskInput, UpdateGoalInput, UpdatePointInput, UpdateTaskInput,
 } from '../../../shared/interfaces.ts';
 import {
-  ATTACHMENT_NAME, IMAGE_FORMATS, MAX_IMAGE_BYTES, AUTO_SPAWNS, CONCURRENCY, EFFORT_LEVELS, HARNESSES, isAutoSpawnLimit, isBulkEffort, isConcurrencyLimit, isHarness, isReasoningEffort, isStaleCode, PERMISSION_MODES, POINT_STATUSES, REASONING_EFFORTS, SESSION_EVENT_KINDS,
+  ATTACHMENT_NAME, COMMIT_GRAPH_OP_TITLE, IMAGE_FORMATS, MAX_IMAGE_BYTES, AUTO_SPAWNS, CONCURRENCY, EFFORT_LEVELS, HARNESSES, isAutoSpawnLimit, isBulkEffort, isConcurrencyLimit, isHarness, isReasoningEffort, isStaleCode, PERMISSION_MODES, POINT_STATUSES, REASONING_EFFORTS, SESSION_EVENT_KINDS,
   type Edge, type GraphPatchOp, type Point, type PointConclusion, type PreviousPlan, type PointQuestion, type GoalRemoteConfig, type HarnessKind, type OrganizedGoalDraft, type PointStatus, type ReasoningEffort,
   type Run, type SessionEvent, type SessionEventKind, type SshHostEntry, type SshTestResult, type StaleCode,
 } from '../../../shared/types.ts';
@@ -2200,7 +2200,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           });
           if (!committed) return sendError(res, 409, 'Active run is missing or no longer matches commit');
           const { point: updated, staledPointIds, run } = committed;
-          publishGraphOp(run, { title: 'Agent 提交节点结论 (commit)', text: summary }, now);
+          publishGraphOp(run, { title: COMMIT_GRAPH_OP_TITLE, text: summary }, now);
           eventBus.publish({ type: 'graph.changed', goalId: existing.goalId, pointId });
           if (updated.status === 'done') void runner.maybeAutoAdvance(updated.goalId);
           sendJson(res, 200, { point: updated, staledPointIds });

@@ -344,6 +344,9 @@ export const SESSION_EVENT_KINDS = [
 
 export type SessionEventKind = (typeof SESSION_EVENT_KINDS)[number];
 
+/** Canonical graph_op title emitted by POST /api/points/:id/agent/commit. */
+export const COMMIT_GRAPH_OP_TITLE = 'Agent 提交节点结论 (commit)';
+
 export interface SessionEvent {
   index: number;
   nativeId?: string;
