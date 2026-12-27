@@ -324,9 +324,11 @@ export function resolveGraphFold(
     const lane = taskFoldSummaries.get(point.taskId);
     if (lane) addPoint(lane, point);
     if (!collapsed.has(id) || !visiblePointIds.has(id)) continue;
-    const descendants = walk([id], children);
+    // Stop at visible descendants so an upstream fold never claims nodes already hidden behind a visible downstream fold.
+    const seeds = [...(children.get(id) ?? [])].filter(next => !visiblePointIds.has(next));
+    if (!seeds.length) continue;
+    const descendants = walk(seeds, children, visiblePointIds);
     for (const child of descendants) if (visiblePointIds.has(child)) descendants.delete(child);
-    if (!descendants.size) continue;
     hiddenByNode.set(id, descendants);
     const summary = emptySummary();
     for (const child of descendants) addPoint(summary, byId.get(child)!);

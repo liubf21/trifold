@@ -11,7 +11,7 @@ import { planPointContext } from '../server/src/core/context-compiler.ts';
 import { TrifoldEventBus } from '../server/src/core/events.ts';
 import { TrifoldStore } from '../server/src/core/store.ts';
 import { parseDshModels } from '../server/src/harnesses/detect.ts';
-import { HarnessRunner, nativeSessionPoints } from '../server/src/harnesses/runner.ts';
+import { HarnessRunner, nativeSessionKey, nativeSessionPoints } from '../server/src/harnesses/runner.ts';
 import { parseNativeTranscript } from '../server/src/harnesses/parsers.ts';
 import { getHarnessShortName } from '../web/src/lib/layout.ts';
 
@@ -300,7 +300,40 @@ emit({type:'final', sessionId, reason:{kind:'completed'}, text:'Part 1\\nPart 2'
 `);
   assert.equal(multiBlock.run.status, 'done', multiBlock.run.error ?? '');
   assert.deepEqual(multiBlock.messages, ['Progress', 'Part 1\n', 'Part 2']);
-  assert.equal(multiBlock.point.conclusion?.summary, 'Part 1\nPart 2');
+  assert.equal(multiBlock.point.status, 'needs_human');
+  assert.equal(multiBlock.point.pendingQuestion?.unconfirmedReply, 'Part 1\nPart 2');
+
+  const truncatedBeforeTool = await runStub(`
+emit({type:'text', text:'Checking', truncated:true});
+emit({type:'tool_call', callId:'1', tool:'bash', input:{}});
+emit({type:'tool_result', callId:'1', status:'completed', result:'ok'});
+emit({type:'final', sessionId, reason:{kind:'completed'}, text:'Checking the full report.'});
+`);
+  assert.equal(truncatedBeforeTool.point.status, 'needs_human');
+  assert.equal(truncatedBeforeTool.point.pendingQuestion?.unconfirmedReply, 'Checking the full report.');
+
+  // One shortened block makes the whole turn incomplete, whatever follows it.
+  const truncatedFirstBlock = await runStub(`
+emit({type:'text', text:'Checking', truncated:true});
+emit({type:'text', text:'Please wait.'});
+emit({type:'tool_call', callId:'1', tool:'bash', input:{}});
+emit({type:'tool_result', callId:'1', status:'completed', result:'ok'});
+emit({type:'final', sessionId, reason:{kind:'completed'}, text:'Checking the report.\\nPlease wait.'});
+`);
+  assert.equal(truncatedFirstBlock.point.status, 'needs_human');
+  assert.equal(truncatedFirstBlock.point.pendingQuestion?.unconfirmedReply, 'Checking the report.\nPlease wait.');
+
+  // The next turn starts clean.
+  const truncatedEarlierTurn = await runStub(`
+emit({type:'text', text:'Checking', truncated:true});
+emit({type:'tool_call', callId:'1', tool:'bash', input:{}});
+emit({type:'tool_result', callId:'1', status:'completed', result:'ok'});
+emit({type:'text', text:'Reading.'});
+emit({type:'tool_call', callId:'2', tool:'bash', input:{}});
+emit({type:'tool_result', callId:'2', status:'completed', result:'ok'});
+emit({type:'final', sessionId, reason:{kind:'completed'}, text:'Approved.'});
+`);
+  assert.deepEqual([truncatedEarlierTurn.point.status, truncatedEarlierTurn.point.conclusion?.summary], ['done', 'Approved.']);
 
   // Repeated identical non-final text across a tool call is preserved while final is still deduplicated.
   const repeat = await runStub(`
@@ -482,8 +515,8 @@ test('DSH imports top-level v0-v4 transcripts and binds nativeSessionId only for
 
   // Non-resumable DSH imports still register as already imported and deduplicate in batch commits.
   const tracked = nativeSessionPoints(store, goal.id);
-  assert.equal(tracked.get('session-preset'), presetImported.point.id);
-  assert.equal(tracked.get('session-legacy'), legacyImported.point.id);
+  assert.deepEqual(tracked.get(nativeSessionKey({ harness: 'dsh', sessionId: 'session-preset' })), { headPointId: presetImported.point.id, tailPointId: presetImported.point.id });
+  assert.deepEqual(tracked.get(nativeSessionKey({ harness: 'dsh', sessionId: 'session-legacy' })), { headPointId: legacyImported.point.id, tailPointId: legacyImported.point.id });
   const dedup = await runner.commitOrganizedGoals({
     sessions: [
       { harness: 'dsh', sessionId: 'session-preset', path: presetPath },

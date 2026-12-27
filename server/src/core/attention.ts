@@ -65,7 +65,7 @@ export function assessGoal(
       // Set when earlier work changed after the person had decided.
       previousAnswer: p.pendingQuestion?.answer ?? null, askedAgain: p.pendingQuestion?.answeredAt ? p.staleReason : null,
       // A worker that asked mid-run continues with the answer. A gate without runs only records it.
-      rerunsAfterAnswer: runs(p).length > 0,
+      rerunsAfterAnswer: p.pendingQuestion?.unconfirmedReply ? null : runs(p).length > 0,
     })),
     failed: failed.map(p => ({ ...brief(p), error: clip(runs(p)[0]?.error) })),
     running: running.map(p => ({

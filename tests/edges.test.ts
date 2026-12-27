@@ -416,6 +416,55 @@ test('forward proxies use visible ports, clear unrelated cards and keep horizont
   assert.deepEqual(computeFocusLineage('a', edges, []).downstreamBlastIds, new Set(['x', 'y', 'z', 'q']));
 });
 
+test('same-Task folded branch projects a dashed proxy edge into a visible join, without inventing sibling proxies', () => {
+  const task = { id: 't', title: 'T', position: 0 } as unknown as Task;
+  const pt = (id: string, i: number) => ({ id, taskId: 't', title: id, status: 'pending', createdAt: String(i).padStart(2, '0') }) as unknown as Point;
+  const link = (from: string, to: string) => ({ id: `${from}>${to}`, fromPointId: from, toPointId: to }) as unknown as Edge;
+
+  // Chain 1: r -> a (folded, hides b and b2) -> b/b2 -> m -> d; Chain 2: x -> m -> d (open, keeps m visible).
+  const points = [pt('r', 0), pt('a', 1), pt('b', 2), pt('b2', 3), pt('x', 4), pt('m', 5), pt('d', 6)];
+  const edges = [link('r', 'a'), link('a', 'b'), link('b', 'm'), link('a', 'b2'), link('b2', 'm'), link('x', 'm'), link('m', 'd')];
+  const reads = [{ id: 'read', callerPointId: 'm', targetPointId: 'a', level: 'card' as const, createdAt: '' }];
+  const draw = (collapsedPointIds: string[], extraEdges: Edge[] = []) => {
+    const allEdges = [...edges, ...extraEdges];
+    const fold = resolveGraphFold([task], points, allEdges, [], { ...expandAll(), collapsedPointIds }, 'expanded');
+    return computeGraphLayout([task], points, allEdges, reads, new Map(), fold);
+  };
+
+  const oneFolded = draw(['a']);
+  const proxies = oneFolded.edges.filter(e => e.proxyFor);
+  assert.equal(proxies.length, 1, 'multiple hidden paths between a and m deduplicate to one proxy');
+  const [proxy] = proxies;
+  assert.deepEqual([proxy!.edge.fromPointId, proxy!.edge.toPointId], ['a', 'm']);
+  assert.equal(proxy!.proxyFor?.fromPointId, 'b');
+  assert.equal(proxy!.proxyFor?.toPointId, 'm');
+  assert.equal(proxy!.crossTaskReturn, undefined);
+  assert.equal(proxy!.crossReadCount, 0);
+  assert.equal(oneFolded.unlinkedCrossReadArcs.length, 1, 'a same-Task proxy does not absorb an unlinked read');
+  assert.ok(oneFolded.nodesById.get('m')!.col > oneFolded.nodesById.get('a')!.col, 'visible join stays strictly right of folded upstream');
+  for (const p of along(proxy!.path)) {
+    assert.ok(!oneFolded.nodes.some(n => n.point.id !== 'a' && n.point.id !== 'm'
+      && p.x > n.x && p.x < n.x + n.width && p.y > n.y && p.y < n.y + n.height), 'same-Task proxy passes behind a card');
+  }
+  assert.deepEqual(computeFocusLineage('a', oneFolded.edges, []).downstreamBlastIds, new Set(['m', 'd']));
+  assert.ok(computeFocusLineage('m', oneFolded.edges, []).upstreamIds.has('a'));
+
+  // A direct real edge a -> m takes precedence over the hidden proxy b -> m.
+  const withDirect = draw(['a'], [link('a', 'm')]);
+  assert.equal(withDirect.edges.filter(e => e.edge.fromPointId === 'a' && e.edge.toPointId === 'm').length, 1);
+  assert.equal(withDirect.edges.find(e => e.edge.fromPointId === 'a' && e.edge.toPointId === 'm')?.proxyFor, undefined);
+
+  // A cycle back to the folded representative never emits a self-loop proxy.
+  const withCycle = draw(['a'], [link('b', 'a')]);
+  assert.equal(withCycle.edges.some(e => e.edge.fromPointId === e.edge.toPointId), false);
+
+  // When both chains are folded so m itself is hidden, no bogus proxy edge is invented between a and x.
+  const bothFolded = draw(['a', 'x']);
+  assert.equal(bothFolded.edges.some(e => e.proxyFor), false, 'folding both converging chains must not link sibling roots');
+  assert.equal(bothFolded.edges.some(e => e.edge.fromPointId === 'a' && e.edge.toPointId === 'x'), false);
+  assert.equal(bothFolded.edges.some(e => e.edge.fromPointId === 'x' && e.edge.toPointId === 'a'), false);
+});
+
 test('unassigned Points keep their full lane counts while a stale Task fold cannot hide them', () => {
   const points = ['a', 'b'].map(id => ({ id, createdAt: id, taskId: 'missing', status: id === 'a' ? 'pending' : 'done' }) as Point);
   const edges = [{ id: 'a>b', fromPointId: 'a', toPointId: 'b' } as Edge];

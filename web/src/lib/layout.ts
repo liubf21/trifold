@@ -549,13 +549,35 @@ export function computeGraphLayout(
       bucketKeyByPointId.set(p.id, bucket.taskId);
     }
   }
+  const representatives = foldProjection?.hiddenRepresentativeByPointId;
+  const proxyPairs = new Set<string>();
+  const projectedEdges: { edge: Edge; proxyFor?: Edge }[] = [];
   const inLaneEdgesByBucket = new Map<string, Edge[]>();
-  for (const e of uniqueEdges) {
-    const fromBucket = bucketKeyByPointId.get(e.fromPointId);
-    if (!fromBucket || fromBucket !== bucketKeyByPointId.get(e.toPointId)) continue;
-    const list = inLaneEdgesByBucket.get(fromBucket);
-    if (list) list.push(e);
-    else inLaneEdgesByBucket.set(fromBucket, [e]);
+  for (const original of uniqueEdges) {
+    const fromPointId = representatives?.get(original.fromPointId) ?? original.fromPointId;
+    const toPointId = representatives?.get(original.toPointId) ?? original.toPointId;
+    const fromBucket = bucketKeyByPointId.get(fromPointId);
+    const toBucket = bucketKeyByPointId.get(toPointId);
+    if (!fromBucket || !toBucket) continue;
+    const sameBucket = fromBucket === toBucket;
+    const proxied = fromPointId !== original.fromPointId || toPointId !== original.toPointId;
+    if (proxied) {
+      const toProxied = toPointId !== original.toPointId;
+      const pair = `${fromPointId}=>${toPointId}`;
+      // Within a Task, project only hidden inputs feeding a visible join; never project into a folded target.
+      // A real link always wins. Keep proxies out of seenEdgePairs: they cannot turn a read into a linked one.
+      if (fromPointId === toPointId || (sameBucket && toProxied) || seenEdgePairs.has(pair) || proxyPairs.has(pair)) {
+        continue;
+      }
+      proxyPairs.add(pair);
+    }
+    const edge = proxied ? { ...original, fromPointId, toPointId } : original;
+    projectedEdges.push({ edge, proxyFor: proxied ? original : undefined });
+    if (sameBucket) {
+      const list = inLaneEdgesByBucket.get(fromBucket);
+      if (list) list.push(edge);
+      else inLaneEdgesByBucket.set(fromBucket, [edge]);
+    }
   }
 
   // Compute each Task's columns and rows independently on a strict integer grid.
@@ -750,24 +772,13 @@ export function computeGraphLayout(
 
   // ONE crisp structural edge per linked (fromPointId, toPointId) pair
   const layoutEdges: LayoutEdge[] = [];
-  const representatives = foldProjection?.hiddenRepresentativeByPointId;
-  const proxyPairs = new Set<string>();
-  const links = uniqueEdges.flatMap(original => {
-    const fromPointId = representatives?.get(original.fromPointId) ?? original.fromPointId;
-    const toPointId = representatives?.get(original.toPointId) ?? original.toPointId;
-    const from = nodesById.get(fromPointId);
-    const to = nodesById.get(toPointId);
-    if (!from || !to) return [];
-    const proxied = fromPointId !== original.fromPointId || toPointId !== original.toPointId;
-    if (proxied) {
-      const pair = `${fromPointId}=>${toPointId}`;
-      // A real link always wins. Keep proxies out of seenEdgePairs: they cannot turn a read into a linked one.
-      if (from.taskId === to.taskId || seenEdgePairs.has(pair) || proxyPairs.has(pair)) return [];
-      proxyPairs.add(pair);
-    }
-    const edge = proxied ? { ...original, fromPointId, toPointId } : original;
-    return [{ id: edge.id, edge, from, to, proxyFor: proxied ? original : undefined }];
-  });
+  const links = projectedEdges.map(({ edge, proxyFor }) => ({
+    id: edge.id,
+    edge,
+    from: nodesById.get(edge.fromPointId)!,
+    to: nodesById.get(edge.toPointId)!,
+    proxyFor,
+  }));
   const badgedNodeIds = new Set<string>(archivedInputs.keys());
   for (const { from, to } of links) {
     if (from.taskId !== to.taskId && to.col <= from.col) {

@@ -11,7 +11,7 @@ import { delimiter, join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 import { zstdCompressSync } from 'node:zlib';
-import { HARNESSES } from '../shared/types.ts';
+import { COMMIT_GRAPH_OP_TITLE, HARNESSES } from '../shared/types.ts';
 import { ensureStarterGoal } from '../server/src/api/seed.ts';
 import { startServer } from '../server/src/index.ts';
 
@@ -93,6 +93,12 @@ function seedNativeSessions(home) {
       { type: 'session_meta', payload: { id, cwd: project === 'risk' ? join(home, 'workspace/risk') : '/workspace/' + project } },
       { type: 'event_msg', payload: { type: 'user_message', message } },
       { type: 'event_msg', payload: { type: 'agent_message', message: 'Completed ' + id } },
+      ...(id === 'alpha-design' ? [
+        { type: 'event_msg', payload: { type: 'task_complete', turn_id: 'design-start' } },
+        { type: 'event_msg', payload: { type: 'user_message', message: 'Refine alpha design' } },
+        { type: 'event_msg', payload: { type: 'agent_message', message: 'Refined' } },
+        { type: 'event_msg', payload: { type: 'task_complete', turn_id: 'design-end' } },
+      ] : []),
     ].map(row => JSON.stringify(row)).join('\n'));
   }
 }
@@ -180,6 +186,53 @@ function seed({ store, eventBus }, home) {
     store.updatePoint(step.id, {
       status: 'needs_human',
       pendingQuestion: { question: 'Proceed?', options: ['Approve'], askedAt: now, runId: prior.id },
+    });
+  }
+  let commitFinalPointId = null;
+  if (requested.has('commit final reply')) {
+    const commitGoal = store.createGoal({ title: 'Commit reply check', cwd });
+    const commitStep = store.createPoint({
+      goalId: commitGoal.id, taskId: task(commitGoal, 'Delivery').id,
+      title: 'Deploy with structured commit', prompt: 'Deploy service and report verification.', harness: 'agy',
+    }).point;
+    commitFinalPointId = commitStep.id;
+    const commitRun = run(commitStep, 'fixture-commit-reply');
+    const commitSummary = 'Compact commit summary for downstream L0 card.';
+    const commitAt = new Date(Date.parse(commitRun.startedAt) + 50).toISOString();
+    const endedAt = new Date(Date.parse(commitRun.startedAt) + 100).toISOString();
+    const fullReply = [
+      'Full post-commit deployment report opening paragraph.',
+      '',
+      'Detail block: ' + 'verified-section-entry '.repeat(240),
+      '',
+      'Final verified marker: COMMIT_REPLY_TAIL_COMPLETE_5200',
+    ].join('\n');
+    eventBus.appendSessionEvent(commitRun.eventsPath, {
+      timestamp: commitRun.startedAt, kind: 'message', status: 'ok', title: 'Antigravity',
+      text: 'PRE_COMMIT_INTERMEDIATE_CHATTER',
+    });
+    eventBus.appendSessionEvent(commitRun.eventsPath, {
+      timestamp: commitAt, kind: 'graph_op', status: 'ok', title: COMMIT_GRAPH_OP_TITLE,
+      text: commitSummary,
+    });
+    eventBus.appendSessionEvent(commitRun.eventsPath, {
+      timestamp: endedAt, kind: 'message', status: 'ok', title: 'Antigravity',
+      text: fullReply,
+    });
+    store.updateRun(commitRun.id, { status: 'done', endedAt });
+    // Start as stale so earlier global-inbox recent-completion counts stay untouched; the scenario promotes it to done.
+    store.updatePointRuntime(commitStep.id, {
+      status: 'stale',
+      staleReason: 'Waiting for scenario check',
+      lastRunId: commitRun.id,
+      nativeSessionId: commitRun.nativeSessionId,
+      conclusion: {
+        summary: commitSummary,
+        artifacts: ['src/risk.rs'],
+        highlights: ['Verified rollout'],
+        updatedAt: commitAt,
+        source: 'agent_commit',
+      },
     });
   }
   // A worker's question can be answered even while an input is unfinished.
@@ -275,6 +328,7 @@ function seed({ store, eventBus }, home) {
   });
   return {
     target, archive, destination, rich, spawned, interrupted, failed, stale, blocked, gate, session, research, delivery, outsideArchive,
+    commitFinalPointId,
     // The last three Points of the first Task, for splitting it.
     tail: store.listPoints(main.id).filter(p => p.taskId === research.id).slice(-3),
     questionId: store.getGoalGraphSnapshot(main.id, []).points.find(p => p.id === gate.id).questionId,
@@ -603,7 +657,13 @@ function createPageChecks(fixture, width, height) {
     }
   }
   const cards = () => all('.tf-node-card').length;
-  const settled = () => Promise.all($('.tf-canvas-viewport > div').getAnimations().map(a => a.finished));
+  const settled = async () => {
+    for (let i = 0; i < 10; i++) {
+      const running = $('.tf-canvas-viewport > div')?.getAnimations() ?? [];
+      if (!running.length) break;
+      await Promise.allSettled(running.map(a => a.finished));
+    }
+  };
   async function reachable(el) {
     el.scrollIntoView({ block: 'center', inline: 'nearest' });
     await frame();
@@ -2638,6 +2698,7 @@ function createPageChecks(fixture, width, height) {
     let live = false;
     let releaseAnswer = null;
     let reviewed;
+    let outdatedReply = false;
     let savedPrompt;
     let mockAutoAdvance;
     const goalUrl = '/api/goals/' + fixture.session.goalId;
@@ -2679,7 +2740,7 @@ function createPageChecks(fixture, width, height) {
         await new Promise(resolve => { releaseAnswer = resolve; });
         live = false;
       }
-      return Response.json({ point: reviewed ?? { status: 'done' }, staledPointIds: [] });
+      return Response.json({ point: reviewed ?? { status: 'done' }, staledPointIds: [], ...(outdatedReply && { replyOutdated: true }) });
     };
     try {
       setVal($('#drawer-prompt'), 'Unsaved changes');
@@ -2766,6 +2827,22 @@ function createPageChecks(fixture, width, height) {
       setVal($('.tf-drawer form textarea'), '');
       await click('.tf-drawer form button', '保存结论');
       await wait(() => !$('.tf-drawer form') && !$('.tf-saved-decision'), 'clear confirmation after removing conclusion');
+
+      // A reply confirmation has two actions. Neither should submit the other one's default.
+      const options = ['Use this text as the result', 'Continue and finish with a final reply'];
+      Object.assign(reviewed, { status: 'needs_human', questionId: 'q_reply',
+        pendingQuestion: { runId: reviewed.lastRunId, askedAt: answeredAt, question: 'Review', options, unconfirmedReply: 'Draft text' } });
+      await fetch('/api/points/' + fixture.gate.id, { method: 'PATCH', body: JSON.stringify({ title: fixture.gate.title }) });
+      const actions = '.tf-drawer .tf-decision-footer button';
+      await audit('reply confirmation', () => !!find('.tf-decision-question', 'Draft text') && all(actions).length === 2);
+      for (const [i, label] of ['采用这段文字', '继续执行并给出最终回复'].entries()) {
+        const before = requests.length;
+        outdatedReply = i === 0;
+        await click(actions, label);
+        await wait(() => requests.length > before && !$(actions + ':disabled'), label);
+        if (outdatedReply) await wait(() => find('.tf-toast', '这段文字已过时，未采用'), 'say that the outdated text was not used');
+        check(requests[before].answer === options[i] && requests[before].rerunPoint === Boolean(i), 'wrong confirmation action');
+      }
     } finally { Object.assign(window, { fetch, confirm }); }
     // Refresh the real gate after showing the mocked answer.
     await fetch('/api/points/' + fixture.gate.id, { method: 'PATCH', body: JSON.stringify({ title: fixture.gate.title }) });
@@ -5145,8 +5222,9 @@ function createPageChecks(fixture, width, height) {
     alpha.dispatchEvent(new Event('input', { bubbles: true }));
     await audit('renamed preview', () => titles().some(input => input.value === renamed));
     const first = titles()[0].value;
-    const expected = first === renamed ? ['Design the alpha pipeline', 'Verify the alpha pipeline'] : ['Review beta'];
-    await click('.tf-import-footer button', '确认创建 2 个 Goal（共 3 个点）');
+    const expected = first === renamed
+      ? ['Design the alpha pipeline', 'Refine alpha design', 'Verify the alpha pipeline'] : ['Review beta'];
+    await click('.tf-import-footer button', '确认创建 2 个 Goal（共 4 个点）');
     await audit('imported canvas', () => !$(modal) && cards() === expected.length &&
       expected.every(title => find('.tf-node-card[data-status="done"]', title)));
     await openSidebar();
@@ -5275,8 +5353,15 @@ function createPageChecks(fixture, width, height) {
       await remove('Review beta');
       await audit('pruned group', () => all('.tf-import-card').length === 2);
       await click('.tf-import-preview button', 'Append to current goal');
+      const split = '.tf-import-preview [role="radio"]';
       await audit('duplicate-only task skipped', () => all('.tf-import-card').length === 1 &&
-        !find('.tf-import-assignment', 'Previously imported simulation') && $(submit).innerText.includes('New points: 2'));
+        !find('.tf-import-assignment', 'Previously imported simulation') && $(submit).innerText.includes('New points: 3'));
+      check(visible(find('.tf-import-turns', '2 turns')) && !!find(split + '[aria-checked="true"]', 'Split by turns'),
+        'the default import must show both queries');
+      await click(split, 'Single snapshot');
+      await audit('snapshot count', () => $(submit).innerText.includes('New points: 2'));
+      await click(split, 'Split by turns');
+      await audit('chain count', () => $(submit).innerText.includes('New points: 3'));
       await click('.tf-import-back button', 'Back');
       await wait(() => find('.tf-import-footer', 'Sessions selected: 3'), 'selection after removal');
       await select('beta');
@@ -5291,7 +5376,7 @@ function createPageChecks(fixture, width, height) {
       await click('.tf-import-preview button', 'Append to current goal');
       await click(submit, 'Append');
       await wait(() => find('.tf-import-error', 'Fixture conflict'), 'commit failure');
-      check($(task).value === 'Edited history' && body.sessions.length === 3 &&
+      check($(task).value === 'Edited history' && body.sessions.length === 3 && body.granularity === 'turns' &&
         !body.sessions.some(s => s.sessionId === 'alpha-test') &&
         body.goals.every(g => g.targetGoalId === before.goal.id) && !JSON.stringify(body.goals).includes('alpha-test'),
         'draft lost on error, invalid target or removed session submitted');
@@ -5300,15 +5385,23 @@ function createPageChecks(fixture, width, height) {
       const after = await graph();
       const added = after.points.filter(p => !before.points.some(old => old.id === p.id));
       const follow = added.find(p => p.title === 'Keep');
-      const design = added.find(p => p.nativeSessionId === 'alpha-design');
+      const design = added.find(p => p.nativeAnchorId === 'design-start');
+      const tail = added.find(p => p.nativeAnchorId === 'design-end');
       const existingSim = before.points.find(p => p.nativeSessionId === 'fixture-simulation');
-      check(plans === 2 && added.length === 3 && added.some(p => p.nativeSessionId === 'beta-review') &&
-        follow?.status === 'pending' && after.edges.some(e => e.fromPointId === design?.id && e.toPointId === follow.id) &&
+      check(plans === 2 && added.length === 4 && added.some(p => p.nativeSessionId === 'beta-review') &&
+        after.edges.some(e => e.fromPointId === design?.id && e.toPointId === tail?.id) &&
+        follow?.status === 'pending' && after.edges.some(e => e.fromPointId === tail?.id && e.toPointId === follow.id) &&
         after.edges.some(e => e.fromPointId === existingSim?.id && e.toPointId === design?.id) &&
         !after.edges.some(e => e.fromPointId === design?.id && e.toPointId === existingSim?.id) &&
         after.tasks.some(t => t.id === design?.taskId && t.title === 'Edited history') &&
         after.goal.description === before.goal.description && after.goal.cwd === before.goal.cwd,
         'unexpected recovered session, duplicate edge, follow-up, task or goal metadata');
+      await click('.tf-node-card', 'Refine alpha design');
+      await audit('anchor fork preview', () => !!find('.tf-context-head', 'Anchor fork') &&
+        !!find('.tf-context-anchor', 'design-start') && !!find('.tf-context-anchor', '[BRANCH NOTICE]'));
+      choose('.tf-language', 'zh-CN');
+      await audit('锚点热分叉', () => !!find('.tf-context-head', '锚点热分叉'));
+      await closeDrawer();
     } finally {
       window.fetch = original;
       choose('.tf-language', 'zh-CN');
@@ -5316,6 +5409,7 @@ function createPageChecks(fixture, width, height) {
   });
   scenarios.set('continuous single import', async () => {
     await goal('Weekly update');
+    await switchTheme('dark');
     await openSidebar();
     await click(nav + ' button', '导入原生 Session');
     await closeSidebar();
@@ -5323,6 +5417,9 @@ function createPageChecks(fixture, width, height) {
     await click('.tf-import-filters input[type="checkbox"]');
     const search = '.tf-import-search input';
     setVal($(search), 'alpha');
+    await audit('dark query chain', () => visible(find('.tf-import-turns', '2 轮')) &&
+      !!find('.tf-import [role="radio"][aria-checked="true"]', '按轮次拆点'));
+    await click('.tf-import [role="radio"]', '单节点快照');
     for (const remaining of [1, 0]) {
       await click('.tf-import-row button:enabled', '导入');
       await audit('continue single import ' + remaining, () => all('.tf-import-row').length === 2 &&
@@ -5330,6 +5427,7 @@ function createPageChecks(fixture, width, height) {
     }
     await click('.tf-import-footer button', '完成');
     await audit('single imports done', () => !$(modal) && cards() === 3);
+    await switchTheme('light');
   });
   scenarios.set('streamed reply after answer', async () => {
     await goal('Streaming');
@@ -5354,6 +5452,42 @@ function createPageChecks(fixture, width, height) {
       await wait(() => !$('.tf-drawer .tf-dot-running-live'), 'worker exit');
       check(!!find('.tf-reply-card[data-role="assistant"]', 'Base case'), 'missing first chunk after worker exit');
     } finally { observer.disconnect(); }
+    await closeDrawer();
+  });
+  scenarios.set('commit final reply', async () => {
+    await fetch(`/api/points/${fixture.commitFinalPointId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: 'done' }),
+    });
+    await goal('Commit reply check');
+    await drawer({ title: 'Deploy with structured commit' });
+    await audit('commit final reply loaded', () =>
+      !!find('.tf-commit-reply', 'COMMIT_REPLY_TAIL_COMPLETE_5200')
+      && !!find('.tf-drawer .tf-file-card', 'risk.rs'));
+    const replyBlock = $('.tf-commit-reply');
+    const text = replyBlock?.textContent ?? '';
+    check(
+      text.includes('最后一次回复')
+      && text.includes('#2')
+      && text.includes('Full post-commit deployment report opening paragraph.')
+      && text.includes('COMMIT_REPLY_TAIL_COMPLETE_5200')
+      && !text.includes('PRE_COMMIT_INTERMEDIATE_CHATTER'),
+      'post-commit final reply must render completely without pre-commit chatter: ' + text.slice(0, 200),
+    );
+    try {
+      choose('.tf-language', 'en');
+      await audit('commit final reply en', () => document.documentElement.lang === 'en' && !!find('.tf-commit-reply-head', 'Final reply'));
+    } finally {
+      choose('.tf-language', 'zh-CN');
+      await wait(() => document.documentElement.lang === 'zh-CN', 'restore zh-CN');
+    }
+    await click('.tf-drawer button', '编辑结论');
+    const editor = $('.tf-drawer section form textarea');
+    setVal(editor, 'Human edited conclusion');
+    await click('.tf-drawer button', '保存结论');
+    await audit('human edit replaces commit final reply', () =>
+      !!find('.tf-drawer .tf-md', 'Human edited conclusion') && !$('.tf-commit-reply'));
     await closeDrawer();
   });
   scenarios.set('move task to another goal', async () => {
@@ -6472,11 +6606,14 @@ fi
       }
     }
     if (requested.has('organize native sessions')) {
-      for (const [title, ids] of [['Alpha history', ['alpha-design', 'alpha-test']], ['beta', ['beta-review']]]) {
+      for (const [title, sessions] of [
+        ['Alpha history', [['alpha-design', 'Completed alpha-design'], ['alpha-design', 'Refined'], ['alpha-test', 'Completed alpha-test']]],
+        ['beta', [['beta-review', 'Completed beta-review']]],
+      ]) {
         const goals = store.listGoals().filter(goal => goal.title === title);
         const points = goals.flatMap(goal => store.listPoints(goal.id));
-        if (goals.length !== 1 || points.length !== ids.length ||
-            !ids.every(id => points.some(p => p.nativeSessionId === id && p.conclusion?.summary === 'Completed ' + id))) {
+        if (goals.length !== 1 || points.length !== sessions.length ||
+            !sessions.every(([id, summary]) => points.some(p => p.nativeSessionId === id && p.conclusion?.summary === summary))) {
           report(`Unexpected native import for ${title}`);
         }
       }
@@ -6511,7 +6648,17 @@ async function main() {
     seedNativeSessions(home);
     // Fail closed if the zero-token path ever attempts to launch a planner.
     const stub = join(home, 'unexpected-planner');
-    writeFileSync(stub, '#!/usr/bin/env node\nprocess.exit(1);\n', { mode: 0o755 });
+    writeFileSync(stub, `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args[0] !== 'app-server' || args[1] !== 'generate-json-schema') process.exit(1);
+const dir = args[args.indexOf('--out') + 1];
+const fs = require('node:fs');
+fs.mkdirSync(dir, {recursive: true});
+fs.writeFileSync(require('node:path').join(dir, 'ClientRequest.json'), JSON.stringify({
+  oneOf: [{properties: {method: {enum: ['thread/fork']}}}],
+  definitions: {ThreadForkParams: {properties: {threadId: {}, lastTurnId: {}, excludeTurns: {}}}},
+}));
+`, { mode: 0o755 });
     for (const kind of HARNESSES) process.env['TRIFOLD_' + kind.toUpperCase() + '_BIN'] = stub;
     if (requested.has('streamed reply after answer')) {
       process.env.TRIFOLD_AGY_BIN = join(home, 'streaming-agy');

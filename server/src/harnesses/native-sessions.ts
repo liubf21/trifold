@@ -7,9 +7,13 @@ import { fileURLToPath } from 'node:url';
 import { HARNESS_NAMES } from '../../../shared/types.ts';
 import type { HarnessKind, NativeSessionSummary } from '../../../shared/types.ts';
 import { codexHome } from './detect.ts';
-import { claudeMessage, cursorUserText, decodeZstdTranscript, hasNativeCompaction, isCodexContext, parseClaudeNativeTranscript, parseCursorNativeTranscript, parseNativeTranscript } from './parsers.ts';
+import {
+  claudeMessage, cursorUserText, decodeZstdTranscript, hasNativeCompaction, isCodexContext, messageText, parseClaudeNativeTranscript,
+  parseCursorNativeTranscript, parseNativeTranscript, splitNativeTranscriptIntoTurns,
+} from './parsers.ts';
 
 const codexRoot = () => join(codexHome(), 'sessions');
+const codexArchivedRoot = () => join(codexHome(), 'archived_sessions');
 const agyRoot = () => join(homedir(), '.gemini/antigravity');
 const brainRoot = () => join(agyRoot(), 'brain');
 const cliBrainRoot = () => join(homedir(), '.gemini/antigravity-cli/brain');
@@ -25,8 +29,8 @@ function isCodexRolloutName(name: string): boolean {
   return name.startsWith('rollout-') && (name.endsWith('.jsonl') || name.endsWith('.jsonl.zst'));
 }
 
-function codexIdFromFilename(path: string): string {
-  return basename(path).replace(/\.jsonl(?:\.zst)?$/, '').replace(/^rollout-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-/, '');
+export function codexRolloutId(path: string) {
+  return /^rollout-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-(.+)\.jsonl(?:\.zst)?$/.exec(basename(path))?.[1];
 }
 
 function names(dir: string): string[] {
@@ -50,12 +54,25 @@ function safeFile(root: string, path: string) {
   } catch { return false; }
 }
 
+function* archivedRollouts(dir = codexArchivedRoot(), depth = 0): Generator<string> {
+  for (const name of names(dir).sort().reverse()) {
+    const path = join(dir, name);
+    if (isCodexRolloutName(name)) {
+      yield path;
+    } else if (depth < 3 && /^\d+$/.test(name)) {
+      yield* archivedRollouts(path, depth + 1);
+    }
+  }
+}
+
 export function findCodexSessionFile(threadId: string): string | null {
   if (!/^[\w-]+$/.test(threadId)) return null;
-  for (const path of rollouts()) {
-    if ((path.endsWith(`-${threadId}.jsonl`) || path.endsWith(`-${threadId}.jsonl.zst`))
-        && safeFile(codexRoot(), path)) {
-      return path;
+  for (const [root, iter] of [[codexRoot(), rollouts()], [codexArchivedRoot(), archivedRollouts()]] as const) {
+    for (const path of iter) {
+      if ((path.endsWith(`-${threadId}.jsonl`) || path.endsWith(`-${threadId}.jsonl.zst`))
+          && safeFile(root, path)) {
+        return path;
+      }
     }
   }
   return null;
@@ -111,12 +128,6 @@ function isAssistantCandidate(line: string): boolean {
   return line.includes('"PLANNER_RESPONSE"') || line.includes('"AGENT_RESPONSE"')
     || line.includes('"agent_message"')
     || line.includes('"role":"assistant"') || line.includes('"role": "assistant"');
-}
-
-function messageText(value: unknown): string {
-  if (Array.isArray(value)) return value.map(part => typeof part === 'string' ? part : part?.text)
-    .filter(part => typeof part === 'string').join('\n');
-  return typeof value === 'string' ? value : '';
 }
 
 function compact(value: string, limit: number): string {
@@ -686,24 +697,15 @@ export function dshSessionCompacted(path: string, id: string) {
 
 export function readDshSession(path: string, id: string, full = false) {
   const { text, headlessResumable, ...meta } = readDsh(path, id);
-  if (full) {
-    const events = parseNativeTranscript('dsh', text);
-    const prompt = events.find(e => e.kind === 'user')?.text;
-    if (!prompt?.trim() || isInternalPlannerPrompt(prompt)) throw new Error('No importable DSH user prompt');
-    const answer = events.findLast(e => e.kind === 'message' && e.text.trim())?.text;
-    return {
-      events,
-      headlessResumable,
-      digest: { ...meta, firstPrompt: compact(prompt, 300), lastSummary: answer && compact(answer, 400) },
-    };
-  }
-  const prompt = scanFirstDshPrompt(text);
+  const events = full || text.length <= HEADER_INITIAL_BYTES ? parseNativeTranscript('dsh', text) : undefined;
+  const queries = events?.filter(e => e.kind === 'user' && e.text.trim());
+  const prompt = queries ? queries[0]?.text : scanFirstDshPrompt(text);
   if (!prompt?.trim() || isInternalPlannerPrompt(prompt)) throw new Error('No importable DSH user prompt');
-  const answer = scanLastDshAnswer(text);
+  const answer = events ? events.findLast(e => e.kind === 'message' && e.text.trim())?.text : scanLastDshAnswer(text);
   return {
-    events: [],
+    events: full && events ? events : [],
     headlessResumable,
-    digest: { ...meta, firstPrompt: compact(prompt, 300), lastSummary: answer && compact(answer, 400) },
+    digest: { ...meta, turnCount: queries?.length, firstPrompt: compact(prompt, 300), lastSummary: answer && compact(answer, 400) },
   };
 }
 
@@ -754,11 +756,18 @@ function readHeader(
   return { prompt, internalPlanner };
 }
 
+// Never expand a scan window or decompress an archive just to count queries.
+function initialWindow(summary: NativeSessionSummary, text: string, complete: boolean) {
+  summary.turnCount = complete && text.length <= HEADER_INITIAL_BYTES
+    ? splitNativeTranscriptIntoTurns(summary.harness, text).length : undefined;
+  return text.slice(0, HEADER_MAX_BYTES).split('\n');
+}
+
 function scanHeader(
   fd: number, size: number, summary: NativeSessionSummary,
 ): { prompt?: string; internalPlanner: boolean; headLines: string[] } {
   const firstLen = Math.min(size, HEADER_INITIAL_BYTES);
-  const headLines = readRawWindow(fd, 0, firstLen).split('\n');
+  const headLines = initialWindow(summary, readRawWindow(fd, 0, firstLen), size === firstLen);
   let header = readHeader(summary, headLines, true);
   if (header.prompt || size <= HEADER_INITIAL_BYTES) return { ...header, headLines };
 
@@ -812,7 +821,7 @@ export function extractNativeSessionDigest(summary: NativeSessionSummary): Nativ
     };
     if (summary.path.endsWith('.zst')) {
       const text = readCompressedRollout(fd);
-      const headLines = text.slice(0, HEADER_MAX_BYTES).split('\n');
+      const headLines = initialWindow(digest, text, true);
       const tailSlice = text.length <= HEADER_MAX_BYTES ? text : text.slice(-TAIL_DIGEST_BYTES);
       const tailLines = tailSlice.split('\n');
       if (text.length > HEADER_MAX_BYTES) tailLines.shift();
@@ -876,7 +885,7 @@ export async function listNativeSessions({ harness = 'all', limit = 50 }: {
     for (const path of rollouts()) {
       if (++scanned > Math.max(count * 6, 4000) || performance.now() >= deadline) break;
       if (!safeFile(codexRoot(), path)) continue;
-      const id = codexIdFromFilename(path);
+      const id = codexRolloutId(path) ?? basename(path).replace(/\.jsonl(?:\.zst)?$/, '');
       const meta = codexMetaById.get(id);
       // Skip Codex internal subagent/guardian threads and Trifold internal planner calls.
       if (meta?.isSubagent || meta?.internalPlanner) continue;
@@ -953,7 +962,7 @@ export async function listNativeSessions({ harness = 'all', limit = 50 }: {
         let skipInternal = false;
         try {
           const text = readCompressedRollout(fd);
-          const { prompt, internalPlanner } = readHeader(summary, text.slice(0, HEADER_MAX_BYTES).split('\n'), true);
+          const { prompt, internalPlanner } = readHeader(summary, initialWindow(summary, text, true));
           if (internalPlanner) skipInternal = true;
           else {
             const tailLines = (text.length <= HEADER_MAX_BYTES ? text : text.slice(-TAIL_LIST_BYTES)).split('\n');

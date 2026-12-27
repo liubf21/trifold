@@ -1075,7 +1075,9 @@ export function App() {
       } : prev);
       refreshInbox.current?.(goal.id);
       void refreshGraph(goal.id, { silent: true });
-      if (res.point.status === 'stale') {
+      if (res.replyOutdated) {
+        pushToast(tr('这段文字已过时，未采用。较新的修改已保留，请检查后重跑此探索点。'), 'warning');
+      } else if (res.point.status === 'stale') {
         pushToast(tr('决定已保存，但上游内容已变更，下游不会继续。请检查后重跑此探索点。'), 'warning');
       } else if (res.staledPointIds.length > 0) {
         pushToast(
@@ -1336,24 +1338,29 @@ export function App() {
     }
     pushToast([
       created ? tr('已新建 {0} 个目标', created) : tr('已追加到「{0}」', goalLabel(first)),
-      tr('导入 {0} 条会话 · 新增 {1} 个待办', result.totalImportedPoints, result.totalFollowUpPoints),
+      tr('导入 {0} 个探索点 · 新增 {1} 个待办', result.totalImportedPoints, result.totalFollowUpPoints),
       skipped && tr('跳过重复会话 {0} 条', skipped),
     ].filter(Boolean).join(' · '));
   };
 
   const handleImportNativeSession = async (data: ImportSelection) => {
     if (!selectedGoalId) return;
-    const { taskId, newTaskTitle } = data;
+    const { taskId, newTaskTitle, granularity } = data;
     const res = 'remoteKey' in data
-      ? await importRemoteSession(selectedGoalId, data.remoteKey, { taskId, newTaskTitle })
+      ? await importRemoteSession(selectedGoalId, data.remoteKey, { taskId, newTaskTitle, granularity })
       : await importNativeSession(selectedGoalId, {
-          taskId: taskId ?? (await createTask(selectedGoalId, { title: newTaskTitle || tr('导入的原生会话') })).task.id,
-          harness: data.harness, sessionId: data.sessionId, path: data.path, title: data.title,
+          taskId, newTaskTitle,
+          harness: data.harness, sessionId: data.sessionId, path: data.path, title: data.title, granularity,
         });
-    if (currentGoalId.current !== selectedGoalId) return;
+    if (currentGoalId.current !== selectedGoalId) return res;
     await refreshGraph(selectedGoalId, { silent: true });
     handleSelectPoint(res.point.id, 'session');
-    pushToast(tr('已导入原生 Session「{0}」', res.point.title));
+    const importedCount = res.points.length;
+    const label = ('remoteKey' in data ? undefined : data.title?.trim()) || res.points[0]?.title || res.point.title;
+    pushToast(importedCount > 1
+      ? tr('已导入「{0}」（共 {1} 个探索点）', label, importedCount)
+      : tr('已导入原生 Session「{0}」', res.point.title));
+    return res;
   };
 
   const handleUpdateSettings = useCallback(
