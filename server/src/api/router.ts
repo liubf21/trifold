@@ -40,7 +40,7 @@ import {
 } from '../core/store.ts';
 import { cachedAgyAcpForkSupport, checkAgyAcpFork } from '../harnesses/detect.ts';
 import {
-  anchorForkSupport, type HarnessRunner, InvalidNativeSessionError, nativeSessionKey, nativeSessionPoints, preparePointAnchorFork,
+  anchorForkSupport, type HarnessRunner, InvalidNativeSessionError, nativeReference, nativeSessionKey, preparePointAnchorFork,
   SessionPlannerError, SshPrecheckError, WorkerConflictError,
 } from '../harnesses/runner.ts';
 import {
@@ -233,7 +233,7 @@ async function defaultRevealFile(resolvedPath: string, info: { isDirectory: bool
 }
 
 interface RouterDeps {
-  store: TransactionalStore & Pick<TrifoldStore, 'getGoalUsage'>;
+  store: TransactionalStore & Pick<TrifoldStore, 'getGoalUsage' | 'listImportedNativeSessionRefs'>;
   eventBus: EventBusLike & {
     subscribe(goalId: string | null, res: http.ServerResponse): () => void;
   };
@@ -1002,10 +1002,9 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
         if (!Number.isFinite(limit)) return sendError(res, 400, 'Invalid limit');
         const sessions = await runner.listNativeSessions({ harness, limit });
         const imported = new Map(sessions.map(s => [nativeSessionKey(s), new Map<string, string>()]));
-        for (const goal of store.listGoals()) {
-          for (const id of nativeSessionPoints(store, goal.id).keys()) {
-            imported.get(id)?.set(goal.id, goal.title);
-          }
+        for (const row of store.listImportedNativeSessionRefs()) {
+          const sessionId = nativeReference(row);
+          if (sessionId) imported.get(nativeSessionKey({ harness: row.harness, sessionId }))?.set(row.goalId, row.goalTitle);
         }
         for (const session of sessions) {
           const goals = imported.get(nativeSessionKey(session))!;
