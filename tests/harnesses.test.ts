@@ -734,10 +734,11 @@ function setEnv(t: TestContext, key: string, value: string) {
   });
 }
 
-function fixture(t: TestContext, key = 'TRIFOLD_CODEX_BIN', apiUrl = 'http://127.0.0.1:1') {
+function fixture(t: TestContext, key = 'TRIFOLD_CODEX_BIN', apiUrl = 'http://127.0.0.1:1', dataDirFromEnv = false) {
   const dir = mkdtempSync(join(tmpdir(), 'trifold-run-'));
   isolateHome(t, dir);
-  const store = new TrifoldStore(dir);
+  if (dataDirFromEnv) setEnv(t, 'TRIFOLD_DATA_DIR', dir);
+  const store = new TrifoldStore(dataDirFromEnv ? undefined : dir);
   const bus = new TrifoldEventBus();
   const bin = join(dir, 'stub');
   setEnv(t, key, bin);
@@ -1123,6 +1124,40 @@ if (args[0] === 'models') console.log('alpha-high Alpha (High)');
   const afterSlowSettled = await read();
   assert.equal(afterSlowSettled.available, true);
   assert.equal(afterSlowSettled.version, '1.6.3');
+});
+
+test('worker isolation: a parent configured by environment passes only client settings to the worker', async t => {
+  setEnv(t, 'TRIFOLD_HOST', '127.0.0.1');
+  setEnv(t, 'TRIFOLD_PORT', '0');
+  const apiUrl = 'http://127.0.0.1:1';
+  const { store, runner, bin, create, completed } = fixture(t, 'TRIFOLD_CODEX_BIN', apiUrl, true);
+  assert.equal(store.dataDir, process.env.TRIFOLD_DATA_DIR);
+  writePortableNodeStub(bin, `
+    const { TRIFOLD_API_URL, TRIFOLD_RUN_ID, TRIFOLD_DATA_DIR, TRIFOLD_PORT, TRIFOLD_HOST } = process.env;
+    require('node:fs').writeFileSync('worker.json', JSON.stringify({
+      TRIFOLD_API_URL, TRIFOLD_RUN_ID, TRIFOLD_DATA_DIR, TRIFOLD_PORT, TRIFOLD_HOST
+    }));
+    console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'OK'}}));
+  `);
+  const { run } = await runner.startPointRun({ pointId: create('Inspect environment'), harness: 'codex' });
+  await completed;
+  assert.deepEqual(JSON.parse(readFileSync(join(store.dataDir, 'worker.json'), 'utf8')), {
+    TRIFOLD_API_URL: apiUrl, TRIFOLD_RUN_ID: run.id,
+  });
+});
+
+test('worker isolation: losing the Run before recording its PID does not crash finalization', async t => {
+  const { store, runner, bin, create, goalId } = fixture(t);
+  writePortableNodeStub(bin, '');
+  const update = store.updateRun.bind(store);
+  store.updateRun = (id, patch) => {
+    if (patch.pid) store.deleteGoal(goalId);
+    return update(id, patch);
+  };
+  await runner.startPointRun({ pointId: create('Lost run'), harness: 'codex' });
+  await runner.shutdown();
+  assert.equal(store.getGoal(goalId), null);
+  assert.deepEqual(runner.getLiveRunIds(), []);
 });
 
 function stubSuccessfulWorker(bin: string) {

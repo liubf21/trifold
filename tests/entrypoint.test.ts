@@ -26,6 +26,32 @@ function fixture(t: TestContext) {
   return { cwd, env };
 }
 
+for (const source of ['implicit', 'environment', 'option']) {
+  test(`worker isolation: reject the ${source} default data directory before opening SQLite`, t => {
+    const { cwd, env } = fixture(t);
+    const start = (dir?: string) => spawnSync(process.execPath, ['--experimental-strip-types', '--input-type=module', '-e', `
+      import { startServer } from './server/src/index.ts';
+      const app = startServer({ seed: false, dataDir: process.argv[1] });
+      app.store.close();
+    `, ...(source === 'option' && dir ? [dir] : [])], {
+      cwd, encoding: 'utf8',
+      env: { ...env, HOME: cwd, USERPROFILE: cwd, TRIFOLD_RUN_ID: 'worker',
+        TRIFOLD_DATA_DIR: source === 'environment' ? dir : undefined },
+    });
+    if (source !== 'implicit') {
+      const isolated = start(env.TRIFOLD_DATA_DIR);
+      assert.equal(isolated.status, 0, isolated.stderr);
+      assert.ok(existsSync(join(env.TRIFOLD_DATA_DIR, 'trifold.sqlite')));
+    }
+    const result = start(source === 'implicit' ? undefined : './data/../.trifold');
+    assert.ifError(result.error);
+    assert.equal(result.signal, null);
+    assert.equal(existsSync(join(cwd, '.trifold', 'trifold.sqlite')), false, 'opened the default database');
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /data.dir|TRIFOLD_DATA_DIR|\.trifold|worker|TRIFOLD_RUN_ID/i);
+  });
+}
+
 test('direct execution serves /api/health from a path containing spaces and #', async t => {
   const options = fixture(t);
   // Observe the port assigned by the OS without closing and rebinding a test socket.
