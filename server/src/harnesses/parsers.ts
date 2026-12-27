@@ -489,6 +489,20 @@ export function readAgyTranscriptUsage(filePath: string): RolloutUsageSnapshot |
   };
 }
 
+/** Usage of the steps written after the session's earlier total. Undefined when that point is not in the file. */
+export function readAgyUsageSince(filePath: string, baseline: CumulativeTokenCounts | null): RunUsage | undefined {
+  const total: AgyUsageAccumulator = {};
+  let added: AgyUsageAccumulator | undefined = baseline ? undefined : {};
+  for (const line of readTranscriptText(filePath).split('\n')) {
+    const row = decode(line);
+    if (added) accumulateAgyRow(added, row);
+    if (accumulateAgyRow(total, row) && baseline
+      && (['inputTokens', 'cachedInputTokens', 'cacheWriteTokens', 'outputTokens'] as const)
+        .every(key => (total.summed?.[key] ?? 0) === (baseline[key] ?? 0))) added = {};
+  }
+  return added?.summed;
+}
+
 export function parseCodexStreamLine(line: string, now = new Date().toISOString()): Frame {
   const row = decode(line);
   if (isCodexCompaction(row)) return { events: [compactionEvent(now, 'codex')] };
@@ -616,23 +630,19 @@ function claudeMessageContextTokens(raw: unknown): number | undefined {
  * Main-thread usage of the messages written since `since`. A resumed or forked transcript also holds earlier
  * messages with their original timestamps, and each content block repeats the usage of its message.
  */
-export function readClaudeUsageSince(filePath: string, since: string): CumulativeTokenCounts {
-  const messages = new Map<string, RunUsage>();
+export function readClaudeUsageSince(filePath: string, since: string): RunUsage | undefined {
+  const messages = new Map<string, Row>();
   for (const line of readTranscriptText(filePath).split('\n')) {
     const row = decode(line);
     if (row.type !== 'assistant' || string(row.timestamp) < since) continue;
     const message = claudeMessage(row);
-    const counts = message && usage({ usage: message.usage });
-    if (counts) messages.set(string(message.id), counts);
+    // Claude Code writes its own notices as messages with all counts 0. They are not model requests.
+    if (message && claudeMessageContextTokens(message.usage)) messages.set(string(message.id), object(message.usage));
   }
-  const total = { inputTokens: 0, cachedInputTokens: 0, cacheWriteTokens: 0, outputTokens: 0 };
-  for (const { inputTokens = 0, cachedInputTokens = 0, cacheWriteTokens = 0, outputTokens = 0 } of messages.values()) {
-    total.inputTokens += inputTokens + cachedInputTokens + cacheWriteTokens;
-    total.cachedInputTokens += cachedInputTokens;
-    total.cacheWriteTokens += cacheWriteTokens;
-    total.outputTokens += outputTokens;
-  }
-  return total;
+  // Like AGY, Claude reports uncached input separately from cache reads and writes.
+  const total: AgyUsageAccumulator = {};
+  for (const counts of messages.values()) accumulateAgyRow(total, counts);
+  return total.summed;
 }
 
 function claudeContextWindows(row: Row): Record<string, number> | undefined {

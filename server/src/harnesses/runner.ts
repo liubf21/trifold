@@ -35,7 +35,7 @@ import {
 import {
   addDshUsage, compactionEvent, extractJsonFromText, extractUsageFromEvents, hasClaudeMainThreadMessage,
   isTransientFailure, parseAgyStreamLine, parseClaudeStreamLine, parseCodexStreamLine, parseCursorStreamLine,
-  parseDshStreamLine, parseNativeSessionTurns, readAgyTranscriptUsage, readCodexCumulativeUsage,
+  parseDshStreamLine, parseNativeSessionTurns, readAgyTranscriptUsage, readAgyUsageSince, readCodexCumulativeUsage,
   readCodexForkBaseline, readClaudeUsageSince, readCodexLastCompletedTurnId, readCodexRolloutUsage, RUN_TIMED_OUT, splitNativeEventsIntoTurns,
   type ParsedNativeTurn, type CumulativeTokenCounts,
 } from './parsers.ts';
@@ -1368,6 +1368,9 @@ export class HarnessRunner implements HarnessRunnerLike {
             if (value === undefined) delete usage[key];
             else usage[key] = value;
           }
+        } else if (baseline && usage && usage.inputTokens === undefined) {
+          // Without the input count, session totals cannot be told from this run's own counts.
+          for (const key of tokenKeys) delete usage[key];
         }
         // The leader is gone, but a tool child in its group may not be: clean the group before `finish` releases it.
         if (active) terminate(active.child, 'SIGKILL');
@@ -1420,7 +1423,7 @@ export class HarnessRunner implements HarnessRunnerLike {
       }
       // A worker that was cut short never printed its final usage. Its session file holds what it had used so far.
       const cutShort = stopped || shutdown || interrupted || result.error === RUN_TIMED_OUT;
-      let recovered: CumulativeTokenCounts | undefined;
+      let recovered: RunUsage | undefined;
       if (cutShort && run.harness === 'claude' && path) {
         try {
           recovered = readClaudeUsageSince(path, run.startedAt);
@@ -1442,7 +1445,10 @@ export class HarnessRunner implements HarnessRunnerLike {
             };
           }
           // Without a baseline, an inherited session's total also covers earlier runs.
-          if (cutShort && snapshot && grew && (baseline || run.mode === 'fresh')) recovered = snapshot.cumulative;
+          if (cutShort && snapshot && grew && (baseline || run.mode === 'fresh')) {
+            recovered = run.harness === 'agy' ? readAgyUsageSince(path, baseline)
+              : Object.fromEntries(tokenKeys.map(key => [key, sinceBaseline(snapshot.cumulative[key], baseline, key)]));
+          }
         } catch (error) {
           console.warn('Cannot read native context usage for run', run.id, error);
         }
@@ -1451,9 +1457,8 @@ export class HarnessRunner implements HarnessRunnerLike {
         const counts: RunUsage = { ...result.usage };
         delete counts.costUsd; // It covers only the turns the CLI reported.
         for (const key of tokenKeys) {
-          const value = recovered && sinceBaseline(recovered[key], baseline, key);
-          // Only the Codex reader tells a missing counter from a reported 0. For the others a 0 is not proof.
-          if (value === undefined || (value === 0 && run.harness !== 'codex')) continue;
+          const value = recovered?.[key];
+          if (value === undefined) continue;
           // Both sources are lower bounds: the CLI misses the last turn, the session file misses Claude subagents.
           counts[key] = Math.max(value, counts[key] ?? 0);
         }

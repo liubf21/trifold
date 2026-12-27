@@ -940,37 +940,42 @@ setInterval(() => {}, 1000);
 
 // A counter the session never reported is unknown. A reported 0 is a real 0.
 for (const ending of ['stop', 'exit'] as const) {
-  for (const [name, before, after, expected] of [
+  for (const [name, before, after, expected, printed = after] of [
     ['baseline without cache reads', { input_tokens: 1000, output_tokens: 50 },
       { input_tokens: 1300, cached_input_tokens: 890, output_tokens: 62 }, { inputTokens: 300, outputTokens: 12 }],
     ['reported zero', null,
       { input_tokens: 300, cached_input_tokens: 0, output_tokens: 12 }, { inputTokens: 300, cachedInputTokens: 0, outputTokens: 12 }],
+    // The CLI prints session totals. Without the input count they cannot be told from this run's own counts.
+    ['CLI total without input', { input_tokens: 1000, output_tokens: 50 }, { input_tokens: 1300, output_tokens: 62 },
+      ending === 'stop' ? { inputTokens: 300, outputTokens: 12 } : {}, { cached_input_tokens: 890, output_tokens: 62 }],
   ] as const) {
     test(`codex usage after ${ending} keeps missing and zero apart: ${name}`, { timeout: 20000 }, async t => {
       const { store, bin, runner, create, completed } = fixture(t);
       const session = 'counters';
       const path = join(store.dataDir, '.codex/sessions/2026/01/01', `rollout-test-${session}.jsonl`);
+      const ready = join(store.dataDir, 'ready');
       mkdirSync(dirname(path), { recursive: true });
       if (before) writeFileSync(path, tokenCount(before) + '\n');
       writePortableNodeStub(bin, `
 if (!process.argv.includes('exec')) process.exit(0);
 require('node:fs').appendFileSync(${JSON.stringify(path)}, ${JSON.stringify(tokenCount(after) + '\n')});
 console.log(${JSON.stringify(JSON.stringify({ type: 'thread.started', thread_id: session }))});
-${ending === 'stop' ? 'setInterval(() => {}, 1000);' : `
+${ending === 'stop' && printed === after ? '' : `
 console.log(${JSON.stringify(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'Done' } }))});
-console.log(${JSON.stringify(JSON.stringify({ type: 'turn.completed', usage: after }))});`}
+console.log(${JSON.stringify(JSON.stringify({ type: 'turn.completed', usage: printed }))});`}
+${ending === 'stop' ? `
+setTimeout(() => require('node:fs').writeFileSync(${JSON.stringify(ready)}, ''), 200); // Let the server read the rows first.
+setInterval(() => {}, 1000);` : ''}
 `);
       const pointId = create('Counters');
       if (before) store.updatePointRuntime(pointId, { nativeSessionId: session });
       const { run } = await runner.startPointRun({ pointId, mode: before ? 'resume' : 'fresh' });
       if (ending === 'stop') {
         const deadline = Date.now() + 10000;
-        while (store.getRun(run.id)?.nativeSessionId !== session || !existsSync(path)
-          || !readFileSync(path, 'utf8').includes(tokenCount(after))) {
-          assert.ok(Date.now() < deadline, 'worker did not open its session');
+        while (!existsSync(ready)) {
+          assert.ok(Date.now() < deadline, 'worker did not start');
           await new Promise(resolve => setTimeout(resolve, 25));
         }
-        // A resumed run knows its session before the worker starts, so the file is what shows it is up.
         await runner.stopPointRun(pointId);
       } else await completed;
       const { contextTokens, durationMs, ttftMs, partial, ...counts } = store.getRun(run.id)!.usage ?? {};
@@ -994,6 +999,24 @@ for (const { name, harness, file, before, after, rows, expected } of [
     after: { type: 'PLANNER_RESPONSE', input_tokens: 20 },
     rows: [{ event: 'init', conversation_id: 'lower-bound', init: { model: 'test-model' } }],
     expected: { inputTokens: 20, partial: true } },
+  { name: 'AGY keeps a cache read of 0 that its new steps reported', harness: 'agy',
+    file: '.gemini/antigravity-cli/brain/lower-bound/.system_generated/logs/transcript.jsonl',
+    before: JSON.stringify({ type: 'PLANNER_RESPONSE', input_tokens: 100, cache_read_tokens: 50, output_tokens: 5 }) + '\n',
+    after: { type: 'PLANNER_RESPONSE', input_tokens: 20, cache_read_tokens: 0, output_tokens: 3 },
+    rows: [{ event: 'init', conversation_id: 'lower-bound', init: { model: 'test-model' } }],
+    expected: { inputTokens: 20, cachedInputTokens: 0, outputTokens: 3, partial: true } },
+  { name: 'Claude keeps a reported cache read of 0', harness: 'claude',
+    file: '.claude/projects/work/lower-bound.jsonl', before: '',
+    after: { type: 'assistant', timestamp: '2099-01-01T00:00:00.000Z', message: { id: 'm1', role: 'assistant', content: [],
+      usage: { input_tokens: 170, cache_read_input_tokens: 0, output_tokens: 12 } } },
+    rows: [{ type: 'system', subtype: 'init', session_id: 'lower-bound' }],
+    expected: { inputTokens: 170, cachedInputTokens: 0, outputTokens: 12, partial: true } },
+  { name: 'Claude does not count its own all-zero error message', harness: 'claude',
+    file: '.claude/projects/work/lower-bound.jsonl', before: '',
+    after: { type: 'assistant', timestamp: '2099-01-01T00:00:00.000Z', message: { id: 'm1', model: '<synthetic>', role: 'assistant', content: [],
+      usage: { input_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 0 } } },
+    rows: [{ type: 'system', subtype: 'init', session_id: 'lower-bound' }],
+    expected: {} },
 ] as const) {
   test(`usage of a stopped run is a lower bound: ${name}`, { timeout: 20000 }, async t => {
     const { store, bin, runner, create } = fixture(t, harness === 'agy' ? 'TRIFOLD_AGY_BIN' : 'TRIFOLD_CLAUDE_BIN');
