@@ -3367,6 +3367,25 @@ test('a past run does not open a manual gate or let a PATCH claim a worker quest
   assert.equal((await request('POST', path + '/answer', { answer: 'Yes' })).point.status, 'done');
 });
 
+for (const order of [['commit', 'ask-human'], ['ask-human', 'commit']] as const) {
+  test(`same active Run preserves conclusion and question after ${order.join(' then ')}`, async t => {
+    const { store, point, run, request } = apiFixture(t);
+    const worker = point('Worker');
+    const { id: runId } = run(worker);
+    store.updatePointRuntime(worker.id, { status: 'running', activeRunId: runId });
+    for (const action of order) {
+      assert.equal(store.getPoint(worker.id)?.activeRunId, runId);
+      assert.equal(store.getRun(runId)?.status, 'running');
+      await request('POST', `points/${worker.id}/agent/${action}`,
+        action === 'commit' ? { runId, summary: 'Ready' } : { runId, question: 'Ship?' });
+    }
+    const saved = store.getPoint(worker.id)!;
+    assert.equal(saved.status, 'needs_human');
+    assert.equal(saved.pendingQuestion?.question, 'Ship?');
+    assert.equal(saved.conclusion?.summary, 'Ready');
+  });
+}
+
 test('an unanswered worker question survives the last input completing after restart', async t => {
   const { store, point, run, request } = apiFixture(t);
   const input = point('Input'), gate = point('Worker', input);
