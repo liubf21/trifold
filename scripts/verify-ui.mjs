@@ -2586,6 +2586,7 @@ function createPageChecks(fixture, width, height) {
     let live = false;
     let releaseAnswer = null;
     let reviewed;
+    let outdatedReply = false;
     let savedPrompt;
     let mockAutoAdvance;
     const goalUrl = '/api/goals/' + fixture.session.goalId;
@@ -2627,7 +2628,7 @@ function createPageChecks(fixture, width, height) {
         await new Promise(resolve => { releaseAnswer = resolve; });
         live = false;
       }
-      return Response.json({ point: reviewed ?? { status: 'done' }, staledPointIds: [] });
+      return Response.json({ point: reviewed ?? { status: 'done' }, staledPointIds: [], ...(outdatedReply && { replyOutdated: true }) });
     };
     try {
       setVal($('#drawer-prompt'), 'Unsaved changes');
@@ -2714,6 +2715,22 @@ function createPageChecks(fixture, width, height) {
       setVal($('.tf-drawer form textarea'), '');
       await click('.tf-drawer form button', '保存结论');
       await wait(() => !$('.tf-drawer form') && !$('.tf-saved-decision'), 'clear confirmation after removing conclusion');
+
+      // A reply confirmation has two actions. Neither should submit the other one's default.
+      const options = ['Use this text as the result', 'Continue and finish with a final reply'];
+      Object.assign(reviewed, { status: 'needs_human', questionId: 'q_reply',
+        pendingQuestion: { runId: reviewed.lastRunId, askedAt: answeredAt, question: 'Review', options, unconfirmedReply: 'Draft text' } });
+      await fetch('/api/points/' + fixture.gate.id, { method: 'PATCH', body: JSON.stringify({ title: fixture.gate.title }) });
+      const actions = '.tf-drawer .tf-decision-footer button';
+      await audit('reply confirmation', () => !!find('.tf-decision-question', 'Draft text') && all(actions).length === 2);
+      for (const [i, label] of ['采用这段文字', '继续执行并给出最终回复'].entries()) {
+        const before = requests.length;
+        outdatedReply = i === 0;
+        await click(actions, label);
+        await wait(() => requests.length > before && !$(actions + ':disabled'), label);
+        if (outdatedReply) await wait(() => find('.tf-toast', '这段文字已过时，未采用'), 'say that the outdated text was not used');
+        check(requests[before].answer === options[i] && requests[before].rerunPoint === Boolean(i), 'wrong confirmation action');
+      }
     } finally { Object.assign(window, { fetch, confirm }); }
     // Refresh the real gate after showing the mocked answer.
     await fetch('/api/points/' + fixture.gate.id, { method: 'PATCH', body: JSON.stringify({ title: fixture.gate.title }) });

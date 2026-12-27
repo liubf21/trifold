@@ -313,8 +313,8 @@ export function answerPoint(
     questionId: string;
     rerunPoint?: boolean;
   },
-): Promise<{ point: Point; staledPointIds: string[]; run?: Run }> {
-  return submitWithImages<{ point: Point; staledPointIds: string[]; run?: Run }>(
+): Promise<{ point: Point; staledPointIds: string[]; run?: Run; replyOutdated?: boolean }> {
+  return submitWithImages<{ point: Point; staledPointIds: string[]; run?: Run; replyOutdated?: boolean }>(
     `/api/points/${encodeURIComponent(pointId)}/answer`,
     'POST', body,
   );
