@@ -13,6 +13,8 @@ interface Frame {
   anchorId?: string | null;
   model?: string;
   finalMessage?: string;
+  /** Codex may send a phase-less message before the actual end of the turn. */
+  turnComplete?: boolean;
   usage?: RunUsage;
   contextTokens?: number;
   contextWindows?: Record<string, number>;
@@ -496,9 +498,9 @@ export function parseCodexStreamLine(line: string, now = new Date().toISOString(
     case 'thread.started':
       return { sessionId: string(row.thread_id), events: [event(now, 'system', 'Codex thread', row.thread_id)] };
     case 'turn.started':
-      return { events: [event(now, 'system', 'Turn started', '', 'running')] };
+      return { turnComplete: false, events: [event(now, 'system', 'Turn started', '', 'running')] };
     case 'turn.completed':
-      return { usage: usage(row), events: [event(now, 'usage', 'Turn completed', row.usage, 'ok')] };
+      return { turnComplete: true, usage: usage(row), events: [event(now, 'usage', 'Turn completed', row.usage, 'ok')] };
     case 'turn.failed':
     case 'error': {
       const failure = text(object(row.error).message ?? row.message ?? row.error) || 'Codex error';
@@ -516,7 +518,8 @@ export function parseCodexStreamLine(line: string, now = new Date().toISOString(
     case 'agent_message':
       if (!started && string(item.text)) {
         // Codex marks progress text itself. Older versions send no phase.
-        return { finalMessage: item.phase === 'commentary' ? undefined : string(item.text), events: [event(now, 'message', 'Codex', item.text)] };
+        return { turnComplete: item.phase === 'final_answer', finalMessage: item.phase === 'commentary' ? undefined : string(item.text),
+          events: [event(now, 'message', 'Codex', item.text)] };
       }
       break;
     case 'reasoning':

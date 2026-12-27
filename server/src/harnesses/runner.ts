@@ -583,6 +583,7 @@ function stream(args: Invocation, markFirstEvent: () => void) {
   let lastNonBlank = -1;
   let turnStart = 0;
   let turnEnded = false;
+  let turnComplete = false;
   // Only a tool call that starts after the text counts: one that started earlier can finish while the reply is written.
   let answered = false;
   /** DSH shortened a block of this turn, so only its final frame has the full text. */
@@ -665,6 +666,10 @@ function stream(args: Invocation, markFirstEvent: () => void) {
 
   function line(value: string) {
     const frame = streamParsers[args.harness](value);
+    // A previous turn's result cannot confirm a later, unfinished reply.
+    if (frame.turnComplete !== undefined) turnComplete = frame.turnComplete;
+    else if (frame.finalMessage !== undefined) turnComplete = !!frame.finalMessage.trim();
+    else if (frame.delta || frame.events.some(e => e.kind === 'message')) turnComplete = false;
     if (args.forkAnchorId && frame.sessionId && (!/^\w[\w-]*$/.test(frame.sessionId) ||
         frame.sessionId === args.forkId || (args.resumeId && frame.sessionId !== args.resumeId) ||
         (sessionId && frame.sessionId !== sessionId))) {
@@ -783,7 +788,7 @@ function stream(args: Invocation, markFirstEvent: () => void) {
         emit({ kind: 'usage', title: 'DSH', timestamp: now(), text: JSON.stringify(result.usage) });
       }
     }
-    return { result, lastError, seen, missingFinal, sessionId };
+    return { result, lastError, seen, missingFinal, sessionId, turnComplete };
   } };
 }
 
@@ -795,7 +800,14 @@ function unconfirmedReply(text: string, runId: string, askedAt: string): PointQu
   };
 }
 
-// Tool subprocesses can keep the harness pipes open even after the leader exits.
+// Even a tool outside the worker's process group can hold its pipes. Let 'close' finish the run as usual.
+const STOP_PIPE_WAIT_MS = 500;
+function closePipes(child: ChildProcess) {
+  child.stdin?.destroy();
+  child.stdout?.destroy();
+  child.stderr?.destroy();
+}
+
 const processGroups = process.platform !== 'win32';
 function terminate(child: ChildProcess, signal: NodeJS.Signals, sync = false) {
   terminateProcess(child, signal, { detached: processGroups, sync });
@@ -932,11 +944,24 @@ async function execute(
     terminate(child, 'SIGTERM');
     killTimer = setTimeout(() => terminate(child, 'SIGKILL'), 3000);
   }, limit) : undefined;
-  child.once('close', () => { clearTimeout(timeout); clearTimeout(killTimer); });
+  let pipeTimer: NodeJS.Timeout | undefined;
+  let pipesCut = false;
+  child.once('exit', () => {
+    clearTimeout(timeout);
+    pipeTimer = setTimeout(() => {
+      pipesCut = true;
+      closePipes(child);
+    }, args.stopped?.() ? STOP_PIPE_WAIT_MS : 5000);
+  });
   let ttftMs: number | undefined;
   const markFirstEvent = () => { ttftMs ??= Math.round(performance.now() - start); };
   const parser = stream(launchArgs, markFirstEvent);
-  const closed = new Promise<number | null>(resolve => child.once('close', resolve));
+  const closed = new Promise<number | null>(resolve => child.once('close', code => {
+    clearTimeout(timeout);
+    clearTimeout(killTimer);
+    clearTimeout(pipeTimer);
+    resolve(code);
+  }));
   child.on('error', error => { failure = error.message; });
   child.stdin.on('error', (error: NodeJS.ErrnoException) => { if (error.code !== 'EPIPE') failure = error.message; });
   child.stderr.setEncoding('utf8').on('data', chunk => { stderr = (stderr + chunk).slice(-8192); });
@@ -962,7 +987,7 @@ async function execute(
   }
 
   const code = await closed;
-  const { result, seen, lastError, missingFinal, sessionId } = parser.finish();
+  const { result, seen, lastError, missingFinal, sessionId, turnComplete } = parser.finish();
   // Never replay a turn after a model/transport failure: only retry an argument parser rejection.
   if (code && harness === 'codex' && (args.resumeId || args.forkId) && !plain && !failure && !seen &&
       /(?:unexpected|unknown|unrecognized|unsupported)[^\n]*--json\b|--json\b[^\n]*not supported/i.test(stderr)) {
@@ -993,6 +1018,7 @@ async function execute(
     result.error ||= [missingFinalError, detail || lastError].filter(Boolean).join('\n');
   }
   if (!result.message && lastError) result.error ||= lastError;
+  if (pipesCut && !turnComplete) result.error ||= 'Worker output cut off before a confirmed final reply';
   result.stderr = stderr.trim();
   result.usage = { ...result.usage, durationMs: Math.round(performance.now() - start) };
   if (ttftMs !== undefined) result.usage.ttftMs = ttftMs;
@@ -1569,8 +1595,12 @@ export class HarnessRunner implements HarnessRunnerLike {
   private async stopActive(active: Active) {
     if (!active.stopping) {
       active.stopping = true;
-      terminate(active.child, 'SIGTERM');
-      const timer = setTimeout(() => terminate(active.child, 'SIGKILL'), 3000);
+      const { child } = active;
+      terminate(child, 'SIGTERM');
+      // A stop can arrive after exit, while the normal five-second wait is already running.
+      const timer = child.exitCode !== null || child.signalCode !== null
+        ? setTimeout(() => closePipes(child), STOP_PIPE_WAIT_MS)
+        : setTimeout(() => terminate(active.child, 'SIGKILL'), 3000);
       try { await active.finished; }
       finally { clearTimeout(timer); }
     } else await active.finished;
