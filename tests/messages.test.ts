@@ -163,3 +163,7 @@ test('MCP settings use the agreed English labels', () => {
   };
   assert.deepEqual(Object.fromEntries(Object.keys(labels).map(key => [key, dict[key]])), labels);
 });
+
+test('MCP refresh says in English that it connects to the services', () => {
+  assert.equal(dict['重新检测会连接清单中的每个服务。'], 'Rechecking connects to every service in the list.');
+});

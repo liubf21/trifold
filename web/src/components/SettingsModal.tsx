@@ -1,4 +1,5 @@
 import { HarnessIcon } from './HarnessIcon.tsx';
+import { McpPicker } from './McpPicker.tsx';
 import { EffortSelect, ModelSelect, type ModelOverride } from './ModelEffort.tsx';
 import { PathField } from './PathField.tsx';
 import { languagePreference, setLanguage, tr, type Message } from '../lib/i18n.ts';
@@ -253,7 +254,9 @@ export function SettingsModal({
         if (e.key === 'Escape') {
           e.preventDefault();
           e.stopPropagation();
-          onClose();
+          const panel = e.currentTarget.querySelector<HTMLElement>(':popover-open');
+          if (panel) panel.hidePopover();
+          else onClose();
           return;
         }
         if (e.key === 'Tab') {
@@ -405,6 +408,15 @@ export function SettingsModal({
               <h4>{tr('未就绪')}</h4>
               <div className="tf-settings-group">{harnesses.filter(h => !h.info?.available).map(harnessRow)}</div>
             </>}
+            <h4>{tr('MCP 与连接器')}</h4>
+            <div className="tf-settings-group">
+              {(['claude', 'codex'] as const).map(kind => (
+                <McpPicker key={kind} harness={kind} label={getHarnessShortName(kind)} disabled={!settingsLoaded}
+                  saved={settings?.mcpSelection?.[kind] ?? 'all'}
+                  onSave={selection => onUpdateSettings({ mcpSelection: { [kind]: selection } })} />
+              ))}
+            </div>
+            <p className="tf-settings-note">{tr('仅对新会话生效。')}</p>
           </section>}
 
           {tab === 'ui' && <section aria-label={tr('界面')}>

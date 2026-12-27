@@ -6344,6 +6344,11 @@ function mcpScenarios() {
       expect(panel() && box('updated') && box('mail').checked && !mcp.writes.length, 'failed refresh discarded cache or choice');
       expect(mcp.reads.filter(r => r.refresh && r.harness === 'claude').length === 2, 'expected two Claude refreshes');
     },
+    'MCP refresh hint': async ({ open, panel, expect }) => {
+      await open();
+      const refresh = [...panel().querySelectorAll('button')].find(b => b.innerText.trim() === '重新检测');
+      expect(refresh?.title === '重新检测会连接清单中的每个服务。', 'refresh button does not say it connects to the services');
+    },
     'MCP save on close': async ({ open, close, press, box, expect, wait, trigger }) => {
       mcp.pause = true;
       await open();
