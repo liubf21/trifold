@@ -52,6 +52,18 @@ for (const source of ['implicit', 'environment', 'option']) {
   });
 }
 
+test('worker isolation: reject another letter case of a default data directory that does not exist yet', t => {
+  const { cwd, env } = fixture(t);
+  const result = spawnSync(process.execPath, ['--experimental-strip-types', '--input-type=module', '-e', `
+    import { startServer } from './server/src/index.ts';
+    startServer({ seed: false, dataDir: '.TRIFOLD' }).store.close();
+  `], { cwd, encoding: 'utf8', env: { ...env, HOME: cwd, USERPROFILE: cwd, TRIFOLD_RUN_ID: 'worker' } });
+  assert.ifError(result.error);
+  for (const dir of ['.trifold', '.TRIFOLD']) assert.equal(existsSync(join(cwd, dir)), false, `created ${dir}`);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /Refusing to open the default data directory/);
+});
+
 test('direct execution serves /api/health from a path containing spaces and #', async t => {
   const options = fixture(t);
   // Observe the port assigned by the OS without closing and rebinding a test socket.

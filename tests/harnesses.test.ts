@@ -897,7 +897,9 @@ const append = agy ? agyConv === 'seed' : claude ? args.includes('--resume') && 
 const inherited = fork || append;
 const prompt = agy ? args.at(-1) : fs.readFileSync(0, 'utf8');
 const send = row => console.log(JSON.stringify(row));
-if (!(new URL(process.env.TRIFOLD_API_URL).port > 0)) process.exit(2);
+// The URL must reach the server that started this worker: only that one knows the Goal.
+require('node:child_process').execFileSync(process.execPath, ['-e',
+  "fetch(process.env.TRIFOLD_API_URL + '/api/goals/' + process.env.TRIFOLD_GOAL_ID + '/status').then(r => process.exit(r.ok ? 0 : 2))"]);
 const seed = prompt.includes('Seed the lookup table');
 if (seed) fs.writeFileSync('table', prompt);
 const source_id = agy ? agyConv : claude ? args[args.indexOf('--resume') + 1] : args.at(-2);
@@ -1144,6 +1146,22 @@ test('worker isolation: a parent configured by environment passes only client se
   assert.deepEqual(JSON.parse(readFileSync(join(store.dataDir, 'worker.json'), 'utf8')), {
     TRIFOLD_API_URL: apiUrl, TRIFOLD_RUN_ID: run.id,
   });
+});
+
+// Windows ignores the letter case of variable names but keeps it when listing them.
+test('worker isolation: server settings are dropped whatever their letter case', async t => {
+  setEnv(t, 'Trifold_Data_Dir', 'parent-data');
+  setEnv(t, 'trifold_port', '4319');
+  setEnv(t, 'Trifold_Host', '127.0.0.1');
+  const { store, runner, bin, create, completed } = fixture(t);
+  writePortableNodeStub(bin, `
+    require('node:fs').writeFileSync('worker.json', JSON.stringify(
+      Object.keys(process.env).filter(key => /^trifold_(data_dir|port|host)$/i.test(key))));
+    console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'OK'}}));
+  `);
+  await runner.startPointRun({ pointId: create('Inspect environment'), harness: 'codex' });
+  await completed;
+  assert.deepEqual(JSON.parse(readFileSync(join(store.dataDir, 'worker.json'), 'utf8')), []);
 });
 
 test('worker isolation: losing the Run before recording its PID does not crash finalization', async t => {

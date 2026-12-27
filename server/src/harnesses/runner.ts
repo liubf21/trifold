@@ -850,7 +850,8 @@ async function execute(
   if (!bin) throw new Error(`${harness} executable not found`);
   const env: NodeJS.ProcessEnv = withHarnessPath({ ...process.env, ...args.env }, bin);
   // These configure this server. A server started by the worker must not open the same store or take the same address.
-  for (const key of ['TRIFOLD_DATA_DIR', 'TRIFOLD_PORT', 'TRIFOLD_HOST']) delete env[key];
+  // Windows ignores the letter case of variable names, but this copy does not.
+  for (const key of Object.keys(env)) if (/^TRIFOLD_(DATA_DIR|PORT|HOST)$/i.test(key)) delete env[key];
   if (planning) {
     for (const key of Object.keys(env)) if (key.startsWith('TRIFOLD_')) delete env[key];
   } else if (!args.env?.TRIFOLD_SSH_TARGET) {

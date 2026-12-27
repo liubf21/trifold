@@ -37,14 +37,16 @@ type ServerOptions = {
 /** A server started inside a worker must not open the store its parent server most likely uses. */
 function refuseDefaultStoreInWorker(dataDir?: string) {
   if (!process.env.TRIFOLD_RUN_ID) return;
-  // A link or another letter case can name the same directory, which may not exist yet.
+  // A link or another letter case can name the same directory. While it does not exist, nothing tells whether case
+  // matters there, so case never does.
   const real = (dir: string): string => {
     const full = path.resolve(dir), parent = path.dirname(full);
     try { return realpathSync.native(full); }
     catch { return parent === full ? full : path.join(real(parent), path.basename(full)); }
   };
   const defaultDir = path.join(homedir(), '.trifold');
-  if (real(dataDir ?? (process.env.TRIFOLD_DATA_DIR || defaultDir)) !== real(defaultDir)) return;
+  const chosen = dataDir ?? (process.env.TRIFOLD_DATA_DIR || defaultDir);
+  if (real(chosen).toLowerCase() !== real(defaultDir).toLowerCase()) return;
   throw new Error('Refusing to open the default data directory (~/.trifold) from inside a Trifold worker (TRIFOLD_RUN_ID is set). ' +
     'Pass a separate --data-dir or set TRIFOLD_DATA_DIR.');
 }
