@@ -16,19 +16,19 @@ const same = (a: McpSelection, b: McpSelection) => typeof a === 'string' || type
 export function McpPicker({ harness, label, saved, disabled, onSave }: {
   harness: McpHarness;
   label: string;
+  /** The latest choice, including one still being stored: this component can unmount before that finishes. */
   saved: McpSelection;
   disabled: boolean;
-  onSave: (selection: McpSelection) => Promise<boolean>;
+  onSave: (selection: McpSelection) => void;
 }) {
   const [catalog, setCatalog] = useState<McpCatalog>({ servers: [], checkedAt: null });
   // Starts true: a refresh must not race the first read.
   const [loading, setLoading] = useState(true);
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
-  // What was picked but not stored yet. The ref also serves the close handler and unmount.
+  // What was picked since the panel opened. The ref also serves the close handler and unmount.
   const [draft, setDraftState] = useState<McpSelection | null>(null);
   const draftRef = useRef<McpSelection | null>(null);
-  const sendingRef = useRef<McpSelection | null>(null);
   const savedRef = useRef(saved);
   savedRef.current = saved;
   const customRef = useRef<string[]>([]);
@@ -41,17 +41,8 @@ export function McpPicker({ harness, label, saved, disabled, onSave }: {
   const commit = () => {
     if (draftRef.current === null) return;
     const next = draftRef.current.length ? draftRef.current : 'none';
-    if (same(next, sendingRef.current ?? savedRef.current)) {
-      setDraft(sendingRef.current);
-      return;
-    }
-    setDraft(next);
-    sendingRef.current = next;
-    void onSave(next).then(() => {
-      if (sendingRef.current === next) sendingRef.current = null;
-      // Keep anything picked while this was saving.
-      if (draftRef.current === next) setDraft(null);
-    });
+    setDraft(null);
+    if (!same(next, savedRef.current)) onSave(next);
   };
   const load = async (refresh: boolean) => {
     setLoading(true);

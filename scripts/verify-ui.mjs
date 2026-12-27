@@ -6213,7 +6213,7 @@ function mcpFixture() {
       const choice = JSON.parse(init.body).mcpSelection;
       if (choice) {
         state.writes.push(choice);
-        const response = await original(input, init);
+        const response = state.reject ? Response.json({ error: 'Example save failed' }, { status: 500 }) : await original(input, init);
         if (state.pause && state.writes.length === 1) await state.hold.promise;
         state.completed++;
         return response;
@@ -6238,8 +6238,10 @@ async function openMcp(en, controls) {
   const heading = all('h2,h3,h4,h5,legend,[role=heading]', dialog).find(el => el.innerText.trim() === title);
   expect(heading, 'missing heading "' + title + '" on harness tab');
   const group = all('.tf-settings-group', dialog).find(el => heading.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING);
+  const groupIndex = [...dialog.querySelectorAll('.tf-settings-group')].indexOf(group);
   expect(group, 'missing MCP settings rows');
-  const rows = () => all('.tf-settings-row', group);
+  // Looked up each time: switching pages replaces the rows.
+  const rows = () => all('.tf-settings-row', dialog.querySelectorAll('.tf-settings-group')[groupIndex]);
   const trigger = (name = 'Claude') => rows().find(row => row.innerText.includes(name))?.querySelector('button[aria-expanded]');
   await wait(() => trigger()?.innerText.includes('example-docs'), 'cached summary on Claude button');
   for (const row of rows()) {
@@ -6271,7 +6273,15 @@ async function openMcp(en, controls) {
     await press(trigger());
     await wait(() => !panel() && dialog.open, 'panel closed without closing settings');
   };
-  Object.assign(window.mcp, { wait, frame, expect, visible, setVal, dialog, group, rows, trigger, panel, boxes,
+  /** Show another settings page and come back, which unmounts the pickers. */
+  const switchPages = async () => {
+    const tab = text => all('[role=tab]', dialog).find(el => el.innerText.includes(text));
+    await press(tab(en ? 'Appearance' : '界面'));
+    await wait(() => !dialog.querySelector('.tf-mcp-row'), 'pickers unmounted');
+    await press(tab(en ? 'Harness and model' : '执行器与模型'));
+    await wait(() => trigger(), 'pickers mounted again');
+  };
+  Object.assign(window.mcp, { switchPages, wait, frame, expect, visible, setVal, dialog, group, rows, trigger, panel, boxes,
     label, box, search, mode, press, open, close });
 }
 
@@ -6368,6 +6378,46 @@ function mcpScenarios() {
       await open();
       expect(box('mail').checked && box('item-0').checked && !box('docs').checked && !box('notes').checked, 'stale save won');
     },
+    'MCP removal survives page switch while saving': async ({ open, close, press, box, expect, wait, trigger, switchPages }) => {
+      mcp.pause = true;
+      await open();
+      await press(box('docs'));
+      await close();
+      await wait(() => mcp.writes.length === 1, 'first save');
+      await switchPages();
+      await open();
+      expect(!mcp.completed && !box('docs').checked, 'removed service came back after switching pages while saving');
+      await press(box('item-0'));
+      await close();
+      mcp.hold.resolve();
+      await wait(() => mcp.completed === 2 && trigger().innerText.includes('等 3 项'), 'two saves and final summary');
+    },
+    'MCP addition survives page switch while saving': async ({ open, close, press, box, expect, wait, trigger, switchPages }) => {
+      mcp.pause = true;
+      await open();
+      await press(box('item-0'));
+      await close();
+      await wait(() => mcp.writes.length === 1, 'first save');
+      await switchPages();
+      await open();
+      expect(!mcp.completed && box('item-0').checked, 'added service was lost after switching pages while saving');
+      await press(box('docs'));
+      await close();
+      mcp.hold.resolve();
+      await wait(() => mcp.completed === 2 && trigger().innerText.includes('等 3 项'), 'two saves and final summary');
+    },
+    'MCP failed save after page switch': async ({ open, close, press, box, expect, wait, switchPages }) => {
+      mcp.pause = mcp.reject = true;
+      await open();
+      await press(box('docs'));
+      await close();
+      await wait(() => mcp.writes.length === 1, 'first save');
+      await switchPages();
+      await open();
+      expect(!box('docs').checked, 'pending choice was lost after switching pages');
+      mcp.hold.resolve();
+      await wait(() => mcp.completed === 1 && box('docs').checked, 'failed save falls back to the stored choice');
+    },
     'MCP English': async ({ open, dialog, trigger, mode, box, label, expect, press, close }) => {
       expect(dialog.innerText.includes('Applies to new sessions only.') && trigger().innerText.trim() === 'example-docs + 2' &&
         trigger('Codex').innerText.trim() === 'All', 'English summaries or note');
@@ -6432,6 +6482,9 @@ async function verifyMcp(send, navigate, store, report) {
           const saved = store.getSettings().mcpSelection;
           assert.deepEqual(saved.claude.toSorted(), ['server:item-0', 'server:mail']);
           assert.equal(saved.codex, 'all');
+        }
+        if (/ survives page switch /.test(name)) {
+          assert.deepEqual(store.getSettings().mcpSelection.claude.toSorted(), ['plugin:notes', 'server:item-0', 'server:mail']);
         }
       }
     } catch (error) {
