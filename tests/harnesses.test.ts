@@ -26,6 +26,9 @@ import { applyGraphPatch, getReadyPoints } from '../server/src/core/graph.ts';
 import { HarnessRunner, nativeSessionKey, nativeSessionPoints } from '../server/src/harnesses/runner.ts';
 import { cursorWorkspaceSlug, extractNativeSessionDigest, findAgySessionFile, findCodexSessionFile, findCursorSessionFile } from '../server/src/harnesses/native-sessions.ts';
 import { TrifoldStore } from '../server/src/core/store.ts';
+import { diagnostic } from '../web/src/lib/diagnostics.ts';
+import { setLanguage } from '../web/src/lib/i18n.ts';
+import { english } from '../web/src/lib/messages.ts';
 import { nativeSessionCompacted, TrifoldEventBus } from '../server/src/core/events.ts';
 import {
   cursorSandboxError, detectHarnesses, discoverCodexModels, HARNESS_PROBE_TIMEOUT_MS, harnessCommand, harnessPath,
@@ -3034,6 +3037,87 @@ send({type:'turn.completed', usage});
   assert.equal(store.getPoint(a)?.nativeAnchorId, 'A');
 });
 
+/** Clauses that state cache reuse or a hit as fact. An attempt, a measured rate or a pointer to run metrics is fine. */
+function cacheClaims(text: string): string[] {
+  return text.split(/[。；，：（）;,:()]|\.\s/).filter(clause => /缓存|cache/i.test(clause)
+    && /复用|命中(?!率)|reus|\bhits?\b(?! rate)/i.test(clause)
+    && !/尝试|\btry\b|\battempt|\bcheck\b/i.test(clause));
+}
+
+/** A Codex source with two later inputs: `tail` can continue or fork the whole session, `anchored` only its first turn. */
+async function codexInheritance(t: TestContext) {
+  const setup = fixture(t);
+  const { store, goalId, taskId, runner, create } = setup;
+  const item = writeNative(store.dataDir, 'chain', store.dataDir);
+  writeFileSync(item.path, codexTurn('one') + codexTurn('two'));
+  const { points } = await runner.importNativeSession({ ...item, goalId, taskId });
+  const [first, last] = points;
+  const tail = create('tail', last.id), anchored = create('anchored', first.id);
+  const plan = (pointId: string, options: Partial<Parameters<typeof planPointContext>[0]> = {}) => planPointContext({
+    goal: store.getGoal(goalId)!, task: store.getTask(taskId)!, point: store.getPoint(pointId)!,
+    allPoints: store.listPoints(goalId), edges: store.listEdges(goalId), previousRuns: [], apiUrl: '', cliPath: '',
+    codexAnchorForkSupported: true, ...options,
+  });
+  const plans = {
+    fork: plan(tail, { inheritStrategy: 'fork' }), anchorFork: plan(anchored),
+    append: plan(tail, { inheritStrategy: 'append' }), resume: plan(last.id, { mode: 'resume' }),
+  };
+  assert.deepEqual(Object.values(plans).map(p => [p.sessionStrategy, p.inheritNativeAnchorId]), [
+    ['fork_upstream', null], ['fork_upstream', 'one'], ['append_upstream', null], ['resume_self', null],
+  ]);
+  return { ...setup, tail, last, plans };
+}
+
+test('cache wording: a context plan records the attempt to inherit and never reports reuse', async t => {
+  const { plans } = await codexInheritance(t);
+  for (const [name, plan] of Object.entries(plans)) {
+    assert.equal(plan.kvCacheAttempted, true, name);
+    // Read as API JSON: the field may be false or gone, but a plan has no measurement to back `true`.
+    assert.notEqual(JSON.parse(JSON.stringify(plan)).kvCacheReuse, true, name + ' claims cache reuse before any run');
+  }
+});
+
+for (const inheritStrategy of ['fork', 'append'] as const) {
+  test(`cache wording: the Codex ${inheritStrategy} launch event does not claim reuse without usage data`, async t => {
+    const { store, bus, bin, runner, tail, last } = await codexInheritance(t);
+    writePortableNodeStub(bin, 'process.exit(1);'); // Ends before any usage arrives.
+    const { run } = await runner.startPointRun({ pointId: tail, inheritStrategy });
+    await runner.waitForRunExit(tail, run.id);
+    const saved = store.getRun(run.id)!;
+    assert.equal(saved.sessionStrategy, inheritStrategy + '_upstream');
+    assert.equal(saved.usage?.cachedInputTokens, undefined);
+    const launch = bus.readSessionEvents(saved.eventsPath).find(e => e.targetPointId === last.id);
+    assert.ok(launch, 'the launch event names its source');
+    assert.deepEqual(cacheClaims(launch.title + '。' + launch.text), []);
+  });
+}
+
+test('cache wording: the drawer describes inheritance as an attempt in both languages', async t => {
+  assert.equal(cacheClaims('Fork 继承上游会话（复用 KV Cache）').length, 1);
+  assert.equal(cacheClaims('Reuses the KV cache.').length, 1);
+  const { plans } = await codexInheritance(t);
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: new EventTarget() });
+  t.after(() => {
+    setLanguage('zh-CN');
+    if (previous) Object.defineProperty(globalThis, 'window', previous);
+    else Reflect.deleteProperty(globalThis, 'window');
+  });
+  for (const lang of ['zh-CN', 'en']) {
+    setLanguage(lang);
+    for (const [name, plan] of Object.entries(plans)) {
+      for (const text of [plan.strategySummary, ...plan.upstreams.map(u => u.reason)].map(diagnostic)) {
+        assert.deepEqual(cacheClaims(text), [], `${lang} ${name}`);
+        if (lang === 'en') assert.doesNotMatch(text, /\p{Script=Han}/u, name + ' has no English wording');
+      }
+    }
+  }
+  // Labels the drawer renders itself, such as the anchor fork note.
+  for (const pair of Object.entries(english).filter(([key]) => /KV Cache/i.test(key))) {
+    assert.deepEqual(pair.flatMap(cacheClaims), []);
+  }
+});
+
 test('turn import: an unanswered middle query stays read-only without breaking normal inheritance from the tail', async t => {
   const { store, goalId, taskId, runner, create } = fixture(t);
   const item = writeNative(store.dataDir, 'mixed', store.dataDir);
@@ -3151,7 +3235,8 @@ console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', respo
   const printRun = entries.filter(e => Array.isArray(e.args) && e.args[0] !== 'acp').at(-1);
   assert.ok(printRun?.args.includes('--conversation'));
   assert.equal(printRun.args[printRun.args.indexOf('--conversation') + 1], 'forked-agy-1');
-  assert.equal(bus.readSessionEvents(saved2.eventsPath)[0].title, 'Fork 继承上游会话（复用 KV Cache）');
+  const launch = bus.readSessionEvents(saved2.eventsPath)[0];
+  assert.deepEqual([launch.kind, launch.targetPointId], ['system', root.id]);
 });
 
 test('AGY two-step fork fails closed when ACP lacks fork capability or returns the source session ID', async t => {
