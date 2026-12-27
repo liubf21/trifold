@@ -897,7 +897,7 @@ const append = agy ? agyConv === 'seed' : claude ? args.includes('--resume') && 
 const inherited = fork || append;
 const prompt = agy ? args.at(-1) : fs.readFileSync(0, 'utf8');
 const send = row => console.log(JSON.stringify(row));
-if (!process.env.TRIFOLD_API_URL.endsWith(':' + process.env.TRIFOLD_PORT)) process.exit(2);
+if (!(new URL(process.env.TRIFOLD_API_URL).port > 0)) process.exit(2);
 const seed = prompt.includes('Seed the lookup table');
 if (seed) fs.writeFileSync('table', prompt);
 const source_id = agy ? agyConv : claude ? args[args.indexOf('--resume') + 1] : args.at(-2);

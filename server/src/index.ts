@@ -1,7 +1,8 @@
 import { once } from 'node:events';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, realpathSync } from 'node:fs';
 import http from 'node:http';
 import { isIPv6 } from 'node:net';
+import { homedir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { TrifoldEventBus } from './core/events.ts';
@@ -33,6 +34,21 @@ type ServerOptions = {
   revealFile?: (resolvedPath: string, info: { isDirectory: boolean }) => Promise<void>;
 };
 
+/** A server started inside a worker must not open the store its parent server most likely uses. */
+function refuseDefaultStoreInWorker(dataDir?: string) {
+  if (!process.env.TRIFOLD_RUN_ID) return;
+  // A link or another letter case can name the same directory, which may not exist yet.
+  const real = (dir: string): string => {
+    const full = path.resolve(dir), parent = path.dirname(full);
+    try { return realpathSync.native(full); }
+    catch { return parent === full ? full : path.join(real(parent), path.basename(full)); }
+  };
+  const defaultDir = path.join(homedir(), '.trifold');
+  if (real(dataDir ?? (process.env.TRIFOLD_DATA_DIR || defaultDir)) !== real(defaultDir)) return;
+  throw new Error('Refusing to open the default data directory (~/.trifold) from inside a Trifold worker (TRIFOLD_RUN_ID is set). ' +
+    'Pass a separate --data-dir or set TRIFOLD_DATA_DIR.');
+}
+
 export function startServer(options: ServerOptions = {}) {
   const rawPort = options.port ?? PORT;
   const port = Number(rawPort);
@@ -40,6 +56,7 @@ export function startServer(options: ServerOptions = {}) {
   const host = options.host ?? HOST;
   if (!isIPv6(host) && !/^[a-zA-Z0-9.-]+$/.test(host)) throw new Error('Expected a host name or IP address, not a URL.');
   if (options.dataDir !== undefined && !options.dataDir.trim()) throw new Error('--data-dir must not be empty');
+  refuseDefaultStoreInWorker(options.dataDir);
   const store = new TrifoldStore(options.dataDir === undefined ? undefined : path.resolve(options.dataDir));
   const eventBus = new TrifoldEventBus();
   const server = http.createServer();
