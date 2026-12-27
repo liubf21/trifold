@@ -389,7 +389,8 @@ export function PointDrawer({
     ).then((reply) => {
       if (!controller.signal.aborted) setCommitReplyState({ key: commitReplyKey, reply });
     }).catch(() => {
-      // Keep the committed summary and artifacts visible if the session log cannot be read.
+      // Keep the committed summary and artifacts visible and avoid retrying on every SSE snapshot.
+      if (!controller.signal.aborted) setCommitReplyState({ key: commitReplyKey, reply: null });
     });
     return () => {
       controller.abort();

@@ -232,3 +232,28 @@ test('loadPostCommitReply scans the tail page on long runs and fails closed on r
   ]);
   assert.equal(await loadPostCommitReply(mismatchedFetcher, 'p_1', 'r_expected', 'Summary'), null);
 });
+
+test('loadPostCommitReply walks backwards across pages when more than 200 filtered events follow an early commit', async () => {
+  const total = 450;
+  const allEvents: SessionEvent[] = Array.from({ length: total }, (_, i) => {
+    if (i === 5) return makeEvent({ index: i, kind: 'graph_op', title: COMMIT_GRAPH_OP_TITLE, text: 'Early summary' });
+    if (i === 449) return makeEvent({ index: i, kind: 'message', text: 'Final reply after 444 messages' });
+    return makeEvent({ index: i, kind: 'message', text: `msg-${i}` });
+  });
+  const calls: Array<{ from?: number; limit?: number }> = [];
+  const fetcher: SessionFetcher = async (_pointId, params) => {
+    calls.push({ from: params?.from, limit: params?.limit });
+    const from = params?.from ?? 0;
+    const limit = params?.limit ?? COMMIT_REPLY_SCAN_LIMIT;
+    return makeView('r_early', allEvents.slice(from, from + limit), total);
+  };
+
+  const reply = await loadPostCommitReply(fetcher, 'p_1', 'r_early', 'Early summary');
+  assert.deepEqual(reply, { index: 449, text: 'Final reply after 444 messages' });
+  // Initial page [0, 200), tail [250, 450), middle [50, 250); [0, 50) reuses firstPage without refetching.
+  assert.deepEqual(calls, [
+    { from: 0, limit: 200 },
+    { from: 250, limit: 200 },
+    { from: 50, limit: 200 },
+  ]);
+});

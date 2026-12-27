@@ -1,6 +1,13 @@
-import type { Point, Run, SessionEvent, SessionEventKind, SessionView } from '../../../shared/types.ts';
+import {
+  COMMIT_GRAPH_OP_TITLE,
+  type Point,
+  type Run,
+  type SessionEvent,
+  type SessionEventKind,
+  type SessionView,
+} from '../../../shared/types.ts';
 
-export const COMMIT_GRAPH_OP_TITLE = 'Agent 提交节点结论 (commit)';
+export { COMMIT_GRAPH_OP_TITLE };
 export const COMMIT_REPLY_SCAN_LIMIT = 200;
 export const COMMIT_REPLY_PREVIEW_CHARS = 240;
 
@@ -43,22 +50,27 @@ export function findCommitRun(
   });
 }
 
-/** Pick the last non-blank assistant message emitted after the commit graph_op. */
-export function selectPostCommitMessage(events: readonly SessionEvent[]): SessionEvent | null {
-  let commitPos = -1;
+function findLastCommitIndex(events: readonly SessionEvent[]): number {
   for (let i = events.length - 1; i >= 0; i--) {
     const ev = events[i];
-    if (ev.kind === 'graph_op' && ev.title === COMMIT_GRAPH_OP_TITLE) {
-      commitPos = i;
-      break;
-    }
+    if (ev.kind === 'graph_op' && ev.title === COMMIT_GRAPH_OP_TITLE) return i;
   }
-  if (commitPos < 0) return null;
-  for (let i = events.length - 1; i > commitPos; i--) {
+  return -1;
+}
+
+function findLastNonBlankMessage(events: readonly SessionEvent[], afterIndex = -1): SessionEvent | null {
+  for (let i = events.length - 1; i > afterIndex; i--) {
     const ev = events[i];
     if (ev.kind === 'message' && ev.text.trim().length > 0) return ev;
   }
   return null;
+}
+
+/** Pick the last non-blank assistant message emitted after the commit graph_op. */
+export function selectPostCommitMessage(events: readonly SessionEvent[]): SessionEvent | null {
+  const commitPos = findLastCommitIndex(events);
+  if (commitPos < 0) return null;
+  return findLastNonBlankMessage(events, commitPos);
 }
 
 /** Keep the post-commit reply only when it adds text beyond the committed summary. */
@@ -91,23 +103,41 @@ export async function loadPostCommitReply(
   });
   if (firstPage.runId !== runId) return null;
 
-  let events = firstPage.events;
-  if (firstPage.totalEvents > firstPage.events.length) {
-    const tailFrom = Math.max(0, firstPage.totalEvents - COMMIT_REPLY_SCAN_LIMIT);
-    const tailPage = await fetchSession(pointId, {
-      level: 'slice',
-      kinds: COMMIT_REPLY_KINDS,
-      runId,
-      from: tailFrom,
-      limit: COMMIT_REPLY_SCAN_LIMIT,
-      previewChars: COMMIT_REPLY_PREVIEW_CHARS,
-      signal,
-    });
-    if (tailPage.runId !== runId) return null;
-    events = tailPage.events;
+  let candidate: SessionEvent | null = null;
+  if (firstPage.totalEvents <= firstPage.events.length) {
+    candidate = selectPostCommitMessage(firstPage.events);
+  } else {
+    // Walk backwards from the tail so even an early commit followed by >200 filtered events is found.
+    let laterMessage: SessionEvent | null = null;
+    let cursor = firstPage.totalEvents;
+    while (cursor > 0) {
+      const from = Math.max(0, cursor - COMMIT_REPLY_SCAN_LIMIT);
+      let pageEvents: readonly SessionEvent[];
+      if (from === 0 && cursor <= firstPage.events.length) {
+        pageEvents = firstPage.events.slice(0, cursor);
+      } else {
+        const page = await fetchSession(pointId, {
+          level: 'slice',
+          kinds: COMMIT_REPLY_KINDS,
+          runId,
+          from,
+          limit: Math.min(COMMIT_REPLY_SCAN_LIMIT, cursor - from),
+          previewChars: COMMIT_REPLY_PREVIEW_CHARS,
+          signal,
+        });
+        if (page.runId !== runId) return null;
+        pageEvents = page.events;
+      }
+      const commitPos = findLastCommitIndex(pageEvents);
+      if (commitPos >= 0) {
+        candidate = laterMessage ?? findLastNonBlankMessage(pageEvents, commitPos);
+        break;
+      }
+      if (!laterMessage) laterMessage = findLastNonBlankMessage(pageEvents);
+      cursor = from;
+    }
   }
 
-  const candidate = selectPostCommitMessage(events);
   if (!candidate) return null;
   if (!candidate.truncated) return normalizePostCommitReply(candidate, committedSummary);
 

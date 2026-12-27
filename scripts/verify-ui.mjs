@@ -11,7 +11,7 @@ import { delimiter, join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 import { zstdCompressSync } from 'node:zlib';
-import { HARNESSES } from '../shared/types.ts';
+import { COMMIT_GRAPH_OP_TITLE, HARNESSES } from '../shared/types.ts';
 import { ensureStarterGoal } from '../server/src/api/seed.ts';
 import { startServer } from '../server/src/index.ts';
 
@@ -212,7 +212,7 @@ function seed({ store, eventBus }, home) {
       text: 'PRE_COMMIT_INTERMEDIATE_CHATTER',
     });
     eventBus.appendSessionEvent(commitRun.eventsPath, {
-      timestamp: commitAt, kind: 'graph_op', status: 'ok', title: 'Agent 提交节点结论 (commit)',
+      timestamp: commitAt, kind: 'graph_op', status: 'ok', title: COMMIT_GRAPH_OP_TITLE,
       text: commitSummary,
     });
     eventBus.appendSessionEvent(commitRun.eventsPath, {
