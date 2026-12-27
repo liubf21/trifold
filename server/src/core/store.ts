@@ -16,6 +16,7 @@ import {
   type BulkEffort, type CrossReadRecord, type Edge, type FreshReason, type Goal, type GoalGraphSnapshot, type GoalUsageLedger, type GoalUsageSummary,
   type HarnessKind, type PermissionMode, type Point, type ReasoningEffort, type Run, type StaleCode, type Task, type TrifoldSettings, type UsageSummary,
 } from '../../../shared/types.ts';
+import type { ClaudeRules } from '../harnesses/mcp-selection.ts';
 import { InvalidRemoteConfigError, normalizeGoalRemote } from '../harnesses/ssh.ts';
 import { hasCompactionEvent, removeRunEvents } from './events.ts';
 import { EdgeConflictError, invalidateAddedPrerequisite, propagateStale, propagateStaleOutside, questionId, wouldCreateCycle } from './graph.ts';
@@ -264,13 +265,14 @@ export class TrifoldStore implements StoreLike {
       ) STRICT;
       CREATE INDEX IF NOT EXISTS reads_by_caller ON cross_reads(callerPointId);
       CREATE TABLE IF NOT EXISTS mcp_catalog (
-        harness TEXT PRIMARY KEY, catalog TEXT NOT NULL
+        harness TEXT PRIMARY KEY, catalog TEXT NOT NULL, rules TEXT
       ) STRICT;
       CREATE TABLE IF NOT EXISTS settings (
         key TEXT PRIMARY KEY, value TEXT NOT NULL, updatedAt TEXT NOT NULL
       ) STRICT;
     `);
 
+    if (!this.columns('mcp_catalog').has('rules')) this.db.exec('ALTER TABLE mcp_catalog ADD COLUMN rules TEXT');
     if (!this.columns('tasks').has('archived')) {
       this.db.exec('ALTER TABLE tasks ADD COLUMN archived INTEGER NOT NULL DEFAULT 0');
     }
@@ -568,8 +570,22 @@ export class TrifoldStore implements StoreLike {
     return row ? JSON.parse(String(row.catalog)) : { servers: [], checkedAt: null };
   }
 
-  saveMcpCatalog(harness: McpHarness, catalog: McpCatalog) {
-    this.db.prepare('INSERT OR REPLACE INTO mcp_catalog VALUES (?, ?)').run(harness, JSON.stringify(catalog));
+  getClaudeMcpRules(): ClaudeRules {
+    const row = this.db.prepare("SELECT rules FROM mcp_catalog WHERE harness = 'claude'").get();
+    return row?.rules ? JSON.parse(String(row.rules)) : {};
+  }
+
+  saveMcpCatalog(harness: McpHarness, catalog: McpCatalog, rules?: ClaudeRules) {
+    if (rules) {
+      // Keep the last rule for a selected service missing from the new inventory.
+      const previous = this.getClaudeMcpRules();
+      for (const { id } of catalog.servers) {
+        if (!rules[id] && previous[id]) rules[id] = previous[id];
+      }
+    }
+    this.db.prepare(`INSERT INTO mcp_catalog (harness, catalog, rules) VALUES (?, ?, ?)
+      ON CONFLICT(harness) DO UPDATE SET catalog = excluded.catalog, rules = COALESCE(excluded.rules, mcp_catalog.rules)`)
+      .run(harness, JSON.stringify(catalog), rules ? JSON.stringify(rules) : null);
   }
 
   getSettings(): TrifoldSettings {

@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
-import type { McpCatalog, McpHarness, McpSelection, McpService } from '../../../shared/types.ts';
+import type { McpHarness, McpSelection, McpService } from '../../../shared/types.ts';
 import { ACP_CLIENT_INFO, codexHome, resolveHarnessBin, runCli } from './detect.ts';
 
 const listClaude = ['mcp', 'list'];
@@ -15,18 +15,44 @@ function service(type: McpService['type'], name: string, connected: boolean, key
   return { id, name, type, connected };
 }
 
+type ClaudeMatch = { serverUrl: string } | { serverCommand: string[] } | { serverName: string };
+export type ClaudeRules = Record<string, { name: string; match: ClaudeMatch }>;
+
+function claudeUrl(address: string) {
+  const url = new URL(address);
+  // Match the separator literally so a query cannot broaden the allowlist to sibling paths.
+  const suffix = url.search ? '?*' : url.hash ? '#*' : '';
+  url.username = url.password = url.search = url.hash = '';
+  if (!/^https?:$/.test(url.protocol) || url.href.includes('*')) throw new Error('Invalid MCP URL');
+  const bareHost = !address.split(/[?#]/, 1)[0].endsWith('/') && url.pathname === '/';
+  return { serverUrl: (bareHost ? url.origin : url.href) + suffix };
+}
+
+function claudeMatch(name: string, transport: string): ClaudeMatch {
+  if (/^https?:\/\//i.test(transport)) return claudeUrl(transport);
+  // Withhold commands carrying URLs, inline assignments or credential flags. Simple names still work.
+  if (/:\/\/|=|(?:auth(?:orization)?|bearer|cookie|credential|header|key|password|passwd|secret|token)s?(?:[\s:]|$)|\s-H\s/i.test(transport)) {
+    return { serverName: name };
+  }
+  // shortcut: the CLI displays a joined command. Use structured argv if it starts publishing it.
+  return { serverCommand: transport.split(/\s+/) };
+}
+
 function claudeServers(output: string) {
-  const rows = [];
+  const servers: McpService[] = [];
+  const rules: ClaudeRules = {};
   for (const line of output.split(/\r?\n/)) {
     if (!line.trim() || /^(Checking MCP server health|No MCP servers configured)/.test(line)) continue;
     const match = /^(.+?): (.+) - (.+)$/.exec(line);
     if (!match) throw new Error('Invalid Claude MCP list');
     const [, name, transport, status] = match;
     const type = name.startsWith('claude.ai ') ? 'connector' : name.startsWith('plugin:') ? 'plugin' : 'server';
-    rows.push({ ...service(type, name, /\bConnected\b/.test(status)), transport: transport.replace(/ \((HTTP|SSE)\)$/i, '') });
+    const item = service(type, name, /\bConnected\b/.test(status));
+    servers.push(item);
+    rules[item.id] = { name, match: claudeMatch(name, transport.replace(/ \((HTTP|SSE)\)$/i, '')) };
   }
   if (!output) throw new Error('Empty Claude MCP list');
-  return rows;
+  return { servers, rules };
 }
 
 // Read only table keys. The effective list, including plugins, comes from the CLI.
@@ -101,21 +127,21 @@ async function codexApps(bin: string) {
   return apps;
 }
 
-export async function readMcpServices(harness: McpHarness): Promise<McpService[]> {
+export async function readMcpServices(harness: McpHarness) {
   const bin = resolveHarnessBin(harness);
   if (!bin) throw new Error(harness + ' executable not found');
   let phase = 'MCP list';
   try {
     const output = await runCli(bin, harness === 'claude' ? listClaude : listCodex, timeout, { cwd: homedir(), stdoutOnly: true });
-    const servers = harness === 'claude'
-      ? claudeServers(output).map(({ transport, ...item }) => item)
-      : codexServers(output, codexConfig());
+    const { servers, rules } = harness === 'claude'
+      ? claudeServers(output)
+      : { servers: codexServers(output, codexConfig()), rules: undefined };
     if (harness === 'codex') {
       phase = 'app list';
       servers.push(...await codexApps(bin));
     }
     if (new Set(servers.map(s => s.id)).size !== servers.length) throw new Error();
-    return servers;
+    return { servers, rules };
   } catch (error) {
     // CLI diagnostics and JSON parse errors may contain credentials.
     const code = (error as NodeJS.ErrnoException).code;
@@ -131,55 +157,49 @@ export interface McpLaunch {
   claudeSettings?: object;
 }
 
-function projectClaudeNames(cwd: string) {
-  const names = new Set<string>();
+function projectClaudeRules(cwd: string) {
+  const project = new Map<string, ClaudeMatch>();
   for (let dir = resolve(cwd); ; dir = dirname(dir)) {
     const path = join(dir, '.mcp.json');
     if (existsSync(path)) {
-      for (const name of Object.keys(JSON.parse(readFileSync(path, 'utf8')).mcpServers ?? {})) names.add(name);
+      const servers = JSON.parse(readFileSync(path, 'utf8')).mcpServers ?? {};
+      for (const name of Object.keys(servers)) {
+        if (project.has(name)) continue;
+        const { url, command, args = [] } = servers[name];
+        if (url) project.set(name, claudeUrl(url));
+        else if (typeof command === 'string' && Array.isArray(args) && args.every(arg => typeof arg === 'string')) {
+          project.set(name, { serverCommand: [command, ...args] });
+        } else throw new Error('Invalid project MCP server');
+      }
     }
     if (existsSync(join(dir, '.git')) || dir === dirname(dir) || dir === homedir()) break;
   }
-  return names;
+  return project;
 }
 
-async function claudeLaunch(
-  choice: Exclude<McpSelection, 'all'>, cwd: string, probe: Probe, catalog?: () => McpCatalog,
-): Promise<McpLaunch> {
-  const none = { flags: ['--strict-mcp-config'], names: [] };
-  if (choice === 'none' || !choice.length) return none;
-  const project = projectClaudeNames(cwd);
-  const simple = /^server:[\w-]+$/;
-  if (choice.every(id => simple.test(id)) && [...project].every(name => /^[\w-]+$/.test(name))) {
-    const names = [...new Set([...project, ...choice.map(id => id.slice('server:'.length))])];
-    return { flags: [], names, claudeSettings: { allowedMcpServers: names.map(serverName => ({ serverName })) } };
+function claudeLaunch(choice: Exclude<McpSelection, 'all'>, cwd: string, readRules?: () => ClaudeRules): McpLaunch {
+  if (choice === 'none' || !choice.length) return { flags: ['--strict-mcp-config'], names: [] };
+  const rules = readRules?.() ?? {};
+  const keep = projectClaudeRules(cwd);
+  for (const id of choice) {
+    if (!Object.hasOwn(rules, id)) throw new Error('Missing Claude MCP rule');
+    const { name, match } = rules[id];
+    keep.set(name, match);
   }
 
   // A connector or plugin name cannot be a serverName. Once matching by URL or command,
   // Claude requires that form for every server of the same transport, even project servers.
-  // 'mcp list' checks health too. Exclude known unselected services even during discovery.
-  const blocked = catalog?.().servers.filter(s => !choice.includes(s.id) && !project.has(s.name)) ?? [];
-  const deniedMcpServers = blocked.map(s => ({ serverName: s.name }));
-  const rows = claudeServers(await probe(['--settings', JSON.stringify({ deniedMcpServers }), ...listClaude]));
-  const keep = rows.filter(s => choice.includes(s.id) || project.has(s.name));
-  if (!keep.length) return none;
-  const remote = (s: typeof keep[number]) => /^https?:\/\//i.test(s.transport);
-  const byTransport = new Set(keep.filter(s => !/^[\w-]+$/.test(s.name)).map(remote));
-  const allowedMcpServers = keep.map(s => {
-    if (!byTransport.has(remote(s))) return { serverName: s.name };
-    const { transport } = s;
-    if (remote(s)) {
-      if (transport.includes('*')) throw new Error('Wildcard URL');
-      return { serverUrl: transport };
-    }
-    // shortcut: the CLI displays a joined command. Use structured argv if it starts publishing it.
-    return { serverCommand: transport.split(/\s+/) };
+  const simple = /^[\w-]+$/;
+  const transport = (match: ClaudeMatch) => 'serverUrl' in match ? 'url' : 'command';
+  const strict = new Set([...keep].filter(([name]) => !simple.test(name)).map(([, match]) => transport(match)));
+  const allowedMcpServers = [...keep].map(([name, match]) => {
+    if (!strict.has(transport(match))) return { serverName: name };
+    if ('serverName' in match) throw new Error('Missing Claude MCP command');
+    return match;
   });
-  // An endpoint may serve two different accounts. Deny takes precedence over allow.
-  for (const s of rows) {
-    if (!keep.includes(s) && keep.some(k => k.transport === s.transport)) deniedMcpServers.push({ serverName: s.name });
-  }
-  return { flags: [], names: keep.map(s => s.name), claudeSettings: { allowedMcpServers, deniedMcpServers } };
+  // Deny known aliases too: two accounts can share the same sanitized address or command.
+  const deniedMcpServers = Object.values(rules).filter(s => !keep.has(s.name)).map(s => ({ serverName: s.name }));
+  return { flags: [], names: [...keep.keys()], claudeSettings: { allowedMcpServers, deniedMcpServers } };
 }
 
 async function codexLaunch(choice: Exclude<McpSelection, 'all'>, cwd: string, probe: Probe): Promise<McpLaunch> {
@@ -219,16 +239,17 @@ async function codexLaunch(choice: Exclude<McpSelection, 'all'>, cwd: string, pr
 }
 
 export async function prepareMcp(
-  harness: McpHarness, choice: Exclude<McpSelection, 'all'>, cwd: string, probe: Probe, catalog?: () => McpCatalog,
+  harness: McpHarness, choice: Exclude<McpSelection, 'all'>, cwd: string, probe: Probe, readRules?: () => ClaudeRules,
 ) {
-  const version = await probe(['--version']);
-  const expected = harness === 'claude' ? '2.1.358' : '0.180.0';
-  const verified = harness === 'claude'
-    ? version === expected || version === expected + ' (Claude Code)'
-    : version === 'codex-cli ' + expected;
-  if (!verified) throw new Error('MCP selection requires a verified ' + harness + ' version (' + expected + ').');
+  const output = await probe(['--version']);
+  const minimum = harness === 'claude' ? '2.1.358' : '0.180.0';
+  const format = harness === 'claude' ? /^(\d+\.\d+\.\d+)(?: \(Claude Code\))?$/ : /^codex-cli (\d+\.\d+\.\d+)$/;
+  const version = format.exec(output)?.[1];
+  if (!version || version.localeCompare(minimum, 'en', { numeric: true }) < 0) {
+    throw new Error('MCP selection requires ' + harness + ' version ' + minimum + ' or later.');
+  }
   try {
-    return harness === 'claude' ? await claudeLaunch(choice, cwd, probe, catalog) : await codexLaunch(choice, cwd, probe);
+    return harness === 'claude' ? claudeLaunch(choice, cwd, readRules) : await codexLaunch(choice, cwd, probe);
   } catch {
     throw new Error('Could not verify the ' + harness + ' MCP selection. Check the CLI configuration and refresh the service list.');
   }

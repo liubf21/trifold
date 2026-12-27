@@ -942,14 +942,14 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
         if (url.searchParams.get('refresh') === 'true') {
           if (!refreshing.has(harness)) {
             const before = store.getMcpCatalog(harness);
-            refreshing.set(harness, readMcpServices(harness).then(servers => {
+            refreshing.set(harness, readMcpServices(harness).then(({ servers, rules }) => {
               const selection = store.getSettings().mcpSelection?.[harness];
               for (const old of before.servers) {
                 if (Array.isArray(selection) && selection.includes(old.id) && !servers.some(s => s.id === old.id)) {
                   servers.push({ ...old, connected: false });
                 }
               }
-              store.saveMcpCatalog(harness, { servers, checkedAt: new Date().toISOString() });
+              store.saveMcpCatalog(harness, { servers, checkedAt: new Date().toISOString() }, rules);
             }, error => store.saveMcpCatalog(harness, { ...before, error: error.message }))
               .finally(() => refreshing.delete(harness)));
           }

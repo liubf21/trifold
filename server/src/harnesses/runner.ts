@@ -10,7 +10,7 @@ import type { EventBusLike, HarnessRunnerLike, ImportGranularity, UpdatePointRun
 import { agyModelEffort, archivedTaskIds, EFFORT_LEVELS, HARNESSES, HARNESS_NAMES, isHarness, isReasoningEffort, resolveModelChoice } from '../../../shared/types.ts';
 import type {
   CommitOrganizedGoalsResult, Edge, Goal, GoalRemoteConfig, GraphPatchOp, HarnessKind, NativeSessionSummary, OrganizeSessionItem,
-  McpCatalog, Point, PointConclusion, PointQuestion, ReasoningEffort, Run, RunUsage, SessionEvent, TrifoldSettings,
+  Point, PointConclusion, PointQuestion, ReasoningEffort, Run, RunUsage, SessionEvent, TrifoldSettings,
 } from '../../../shared/types.ts';
 import { autoResumeCount, expandAttachments, planPointContext, sliceSuffix } from '../core/context-compiler.ts';
 import { newEventsPath, removeRunEvents } from '../core/events.ts';
@@ -19,7 +19,7 @@ import {
   runConclusionPatch, type TransactionalStore,
 } from '../core/graph.ts';
 import { buildDeterministicOrganizePlan, buildOrganizePrompt, validateOrganizePlan } from '../core/session-organizer.ts';
-import { ensureActiveTask, TargetGoalNotFoundError } from '../core/store.ts';
+import { ensureActiveTask, TargetGoalNotFoundError, type TrifoldStore } from '../core/store.ts';
 import {
   ACP_CLIENT_INFO, cachedAgyAcpForkSupport, cachedClaudeResumeAtSupport, cachedCodexAppServerForkSupport,
   checkAgyAcpFork, checkClaudeResumeAtSupport, checkCodexAppServerFork, claudeSandboxError, createCursorConfig, CURSOR_RUN_PID, cursorCliError,
@@ -70,7 +70,7 @@ export class WorkerConflictError extends Error {}
 
 type Event = Omit<SessionEvent, 'index'>;
 type RunnerOptions = {
-  store: TransactionalStore;
+  store: TransactionalStore & Pick<TrifoldStore, 'getClaudeMcpRules'>;
   eventBus: EventBusLike;
   apiUrl: string;
   cliPath: string;
@@ -115,7 +115,7 @@ type Invocation = {
   settings: TrifoldSettings;
   mcpSelection?: Run['mcpSelection'];
   mcp?: McpLaunch;
-  claudeCatalog?: () => McpCatalog;
+  claudeRules?: TrifoldStore['getClaudeMcpRules'];
   dataDir: string;
 };
 
@@ -312,7 +312,7 @@ async function forkSession(
 }
 
 async function claudeWriteGrants(bin: string, args: Invocation, env: NodeJS.ProcessEnv): Promise<string[]> {
-  // Restricted launches already checked an exact sandbox-capable version.
+  // Restricted launches already checked a higher minimum version.
   const error = !args.mcp && claudeSandboxError(await cliProbe(bin, args, env, ['--version']));
   if (error) throw new Error(error + ' Update Claude Code before running this Point.');
   // --settings cannot remove grants merged from other settings files.
@@ -900,7 +900,7 @@ async function execute(
   if (selection && selection !== 'all' && (harness === 'claude' || harness === 'codex')) {
     const probeEnv = { ...env };
     for (const key of Object.keys(probeEnv)) if (key.startsWith('TRIFOLD_')) delete probeEnv[key];
-    const mcp = await prepareMcp(harness, selection, cwd, flags => cliProbe(bin, args, probeEnv, flags), args.claudeCatalog);
+    const mcp = await prepareMcp(harness, selection, cwd, flags => cliProbe(bin, args, probeEnv, flags), args.claudeRules);
     args = { ...args, mcp };
     if (harness === 'codex') recordMcp(args, mcp.names);
   }
@@ -1340,7 +1340,7 @@ export class HarnessRunner implements HarnessRunnerLike {
     const clearLive = () => { clearTimeout(liveTimer); liveTimer = undefined; liveText = ''; };
     const execution = execute({
       harness, model, effort, settings, mcpSelection: plan.mcpSelection, dataDir: store.dataDir,
-      claudeCatalog: () => store.getMcpCatalog('claude'),
+      claudeRules: () => store.getClaudeMcpRules(),
       prompt: expandAttachments(compiledPrompt, join(store.dataDir, 'attachments'), !!goal.remote),
       resumeId: resumeId ?? undefined,
       forkId: forkId ?? undefined, forkAnchorId,
