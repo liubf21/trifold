@@ -3,7 +3,7 @@ import { closeSync, constants, fstatSync, openSync, readFileSync, readSync, real
 import { StringDecoder } from 'node:string_decoder';
 import { zstdDecompressSync } from 'node:zlib';
 import { HARNESS_NAMES } from '../../../shared/types.ts';
-import type { HarnessKind, RunUsage, SessionEvent } from '../../../shared/types.ts';
+import type { HarnessKind, Run, RunUsage, SessionEvent } from '../../../shared/types.ts';
 
 type Event = Omit<SessionEvent, 'index'>;
 type Row = Record<string, unknown>;
@@ -317,9 +317,7 @@ function usage(row: Row, fallback?: Row): RunUsage | undefined {
   return Object.keys(result).length ? result : undefined;
 }
 
-/** A missing counter was not reported, which is not the same as 0. */
-export const tokenKeys = ['inputTokens', 'cachedInputTokens', 'cacheWriteTokens', 'outputTokens'] as const;
-export type CumulativeTokenCounts = Pick<RunUsage, typeof tokenKeys[number]>;
+export type CumulativeTokenCounts = Required<Pick<RunUsage, 'inputTokens' | 'cachedInputTokens' | 'cacheWriteTokens' | 'outputTokens'>>;
 
 export interface RolloutUsageSnapshot {
   cumulative: CumulativeTokenCounts;
@@ -327,20 +325,19 @@ export interface RolloutUsageSnapshot {
   contextWindow?: number;
 }
 
-function* codexTailWindows(filePath: string, since = 0) {
+function* codexTailWindows(filePath: string) {
   const fd = openSession(filePath);
   if (fd === null) return;
   try {
     const size = fstatSync(fd).size;
     for (let length = 16384; ; length *= 2) {
-      const start = Math.max(since, size - length);
-      if (start >= size) return;
+      const start = Math.max(0, size - length);
       const buffer = Buffer.alloc(size - start);
       const bytes = readSync(fd, buffer, 0, buffer.length, start);
       const lines = buffer.toString('utf8', 0, bytes).split('\n');
-      if (start > since) lines.shift();
+      if (start) lines.shift();
       yield { lines, start };
-      if (start === since) return;
+      if (!start) return;
     }
   } finally {
     closeSync(fd);
@@ -349,30 +346,32 @@ function* codexTailWindows(filePath: string, since = 0) {
 
 function codexUsageSnapshot(info: Row): RolloutUsageSnapshot | null {
   const counts = usage({ usage: info.total_token_usage });
-  if (!counts) return null;
-  const cumulative: CumulativeTokenCounts = {};
-  for (const key of tokenKeys) if (counts[key] !== undefined) cumulative[key] = counts[key];
-  if (!Object.keys(cumulative).length) return null;
+  if (counts?.inputTokens === undefined) return null;
   const lastCounts = usage({ usage: info.last_token_usage });
   const contextTokens = positiveNumber(lastCounts?.inputTokens);
   const contextWindow = positiveNumber(info.model_context_window);
   return {
-    cumulative,
+    cumulative: {
+      inputTokens: counts.inputTokens,
+      cachedInputTokens: counts.cachedInputTokens ?? 0,
+      cacheWriteTokens: counts.cacheWriteTokens ?? 0,
+      outputTokens: counts.outputTokens ?? 0,
+    },
     ...(contextTokens !== undefined ? { contextTokens } : {}),
     ...(contextWindow !== undefined ? { contextWindow: Math.round(contextWindow) } : {}),
   };
 }
 
-export function readCodexRolloutUsage(filePath: string, since = 0): RolloutUsageSnapshot | null {
+export function readCodexRolloutUsage(filePath: string): RolloutUsageSnapshot | null {
   if (filePath.endsWith('.zst')) return null;
-  for (const { lines } of codexTailWindows(filePath, since)) {
+  for (const { lines } of codexTailWindows(filePath)) {
     for (let i = lines.length - 1; i >= 0; i--) {
       if (!lines[i].includes('total_token_usage')) continue;
       const row = decode(lines[i]);
       const payload = object(row.payload);
       if (row.type !== 'event_msg' || payload.type !== 'token_count') continue;
-      // A sparse total supersedes the previous one even when it has no usable counters.
-      if ('total_token_usage' in object(payload.info)) return codexUsageSnapshot(object(payload.info));
+      const snapshot = codexUsageSnapshot(object(payload.info));
+      if (snapshot) return snapshot;
     }
   }
   return null;
@@ -393,7 +392,7 @@ export function readCodexForkBaseline(
       if (row.type === 'event_msg' && payload.type === 'task_started') baseline = undefined;
       if (row.type === 'event_msg' && payload.type === 'token_count' && payload.info != null) {
         baseline = codexUsageSnapshot(object(payload.info))?.cumulative;
-        if (baseline?.inputTokens === undefined) throw new Error('Invalid Codex fork usage');
+        if (!baseline) throw new Error('Invalid Codex fork usage');
       }
       yield row;
     }
@@ -422,24 +421,7 @@ export function readCodexLastCompletedTurnId(filePath: string): string | null {
 }
 
 export function readCodexCumulativeUsage(filePath: string): CumulativeTokenCounts | null {
-  const snapshot = readCodexRolloutUsage(filePath);
-  if (snapshot) return snapshot.cumulative;
-  if (filePath.endsWith('.zst')) return null;
-
-  // Only an intact, non-fork rollout with no token_count establishes a zero baseline.
-  let seenMeta = false;
-  for (const line of jsonlLines(filePath)) {
-    if (!line.trim()) continue;
-    const row = decode(line);
-    const payload = object(row.payload);
-    if (!seenMeta && row.type !== 'session_meta') return null;
-    if (row.type === 'session_meta') {
-      if (!string(payload.id) || payload.forked_from_id != null || payload.history_base != null) return null;
-      seenMeta = true;
-    }
-    if (!string(row.type) || (row.type === 'event_msg' && payload.type === 'token_count')) return null;
-  }
-  return seenMeta ? { inputTokens: 0, cachedInputTokens: 0, cacheWriteTokens: 0, outputTokens: 0 } : null;
+  return readCodexRolloutUsage(filePath)?.cumulative ?? null;
 }
 
 function agyUsage(row: Row, fallback?: Row): RunUsage | undefined {
@@ -452,52 +434,55 @@ function agyUsage(row: Row, fallback?: Row): RunUsage | undefined {
   return counts;
 }
 
-interface StepUsageAccumulator {
+interface AgyUsageAccumulator {
   summed?: RunUsage;
   contextTokens?: number;
   contextWindow?: number;
 }
 
-function accumulateStepUsage(acc: StepUsageAccumulator, row: Row): boolean {
+function accumulateAgyRow(acc: AgyUsageAccumulator, row: Row): boolean {
   const step = agyUsage({ usage: row });
-  if (!step || !tokenKeys.some(key => step[key] !== undefined)) return false;
-  acc.summed ??= {};
-  for (const key of tokenKeys) {
-    if (step[key] === undefined) continue;
-    acc.summed[key] = (acc.summed[key] ?? 0) + step[key];
+  if (!step || (step.inputTokens === undefined && step.cachedInputTokens === undefined && step.outputTokens === undefined)) {
+    return false;
   }
-  if (step.inputTokens) acc.contextTokens = step.inputTokens;
+  const prev = acc.summed;
+  acc.summed = {
+    ...(prev?.inputTokens !== undefined || step.inputTokens !== undefined
+      ? { inputTokens: (prev?.inputTokens ?? 0) + (step.inputTokens ?? 0) } : {}),
+    ...(prev?.cachedInputTokens !== undefined || step.cachedInputTokens !== undefined
+      ? { cachedInputTokens: (prev?.cachedInputTokens ?? 0) + (step.cachedInputTokens ?? 0) } : {}),
+    ...(prev?.cacheWriteTokens !== undefined || step.cacheWriteTokens !== undefined
+      ? { cacheWriteTokens: (prev?.cacheWriteTokens ?? 0) + (step.cacheWriteTokens ?? 0) } : {}),
+    ...(prev?.outputTokens !== undefined || step.outputTokens !== undefined
+      ? { outputTokens: (prev?.outputTokens ?? 0) + (step.outputTokens ?? 0) } : {}),
+  };
+  if (step.inputTokens && step.inputTokens > 0) acc.contextTokens = step.inputTokens;
   if (step.contextWindow !== undefined) acc.contextWindow = step.contextWindow;
   return true;
 }
 
-// A summed counter cannot identify the last old step: explicit zeroes leave the sum unchanged.
-export function agyTranscriptPrefix(filePath: string) {
+export function readAgyTranscriptUsage(filePath: string): RolloutUsageSnapshot | null {
   if (!filePath.endsWith('.jsonl')) return null;
-  const text = readTranscriptText(filePath);
-  return { length: text.length, digest: createHash('sha256').update(text).digest('hex') };
-}
-
-export function readAgyTranscriptUsage(
-  filePath: string, prefix?: ReturnType<typeof agyTranscriptPrefix>,
-): RolloutUsageSnapshot | null {
-  if (!filePath.endsWith('.jsonl') || prefix === null) return null;
-  let text: string;
+  let textContent: string;
   try {
-    text = readTranscriptText(filePath);
+    textContent = readTranscriptText(filePath);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
     throw error;
   }
-  if (prefix) {
-    if (createHash('sha256').update(text.slice(0, prefix.length)).digest('hex') !== prefix.digest) return null;
-    text = text.slice(prefix.length);
+  const acc: AgyUsageAccumulator = {};
+  for (const line of textContent.split('\n')) {
+    if (!line.trim()) continue;
+    accumulateAgyRow(acc, decode(line));
   }
-  const acc: StepUsageAccumulator = {};
-  for (const line of text.split('\n')) if (line.trim()) accumulateStepUsage(acc, decode(line));
   if (!acc.summed) return null;
   return {
-    cumulative: acc.summed,
+    cumulative: {
+      inputTokens: acc.summed.inputTokens ?? 0,
+      cachedInputTokens: acc.summed.cachedInputTokens ?? 0,
+      cacheWriteTokens: acc.summed.cacheWriteTokens ?? 0,
+      outputTokens: acc.summed.outputTokens ?? 0,
+    },
     ...(acc.contextTokens !== undefined ? { contextTokens: acc.contextTokens } : {}),
     ...(acc.contextWindow !== undefined ? { contextWindow: acc.contextWindow } : {}),
   };
@@ -626,25 +611,111 @@ function claudeMessageContextTokens(raw: unknown): number | undefined {
   return total > 0 ? total : undefined;
 }
 
-/**
- * Main-thread usage of the messages written since `since`. A resumed or forked transcript also holds earlier
- * messages with their original timestamps, and each content block repeats the usage of its message.
- */
-export function readClaudeUsageSince(filePath: string, since: string): RunUsage | undefined {
+/** Where a session file ended when a run started, to tell the run's own rows from earlier ones. */
+export interface SessionPrefix { path: string; bytes: number; digest: string }
+
+const sha256 = (data: Buffer) => createHash('sha256').update(data).digest('hex');
+function readSession(path: string): Buffer {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try { return readFileSync(fd); } finally { closeSync(fd); }
+}
+
+export function sessionPrefix(path: string): SessionPrefix | undefined {
+  if (!path.endsWith('.jsonl')) return;
+  try {
+    const data = readSession(path);
+    return { path, bytes: data.length, digest: sha256(data) };
+  } catch { /* Unknown: earlier usage must not be counted again. */ }
+}
+
+/** The rows after the prefix. Throws when the file no longer starts with it. */
+function rowsAfter(path: string, prefix?: SessionPrefix): Row[] {
+  const data = readSession(path);
+  if (prefix && sha256(data.subarray(0, prefix.bytes)) !== prefix.digest) throw new Error('Session history changed');
+  return data.subarray(prefix?.bytes ?? 0).toString('utf8').split('\n').map(decode);
+}
+
+const tokenKeys = ['inputTokens', 'cachedInputTokens', 'cacheWriteTokens', 'outputTokens'] as const;
+type TokenCounts = Pick<RunUsage, typeof tokenKeys[number]>;
+
+function codexTotal(row: Row): TokenCounts | undefined {
+  const payload = object(row.payload);
+  const info = object(payload.info);
+  if (row.type === 'event_msg' && payload.type === 'token_count' && 'total_token_usage' in info) {
+    return usage({ usage: info.total_token_usage }) ?? {};
+  }
+}
+
+// Codex records session totals: subtract the total from before the run, counter by counter.
+function codexUsageSince(path: string, before: SessionPrefix | undefined, resolveBase: (id: string) => string | null) {
+  const sameFile = before?.path === path;
+  const total = rowsAfter(path, sameFile ? before : undefined).map(codexTotal).findLast(Boolean);
+  if (!total || !before) return total;
+  let prior: TokenCounts | undefined;
+  let startedEmpty: boolean | undefined;
+  for (const row of checkedRows(codexRolloutLines(before.path, resolveBase, { maxBytes: before.bytes }))) {
+    if (row.type === 'session_meta') startedEmpty = startedEmpty !== false && object(row.payload).forked_from_id == null;
+    prior = codexTotal(row) ?? prior;
+  }
+  // Without any record the total was zero, unless a fork inherited one.
+  if (!prior && !startedEmpty) return;
+  const own: TokenCounts = {};
+  for (const key of tokenKeys) {
+    const value = total[key], earlier = prior ? prior[key] : 0;
+    if (value !== undefined && earlier !== undefined && value >= earlier) own[key] = value - earlier;
+  }
+  // A fork can start with a copy of the parent's last record.
+  return sameFile || tokenKeys.some(key => own[key]) ? own : undefined;
+}
+
+// Claude repeats a message's usage on each content block, and a resumed transcript keeps earlier messages.
+function claudeUsageSince(path: string, since: string) {
   const messages = new Map<string, Row>();
-  const start = Date.parse(since);
-  for (const line of readTranscriptText(filePath).split('\n')) {
-    const row = decode(line);
-    if (row.type !== 'assistant' || !(Date.parse(string(row.timestamp)) >= start)) continue;
+  for (const row of rowsAfter(path)) {
+    if (row.type !== 'assistant' || !(Date.parse(string(row.timestamp)) >= Date.parse(since))) continue;
     const message = claudeMessage(row);
     if (!message || message.model === '<synthetic>' || row.is_api_error_message || row.parent_tool_use_id) continue;
     const id = string(message.id);
     messages.set(id, { ...messages.get(id), ...object(message.usage) });
   }
-  // Like AGY, Claude reports uncached input separately from cache reads and writes.
-  const total: StepUsageAccumulator = {};
-  for (const counts of messages.values()) accumulateStepUsage(total, counts);
-  return total.summed;
+  return stepUsage(messages.values());
+}
+
+// Claude and AGY both report uncached input separately from cache reads and writes.
+function stepUsage(steps: Iterable<Row>) {
+  const acc: AgyUsageAccumulator = {};
+  for (const step of steps) accumulateAgyRow(acc, step);
+  return acc.summed;
+}
+
+/**
+ * Usage of a stopped or timed-out run: its CLI never printed the final counts, but the session file has them up to
+ * the last request. A lower bound. A counter that may include earlier runs stays unknown.
+ */
+export function cutShortUsage(
+  run: Pick<Run, 'harness' | 'mode' | 'startedAt'>, reported: RunUsage | undefined, path: string | null,
+  before: SessionPrefix | undefined, resolveBase: (id: string) => string | null,
+): RunUsage | undefined {
+  const { costUsd, ...counts }: RunUsage = reported ?? {}; // The cost covers only the turns the CLI reported.
+  const cumulative = run.harness === 'codex' || run.harness === 'agy';
+  const inherited = cumulative && run.mode === 'resume';
+  // The CLI can report totals of the whole session here.
+  if (inherited) for (const key of tokenKeys) delete counts[key];
+  let own: TokenCounts | undefined;
+  try {
+    if (path && run.harness === 'claude') own = claudeUsageSince(path, run.startedAt);
+    else if (path && cumulative && (before || !inherited)) {
+      own = run.harness === 'codex' ? codexUsageSince(path, before, resolveBase) : stepUsage(rowsAfter(path, before));
+    }
+  } catch (error) {
+    console.warn('Cannot read native usage of a cut-short run', error);
+  }
+  for (const key of tokenKeys) {
+    // Both are lower bounds: the CLI misses the last turn, the session file misses Claude subagents.
+    if (own?.[key] !== undefined) counts[key] = Math.max(own[key], counts[key] ?? 0);
+  }
+  if (tokenKeys.some(key => counts[key] !== undefined)) counts.partial = true;
+  return Object.keys(counts).length ? counts : undefined;
 }
 
 function claudeContextWindows(row: Row): Record<string, number> | undefined {
@@ -659,18 +730,18 @@ function claudeContextWindows(row: Row): Record<string, number> | undefined {
 }
 
 function claudeUsage(row: Row): { usage?: RunUsage; contextWindows?: Record<string, number> } {
-  const counts = usage(row) ?? (row.model_usage_since_last_result ? {} : undefined);
+  const counts = usage(row);
   const contextWindows = claudeContextWindows(row);
   if (!counts) return contextWindows ? { contextWindows } : {};
   // total_cost_usd covers the whole session, including the turns before a resume or fork.
   delete counts.costUsd;
   if (row.model_usage_since_last_result) {
     // Unlike usage, this includes subagents. It is empty when an earlier result already counted the turn.
-    for (const key of tokenKeys) delete counts[key];
+    for (const key of ['inputTokens', 'cachedInputTokens', 'cacheWriteTokens', 'outputTokens'] as const) delete counts[key];
     const models = Object.values(object(row.model_usage_since_last_result)).map(object);
     for (const model of models) {
-      const { ttftMs, durationMs, contextTokens, contextWindow, ...own } = usage({ usage: model, cost_usd: model.costUSD }) ?? {};
-      for (const key of Object.keys(own) as Exclude<keyof typeof own, 'partial'>[]) counts[key] = (counts[key] ?? 0) + own[key]!;
+      const { ttftMs, durationMs, contextTokens, contextWindow, partial, ...own } = usage({ usage: model, cost_usd: model.costUSD }) ?? {};
+      for (const key of Object.keys(own) as (keyof typeof own)[]) counts[key] = (counts[key] ?? 0) + own[key]!;
     }
     // A partial cost would look like the full price.
     if (models.some(model => finiteNumber(model.costUSD) === undefined)) delete counts.costUsd;
@@ -1427,10 +1498,10 @@ export function parseAgyNativeTranscript(filePath: string): SessionEvent[] {
 }
 
 function parseAgyText(transcript: string): SessionEvent[] {
-  const acc: StepUsageAccumulator = {};
+  const acc: AgyUsageAccumulator = {};
   let usageTimestamp = '';
   const events = nativeEvents('agy', transcript, (row, now) => {
-    if (accumulateStepUsage(acc, row)) usageTimestamp = now;
+    if (accumulateAgyRow(acc, row)) usageTimestamp = now;
     const events: Event[] = [];
     if (row.thinking) events.push(event(now, 'thinking', 'Thinking', row.thinking));
     if (row.content) {

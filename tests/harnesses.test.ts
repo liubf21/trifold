@@ -33,9 +33,9 @@ import {
   sweepCursorConfigs, withHarnessPath,
 } from '../server/src/harnesses/detect.ts';
 import {
-  decodeZstdTranscript, extractJsonFromText, extractUsageFromEvents, parseAgyNativeTranscript, parseAgyStreamLine, parseClaudeNativeTranscript,
+  cutShortUsage, decodeZstdTranscript, extractJsonFromText, extractUsageFromEvents, parseAgyNativeTranscript, parseAgyStreamLine, parseClaudeNativeTranscript,
   parseClaudeStreamLine, parseCodexNativeRollout, parseCodexStreamLine, parseNativeSessionTurns, parseNativeTranscript, readAgyTranscriptUsage,
-  agyTranscriptPrefix, readClaudeUsageSince, readCodexCumulativeUsage, readCodexForkBaseline, readCodexRolloutUsage,
+  readCodexCumulativeUsage, readCodexForkBaseline, readCodexRolloutUsage, sessionPrefix,
 } from '../server/src/harnesses/parsers.ts';
 
 const now = '2026-12-14T00:00:00Z';
@@ -71,12 +71,7 @@ test('Codex baseline uses the last complete cumulative record, not the last turn
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const file = join(dir, 'rollout.jsonl');
   assert.equal(readCodexCumulativeUsage(file), null);
-  const meta = JSON.stringify({ type: 'session_meta', payload: { id: 'child' } });
-  for (const tail of ['{', tokenCount({}), JSON.stringify({ type: 'event_msg', payload: { type: 'token_count', info: null } })]) {
-    writeFileSync(file, meta + '\n' + tail);
-    assert.equal(readCodexCumulativeUsage(file), null);
-  }
-  writeFileSync(file, JSON.stringify({ type: 'session_meta', payload: { id: 'child', forked_from_id: 'parent' } }));
+  writeFileSync(file, JSON.stringify({ type: 'event_msg', payload: { type: 'token_count', info: null } }));
   assert.equal(readCodexCumulativeUsage(file), null);
   writeFileSync(file, [
     tokenCount({ input_tokens: 100 }),
@@ -85,46 +80,50 @@ test('Codex baseline uses the last complete cumulative record, not the last turn
     tokenCount({ input_tokens: 900 }).slice(0, -1),
   ].join('\n'));
   assert.deepEqual(readCodexCumulativeUsage(file),
-    { inputTokens: 500, cachedInputTokens: 320, outputTokens: 50 });
+    { inputTokens: 500, cachedInputTokens: 320, cacheWriteTokens: 0, outputTokens: 50 });
 });
 
-test('AGY requires the same history before counting appended steps', t => {
+test('A cut-short run counts only rows it can prove are its own', t => {
   const dir = mkdtempSync(join(tmpdir(), 'trifold-usage-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const file = join(dir, 'transcript.jsonl');
-  const history = '{"input_tokens":100}\n';
-  writeFileSync(file, history);
-  const prefix = agyTranscriptPrefix(file);
-  assert.equal(readAgyTranscriptUsage(file, prefix), null);
-  const steps = '{"output_tokens":3}\n{"cache_read_tokens":0}\n';
-  writeFileSync(file, history + steps);
-  assert.deepEqual(readAgyTranscriptUsage(file, prefix), { cumulative: { outputTokens: 3, cachedInputTokens: 0 } });
-  writeFileSync(file, history.replace('100', '200') + steps);
-  assert.equal(readAgyTranscriptUsage(file, prefix), null);
-  assert.equal(readAgyTranscriptUsage(file, null), null);
-});
+  const file = join(dir, 'session.jsonl'), child = join(dir, 'child.jsonl');
+  const read = (harness: HarnessKind, path = file, before = sessionPrefix(file)) =>
+    cutShortUsage({ harness, mode: 'resume', startedAt: now }, undefined, path, before, id => id === 'parent' ? file : null);
+  const write = (path: string, ...rows: string[]) => writeFileSync(path, rows.join('\n') + '\n');
 
-test('Claude combines sparse blocks of a message once and ignores undated or earlier rows', t => {
-  const dir = mkdtempSync(join(tmpdir(), 'trifold-usage-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const file = join(dir, 'transcript.jsonl');
+  const step = '{"input_tokens":100}', added = ['{"output_tokens":3}', '{"cache_read_tokens":0}'];
+  write(file, step);
+  const agy = sessionPrefix(file);
+  assert.equal(read('agy', file, agy), undefined);
+  write(file, step, ...added);
+  assert.deepEqual(read('agy', file, agy), { outputTokens: 3, cachedInputTokens: 0, partial: true });
+  write(file, step.replace('100', '200'), ...added);
+  assert.equal(read('agy', file, agy), undefined, 'rewritten history');
+  assert.equal(cutShortUsage({ harness: 'agy', mode: 'resume', startedAt: now }, { inputTokens: 9 }, file, undefined, () => null), undefined);
+
   const block = (timestamp: string, id: string, usage: object) =>
     JSON.stringify({ type: 'assistant', timestamp, message: { id, usage } });
-  writeFileSync(file, [
+  write(file,
     block('unknown', 'a', { input_tokens: 500 }),
     block('2026-12-14T01:00:00+02:00', 'b', { output_tokens: 100 }),
     block(now, 'c', { input_tokens: 5, cache_read_input_tokens: 0 }),
     block(now, 'c', { input_tokens: 5, output_tokens: 4 }),
-    block(now, 'd', { output_tokens: 3 }),
-  ].join('\n'));
-  assert.deepEqual(readClaudeUsageSince(file, now), { inputTokens: 5, cachedInputTokens: 0, outputTokens: 7 });
-});
+    block(now, 'd', { output_tokens: 3 }));
+  assert.deepEqual(read('claude'), { inputTokens: 5, cachedInputTokens: 0, outputTokens: 7, partial: true });
 
-test('Claude preserves per-result counters without a top-level usage object', () => {
-  const row = { type: 'result', result: 'Done', model_usage_since_last_result: {
-    main: { cacheReadInputTokens: 0, outputTokens: 3 },
-  } };
-  assert.deepEqual(parseClaudeStreamLine(JSON.stringify(row)).usage, { cachedInputTokens: 0, outputTokens: 3 });
+  const meta = (payload: object) => JSON.stringify({ type: 'session_meta', payload });
+  write(file, meta({ id: 'parent' }), tokenCount({ input_tokens: 1000, output_tokens: 50 }));
+  const copied = [meta({ id: 'child', forked_from_id: 'parent' }), tokenCount({ input_tokens: 1000, output_tokens: 50 })];
+  write(child, ...copied);
+  assert.equal(read('codex', child), undefined, 'a fork that only copied its parent');
+  write(child, ...copied, tokenCount({ input_tokens: 1300, output_tokens: 62 }));
+  assert.deepEqual(read('codex', child), { inputTokens: 300, outputTokens: 12, partial: true });
+  // An anchored fork starts from its own new file, which can refer to the parent instead of copying it.
+  const base = meta({ id: 'child', forked_from_id: 'parent', history_base: { thread_id: 'parent', end_byte_offset: readFileSync(file).length } });
+  write(child, base);
+  const before = sessionPrefix(child);
+  write(child, base, tokenCount({ input_tokens: 1300, output_tokens: 62 }));
+  assert.deepEqual(read('codex', child, before), { inputTokens: 300, outputTokens: 12, partial: true });
 });
 
 test('agy: nested step updates preserve whitespace, result is authoritative', () => {
@@ -864,7 +863,6 @@ for (const strategy of ['fork', 'append', 'resume'] as const) {
   test(`Codex ${strategy} subtracts the pre-spawn rollout once and preserves run-local telemetry`, async t => {
     const { goalId, taskId, store, bin, runner, completed } = fixture(t);
     const path = seedCodexRollout(t, store.dataDir);
-    // The write counter went backwards (30 to 20), so its delta is unknown.
     const total = { input_tokens: 114632, cached_input_tokens: 104592, cache_write_tokens: 20, output_tokens: 525 };
     const parent = store.createPoint({ goalId, taskId, title: 'Parent', prompt: 'Seed' }).point;
     store.updatePointRuntime(parent.id, { status: 'done', nativeSessionId: 'parent' });
@@ -891,7 +889,7 @@ send({type:'turn.completed',usage:{...${JSON.stringify(total)},cost_usd:0.12}});
     const { ttftMs, durationMs, ...counts } = saved.usage!;
     assert.ok(ttftMs !== undefined && durationMs !== undefined && durationMs >= ttftMs);
     assert.deepEqual(counts, {
-      inputTokens: 14632, cachedInputTokens: 14592, outputTokens: 25, costUsd: 0.12,
+      inputTokens: 14632, cachedInputTokens: 14592, cacheWriteTokens: 0, outputTokens: 25, costUsd: 0.12,
       ...(strategy === 'fork' ? {} : { contextTokens: 1 }),
     });
     assert.equal((100 * counts.cachedInputTokens / counts.inputTokens).toFixed(1), '99.7');
@@ -983,63 +981,70 @@ setInterval(() => {}, 1000);
   });
 }
 
-// A counter the session never reported is unknown. A reported 0 is a real 0.
-for (const ending of ['stop', 'exit'] as const) {
-  for (const [name, before, after, expected, printed = after] of [
-    ['aborted before first usage', 'aborted',
-      { input_tokens: 1300, cached_input_tokens: 890, cache_write_tokens: 0, output_tokens: 62 },
-      { inputTokens: 1300, cachedInputTokens: 890, cacheWriteTokens: 0, outputTokens: 62 }],
-    ['baseline without cache reads', { input_tokens: 1000, output_tokens: 50 },
-      { input_tokens: 1300, cached_input_tokens: 890, output_tokens: 62 }, { inputTokens: 300, outputTokens: 12 }],
-    ['reported zero', null,
-      { input_tokens: 300, cached_input_tokens: 0, output_tokens: 12 }, { inputTokens: 300, cachedInputTokens: 0, outputTokens: 12 }],
-    // The CLI prints session totals. Without the input count they cannot be told from this run's own counts.
-    ['CLI total without input', { input_tokens: 1000, output_tokens: 50 }, { input_tokens: 1300, output_tokens: 62 },
-      ending === 'stop' ? { inputTokens: 300, outputTokens: 12 } : {}, { cached_input_tokens: 890, output_tokens: 62 }],
-    ['neither CLI nor baseline has input', { output_tokens: 50 }, { input_tokens: 1300, output_tokens: 62 },
-      ending === 'stop' ? { outputTokens: 12 } : {}, { cached_input_tokens: 890, output_tokens: 62 }],
-    ['no baseline counters', {}, { input_tokens: 1300, output_tokens: 62 }, {}],
-    ['no new record', { input_tokens: 1000, output_tokens: 50 }, null, {}],
-    ['partial baseline supersedes older totals', [{ input_tokens: 900, output_tokens: 42 }, { output_tokens: 50 }],
-      { input_tokens: 1300, output_tokens: 62 }, ending === 'stop' ? { outputTokens: 12 } : {}],
-    ['fresh output and zero cache only', null, { cached_input_tokens: 0, output_tokens: 12 },
-      { cachedInputTokens: 0, outputTokens: 12 }],
-    ['only output grew', { input_tokens: 1000, cached_input_tokens: 0, output_tokens: 50 },
-      { input_tokens: 1000, cached_input_tokens: 0, output_tokens: 62 }, { inputTokens: 0, cachedInputTokens: 0, outputTokens: 12 }],
-    ['explicit unchanged totals', { input_tokens: 1000, output_tokens: 50 },
-      { input_tokens: 1000, output_tokens: 50 }, { inputTokens: 0, outputTokens: 0 }],
-    ['new total missing input', { input_tokens: 1000, output_tokens: 50 },
-      { output_tokens: 62 }, ending === 'stop' ? { outputTokens: 12 } : {}],
-    ['missing earlier field', { input_tokens: 1000 }, { input_tokens: 1100, output_tokens: 62 }, { inputTokens: 100 }],
-    ['only writes grew', { input_tokens: 1000, cache_write_tokens: 30 },
-      { input_tokens: 1000, cache_write_tokens: 33 }, { inputTokens: 0, cacheWriteTokens: 3 }],
-  ] as const) {
-    test(`codex usage after ${ending} keeps missing and zero apart: ${name}`, { timeout: 20000 }, async t => {
+// A finished run keeps the CLI counts, less the earlier session total. A stopped run counts only what its own
+// session rows prove: a counter the session never reported is unknown, a reported 0 is a real 0.
+const codexMeta = (payload: object = {}) => JSON.stringify({ type: 'session_meta', payload: { id: 'counters', ...payload } });
+const codexAborted = JSON.stringify({ type: 'event_msg', payload: { type: 'turn_aborted', reason: 'interrupted' } });
+const codexNoUsage = JSON.stringify({ type: 'event_msg', payload: { type: 'token_count', info: null } });
+const whole = { input_tokens: 1300, cached_input_tokens: 890, cache_write_tokens: 0, output_tokens: 62 };
+const wholeRun = { inputTokens: 1300, cachedInputTokens: 890, cacheWriteTokens: 0, outputTokens: 62 };
+for (const { name, before, after, finished, stopped, printed = after } of [
+  { name: 'aborted before the first usage', before: [codexMeta(), codexAborted], after: whole, finished: wholeRun, stopped: wholeRun },
+  { name: 'aborted after an empty usage record', before: [codexMeta(), codexNoUsage, codexAborted], after: whole,
+    finished: wholeRun, stopped: wholeRun },
+  { name: 'fork without usage', before: [codexMeta({ forked_from_id: 'parent' }), codexMeta({ id: 'parent' }), codexAborted], after: whole,
+    finished: wholeRun, stopped: {} },
+  { name: 'unresolved history base', before: [codexMeta({ history_base: { thread_id: 'gone', end_byte_offset: 9 } }), codexAborted],
+    after: whole, finished: wholeRun, stopped: {} },
+  { name: 'damaged earlier record', before: [codexMeta(), '{"type":"event_'], after: whole, finished: wholeRun, stopped: {} },
+  { name: 'baseline without cache reads', before: [tokenCount({ input_tokens: 1000, output_tokens: 50 })],
+    after: { input_tokens: 1300, cached_input_tokens: 890, output_tokens: 62 },
+    finished: { inputTokens: 300, cachedInputTokens: 890, outputTokens: 12 }, stopped: { inputTokens: 300, outputTokens: 12 } },
+  { name: 'fresh run with a reported zero', before: null, after: { input_tokens: 300, cached_input_tokens: 0, output_tokens: 12 },
+    finished: { inputTokens: 300, cachedInputTokens: 0, outputTokens: 12 }, stopped: { inputTokens: 300, cachedInputTokens: 0, outputTokens: 12 } },
+  { name: 'fresh run without input', before: null, after: { cached_input_tokens: 0, output_tokens: 12 },
+    finished: { cachedInputTokens: 0, outputTokens: 12 }, stopped: { cachedInputTokens: 0, outputTokens: 12 } },
+  { name: 'CLI total without input', before: [tokenCount({ input_tokens: 1000, output_tokens: 50 })],
+    after: { input_tokens: 1300, output_tokens: 62 }, printed: { cached_input_tokens: 890, output_tokens: 62 },
+    finished: { cachedInputTokens: 890, outputTokens: 62 }, stopped: { inputTokens: 300, outputTokens: 12 } },
+  { name: 'turn-local CLI counts', before: [tokenCount({ input_tokens: 1000, output_tokens: 50 })],
+    after: { input_tokens: 1300, output_tokens: 62 }, printed: { input_tokens: 300, output_tokens: 12 },
+    finished: { inputTokens: 300, outputTokens: 12 }, stopped: { inputTokens: 300, outputTokens: 12 } },
+  { name: 'empty baseline', before: [tokenCount({})], after: { input_tokens: 1300, output_tokens: 62 },
+    finished: { inputTokens: 1300, outputTokens: 62 }, stopped: {} },
+  { name: 'sparse record after a complete one', before: [tokenCount({ input_tokens: 900, output_tokens: 42 }), tokenCount({ output_tokens: 50 })],
+    after: { input_tokens: 1300, output_tokens: 62 }, finished: { inputTokens: 400, outputTokens: 20 }, stopped: { outputTokens: 12 } },
+  { name: 'no new record', before: [tokenCount({ input_tokens: 1000, output_tokens: 50 })], after: null, finished: {}, stopped: {} },
+  { name: 'unchanged totals', before: [tokenCount({ input_tokens: 1000, output_tokens: 50 })], after: { input_tokens: 1000, output_tokens: 50 },
+    finished: { inputTokens: 0, outputTokens: 0 }, stopped: { inputTokens: 0, outputTokens: 0 } },
+  { name: 'new total without input', before: [tokenCount({ input_tokens: 1000, output_tokens: 50 })], after: { output_tokens: 62 },
+    finished: { outputTokens: 62 }, stopped: { outputTokens: 12 } },
+  { name: 'counter that went backwards', before: [tokenCount({ input_tokens: 1000, cache_write_tokens: 30 })],
+    after: { input_tokens: 1100, cache_write_tokens: 20 }, finished: { inputTokens: 100, cacheWriteTokens: 0 }, stopped: { inputTokens: 100 } },
+]) {
+  for (const ending of ['finished', 'stopped'] as const) {
+    test(`Codex usage of a ${ending} run: ${name}`, { timeout: 20000 }, async t => {
       const { store, bin, runner, create, completed } = fixture(t);
       const session = 'counters';
       const path = join(store.dataDir, '.codex/sessions/2026/01/01', `rollout-test-${session}.jsonl`);
       const ready = join(store.dataDir, 'ready');
       mkdirSync(dirname(path), { recursive: true });
-      if (before === 'aborted') writeFileSync(path, [
-        JSON.stringify({ type: 'session_meta', payload: { id: session } }),
-        JSON.stringify({ type: 'event_msg', payload: { type: 'turn_aborted' } }),
-      ].join('\n') + '\n');
-      else if (before) writeFileSync(path, [before].flat().map(tokenCount).join('\n') + '\n');
+      if (before) writeFileSync(path, before.join('\n') + '\n');
       writePortableNodeStub(bin, `
 if (!process.argv.includes('exec')) process.exit(0);
 require('node:fs').appendFileSync(${JSON.stringify(path)}, ${JSON.stringify(after ? tokenCount(after) + '\n' : '')});
 console.log(${JSON.stringify(JSON.stringify({ type: 'thread.started', thread_id: session }))});
-${ending === 'stop' && printed === after ? '' : `
+${ending === 'stopped' && printed === after ? '' : `
 console.log(${JSON.stringify(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'Done' } }))});
 console.log(${JSON.stringify(JSON.stringify({ type: 'turn.completed', usage: printed }))});`}
-${ending === 'stop' ? `
+${ending === 'stopped' ? `
 setTimeout(() => require('node:fs').writeFileSync(${JSON.stringify(ready)}, ''), 200); // Let the server read the rows first.
 setInterval(() => {}, 1000);` : ''}
 `);
       const pointId = create('Counters');
       if (before) store.updatePointRuntime(pointId, { nativeSessionId: session });
       const { run } = await runner.startPointRun({ pointId, mode: before ? 'resume' : 'fresh' });
-      if (ending === 'stop') {
+      if (ending === 'stopped') {
         const deadline = Date.now() + 10000;
         while (!existsSync(ready)) {
           assert.ok(Date.now() < deadline, 'worker did not start');
@@ -1048,8 +1053,8 @@ setInterval(() => {}, 1000);` : ''}
         await runner.stopPointRun(pointId);
       } else await completed;
       const { contextTokens, durationMs, ttftMs, partial, ...counts } = store.getRun(run.id)!.usage ?? {};
-      assert.deepEqual(counts, expected);
-      assert.equal(partial, ending === 'stop' && Object.keys(expected).length ? true : undefined);
+      assert.deepEqual(counts, ending === 'stopped' ? stopped : finished);
+      assert.equal(partial, ending === 'stopped' && Object.keys(stopped).length ? true : undefined);
     });
   }
 }
@@ -1070,7 +1075,6 @@ for (const { name, harness, file, before, after, rows, expected } of [
     ['zero input', { input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 3 },
       { inputTokens: 0, cachedInputTokens: 0, outputTokens: 3 }],
     ['only zero cache', { cache_read_input_tokens: 0 }, { cachedInputTokens: 0 }],
-    ['only writes', { cache_creation_input_tokens: 4 }, { cacheWriteTokens: 4 }],
     ['only zero output', { output_tokens: 0 }, { outputTokens: 0 }],
     ['all zero', { input_tokens: 0, output_tokens: 0 }, { inputTokens: 0, outputTokens: 0 }],
   ] as const).flatMap(([name, usage, counts]) => [
@@ -1131,6 +1135,44 @@ setInterval(() => {}, 1000);
   });
 }
 
+for (const { name, harness, file, before, after, usage, expected } of [
+  { name: 'AGY resume', harness: 'agy', file: '.gemini/antigravity-cli/brain/whole/.system_generated/logs/transcript.jsonl',
+    before: { type: 'PLANNER_RESPONSE', input_tokens: 100, cache_read_tokens: 50, output_tokens: 5 },
+    after: { type: 'PLANNER_RESPONSE', input_tokens: 20, output_tokens: 3 },
+    usage: { input_tokens: 120, cache_read_tokens: 50, output_tokens: 8 },
+    expected: { inputTokens: 20, cachedInputTokens: 0, outputTokens: 3 } },
+  { name: 'AGY resume after steps without usage', harness: 'agy', file: '.gemini/antigravity-cli/brain/whole/.system_generated/logs/transcript.jsonl',
+    before: { type: 'USER_INPUT' }, after: { type: 'PLANNER_RESPONSE', input_tokens: 20, output_tokens: 3 },
+    usage: { input_tokens: 20, output_tokens: 3 }, expected: { inputTokens: 20, outputTokens: 3 } },
+  { name: 'Claude resume', harness: 'claude', file: '.claude/projects/work/whole.jsonl',
+    before: { type: 'assistant', timestamp: '2026-01-01T00:00:00.000Z', message: { id: 'm0', role: 'assistant', content: [], usage: { input_tokens: 9 } } },
+    after: { type: 'assistant', timestamp: '2099-01-01T00:00:00.000Z', message: { id: 'm1', role: 'assistant', content: [], usage: { input_tokens: 500 } } },
+    usage: { input_tokens: 20, output_tokens: 3 }, expected: { inputTokens: 20, outputTokens: 3 } },
+] as const) {
+  test(`usage of a finished run comes from the CLI: ${name}`, { timeout: 20000 }, async t => {
+    const { store, bin, runner, create, completed } = fixture(t, harness === 'agy' ? 'TRIFOLD_AGY_BIN' : 'TRIFOLD_CLAUDE_BIN');
+    store.updateSettings({ permissionMode: 'full-access' });
+    const path = join(store.dataDir, file);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, JSON.stringify(before) + '\n');
+    const rows = harness === 'agy'
+      ? [{ event: 'init', conversation_id: 'whole', init: { model: 'test-model' } }, { event: 'result', result: { status: 'SUCCESS', response: 'Done', usage } }]
+      : [{ type: 'system', subtype: 'init', session_id: 'whole' }, { type: 'result', subtype: 'success', result: 'Done', usage }];
+    writePortableNodeStub(bin, `
+if (!process.env.TRIFOLD_RUN_ID) process.exit(0);
+require('node:fs').appendFileSync(${JSON.stringify(path)}, ${JSON.stringify(JSON.stringify(after) + '\n')});
+console.log(${JSON.stringify(rows.map(row => JSON.stringify(row)).join('\n'))});
+`);
+    const pointId = create('Whole');
+    store.updatePoint(pointId, { harness });
+    store.updatePointRuntime(pointId, { nativeSessionId: 'whole' });
+    const { run } = await runner.startPointRun({ pointId, mode: 'resume' });
+    await completed;
+    const { contextTokens, contextWindow, durationMs, ttftMs, ...counts } = store.getRun(run.id)!.usage ?? {};
+    assert.deepEqual(counts, expected);
+  });
+}
+
 test('KV benchmark runs matching strategies through an isolated server and preserves missing telemetry', async t => {
   const { bin, store } = fixture(t);
   writeFileSync(bin, `#!/usr/bin/env node
@@ -1175,15 +1217,9 @@ if (claude) {
   send({event:'init',conversation_id:seed || append ? 'seed' : fork ? 'branch' : 'fresh',init:{}});
   send({event:'result',result:{status:'SUCCESS',response:answer}});
 } else {
-  // Inherited Codex totals need the seed rollout to establish the denominator for this run.
-  if (seed) {
-    const dir = require('node:path').join(process.env.HOME, '.codex/sessions/2026/01/01');
-    fs.mkdirSync(dir, { recursive:true });
-    fs.writeFileSync(dir + '/rollout-test-seed.jsonl', ${JSON.stringify(tokenCount({ input_tokens: 100, cached_input_tokens: 0 }) + '\n')});
-  }
   send({type:'thread.started',thread_id:seed || append ? 'seed' : fork ? 'branch' : 'fresh'});
   send({type:'item.completed',item:{type:'agent_message',text:answer}});
-  send({type:'turn.completed',usage:{input_tokens:inherited ? 200 : 100,cached_input_tokens:append ? 90 : fork ? 80 : 0}});
+  send({type:'turn.completed',usage:{input_tokens:100,cached_input_tokens:append ? 90 : fork ? 80 : 0}});
 }
 `, { mode: 0o755 });
   const { stdout } = await promisify(execFile)(process.execPath, [
@@ -7128,7 +7164,7 @@ test('Codex contextTokens and contextWindow come from rollout last_token_usage a
 
   const snap = readCodexRolloutUsage(rollout);
   assert.deepEqual(snap, {
-    cumulative: { inputTokens: 120000, cachedInputTokens: 96000, outputTokens: 40 },
+    cumulative: { inputTokens: 120000, cachedInputTokens: 96000, cacheWriteTokens: 0, outputTokens: 40 },
     contextTokens: 46231,
     contextWindow: 258400,
   });
@@ -7275,7 +7311,7 @@ test('AGY normalizes total inputTokens, discovers antigravity-cli/brain transcri
   // findAgySessionFile prefers ~/.gemini/antigravity-cli/brain transcript.jsonl over metadata-only .db
   assert.equal(findAgySessionFile(sessionId), transcriptPath);
   assert.deepEqual(readAgyTranscriptUsage(transcriptPath), {
-    cumulative: { inputTokens: 43000, cachedInputTokens: 20000, outputTokens: 350 },
+    cumulative: { inputTokens: 43000, cachedInputTokens: 20000, cacheWriteTokens: 0, outputTokens: 350 },
     contextTokens: 23000,
   });
   assert.deepEqual(extractUsageFromEvents(parseAgyNativeTranscript(transcriptPath)), {
@@ -7338,7 +7374,7 @@ console.log(JSON.stringify({event:'result',conversation_id:${JSON.stringify(sess
     JSON.stringify({ created_at: now, type: 'PLANNER_RESPONSE', promptTokenCount: 25, cachedContentTokenCount: 100, candidatesTokenCount: 8, content: 'B' }),
   ].join('\n') + '\n');
   assert.deepEqual(readAgyTranscriptUsage(altPath), {
-    cumulative: { inputTokens: 225, cachedInputTokens: 100, outputTokens: 13 },
+    cumulative: { inputTokens: 225, cachedInputTokens: 100, cacheWriteTokens: 0, outputTokens: 13 },
     contextTokens: 125,
   });
   assert.deepEqual(extractUsageFromEvents(parseAgyNativeTranscript(altPath)), {
@@ -7388,7 +7424,7 @@ test('Codex reference-backed history_base rollouts verify baselines, chained for
 
   // Baseline reads turn-1 from S1 via archived_sessions and excludes turn-2.
   assert.deepEqual(readCodexForkBaseline(s2Path, s2Id, 'turn-1', findCodexSessionFile), {
-    inputTokens: 1000, cachedInputTokens: 200, outputTokens: 10,
+    inputTokens: 1000, cachedInputTokens: 200, cacheWriteTokens: 0, outputTokens: 10,
   });
 
   // Append a new turn-3 to S2, then create a chained reference-backed fork S3 from S2 after turn-3.
@@ -7405,7 +7441,7 @@ test('Codex reference-backed history_base rollouts verify baselines, chained for
   ].join('\n') + '\n');
 
   assert.deepEqual(readCodexForkBaseline(s3Path, s3Id, 'turn-3', findCodexSessionFile), {
-    inputTokens: 2400, cachedInputTokens: 1000, outputTokens: 30,
+    inputTokens: 2400, cachedInputTokens: 1000, cacheWriteTokens: 0, outputTokens: 30,
   });
 
   // Importing a reference-backed Codex rollout expands inherited turns cleanly (turn-1 + turn-3, excluding S1's turn-2).
