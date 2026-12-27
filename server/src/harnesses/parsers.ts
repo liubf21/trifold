@@ -610,6 +610,29 @@ function claudeMessageContextTokens(raw: unknown): number | undefined {
   return total > 0 ? total : undefined;
 }
 
+/**
+ * Main-thread usage of the messages written since `since`. A resumed or forked transcript also holds earlier
+ * messages with their original timestamps, and each content block repeats the usage of its message.
+ */
+export function readClaudeUsageSince(filePath: string, since: string): CumulativeTokenCounts {
+  const messages = new Map<string, RunUsage>();
+  for (const line of readTranscriptText(filePath).split('\n')) {
+    const row = decode(line);
+    if (row.type !== 'assistant' || string(row.timestamp) < since) continue;
+    const message = claudeMessage(row);
+    const counts = message && usage({ usage: message.usage });
+    if (counts) messages.set(string(message.id), counts);
+  }
+  const total = { inputTokens: 0, cachedInputTokens: 0, cacheWriteTokens: 0, outputTokens: 0 };
+  for (const { inputTokens = 0, cachedInputTokens = 0, cacheWriteTokens = 0, outputTokens = 0 } of messages.values()) {
+    total.inputTokens += inputTokens + cachedInputTokens + cacheWriteTokens;
+    total.cachedInputTokens += cachedInputTokens;
+    total.cacheWriteTokens += cacheWriteTokens;
+    total.outputTokens += outputTokens;
+  }
+  return total;
+}
+
 function claudeContextWindows(row: Row): Record<string, number> | undefined {
   const windows: Record<string, number> = {};
   for (const map of [object(row.modelUsage), object(row.model_usage_since_last_result)]) {
@@ -633,7 +656,7 @@ function claudeUsage(row: Row): { usage?: RunUsage; contextWindows?: Record<stri
     const models = Object.values(object(row.model_usage_since_last_result)).map(object);
     for (const model of models) {
       const { ttftMs, durationMs, contextTokens, contextWindow, ...own } = usage({ usage: model, cost_usd: model.costUSD }) ?? {};
-      for (const key of Object.keys(own) as (keyof typeof own)[]) counts[key] = (counts[key] ?? 0) + own[key]!;
+      for (const key of Object.keys(own) as Exclude<keyof typeof own, 'partial'>[]) counts[key] = (counts[key] ?? 0) + own[key]!;
     }
     // A partial cost would look like the full price.
     if (models.some(model => finiteNumber(model.costUSD) === undefined)) delete counts.costUsd;

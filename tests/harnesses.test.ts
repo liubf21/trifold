@@ -882,21 +882,21 @@ for (const [harness, mode, ending] of [
       ? join(store.dataDir, '.codex/sessions/2026/01/01', `rollout-test-${session}.jsonl`)
       : join(store.dataDir, '.claude/projects/work', session + '.jsonl');
     // Claude Code writes one row per content block and repeats the message's usage on each: count a message once.
-    const claudeStep = (id: string, input: number, cached: number, written: number, output: number) =>
-      ['thinking', 'text'].map(type => JSON.stringify({ type: 'assistant', uuid: id + type, sessionId: session, message: {
+    const claudeStep = (timestamp: string, id: string, input: number, cached: number, written: number, output: number) =>
+      ['thinking', 'text'].map(type => JSON.stringify({ type: 'assistant', uuid: id + type, timestamp, sessionId: session, message: {
         id, role: 'assistant', content: [{ type, [type]: 'Working' }],
         usage: { input_tokens: input, cache_read_input_tokens: cached, cache_creation_input_tokens: written, output_tokens: output },
       } })).join('\n') + '\n';
     const codexStep = (input_tokens: number, cached_input_tokens: number, cache_write_tokens: number, output_tokens: number) =>
       tokenCount({ input_tokens, cached_input_tokens, cache_write_tokens, output_tokens }) + '\n';
-    const earlier = mode === 'fresh' ? '' : harness === 'codex' ? codexStep(1000, 800, 30, 50) : claudeStep('m0', 170, 800, 30, 50);
+    const earlier = mode === 'fresh' ? '' : harness === 'codex' ? codexStep(1000, 800, 30, 50) : claudeStep('2026-01-01T00:00:00.000Z', 'm0', 170, 800, 30, 50);
     // Codex counts are cumulative over the session, Claude counts are per message. Both add up to the same run.
     const base = mode === 'fresh' ? [0, 0, 0, 0] : [1000, 800, 30, 50];
     const total = (...counts: [number, number, number, number]) =>
       codexStep(...counts.map((n, i) => n + base[i]) as [number, number, number, number]);
     const written = harness === 'codex'
       ? total(100, 0, 90, 5) + total(300, 90, 180, 12)
-      : claudeStep('m1', 10, 0, 90, 5) + claudeStep('m2', 20, 90, 90, 7);
+      : claudeStep('2099-01-01T00:00:00.000Z', 'm1', 10, 0, 90, 5) + claudeStep('2099-01-01T00:00:01.000Z', 'm2', 20, 90, 90, 7);
     mkdirSync(dirname(path), { recursive: true });
     if (earlier) writeFileSync(path, earlier);
     writePortableNodeStub(bin, `
@@ -932,9 +932,9 @@ setInterval(() => {}, 1000);
     assert.deepEqual([saved.status, saved.error, saved.nativeSessionPath],
       ending === 'stop' ? ['stopped', null, path] : ['failed', 'Run timed out', path]);
     assert.equal(readFileSync(path, 'utf8'), earlier + written);
-    const { inputTokens, cachedInputTokens, cacheWriteTokens, outputTokens } = saved.usage ?? {};
-    assert.deepEqual({ inputTokens, cachedInputTokens, cacheWriteTokens, outputTokens },
-      { inputTokens: 300, cachedInputTokens: 90, cacheWriteTokens: 180, outputTokens: 12 });
+    const { inputTokens, cachedInputTokens, cacheWriteTokens, outputTokens, partial } = saved.usage ?? {};
+    assert.deepEqual({ inputTokens, cachedInputTokens, cacheWriteTokens, outputTokens, partial },
+      { inputTokens: 300, cachedInputTokens: 90, cacheWriteTokens: 180, outputTokens: 12, partial: true });
   });
 }
 

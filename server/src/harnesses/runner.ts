@@ -36,7 +36,7 @@ import {
   addDshUsage, compactionEvent, extractJsonFromText, extractUsageFromEvents, hasClaudeMainThreadMessage,
   isTransientFailure, parseAgyStreamLine, parseClaudeStreamLine, parseCodexStreamLine, parseCursorStreamLine,
   parseDshStreamLine, parseNativeSessionTurns, readAgyTranscriptUsage, readCodexCumulativeUsage,
-  readCodexForkBaseline, readCodexLastCompletedTurnId, readCodexRolloutUsage, RUN_TIMED_OUT, splitNativeEventsIntoTurns,
+  readCodexForkBaseline, readClaudeUsageSince, readCodexLastCompletedTurnId, readCodexRolloutUsage, RUN_TIMED_OUT, splitNativeEventsIntoTurns,
   type ParsedNativeTurn, type CumulativeTokenCounts,
 } from './parsers.ts';
 import { readRemoteSession, RemoteSessionChangedError } from './remote-sessions.ts';
@@ -1411,6 +1411,16 @@ export class HarnessRunner implements HarnessRunnerLike {
           console.warn('Cannot check DSH compaction for run', run.id, error);
         }
       }
+      // A worker that was cut short never printed its final usage. Its session file holds what it had used so far.
+      const cutShort = stopped || shutdown || interrupted || result.error === RUN_TIMED_OUT;
+      let recovered: CumulativeTokenCounts | undefined;
+      if (cutShort && run.harness === 'claude' && path) {
+        try {
+          recovered = readClaudeUsageSince(path, run.startedAt);
+        } catch (error) {
+          console.warn('Cannot read native usage for run', run.id, error);
+        }
+      }
       if ((run.harness === 'codex' || run.harness === 'agy') && path) {
         try {
           const snapshot = run.harness === 'codex' ? readCodexRolloutUsage(path) : readAgyTranscriptUsage(path);
@@ -1424,9 +1434,24 @@ export class HarnessRunner implements HarnessRunnerLike {
                 ? { contextWindow: snapshot.contextWindow } : {}),
             };
           }
+          // Without a baseline, an inherited session's total also covers earlier runs.
+          if (cutShort && snapshot && grew && (baseline || run.mode === 'fresh')) recovered = snapshot.cumulative;
         } catch (error) {
           console.warn('Cannot read native context usage for run', run.id, error);
         }
+      }
+      if (cutShort) {
+        const reported = result.usage?.inputTokens ?? 0;
+        if (recovered && recovered.inputTokens - (baseline?.inputTokens ?? 0) > reported) {
+          result.usage = { ...result.usage };
+          delete result.usage.costUsd; // It covers only the turns the CLI reported.
+          for (const key of tokenKeys) {
+            // These readers count a missing counter as 0, so a 0 is not proof: leave it unknown.
+            if (recovered[key]) result.usage[key] = Math.max(0, recovered[key] - (baseline?.[key] ?? 0));
+            else delete result.usage[key];
+          }
+        }
+        if (result.usage?.inputTokens !== undefined) result.usage.partial = true;
       }
       updated = store.transaction(() => {
         const point = store.getPoint(pointId);
