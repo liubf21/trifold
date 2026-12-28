@@ -921,9 +921,11 @@ function createPageChecks(fixture, width, height) {
       const mainBtn = $(`.tf-sidebar button[title="${mainTitle}"]`);
       const mainPin = mainBtn.closest('.tf-nav-goal')?.querySelector('.tf-nav-pin-btn');
       const mainPinRect = mainPin.getBoundingClientRect();
-      check(Number(getComputedStyle(mainPin.querySelector('.tf-nav-pin-icon')).opacity) > 0.9 &&
-        Number(getComputedStyle(mainPin.querySelector('.tf-nav-unpin-icon')).opacity) < 0.1,
-        'unselected pinned goal on touch devices should keep passive Pin icon');
+      await wait(
+        () => Number(getComputedStyle(mainPin.querySelector('.tf-nav-pin-icon')).opacity) > 0.9 &&
+          Number(getComputedStyle(mainPin.querySelector('.tf-nav-unpin-icon')).opacity) < 0.1,
+        'unselected pinned goal on touch devices should keep passive Pin icon',
+      );
       check(mainBtn.contains(document.elementFromPoint(
         mainPinRect.x + mainPinRect.width / 2,
         mainPinRect.y + mainPinRect.height / 2,
