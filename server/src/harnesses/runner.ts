@@ -1239,6 +1239,9 @@ export class HarnessRunner implements HarnessRunnerLike {
     });
     const preview = compilePlan(current);
     if (mode === 'resume' && preview.sessionStrategy !== 'resume_self') {
+      if (preview.freshReason === 'compaction_unverifiable') {
+        throw new WorkerConflictError(preview.fallbackReason!);
+      }
       if (preview.freshReason === 'session_conflict') {
         throw new WorkerConflictError('Cannot resume at a historical anchor. Create a downstream Point to fork, or run fresh.');
       }

@@ -20,6 +20,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Workers no longer inherit `TRIFOLD_DATA_DIR`, `TRIFOLD_PORT` or `TRIFOLD_HOST`. A server started inside a worker refuses to open `~/.trifold`, so it can no longer mark the parent server's live Runs as failed.
 - The context plan and timeline say that Trifold tries to inherit a session. They no longer claim that the KV cache was reused; check the Run metrics for that.
 - A reply that contains a raw U+2028 or U+2029 line separator is no longer lost.
+- Codex sessions can still be resumed or forked, and their usage is still counted correctly, after Codex compresses the session file.
 - A run that ends on a tool call or only reports progress now asks whether to use its last text or continue, instead of finishing the Point. The previous conclusion stays until you decide. The planner rejects a draft that ends this way. The timeline also shows failed AGY tools and their errors.
 - When a worker adds a prerequisite to its own Point, auto-advance now runs the prerequisite and then reruns the Point with the new input. Previously the Goal could stall.
 - Opening a plan's details right as a new plan arrives keeps them open and moves the keyboard focus into them. On a slow machine they could close again or leave the focus on the button.
