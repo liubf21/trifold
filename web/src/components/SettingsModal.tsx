@@ -430,10 +430,7 @@ export function SettingsModal({
                 ) : (
                   <div key={kind} className="tf-settings-row tf-mcp-row">
                     <HarnessIcon kind={kind} />
-                    <div>
-                      <strong>{label}</strong>
-                      {kind === 'agy' && permissionMode === 'workspace-write' && <small>{tr('受限权限下无法使用 MCP')}</small>}
-                    </div>
+                    <div><strong>{label}</strong></div>
                     <span className="tf-mcp-fixed">{tr('沿用 {0} 配置', label)}</span>
                   </div>
                 ))}

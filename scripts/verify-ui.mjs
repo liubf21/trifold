@@ -6441,7 +6441,8 @@ function mcpScenarios() {
       const agy = rows().find(row => row.innerText.includes('AGY'));
       expect(agy, 'AGY missing');
       const note = en ? /MCP.*(unavailable|disabled|cannot|not available|can.t).*limit|limit.*MCP/i : /受限权限下无法使用 MCP/;
-      expect(note.test(agy.innerText) === limited, 'AGY warning must match permission');
+      expect(agy.innerText.includes(en ? 'Uses AGY config' : '沿用 AGY 配置'), 'missing AGY config label');
+      expect(!note.test(agy.innerText), 'unexpected AGY MCP warning with ' + (limited ? 'limited' : 'full') + ' permissions');
     },
     'MCP DSH inventory': async ({ en, trigger, open, mode, press, wait, panel, boxes, close, expect }) => {
       expect(trigger('DSH')?.innerText.trim().match(en ? /no services configured/i : /^未配置服务$/), 'missing DSH empty summary');

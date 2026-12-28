@@ -796,7 +796,6 @@ export const english = {
   '已停用': 'Disabled',
   '未配置服务': 'No services configured',
   '沿用 {0} 配置': 'Uses {0} config',
-  '受限权限下无法使用 MCP': 'MCP is unavailable with limited permissions',
   'MCP 沿用原会话：{0}': 'MCP follows the original session: {0}.',
   '当前设置是「{0}」，新建会话时才生效。': 'The current setting, “{0}”, applies to new sessions only.',
   '连接器': 'Connector',
