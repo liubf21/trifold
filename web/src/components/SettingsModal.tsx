@@ -15,6 +15,7 @@ import {
   CONCURRENCY,
   effortForAll,
   HARNESSES,
+  isMcpHarness,
   parseAutoSpawnLimit,
   parseConcurrencyLimit,
   PERMISSION_MODES,
@@ -419,15 +420,26 @@ export function SettingsModal({
               <h4>{tr('未就绪')}</h4>
               <div className="tf-settings-group">{harnesses.filter(h => !h.info?.available).map(harnessRow)}</div>
             </>}
-            <h4>{tr('MCP 与连接器')}</h4>
-            <div className="tf-settings-group">
-              {(['claude', 'codex'] as const).map(kind => (
-                <McpPicker key={kind} harness={kind} label={getHarnessShortName(kind)} disabled={!settingsLoaded}
-                  saved={pendingMcp[kind]?.selection ?? settings?.mcpSelection?.[kind] ?? 'all'}
-                  onSave={selection => void saveMcp(kind, selection)} />
-              ))}
-            </div>
-            <p className="tf-settings-note">{tr('仅对新会话生效。')}</p>
+            {harnesses.some(h => h.info?.available) && <>
+              <h4>{tr('MCP 与连接器')}</h4>
+              <div className="tf-settings-group">
+                {harnesses.filter(h => h.info?.available).map(({ kind, label }) => isMcpHarness(kind) ? (
+                  <McpPicker key={kind} harness={kind} label={label} disabled={!settingsLoaded}
+                    saved={pendingMcp[kind]?.selection ?? settings?.mcpSelection?.[kind] ?? 'all'}
+                    onSave={selection => void saveMcp(kind, selection)} />
+                ) : (
+                  <div key={kind} className="tf-settings-row tf-mcp-row">
+                    <HarnessIcon kind={kind} />
+                    <div>
+                      <strong>{label}</strong>
+                      {kind === 'agy' && permissionMode === 'workspace-write' && <small>{tr('受限权限下无法使用 MCP')}</small>}
+                    </div>
+                    <span className="tf-mcp-fixed">{tr('沿用 {0} 配置', label)}</span>
+                  </div>
+                ))}
+              </div>
+              <p className="tf-settings-note">{tr('仅对新会话生效。')}</p>
+            </>}
           </section>}
 
           {tab === 'ui' && <section aria-label={tr('界面')}>

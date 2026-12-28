@@ -39,7 +39,7 @@ import {
   LockKeyhole,
   ArrowUp,
 } from 'lucide-react';
-import { archivedTaskIds, HARNESSES } from '../../../shared/types.ts';
+import { archivedTaskIds, HARNESSES, isMcpHarness } from '../../../shared/types.ts';
 import type {
   CrossReadRecord,
   Edge,
@@ -51,6 +51,8 @@ import type {
   Point,
   PointConclusion,
   PointContextPlan,
+  McpCatalog,
+  McpHarness,
   ReasoningEffort,
   TrifoldSettings,
   Run,
@@ -61,12 +63,14 @@ import type {
 } from '../../../shared/types.ts';
 import {
   fetchGoalGraph,
+  fetchMcpCatalog,
   fetchPointContext,
   fetchPointSession,
   formatDuration,
   formatRelativeTime,
   getErrorMessage,
 } from '../lib/api.ts';
+import { mcpSummary } from '../lib/mcp.ts';
 import { COST_NOTE, formatCompactTokens, formatCost, FRESH_REASON_DETAIL, FRESH_REASON_LABEL, SESSION_STRATEGY_LABEL, UsagePanel, zeroOutput } from './UsagePanel.tsx';
 import { markdownPreview, MarkdownView, MessagePreview } from './MarkdownView.tsx';
 import { ConclusionContent, ReviewInputs } from './ReviewInputs.tsx';
@@ -354,7 +358,20 @@ export function PointDrawer({
     return () => {
       controller.abort();
     };
-  }, [point.id, point.harness, allPoints, edges, runs.length, runContextMode, deleting]);
+  }, [point.id, point.harness, allPoints, edges, runs.length, runContextMode, deleting, settings?.mcpSelection]);
+
+  // The preview's session keeps its MCP choice after the setting changes.
+  const mcpHarness = contextPlan?.mcpSelectionChanged && isMcpHarness(contextPlan.harness) ? contextPlan.harness : null;
+  const [mcpCatalog, setMcpCatalog] = useState<{ harness: McpHarness; catalog: McpCatalog } | null>(null);
+  useEffect(() => {
+    if (!mcpHarness) return;
+    let current = true;
+    // Names and totals only; the choice still shows without them.
+    fetchMcpCatalog(mcpHarness, false).then(catalog => { if (current) setMcpCatalog({ harness: mcpHarness, catalog }); }, () => {});
+    return () => { current = false; };
+  }, [mcpHarness]);
+  const mcpNote = mcpHarness && [contextPlan?.mcpSelection, settings?.mcpSelection?.[mcpHarness]].map(selection =>
+    mcpSummary(mcpHarness, selection ?? 'all', mcpCatalog?.harness === mcpHarness ? mcpCatalog.catalog : { servers: [], checkedAt: null }));
 
   // Conclusion editing
   const [editingConclusion, setEditingConclusion] = useState(false);
@@ -1171,6 +1188,12 @@ export function PointDrawer({
                         {contextPlan.freshReason === 'anchor_fork_unsupported' && ` · ${tr(FRESH_REASON_LABEL.anchor_fork_unsupported)}`}
                       </strong>{' '}
                       {diagnostic(contextPlan.fallbackReason)}{tr('。将重新注入目标和任务要求，使用上游 L0 卡片并按需跨读。')}
+                    </p>
+                  )}
+                  {mcpNote && (
+                    <p className="tf-context-reason" data-tone="warning">
+                      <strong>{tr('MCP 沿用原会话：{0}', mcpNote[0])}</strong>{' '}
+                      {tr('当前设置是「{0}」，新建会话时才生效。', mcpNote[1])}
                     </p>
                   )}
                   {contextPlan.hasSelfSyncDelta && (
