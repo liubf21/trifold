@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { closeSync, constants, createReadStream, fstatSync, openSync, readFileSync, readSync, realpathSync } from 'node:fs';
+import { closeSync, constants, createReadStream, fstatSync, lstatSync, openSync, readFileSync, readSync, realpathSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { Worker, workerData } from 'node:worker_threads';
 import { createZstdDecompress, zstdDecompressSync } from 'node:zlib';
@@ -80,6 +81,26 @@ function isAgyCompaction(type: unknown): boolean {
   return name === 'context_compacted' || name === 'context_compaction' || name === 'compact_boundary';
 }
 
+function isAgyCompactionCheckpoint(row: Row): boolean {
+  if (row.type !== 'CHECKPOINT') return false;
+  if (row.status != null && row.status !== 'DONE') return false;
+  if (/^\s*#\s*Resuming from a compaction\b/i.test(string(row.content))) return true;
+  // Structural signature fallback: AGY auto-compaction checkpoints are SYSTEM-authored LLM
+  // summarization steps with positive input and output token counts.
+  return row.source === 'SYSTEM'
+    && positiveNumber(row.input_tokens, row.inputTokens) !== undefined
+    && positiveNumber(row.output_tokens, row.outputTokens) !== undefined;
+}
+
+function agyAnchor(row: Row): string | undefined {
+  if (row.type !== 'PLANNER_RESPONSE' && row.type !== 'AGENT_RESPONSE') return;
+  if (row.status != null && row.status !== 'DONE') return;
+  if (typeof row.step_index !== 'number' || !Number.isSafeInteger(row.step_index) || row.step_index < 0) return;
+  if (Array.isArray(row.tool_calls) && row.tool_calls.length > 0) return;
+  if (!string(row.content).trim()) return;
+  return 'step-' + row.step_index;
+}
+
 function isCompactBoundary(row: Row): boolean {
   return row.type === 'system' && row.subtype === 'compact_boundary' && !row.parent_tool_use_id && !row.isSidechain;
 }
@@ -98,8 +119,8 @@ function nativeCompactionDetector(harness: HarnessKind) {
       return completed;
     };
   }
-  // AGY writes ordinary checkpoints too. Only a completed /compact request
-  // makes a bare CHECKPOINT unambiguous.
+  // AGY writes ordinary checkpoints too. Auto-compaction writes a completed CHECKPOINT
+  // starting with `# Resuming from a compaction`, while manual /compact precedes a CHECKPOINT.
   let manual = false;
   return (row: Row) => {
     if (row.type === 'USER_INPUT') {
@@ -107,7 +128,7 @@ function nativeCompactionDetector(harness: HarnessKind) {
       return false;
     }
     if (row.type === 'SYSTEM_MESSAGE') return false;
-    const compacted = isAgyCompaction(row.type) || (manual && row.type === 'CHECKPOINT');
+    const compacted = isAgyCompaction(row.type) || isAgyCompactionCheckpoint(row) || (manual && row.type === 'CHECKPOINT');
     manual = false;
     return compacted;
   };
@@ -129,6 +150,17 @@ export function hasNativeCompactionBefore(
   return inspectNativeAnchor(harness, lines, anchorId, false).compacted;
 }
 
+/** AGY CLI rejects `session/fork` for conversations that have invoked subagents (resume still works). */
+export function hasAgySubagentInvocation(lines: Iterable<string>): boolean {
+  for (const line of lines) {
+    if (!line.includes('invoke_subagent')) continue;
+    const row = decode(line);
+    if (!Array.isArray(row.tool_calls)) continue;
+    if (row.tool_calls.some(tc => string(object(tc).name) === 'invoke_subagent')) return true;
+  }
+  return false;
+}
+
 // Tolerant decoding is useful for displaying damaged transcripts, but cannot
 // establish that an inherited prefix contains no compaction or later query.
 function* checkedRows(lines: Iterable<string>) {
@@ -142,6 +174,12 @@ function* checkedRows(lines: Iterable<string>) {
 
 function advancesHistory(harness: HarnessKind, row: Row): boolean {
   if (harness === 'claude') return isCompactBoundary(row) || (!!claudeMessage(row) && !row.parent_tool_use_id);
+  if (harness === 'agy') {
+    if (isAgyCompaction(row.type) || isAgyCompactionCheckpoint(row)) return true;
+    const type = string(row.type);
+    return type === 'USER_INPUT' || type === 'PLANNER_RESPONSE' || type === 'AGENT_RESPONSE'
+      || type === 'GENERIC';
+  }
   return isCodexCompaction(row) || row.type === 'turn_context' || row.type === 'response_item' ||
     (row.type === 'event_msg' && ['task_started', 'user_message', 'agent_message', 'task_complete', 'turn_aborted']
       .includes(string(object(row.payload).type)));
@@ -163,7 +201,10 @@ function scanAnchor(harness: HarnessKind, rows: Iterable<Row>, anchorId: string,
     }
     if (detect(row)) compacted = true;
     // Finding compaction isn't proof that the requested prefix exists.
-    const completed = codex ? codex(row, '').completed : harness === 'claude' ? claudeAnchor(row) : null;
+    const completed = codex ? codex(row, '').completed
+      : harness === 'claude' ? claudeAnchor(row)
+      : harness === 'agy' ? agyAnchor(row)
+      : null;
     if (completed !== anchorId) continue;
     // A legacy completion inferred from the next turn cannot be the tip.
     if (!checkTail || (codex && object(row.payload).type !== 'task_complete')) return { compacted, atTail: false };
@@ -475,6 +516,82 @@ function accumulateAgyRow(acc: AgyUsageAccumulator, row: Row): boolean {
   return true;
 }
 
+export function readAgyLastCompletedAnchor(filePath: string): string | null {
+  if (!filePath.endsWith('.jsonl')) return null;
+  let last: string | null = null;
+  for (const line of jsonlLines(filePath)) {
+    if (!line.trim()) continue;
+    const row = decode(line);
+    const anchor = agyAnchor(row);
+    if (anchor) {
+      last = anchor;
+      continue;
+    }
+    const type = string(row.type);
+    if (type === 'USER_INPUT' || type === 'GENERIC' || type === 'PLANNER_RESPONSE' || type === 'AGENT_RESPONSE') {
+      last = null;
+    }
+  }
+  return last;
+}
+
+/**
+ * Verify a lazily materialized AGY ACP anchored fork transcript actually cut off at `anchorId`
+ * (no compaction before `anchorId`, and at most the single new turn after `anchorId`).
+ */
+export function verifyAgyAcpForkCutoff(filePath: string | null, anchorId: string): void {
+  if (!filePath || !filePath.endsWith('.jsonl')) {
+    throw new Error('Cannot verify AGY ACP fork cutoff: missing fork transcript');
+  }
+  const detect = nativeCompactionDetector('agy');
+  let found = false;
+  let compacted = false;
+  let sawFirstTurnAfter = false;
+  let userInputsAfter = 0;
+  for (const row of checkedRows(jsonlLines(filePath))) {
+    if (!found) {
+      if (detect(row)) compacted = true;
+      if (agyAnchor(row) === anchorId) found = true;
+      continue;
+    }
+    if (!advancesHistory('agy', row)) continue;
+    if (string(row.type) === 'USER_INPUT') {
+      userInputsAfter++;
+      sawFirstTurnAfter = true;
+      if (userInputsAfter > 1) {
+        throw new Error('Cannot verify AGY ACP fork cutoff: forked transcript contains excluded turns');
+      }
+      continue;
+    }
+    if (!sawFirstTurnAfter) {
+      throw new Error('Cannot verify AGY ACP fork cutoff: forked transcript contains history after anchor');
+    }
+  }
+  if (!found || compacted) {
+    throw new Error('Cannot verify AGY ACP fork cutoff or compaction state');
+  }
+}
+
+/** Verify an anchored AGY fork transcript stops cleanly at `anchorId` without compaction and sum its baseline usage. */
+export function readAgyForkBaseline(filePath: string, anchorId: string): CumulativeTokenCounts {
+  if (!filePath.endsWith('.jsonl')) throw new Error('Missing or unreadable AGY fork transcript');
+  const acc: AgyUsageAccumulator = {};
+  function* forkRows() {
+    for (const row of checkedRows(jsonlLines(filePath))) {
+      accumulateAgyRow(acc, row);
+      yield row;
+    }
+  }
+  const { atTail, compacted } = scanAnchor('agy', forkRows(), anchorId, true);
+  if (!atTail || compacted) throw new Error('Cannot verify AGY fork cutoff or compaction state');
+  return {
+    inputTokens: acc.summed?.inputTokens ?? 0,
+    cachedInputTokens: acc.summed?.cachedInputTokens ?? 0,
+    cacheWriteTokens: acc.summed?.cacheWriteTokens ?? 0,
+    outputTokens: acc.summed?.outputTokens ?? 0,
+  };
+}
+
 export function readAgyTranscriptUsage(filePath: string): RolloutUsageSnapshot | null {
   if (!filePath.endsWith('.jsonl')) return null;
   let textContent: string;
@@ -594,7 +711,8 @@ export function parseAgyStreamLine(line: string, now = new Date().toISOString())
       if (typeof data.step_index !== 'number') break;
       const done = data.state === 'DONE';
       const type = string(data.step_type);
-      if (isAgyCompaction(type)) {
+      const checkpointText = string(data.text || data.text_delta);
+      if (isAgyCompaction(type) || (type === 'checkpoint' && done && /^\s*#\s*Resuming from a compaction\b/i.test(checkpointText))) {
         return { sessionId, events: done ? [compactionEvent(now, 'agy')] : [] };
       }
       const toolInfo = object(data.tool_info);
@@ -602,11 +720,14 @@ export function parseAgyStreamLine(line: string, now = new Date().toISOString())
       const stepUsage = agyUsage(data, row);
       const contextTokens = stepUsage?.inputTokens && stepUsage.inputTokens > 0 ? stepUsage.inputTokens : undefined;
       if (type === 'tool') {
-        const failed = data.state === 'ERROR', ended = done || failed;
-        const kind: Event['kind'] = ended ? 'tool_result' : 'tool_call';
+        const exitCode = finiteNumber(toolInfo.exit_code, data.exit_code);
         const error = toolInfo.error ?? data.error;
-        const body = failed ? object(error).message ?? error
-          : done ? (toolInfo.output ?? toolInfo.result ?? toolInfo.parameters) : (toolInfo.parameters ?? data.tool_call);
+        const failed = data.state === 'ERROR' || Boolean(error) || (done && exitCode !== undefined && exitCode !== 0);
+        const ended = done || data.state === 'ERROR';
+        const kind: Event['kind'] = ended ? 'tool_result' : 'tool_call';
+        const body = data.state === 'ERROR' ? object(error).message ?? error
+          : ended ? (toolInfo.output ?? toolInfo.result ?? (error ? object(error).message ?? error : undefined) ?? toolInfo.parameters)
+          : (toolInfo.parameters ?? data.tool_call);
         const e = event(now, kind, ended ? name || 'tool' : nativeToolTitle(name, body), body, failed ? 'error' : done ? 'ok' : 'running');
         if (name) e.toolName = name;
         return { sessionId, toolIds: [data.step_index], usage: stepUsage, ...(contextTokens !== undefined ? { contextTokens } : {}), events: [e] };
@@ -621,8 +742,11 @@ export function parseAgyStreamLine(line: string, now = new Date().toISOString())
     }
     case 'error':
     case 'result': {
-      if (row.event === 'error' || data.status === 'ERROR') {
-        const failure = text(object(data.error).message ?? data.error ?? data.response ?? row.message ?? row.error) || 'Antigravity error';
+      const finishedReason = string(data.finished_reason ?? row.finished_reason);
+      const earlyFailure = finishedReason === 'print_timeout' || finishedReason === 'interrupted' || finishedReason === 'error';
+      if (row.event === 'error' || data.status === 'ERROR' || earlyFailure) {
+        const failure = text(object(data.error).message ?? data.error ?? data.response ?? row.message ?? row.error)
+          || (earlyFailure ? `Antigravity finished early (${finishedReason})` : 'Antigravity error');
         return { sessionId, usage: agyUsage(data, row), failure, events: [event(now, 'error', 'Antigravity error', failure, 'error')] };
       }
       const finalMessage = string(data.response);
@@ -724,10 +848,10 @@ function stepUsage(steps: Iterable<Row>) {
  */
 export function cutShortUsage(
   run: Pick<Run, 'harness' | 'mode' | 'startedAt'>, reported: RunUsage | undefined, path: string | null,
-  before: SessionPrefix | undefined, resolveBase: (id: string) => string | null,
+  before: SessionPrefix | undefined, resolveBase: (id: string) => string | null, perTurnUsage = false,
 ): RunUsage | undefined {
   const { costUsd, ...counts }: RunUsage = reported ?? {}; // The cost covers only the turns the CLI reported.
-  const cumulative = run.harness === 'codex' || run.harness === 'agy';
+  const cumulative = !perTurnUsage && (run.harness === 'codex' || run.harness === 'agy');
   const inherited = cumulative && run.mode === 'resume';
   // The CLI can report totals of the whole session here.
   if (inherited) for (const key of tokenKeys) delete counts[key];
@@ -1265,7 +1389,20 @@ export function isCodexContext(body: string): boolean {
   return /^\s*(<environment_context>|# AGENTS\.md instructions)/.test(body);
 }
 
-function nativeToolTitle(name: string, payload: unknown): string {
+/** True when the rows written to `path` after `before` (or the whole file when fresh) contain a native compaction. */
+export function hasNativeCompactionSince(harness: HarnessKind, filePath: string, before?: SessionPrefix): boolean {
+  if (!filePath.endsWith('.jsonl')) return false;
+  try {
+    const sameFile = before?.path === filePath;
+    const rows = rowsAfter(filePath, sameFile ? before : undefined);
+    const detect = nativeCompactionDetector(harness);
+    return rows.some(row => detect(row));
+  } catch {
+    return false;
+  }
+}
+
+export function nativeToolTitle(name: string, payload: unknown): string {
   const clean = (value: string) => value.trim().replace(/\s+/g, ' ').slice(0, 120);
   const label = name || 'tool';
   let obj: Row | null = null;
@@ -1399,7 +1536,7 @@ export function splitNativeEventsIntoTurns(harness: HarnessKind, events: Session
       prompt = text;
       if (harness === 'codex') nativeAnchorId = e.nativeId ?? null;
     }
-    if (harness === 'claude' && (e.kind === 'message' || e.kind === 'tool_call')) {
+    if ((harness === 'claude' || harness === 'agy') && (e.kind === 'message' || e.kind === 'tool_call')) {
       nativeAnchorId = e.nativeId ?? null;
     }
     slice.push({ ...e, text, index: slice.length });
@@ -1411,8 +1548,22 @@ export function splitNativeEventsIntoTurns(harness: HarnessKind, events: Session
 export function splitNativeTranscriptIntoTurns(harness: HarnessKind, transcript: string): ParsedNativeTurn[] {
   // Normalize the whole session once: its coalesced usage event belongs only to the tail.
   const events = harness === 'codex' ? parseCodexText(transcript, true)
-    : harness === 'claude' ? parseClaudeText(transcript, true) : parseNativeTranscript(harness, transcript);
+    : harness === 'claude' ? parseClaudeText(transcript, true)
+    : harness === 'agy' ? parseAgyText(transcript, true)
+    : parseNativeTranscript(harness, transcript);
   return splitNativeEventsIntoTurns(harness, events);
+}
+
+const AGY_FULL_TRANSCRIPT_MAX_BYTES = 32 * 1024 * 1024;
+
+function resolveAgyReadableTranscript(filePath: string): string {
+  if (basename(filePath) !== 'transcript.jsonl') return filePath;
+  const full = join(dirname(filePath), 'transcript_full.jsonl');
+  try {
+    const stat = lstatSync(full);
+    if (stat.isFile() && stat.size > 0 && stat.size <= AGY_FULL_TRANSCRIPT_MAX_BYTES) return full;
+  } catch { /* No sibling full transcript; read the compact transcript.jsonl. */ }
+  return filePath;
 }
 
 export function parseNativeSessionTurns(
@@ -1420,9 +1571,10 @@ export function parseNativeSessionTurns(
   filePath: string,
   resolveCodexBase?: (threadId: string) => string | null,
 ): ParsedNativeTurn[] {
+  const sourcePath = harness === 'agy' ? resolveAgyReadableTranscript(filePath) : filePath;
   const text = harness === 'codex' && resolveCodexBase
-    ? [...codexRolloutLines(filePath, resolveCodexBase, { strictBase: false })].join('\n')
-    : readTranscriptText(filePath);
+    ? [...codexRolloutLines(sourcePath, resolveCodexBase, { strictBase: false })].join('\n')
+    : readTranscriptText(sourcePath);
   return splitNativeTranscriptIntoTurns(harness, text);
 }
 
@@ -1598,21 +1750,40 @@ export function extractUsageFromEvents(events: SessionEvent[]): RunUsage | undef
 }
 
 export function parseAgyNativeTranscript(filePath: string): SessionEvent[] {
-  return parseAgyText(readTranscriptText(filePath));
+  return parseAgyText(readTranscriptText(resolveAgyReadableTranscript(filePath)));
 }
 
-function parseAgyText(transcript: string): SessionEvent[] {
+function agyUserText(raw: unknown): unknown {
+  if (typeof raw !== 'string') return raw;
+  const stripped = raw.replace(/<ADDITIONAL_METADATA>[\s\S]*?(?:<\/ADDITIONAL_METADATA>|$)/gi, '');
+  return (/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/i.exec(stripped)?.[1] ?? stripped).trim();
+}
+
+function parseAgyText(transcript: string, trackTurns = false): SessionEvent[] {
   const acc: AgyUsageAccumulator = {};
   let usageTimestamp = '';
   const events = nativeEvents('agy', transcript, (row, now) => {
     if (accumulateAgyRow(acc, row)) usageTimestamp = now;
     const events: Event[] = [];
     if (row.thinking) events.push(event(now, 'thinking', 'Thinking', row.thinking));
-    if (row.content) {
-      const kind = row.type === 'PLANNER_RESPONSE' || row.type === 'AGENT_RESPONSE' ? 'message'
+    if (row.type === 'ERROR_MESSAGE' || row.type === 'ERROR') {
+      const errBody = row.error ?? row.content;
+      if (errBody) events.push(event(now, 'error', string(row.type), errBody, 'error'));
+    } else if (row.content) {
+      const isAssistant = row.type === 'PLANNER_RESPONSE' || row.type === 'AGENT_RESPONSE';
+      const kind = isAssistant ? 'message'
         : row.type === 'USER_INPUT' ? 'user'
-        : row.type === 'GENERIC' ? 'tool_result' : row.type === 'ERROR' ? 'error' : 'system';
-      events.push(event(now, kind, string(row.type), row.content));
+        : row.type === 'GENERIC' ? 'tool_result' : 'system';
+      const cleaned = row.type === 'USER_INPUT' ? agyUserText(row.content) : row.content;
+      const body = row.type === 'USER_INPUT' && !text(cleaned) ? row.content : cleaned;
+      const exitCode = finiteNumber(row.exit_code);
+      const failedTool = row.type === 'GENERIC'
+        && (row.status === 'ERROR' || Boolean(row.error) || (exitCode !== undefined && exitCode !== 0));
+      const anchor = trackTurns && isAssistant ? agyAnchor(row) : undefined;
+      events.push({
+        ...event(now, kind, string(row.type), body, failedTool ? 'error' : undefined),
+        ...(anchor && { nativeId: anchor }),
+      });
     }
     if (Array.isArray(row.tool_calls)) {
       for (const tool of row.tool_calls.map(object)) {

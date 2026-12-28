@@ -3618,7 +3618,7 @@ button.tf-decisions-row:hover,
   font-weight: 600;
 }
 
-/* What the next run will receive, then what the last one did receive. */
+/* Context cards: actual run input first when present, followed by upcoming / rerun preview. */
 .tf-context {
   display: flex;
   flex-direction: column;
@@ -3628,11 +3628,42 @@ button.tf-decisions-row:hover,
   background: var(--color-panel);
 }
 
+.tf-context[data-collapsed="true"] {
+  padding: 10px 16px;
+}
+
 .tf-context-head {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
   gap: 12px;
+}
+
+.tf-context-toggle {
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  align-items: center;
+  text-align: left;
+  cursor: pointer;
+}
+
+.tf-context-toggle-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.tf-context-toggle svg {
+  flex-shrink: 0;
+  transition: transform 140ms ease;
+}
+
+.tf-context-toggle[aria-expanded="true"] svg {
+  transform: rotate(90deg);
 }
 
 .tf-context-head > span {

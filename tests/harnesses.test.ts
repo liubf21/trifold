@@ -31,14 +31,18 @@ import { setLanguage } from '../web/src/lib/i18n.ts';
 import { english } from '../web/src/lib/messages.ts';
 import { nativeSessionCompacted, TrifoldEventBus } from '../server/src/core/events.ts';
 import {
-  cursorSandboxError, detectHarnesses, discoverCodexModels, HARNESS_PROBE_TIMEOUT_MS, harnessCommand, harnessPath,
-  parseAgyModels, parseCursorModels, resolveAgyBin, resolveCodexBin, resolveCursorBin, resolveDshBin, runCli,
+  buildAgyAcpPromptBlocks, decideAgyAcpPermission, isAllowedTrifoldCliCommand, parseAgyAcpUsage, pickPermissionOptionId,
+} from '../server/src/harnesses/agy-acp.ts';
+import {
+  checkAgyAcpAnchorForkSupport, checkAgyAcpCapabilities, cursorSandboxError, detectHarnesses, discoverCodexModels, HARNESS_PROBE_TIMEOUT_MS, harnessCommand, harnessPath,
+  parseAgyAcpAnchorForkSupport, parseAgyAcpCapabilities, parseAgyModels, parseCursorModels, resolveAgyBin, resolveCodexBin, resolveCursorBin, resolveDshBin, runCli,
   sweepCursorConfigs, withHarnessPath,
 } from '../server/src/harnesses/detect.ts';
 import {
   cutShortUsage, decodeZstdTranscript, extractJsonFromText, extractUsageFromEvents, parseAgyNativeTranscript, parseAgyStreamLine, parseClaudeNativeTranscript,
-  parseClaudeStreamLine, parseCodexNativeRollout, parseCodexStreamLine, parseNativeSessionTurns, parseNativeTranscript, readAgyTranscriptUsage,
-  readCodexCumulativeUsage, readCodexForkBaseline, readCodexRolloutUsage, sessionPrefix,
+  parseClaudeStreamLine, parseCodexNativeRollout, parseCodexStreamLine, parseNativeSessionTurns, parseNativeTranscript, readAgyForkBaseline,
+  readAgyLastCompletedAnchor, readAgyTranscriptUsage, readCodexCumulativeUsage, readCodexForkBaseline, readCodexRolloutUsage, sessionPrefix,
+  verifyAgyAcpForkCutoff,
 } from '../server/src/harnesses/parsers.ts';
 
 const now = '2026-12-14T00:00:00Z';
@@ -5795,7 +5799,9 @@ test('AGY names are grouped by model, and its settings name the current one', ()
   const known = parseAgyModels(out, null);
   assert.deepEqual(known, {
     models: ['model-alpha', 'beta', 'solo'], labels: { 'model-alpha': 'Alpha', beta: 'Beta', solo: 'Solo (Team)' },
-    efforts: { 'model-alpha': ['low', 'high'], beta: ['xhigh'], solo: [] }, currentModel: 'model-alpha', currentEffort: 'high',
+    efforts: { 'model-alpha': ['low', 'high'], beta: ['xhigh'], solo: [] },
+    defaultEfforts: { 'model-alpha': 'high', beta: 'xhigh' },
+    currentModel: 'model-alpha', currentEffort: 'high',
   });
   const current = (model: string) => { const k = parseAgyModels(out, { model }); return [k.currentModel, k.currentEffort]; };
   assert.deepEqual(current('Alpha (Low)'), ['model-alpha', 'low']);
@@ -7873,7 +7879,7 @@ console.log(JSON.stringify({event:'result',conversation_id:${JSON.stringify(sess
     created_at: now, type: 'PLANNER_RESPONSE', input_tokens: 4000, cache_read_tokens: 23000, output_tokens: 100, content: 'Follow-up answer',
   }) + '\n';
   writeFileSync(bin, `#!/usr/bin/env node
-if (process.argv[2] === 'models') process.exit();
+if (process.argv[2] === 'models' || process.argv[2] === 'acp') process.exit();
 require('node:fs').appendFileSync(${JSON.stringify(transcriptPath)}, ${JSON.stringify(thirdStep)});
 console.log(JSON.stringify({event:'init',conversation_id:${JSON.stringify(sessionId)},init:{model:'test-model'}}));
 console.log(JSON.stringify({event:'result',conversation_id:${JSON.stringify(sessionId)},result:{status:'SUCCESS',response:'Follow-up answer',usage:{input_tokens:27000,cached_input_tokens:43000,output_tokens:450}}}));
@@ -8086,4 +8092,852 @@ test('HarnessRunner rejects tainted leading-dash or newline model IDs from SQLit
   await t.waitFor(() => assert.equal(store.getRun(run.id)?.status, 'failed'), { timeout: 5000 });
   assert.match(store.getRun(run.id)?.error ?? '', /Invalid model identifier/);
   assert.equal(existsSync(spawned), false, 'CLI must not be spawned with an invalid model ID');
+});
+
+test('AGY P0: detects auto-compaction CHECKPOINT, ERROR_MESSAGE, tool failures, and finished_reason', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'trifold-agy-p0-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  // 1. Auto-compaction CHECKPOINT (without preceding /compact USER_INPUT) is detected as lossy compaction,
+  // while plain CHECKPOINT or ACTIVE compaction CHECKPOINT is ignored.
+  const transcript = [
+    { step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>First turn</USER_REQUEST>' },
+    { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'First reply', input_tokens: 1000, output_tokens: 50 },
+    { step_index: 2, type: 'CHECKPOINT', status: 'DONE', content: 'Regular savepoint' },
+    { step_index: 3, type: 'CHECKPOINT', status: 'ACTIVE', content: '# Resuming from a compaction\nIn progress' },
+    { step_index: 4, type: 'CHECKPOINT', status: 'DONE', source: 'SYSTEM', content: '# Resuming from a compaction\nPRIVATE_COMPACT_SUMMARY' },
+    { step_index: 5, type: 'USER_INPUT', content: '<USER_REQUEST>Second turn</USER_REQUEST>' },
+    { step_index: 6, type: 'ERROR_MESSAGE', status: 'DONE', error: 'API error (attempt 1): dial tcp timeout', error_code: 4 },
+    { step_index: 7, type: 'GENERIC', status: 'DONE', exit_code: 2, content: 'command failed' },
+    { step_index: 8, type: 'GENERIC', status: 'DONE', exit_code: 0, content: 'command succeeded' },
+    { step_index: 9, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Second reply', input_tokens: 500, output_tokens: 20 },
+  ].map(row => JSON.stringify(row)).join('\n') + '\n';
+  const file = join(dir, 'transcript.jsonl');
+  writeFileSync(file, transcript);
+
+  const events = parseAgyNativeTranscript(file);
+  const compacted = events.filter(e => e.contextCompacted);
+  assert.equal(compacted.length, 1);
+  assert.doesNotMatch(JSON.stringify(compacted), /PRIVATE_COMPACT_SUMMARY/);
+
+  const errEvent = events.find(e => e.kind === 'error');
+  assert.equal(errEvent?.status, 'error');
+  assert.match(errEvent?.text ?? '', /dial tcp timeout/);
+
+  const toolResults = events.filter(e => e.kind === 'tool_result');
+  assert.deepEqual(toolResults.map(e => [e.text, e.status]), [
+    ['command failed', 'error'],
+    ['command succeeded', undefined],
+  ]);
+
+  // Anchor-bounded compaction: Turn 1 (step-1) is before the auto-compaction CHECKPOINT; Turn 2 (step-9) is after it.
+  assert.equal(nativeSessionCompacted({ harness: 'agy', nativeSessionPath: file }), true);
+  assert.equal(nativeSessionCompacted({ harness: 'agy', nativeSessionPath: file }, 'step-1'), false);
+  assert.equal(nativeSessionCompacted({ harness: 'agy', nativeSessionPath: file }, 'step-9'), true);
+  assert.equal(readAgyLastCompletedAnchor(file), 'step-9');
+
+  // 2. Stream parser detects auto-compaction checkpoint, non-zero tool exit_code, and finished_reason early stop.
+  const compactStream = parseAgyStreamLine(JSON.stringify({
+    event: 'step_update',
+    step_update: { step_index: 4, state: 'DONE', step_type: 'checkpoint', text: '# Resuming from a compaction\nSummary' },
+  }), now);
+  assert.equal(compactStream.events[0]?.contextCompacted, true);
+
+  const failedTool = parseAgyStreamLine(JSON.stringify({
+    event: 'step_update',
+    step_update: { step_index: 5, state: 'DONE', step_type: 'tool', tool_info: { name: 'run_command', output: 'boom', exit_code: 1 } },
+  }), now);
+  assert.equal(failedTool.events[0]?.kind, 'tool_result');
+  assert.equal(failedTool.events[0]?.status, 'error');
+
+  for (const reason of ['print_timeout', 'interrupted', 'error'] as const) {
+    const cut = parseAgyStreamLine(JSON.stringify({
+      event: 'result',
+      result: { status: 'SUCCESS', response: 'Partial answer', finished_reason: reason },
+    }), now);
+    assert.ok(cut.failure, reason);
+    assert.equal(cut.finalMessage, undefined, reason);
+  }
+});
+
+test('AGY P0: reads antigravity-cli conversation_summaries.db metadata, filters CLI subagents, and discovers remote antigravity-cli/brain sessions', async t => {
+  const { store, goalId, apiUrl } = await httpFixture(t);
+  isolateHome(t, store.dataDir);
+  const workDir = join(store.dataDir, 'workspace');
+  mkdirSync(workDir, { recursive: true });
+
+  // Local CLI DB with top-level conversation and CLI subagents (nesting_depth, parent_conversation_id, non_top_level, spawner_conversation_id).
+  const cliRoot = join(store.dataDir, '.gemini/antigravity-cli');
+  const cliBrain = join(cliRoot, 'brain');
+  mkdirSync(cliBrain, { recursive: true });
+  const writeTranscript = (id: string, text: string) => {
+    const dir = join(cliBrain, id, '.system_generated/logs');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'transcript.jsonl'), JSON.stringify({
+      step_index: 0, created_at: now, type: 'USER_INPUT', content: `<USER_REQUEST>${text}</USER_REQUEST>\n<ADDITIONAL_METADATA>Workspace Path: ${workDir}</ADDITIONAL_METADATA>`,
+    }) + '\n' + JSON.stringify({
+      step_index: 1, created_at: now, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Done ' + id,
+    }) + '\n');
+  };
+  writeTranscript('cli-top', 'Top level CLI task');
+  writeTranscript('cli-sub-depth', 'Nested subagent');
+  writeTranscript('cli-sub-nontop', 'Non top level subagent');
+  writeTranscript('cli-sub-spawner', 'Spawned worker');
+
+  const cliDb = new DatabaseSync(join(cliRoot, 'conversation_summaries.db'));
+  cliDb.exec(`
+    CREATE TABLE conversation_summaries (
+      conversation_id TEXT PRIMARY KEY,
+      title TEXT NOT NULL DEFAULT "",
+      preview TEXT NOT NULL DEFAULT "",
+      workspace_uris TEXT NOT NULL DEFAULT "",
+      nesting_depth INTEGER NOT NULL DEFAULT 0,
+      parent_conversation_id TEXT NOT NULL DEFAULT "",
+      non_top_level NUMERIC NOT NULL DEFAULT 0,
+      spawner_conversation_id TEXT NOT NULL DEFAULT ""
+    );
+  `);
+  const uri = JSON.stringify(['file://' + workDir.replace(/\\/g, '/')]);
+  const ins = cliDb.prepare(
+    'INSERT INTO conversation_summaries (conversation_id, title, preview, workspace_uris, nesting_depth, parent_conversation_id, non_top_level, spawner_conversation_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+  );
+  ins.run('cli-top', 'CLI Official Title', '', uri, 0, '', 0, '');
+  ins.run('cli-sub-depth', 'Sub Depth', '', uri, 1, '', 0, '');
+  ins.run('cli-sub-nontop', 'Sub NonTop', '', uri, 0, '', 1, '');
+  ins.run('cli-sub-spawner', 'Sub Spawner', '', uri, 0, '', 0, 'cli-top');
+  cliDb.close();
+
+  const listed = await (await fetch(apiUrl + '/api/native-sessions?harness=agy')).json() as { sessions: NativeSessionSummary[] };
+  assert.deepEqual(listed.sessions.map(s => s.sessionId), ['cli-top']);
+  assert.equal(listed.sessions[0].cwd, workDir);
+
+  // Remote SSH discovery also scans ~/.gemini/antigravity-cli/brain (and deduplicates against ~/.gemini/antigravity/brain).
+  const ssh = join(store.dataDir, 'ssh-cli');
+  setEnv(t, 'TRIFOLD_SSH_BIN', ssh);
+  setEnv(t, 'TEST_REMOTE_HOME', store.dataDir);
+  writeFileSync(ssh, `#!/bin/sh
+[ "$2" = BatchMode=yes ] && [ "$5" = -- ] && [ "$6" = devbox ] || exit 1
+export HOME="$TEST_REMOTE_HOME"
+unset CODEX_HOME
+exec /bin/sh -c "$7"
+`, { mode: 0o755 });
+  store.updateGoal(goalId, { remote: { sshTarget: 'devbox', remoteCwd: workDir } });
+  const remoteRes = await (await fetch(apiUrl + `/api/goals/${goalId}/remote-sessions`)).json() as { sessions: RemoteSessionSummary[] };
+  assert.ok(remoteRes.sessions.some(s => s.harness === 'agy' && s.sessionId === 'cli-top'));
+});
+
+test('AGY anchor fork: capability probe parser handles out-of-order RPC replies, older CLIs, and incomplete output', () => {
+  const initOk = JSON.stringify({
+    jsonrpc: '2.0', id: 1,
+    result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { fork: {} } } },
+  });
+  const initNoFork = JSON.stringify({
+    jsonrpc: '2.0', id: 1,
+    result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: {} } },
+  });
+  const forkInvalidAnchor = JSON.stringify({
+    jsonrpc: '2.0', id: 2,
+    error: { code: -32602, message: 'fork point message "invalid-anchor" is not a message of this agent' },
+  });
+  const forkSessionNotFound = JSON.stringify({
+    jsonrpc: '2.0', id: 2,
+    error: { code: -32002, message: 'session not found' },
+  });
+
+  assert.equal(parseAgyAcpAnchorForkSupport(initOk + '\n' + forkInvalidAnchor), true);
+  // Real agy acp processes JSON-RPC concurrently and can reply to id=2 before id=1.
+  assert.equal(parseAgyAcpAnchorForkSupport(forkInvalidAnchor + '\n' + initOk), true);
+  assert.equal(parseAgyAcpAnchorForkSupport(initOk + '\n' + forkSessionNotFound), false);
+  assert.equal(parseAgyAcpAnchorForkSupport(initNoFork + '\n' + forkInvalidAnchor), false);
+  assert.equal(parseAgyAcpAnchorForkSupport(initOk), null);
+  assert.equal(parseAgyAcpAnchorForkSupport(''), null);
+});
+
+test('AGY anchor fork E2E: query-chain import, mid-session ACP fork with baseline deduction, post-hoc fan-out after append, and fail-closed guards', async t => {
+  const { store, goalId, taskId, apiUrl, bin, runner } = await httpFixture(t);
+  setEnv(t, 'TRIFOLD_AGY_BIN', bin);
+  isolateHome(t, store.dataDir);
+  const cliBrain = join(store.dataDir, '.gemini/antigravity-cli/brain');
+  const writeAgyTranscript = (id: string, rows: object[]) => {
+    const dir = join(cliBrain, id, '.system_generated/logs');
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, 'transcript.jsonl');
+    writeFileSync(file, rows.map(row => JSON.stringify(row)).join('\n') + '\n');
+    return file;
+  };
+
+  // Seed a 2-turn AGY CLI conversation: Turn 1 (step-1, 1200 total in / 200 cached / 50 out) + Turn 2 (step-3, +3500 total in / +1000 cached / +100 out).
+  const turn1Rows = [
+    { step_index: 0, created_at: now, type: 'USER_INPUT', content: `<USER_REQUEST>Turn one prompt</USER_REQUEST>\n<ADDITIONAL_METADATA>Workspace Path: ${store.dataDir}</ADDITIONAL_METADATA>` },
+    { step_index: 1, created_at: now, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Turn one answer', input_tokens: 1000, cache_read_tokens: 200, output_tokens: 50 },
+  ];
+  const turn2Rows = [
+    { step_index: 2, created_at: now, type: 'USER_INPUT', content: '<USER_REQUEST>Turn two prompt</USER_REQUEST>' },
+    { step_index: 3, created_at: now, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Turn two answer', input_tokens: 2500, cache_read_tokens: 1000, output_tokens: 100 },
+  ];
+  const srcId = 'agy-src-chain';
+  const srcPath = writeAgyTranscript(srcId, [...turn1Rows, ...turn2Rows]);
+
+  // Verify query-chain import attaches step-<N> anchors to both turns.
+  const imported = await runner.importNativeSession({
+    goalId, taskId, harness: 'agy', sessionId: srcId, path: srcPath, title: 'Imported AGY',
+  });
+  assert.equal(imported.points.length, 2);
+  assert.deepEqual(imported.points.map(p => [p.nativeSessionId, p.nativeAnchorId]), [
+    [srcId, 'step-1'],
+    [srcId, 'step-3'],
+  ]);
+
+  // Stub AGY CLI supporting ACP anchor probe, _meta.jetbrains.air.fork.messageId pruning, and -p execution.
+  const rpcLog = join(store.dataDir, 'agy-rpc.jsonl');
+  const stubModeFile = join(store.dataDir, 'agy-stub-mode.txt');
+  writeFileSync(stubModeFile, 'ok');
+  writePortableNodeStub(bin, `
+const fs = require('node:fs');
+const path = require('node:path');
+const mode = fs.readFileSync(${JSON.stringify(stubModeFile)}, 'utf8').trim();
+const brainRoot = path.join(process.env.HOME, '.gemini/antigravity-cli/brain');
+const writeTranscript = (id, rows) => {
+  const dir = path.join(brainRoot, id, '.system_generated/logs');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'transcript.jsonl'), rows.map(r => JSON.stringify(r)).join('\\n') + '\\n');
+};
+if (process.argv[2] === 'acp') {
+  const rl = require('node:readline').createInterface({ input: process.stdin });
+  rl.on('line', line => {
+    if (!line.trim()) return;
+    const msg = JSON.parse(line);
+    if (msg.method === 'initialize') {
+      console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { fork: {} } } } }));
+    } else if (msg.method === 'session/fork') {
+      const anchor = msg.params?._meta?.jetbrains?.air?.fork?.messageId;
+      if (anchor === 'invalid-anchor') {
+        if (mode === 'unsupported') {
+          console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32002, message: 'session not found' } }));
+        } else {
+          console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: 'fork point message "invalid-anchor" is not a message of this agent' } }));
+        }
+        return;
+      }
+      fs.appendFileSync(${JSON.stringify(rpcLog)}, JSON.stringify(msg.params) + '\\n');
+      const forkedId = 'agy-fork-' + (anchor || 'tail') + '-' + mode;
+      const srcPath = path.join(brainRoot, msg.params.sessionId, '.system_generated/logs/transcript.jsonl');
+      const srcRows = fs.existsSync(srcPath) ? fs.readFileSync(srcPath, 'utf8').trim().split('\\n').map(l => JSON.parse(l)) : [];
+      if (mode === 'unpruned') {
+        writeTranscript(forkedId, srcRows);
+      } else if (mode === 'missing-transcript') {
+        // Deliberately write nothing.
+      } else if (anchor) {
+        const cut = Number(anchor.slice(5));
+        writeTranscript(forkedId, srcRows.filter(r => r.step_index <= cut));
+      } else {
+        writeTranscript(forkedId, srcRows);
+      }
+      console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: forkedId } }));
+      if (mode === 'nonzero-acp') process.exitCode = 1;
+    }
+  });
+  return;
+}
+if (process.argv[2] === 'models') return;
+const convIdx = process.argv.indexOf('--conversation');
+const cid = convIdx >= 0 ? process.argv[convIdx + 1] : 'agy-live-root';
+const tPath = path.join(brainRoot, cid, '.system_generated/logs/transcript.jsonl');
+const existing = fs.existsSync(tPath) ? fs.readFileSync(tPath, 'utf8').trim().split('\\n').filter(Boolean).map(l => JSON.parse(l)) : [];
+const nextStep = existing.length ? Math.max(...existing.map(r => r.step_index ?? 0)) + 1 : 0;
+const added = [
+  { step_index: nextStep, created_at: ${JSON.stringify(now)}, type: 'USER_INPUT', content: '<USER_REQUEST>Run</USER_REQUEST>' },
+  { step_index: nextStep + 1, created_at: ${JSON.stringify(now)}, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Reply ' + cid, input_tokens: 800, cache_read_tokens: 600, output_tokens: 40 },
+];
+writeTranscript(cid, [...existing, ...added]);
+let totalUncached = 0, totalCached = 0, totalOut = 0;
+for (const r of [...existing, ...added]) {
+  totalUncached += r.input_tokens || 0;
+  totalCached += r.cache_read_tokens || 0;
+  totalOut += r.output_tokens || 0;
+}
+console.log(JSON.stringify({ event: 'init', conversation_id: cid, init: { model: 'test-model' } }));
+console.log(JSON.stringify({
+  event: 'result', conversation_id: cid,
+  result: { status: 'SUCCESS', response: 'Reply ' + cid, usage: { input_tokens: totalUncached, cached_input_tokens: totalCached, output_tokens: totalOut } },
+}));
+`);
+
+  // Probe verifies anchor fork support via isolated probeHome.
+  assert.equal(await checkAgyAcpAnchorForkSupport(), true);
+
+  // Branch from imported Turn 1 (step-1, non-tail): context preview reports fork_upstream + step-1 + [BRANCH NOTICE].
+  const branchPoint = store.createPoint({
+    goalId, taskId, harness: 'agy', title: 'Branch from Turn 1', prompt: 'Explore alt path',
+    dependsOn: [imported.points[0].id],
+  }).point;
+  const ctxRes = await (await fetch(apiUrl + `/api/points/${branchPoint.id}/context`)).json();
+  assert.equal(ctxRes.sessionStrategy, 'fork_upstream');
+  assert.equal(ctxRes.inheritNativeAnchorId, 'step-1');
+  assert.match(ctxRes.compiledPrompt, /\[BRANCH NOTICE\]/);
+
+  // Self-resume on non-tail Turn 1 is refused.
+  await assert.rejects(runner.startPointRun({ pointId: imported.points[0].id, mode: 'resume' }), /historical anchor/i);
+
+  // Execute the anchor fork: verifies _meta.jetbrains.air.fork.messageId, pruned baseline deduction, and new anchor capture.
+  const started = await runner.startPointRun({ pointId: branchPoint.id });
+  await runner.waitForRunExit(branchPoint.id, started.run.id);
+  const finishedRun = store.getRun(started.run.id)!;
+  const finishedPoint = store.getPoint(branchPoint.id)!;
+  assert.equal(finishedRun.status, 'done', finishedRun.error ?? '');
+  assert.equal(finishedRun.sessionStrategy, 'fork_upstream');
+  assert.equal(finishedRun.nativeSessionId, 'agy-fork-step-1-ok');
+  assert.equal(finishedRun.nativeAnchorId, 'step-3');
+  assert.equal(finishedPoint.nativeAnchorId, 'step-3');
+  // Baseline was Turn 1 (1200 total in, 200 cached, 50 out); NOT Turn 2 (4700 total in)!
+  // Run added (800 uncached + 600 cached = 1400 total in, 600 cached, 40 out).
+  assert.equal(finishedRun.usage?.inputTokens, 1400);
+  assert.equal(finishedRun.usage?.cachedInputTokens, 600);
+  assert.equal(finishedRun.usage?.outputTokens, 40);
+  const sentFork = JSON.parse(readFileSync(rpcLog, 'utf8').trim().split('\n').at(-1)!);
+  assert.equal(sentFork.sessionId, srcId);
+  assert.deepEqual(sentFork._meta, { jetbrains: { air: { fork: { messageId: 'step-1' } } } });
+
+  // Live linear append_upstream (A -> B), followed by post-hoc fan-out (A -> C) warm-forks cleanly from A's captured anchor!
+  const pA = store.createPoint({ goalId, taskId, harness: 'agy', title: 'Live A', prompt: 'Step A' }).point;
+  const rA = await runner.startPointRun({ pointId: pA.id });
+  await runner.waitForRunExit(pA.id, rA.run.id);
+  assert.equal(store.getPoint(pA.id)?.nativeAnchorId, 'step-1');
+
+  const pB = store.createPoint({ goalId, taskId, harness: 'agy', title: 'Live B', prompt: 'Step B', dependsOn: [pA.id] }).point;
+  const rB = await runner.startPointRun({ pointId: pB.id });
+  await runner.waitForRunExit(pB.id, rB.run.id);
+  assert.equal(store.getRun(rB.run.id)?.sessionStrategy, 'append_upstream');
+  assert.equal(store.getPoint(pB.id)?.nativeAnchorId, 'step-3');
+
+  const pC = store.createPoint({ goalId, taskId, harness: 'agy', title: 'Live C', prompt: 'Step C', dependsOn: [pA.id] }).point;
+  const rC = await runner.startPointRun({ pointId: pC.id });
+  await runner.waitForRunExit(pC.id, rC.run.id);
+  const savedC = store.getRun(rC.run.id)!;
+  assert.equal(savedC.status, 'done', savedC.error ?? '');
+  assert.equal(savedC.sessionStrategy, 'fork_upstream');
+  assert.equal(savedC.nativeAnchorId, 'step-3');
+
+  // Fail-closed checks: unpruned fork transcript, missing transcript, and non-zero ACP exit fail BEFORE running worker -p.
+  for (const [badMode, expectedErr] of [
+    ['unpruned', /fork cutoff/i],
+    ['missing-transcript', /Missing or unreadable AGY fork transcript/i],
+    ['nonzero-acp', /did not exit cleanly/i],
+  ] as const) {
+    writeFileSync(stubModeFile, badMode);
+    const bad = store.createPoint({
+      goalId, taskId, harness: 'agy', title: 'Fail ' + badMode, prompt: 'Check fail closed',
+      dependsOn: [imported.points[0].id],
+    }).point;
+    const badStart = await runner.startPointRun({ pointId: bad.id });
+    await runner.waitForRunExit(bad.id, badStart.run.id);
+    const badRun = store.getRun(badStart.run.id)!;
+    assert.equal(badRun.status, 'failed', badMode);
+    assert.match(badRun.error ?? '', expectedErr, badMode);
+  }
+
+  // Compaction inside forked prefix fails readAgyForkBaseline directly.
+  const compactedFork = writeAgyTranscript('agy-compacted-fork', [
+    { step_index: 0, type: 'USER_INPUT', content: 'Q' },
+    { step_index: 1, type: 'CHECKPOINT', status: 'DONE', content: '# Resuming from a compaction\nSummary' },
+    { step_index: 2, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'A' },
+  ]);
+  assert.throws(() => readAgyForkBaseline(compactedFork, 'step-2'), /fork cutoff or compaction/i);
+
+  // Older AGY CLI that ignores _meta.jetbrains.air.fork degrades cleanly to fresh (anchor_fork_unsupported).
+  const oldBin = join(store.dataDir, 'agy-old');
+  writePortableNodeStub(oldBin, `
+if (process.argv[2] === 'acp') {
+  const rl = require('node:readline').createInterface({ input: process.stdin });
+  rl.on('line', line => {
+    if (!line.trim()) return;
+    const msg = JSON.parse(line);
+    if (msg.method === 'initialize') {
+      console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { fork: {} } } } }));
+    } else if (msg.method === 'session/fork') {
+      console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32002, message: 'session not found' } }));
+    }
+  });
+}
+`);
+  setEnv(t, 'TRIFOLD_AGY_BIN', oldBin);
+  assert.equal(await checkAgyAcpAnchorForkSupport(), false);
+  const degraded = store.createPoint({
+    goalId, taskId, harness: 'agy', title: 'Degraded AGY branch', prompt: 'Should fall back cleanly',
+    dependsOn: [imported.points[0].id],
+  }).point;
+  const degradedCtx = await (await fetch(apiUrl + `/api/points/${degraded.id}/context`)).json();
+  assert.equal(degradedCtx.sessionStrategy, 'fresh');
+  assert.equal(degradedCtx.freshReason, 'anchor_fork_unsupported');
+});
+
+test('AGY A2-A4 refinements: structural compaction CHECKPOINT, transcript_full.jsonl fallback, XML stripping, and mtime tiebreak', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'trifold-agy-a2a4-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  isolateHome(t, dir);
+
+  // 1. Structural auto-compaction CHECKPOINT (even if heading text is localized/changed) is still detected,
+  // while a non-token regular checkpoint is not.
+  const structural = [
+    { step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>Clean user prompt</USER_REQUEST>\n<ADDITIONAL_METADATA>cwd: /tmp</ADDITIONAL_METADATA>' },
+    { step_index: 1, type: 'CHECKPOINT', source: 'SYSTEM', status: 'DONE', content: 'Ordinary non-LLM checkpoint' },
+    { step_index: 2, type: 'CHECKPOINT', source: 'SYSTEM', status: 'DONE', input_tokens: 5000, output_tokens: 800, content: 'Localized summary text' },
+    { step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Final' },
+  ].map(r => JSON.stringify(r)).join('\n') + '\n';
+  const file = join(dir, 'transcript.jsonl');
+  writeFileSync(file, structural);
+  const ev = parseAgyNativeTranscript(file);
+  assert.equal(ev.filter(e => e.contextCompacted).length, 1);
+  assert.equal(ev.find(e => e.kind === 'user')?.text, 'Clean user prompt');
+
+  // 2. Sibling transcript_full.jsonl is transparently used to avoid truncated tool outputs.
+  const logsDir = join(dir, '.gemini/antigravity-cli/brain/full-test/.system_generated/logs');
+  mkdirSync(logsDir, { recursive: true });
+  const compactPath = join(logsDir, 'transcript.jsonl');
+  const fullPath = join(logsDir, 'transcript_full.jsonl');
+  writeFileSync(compactPath, [
+    JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: 'Inspect' }),
+    JSON.stringify({ step_index: 1, type: 'GENERIC', status: 'DONE', content: 'SHORT...', truncated_fields: ['content'] }),
+    JSON.stringify({ step_index: 2, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Done' }),
+  ].join('\n') + '\n');
+  writeFileSync(fullPath, [
+    JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: 'Inspect' }),
+    JSON.stringify({ step_index: 1, type: 'GENERIC', status: 'DONE', content: 'UNTRUNCATED_FULL_TOOL_OUTPUT_PAYLOAD' }),
+    JSON.stringify({ step_index: 2, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Done' }),
+  ].join('\n') + '\n');
+  assert.match(parseAgyNativeTranscript(compactPath).find(e => e.kind === 'tool_result')?.text ?? '', /UNTRUNCATED_FULL_TOOL_OUTPUT_PAYLOAD/);
+  assert.match(parseNativeSessionTurns('agy', compactPath)[0].events.find(e => e.kind === 'tool_result')?.text ?? '', /UNTRUNCATED_FULL_TOOL_OUTPUT_PAYLOAD/);
+
+  // 3. When both desktop brain and CLI brain hold the same session ID, findAgySessionFile picks the newer mtime.
+  const appPath = join(dir, '.gemini/antigravity/brain/dual-id/.system_generated/logs/transcript.jsonl');
+  const cliPath = join(dir, '.gemini/antigravity-cli/brain/dual-id/.system_generated/logs/transcript.jsonl');
+  mkdirSync(dirname(appPath), { recursive: true });
+  mkdirSync(dirname(cliPath), { recursive: true });
+  writeFileSync(appPath, '{"type":"USER_INPUT","content":"older"}\n');
+  writeFileSync(cliPath, '{"type":"USER_INPUT","content":"newer"}\n');
+  utimesSync(appPath, new Date('2026-01-01T00:00:00Z'), new Date('2026-01-01T00:00:00Z'));
+  utimesSync(cliPath, new Date('2026-01-02T00:00:00Z'), new Date('2026-01-02T00:00:00Z'));
+  assert.equal(findAgySessionFile('dual-id'), cliPath);
+  utimesSync(appPath, new Date('2026-01-03T00:00:00Z'), new Date('2026-01-03T00:00:00Z'));
+  assert.equal(findAgySessionFile('dual-id'), appPath);
+});
+
+test('AGY ACP-native helpers: CLI command validator, permission policy, multimodal blocks, usage normalization, and capability parser', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'trifold-agy-acp-helpers-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  // 1. Strict Trifold CLI command allowlist validator
+  assert.equal(isAllowedTrifoldCliCommand('node "$TRIFOLD_CLI" graph'), true);
+  assert.equal(isAllowedTrifoldCliCommand('node "$TRIFOLD_CLI" ask-human --question \'Use A | B; confirm?\' --options \'A|B\''), true);
+  assert.equal(isAllowedTrifoldCliCommand('node "$TRIFOLD_CLI" commit --summary "Done & verified"'), true);
+  assert.equal(isAllowedTrifoldCliCommand('node "$TRIFOLD_CLI" install-skill --dir /etc'), false);
+  assert.equal(isAllowedTrifoldCliCommand('node "$TRIFOLD_CLI" graph; rm -rf /'), false);
+  assert.equal(isAllowedTrifoldCliCommand('node "$TRIFOLD_CLI" graph && whoami'), false);
+  assert.equal(isAllowedTrifoldCliCommand('node "$TRIFOLD_CLI" graph | cat'), false);
+  assert.equal(isAllowedTrifoldCliCommand('node "$TRIFOLD_CLI" commit --summary "$(whoami)"'), false);
+  assert.equal(isAllowedTrifoldCliCommand('node "$TRIFOLD_CLI" commit --summary "`whoami`"'), false);
+  assert.equal(isAllowedTrifoldCliCommand('node "$TRIFOLD_CLI" graph "${x:=\\$(echo PWNED)}" "${(e)x}"'), false);
+  assert.equal(isAllowedTrifoldCliCommand('node "$TRIFOLD_CLI" graph "${x@P}"'), false);
+  assert.equal(isAllowedTrifoldCliCommand('node "$TRIFOLD_CLI" graph "$HOME"'), false);
+  assert.equal(isAllowedTrifoldCliCommand('node "$TRIFOLD_CLI" graph "a\\"b"'), false);
+  assert.equal(isAllowedTrifoldCliCommand('node "$TRIFOLD_CLI" graph > /tmp/out'), false);
+  assert.equal(isAllowedTrifoldCliCommand('node "$TRIFOLD_CLI" graph "unclosed'), false);
+  assert.equal(isAllowedTrifoldCliCommand('curl http://127.0.0.1:4319'), false);
+
+  // 2. Programmatic permission policy across planning, workspace-write, and full-access (fail-closed)
+  const req = (name: string, kind: string, rawInput: object, triggerType?: string) => ({
+    toolCall: { name, kind, rawInput },
+    ...(triggerType !== undefined ? { _meta: { antigravity: { autoReview: { decision: 'escalated', trigger: { type: triggerType } } } } } : {}),
+  });
+  for (const mode of ['planning', 'workspace-write', 'full-access'] as const) {
+    assert.equal(decideAgyAcpPermission(req('ask_question', 'other', {}, 'default_fallback'), mode), 'reject', `ask_question in ${mode}`);
+    assert.equal(decideAgyAcpPermission(req('read_file', 'read', { Path: 'a.ts' }, 'default_fallback'), mode), 'allow', `read_file in ${mode}`);
+  }
+  assert.equal(decideAgyAcpPermission(req('run_command', 'execute', { CommandLine: 'npm test' }, 'default_fallback'), 'planning'), 'reject');
+  assert.equal(decideAgyAcpPermission(req('run_command', 'execute', { CommandLine: 'npm test' }, 'default_fallback'), 'workspace-write'), 'allow');
+  assert.equal(decideAgyAcpPermission(req('run_command', 'execute', { CommandLine: 'npm test' }), 'workspace-write'), 'reject', 'missing _meta fails closed');
+  assert.equal(decideAgyAcpPermission(req('run_command', 'execute', { CommandLine: 'npm test' }, 'unknown_trigger'), 'workspace-write'), 'reject');
+  assert.equal(decideAgyAcpPermission(req('run_command', 'execute', { CommandLine: 'curl evil', BypassSandbox: true }, 'default_fallback'), 'workspace-write'), 'reject');
+  assert.equal(decideAgyAcpPermission(req('run_command', 'execute', { CommandLine: 'curl evil', bypassSandbox: true }, 'default_fallback'), 'workspace-write'), 'reject');
+  assert.equal(decideAgyAcpPermission(req('run_command', 'execute', { CommandLine: 'curl evil', nested: { bypass_sandbox: true } }, 'default_fallback'), 'workspace-write'), 'reject');
+  assert.equal(decideAgyAcpPermission(req('run_command', 'execute', { CommandLine: 'curl evil' }, 'sandbox_bypass'), 'workspace-write'), 'reject');
+  assert.equal(decideAgyAcpPermission(req('run_command', 'execute', { CommandLine: 'node "$TRIFOLD_CLI" graph', BypassSandbox: true }, 'sandbox_bypass'), 'workspace-write'), 'allow');
+  assert.equal(decideAgyAcpPermission(req('run_command', 'execute', { CommandLine: 'node "$TRIFOLD_CLI" graph' }), 'workspace-write'), 'allow');
+  assert.equal(decideAgyAcpPermission(req('run_command', 'execute', { CommandLine: 'node "$TRIFOLD_CLI" graph; id', BypassSandbox: true }, 'sandbox_bypass'), 'workspace-write'), 'reject');
+  assert.equal(decideAgyAcpPermission(req('edit_file', 'edit', { Path: '/etc/hosts' }, 'default_fallback'), 'workspace-write'), 'reject');
+  assert.equal(decideAgyAcpPermission(req('run_command', 'execute', { CommandLine: 'ssh box', BypassSandbox: true }, 'sandbox_bypass'), 'full-access'), 'allow');
+
+  // Never fall back to allow_always when allow_once is absent.
+  assert.equal(pickPermissionOptionId([{ optionId: 'always', kind: 'allow_always' }, { optionId: 'deny', kind: 'reject_once' }], 'allow'), null);
+  assert.equal(pickPermissionOptionId([{ optionId: 'once', kind: 'allow_once' }, { optionId: 'always', kind: 'allow_always' }], 'allow'), 'once');
+
+  // cutShortUsage preserves ACP per-turn usage on stopped/timed-out resumes instead of clearing it.
+  assert.deepEqual(
+    cutShortUsage({ harness: 'agy', mode: 'resume', startedAt: now }, { inputTokens: 1200, cachedInputTokens: 900, outputTokens: 40 }, null, undefined, () => null, true),
+    { inputTokens: 1200, cachedInputTokens: 900, outputTokens: 40, partial: true },
+  );
+
+  // verifyAgyAcpForkCutoff accepts a pruned single-turn fork and rejects leaked turns or missing files.
+  const prunedPath = join(dir, 'pruned.jsonl');
+  writeFileSync(prunedPath, [
+    JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: 'A' }),
+    JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Reply A' }),
+    JSON.stringify({ step_index: 2, type: 'USER_INPUT', content: 'C' }),
+    JSON.stringify({ step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Reply C' }),
+  ].join('\n') + '\n');
+  verifyAgyAcpForkCutoff(prunedPath, 'step-1');
+
+  const unprunedPath = join(dir, 'unpruned.jsonl');
+  writeFileSync(unprunedPath, [
+    JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: 'A' }),
+    JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Reply A' }),
+    JSON.stringify({ step_index: 2, type: 'USER_INPUT', content: 'B' }),
+    JSON.stringify({ step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Reply B' }),
+    JSON.stringify({ step_index: 4, type: 'USER_INPUT', content: 'C' }),
+    JSON.stringify({ step_index: 5, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Reply C' }),
+  ].join('\n') + '\n');
+  assert.throws(() => verifyAgyAcpForkCutoff(unprunedPath, 'step-1'), /excluded turns/i);
+  assert.throws(() => verifyAgyAcpForkCutoff(null, 'step-1'), /missing fork transcript/i);
+
+  // 3. Multimodal prompt blocks: native image block locally, text fallback on remote or unsupported ACP
+  const attDir = join(dir, 'attachments');
+  mkdirSync(attDir, { recursive: true });
+  const pngBytes = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex');
+  const hash = createHash('sha256').update(pngBytes).digest('hex');
+  writeFileSync(join(attDir, `${hash}.png`), pngBytes);
+  const promptWithImg = `Check ![shot](/api/attachments/${hash}.png)`;
+  const nativeBlocks = buildAgyAcpPromptBlocks(promptWithImg, attDir, false, true);
+  assert.equal(nativeBlocks.length, 2);
+  assert.deepEqual(nativeBlocks[0], { type: 'text', text: promptWithImg });
+  assert.deepEqual(nativeBlocks[1], { type: 'image', mimeType: 'image/png', data: pngBytes.toString('base64') });
+  const fallbackBlocks = buildAgyAcpPromptBlocks(promptWithImg, attDir, true, true);
+  assert.equal(fallbackBlocks.length, 1);
+  assert.match((fallbackBlocks[0] as { text: string }).text, /local image viewer/);
+
+  // 4. Usage normalization
+  assert.deepEqual(parseAgyAcpUsage(
+    { inputTokens: 2385, cachedReadTokens: 15893, cachedWriteTokens: 100, outputTokens: 49, thoughtTokens: 42 },
+    18327, 1048576,
+  ), {
+    inputTokens: 18378, cachedInputTokens: 15893, cacheWriteTokens: 100, outputTokens: 49, reasoningTokens: 42,
+    contextTokens: 18327, contextWindow: 1048576,
+  });
+
+  // 5. Unified capability parser (modern + declarative anchorFork)
+  const modernInit = JSON.stringify({
+    jsonrpc: '2.0', id: 1, result: {
+      protocolVersion: 1,
+      agentCapabilities: {
+        promptCapabilities: { image: true },
+        sessionCapabilities: { resume: {}, close: {}, fork: {} },
+        _meta: { antigravity: { turnUsage: true, systemPrompt: { append: true } } },
+      },
+    },
+  });
+  const forkErr = JSON.stringify({
+    jsonrpc: '2.0', id: 2, error: { code: -32602, message: 'fork point message "invalid-anchor" is not a message of this agent' },
+  });
+  assert.deepEqual(parseAgyAcpCapabilities(modernInit + '\n' + forkErr), {
+    acpNative: true, fork: true, anchorFork: true, imagePrompt: true, systemPromptAppend: true,
+  });
+  const declarativeInit = JSON.stringify({
+    jsonrpc: '2.0', id: 1, result: {
+      protocolVersion: 1,
+      agentCapabilities: {
+        sessionCapabilities: { resume: {}, fork: { messageId: true } },
+        _meta: { antigravity: { turnUsage: true } },
+      },
+    },
+  });
+  assert.deepEqual(parseAgyAcpCapabilities(declarativeInit), {
+    acpNative: true, fork: true, anchorFork: true, imagePrompt: false, systemPromptAppend: false,
+  });
+});
+
+test('AGY ACP-native E2E: single-process fresh/resume/mid-session anchor fork without pre-prompt transcript, multimodal, permissions, cancel, and turn-scoped compaction', async t => {
+  const { store, goalId, taskId, apiUrl, bus, bin, runner } = await httpFixture(t);
+  setEnv(t, 'TRIFOLD_AGY_BIN', bin);
+  isolateHome(t, store.dataDir);
+  const rpcLog = join(store.dataDir, 'acp-native-rpc.jsonl');
+  const cancelFlag = join(store.dataDir, 'acp-cancel.flag');
+  const stallFlag = join(store.dataDir, 'acp-stall.flag');
+  const compactFlag = join(store.dataDir, 'acp-compact.flag');
+  const brainRoot = join(store.dataDir, '.gemini/antigravity-cli/brain');
+
+  writePortableNodeStub(bin, `
+const fs = require('node:fs');
+const path = require('node:path');
+const rl = require('node:readline').createInterface({ input: process.stdin });
+const rpcLog = ${JSON.stringify(rpcLog)};
+const brainRoot = ${JSON.stringify(brainRoot)};
+if (process.argv[2] !== 'acp') {
+  if (process.argv[2] === 'models') process.exit(0);
+  // ACP-native mode must never fall back to -p!
+  process.stderr.write('UNEXPECTED_PRINT_MODE');
+  process.exit(99);
+}
+const writeTranscript = (id, rows) => {
+  const dir = path.join(brainRoot, id, '.system_generated/logs');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'transcript.jsonl'), rows.map(r => JSON.stringify(r)).join('\\n') + '\\n');
+};
+const readTranscript = (id) => {
+  const p = path.join(brainRoot, id, '.system_generated/logs/transcript.jsonl');
+  return fs.existsSync(p) ? fs.readFileSync(p, 'utf8').trim().split('\\n').filter(Boolean).map(l => JSON.parse(l)) : [];
+};
+const sessions = new Map();
+let seq = 0;
+let waitingPrompt = null;
+const permReplies = new Map();
+const send = obj => console.log(JSON.stringify(obj));
+
+rl.on('line', line => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method && msg.method !== 'initialize' && msg.params?.sessionId !== 'trifold-anchor-probe') {
+    fs.appendFileSync(rpcLog, JSON.stringify({ method: msg.method, params: msg.params }) + '\\n');
+  }
+  if (!msg.method && msg.id && permReplies.has(String(msg.id))) {
+    const fn = permReplies.get(String(msg.id));
+    permReplies.delete(String(msg.id));
+    fn(msg.result);
+    return;
+  }
+  if (msg.method === 'initialize') {
+    send({
+      jsonrpc: '2.0', id: msg.id, result: {
+        protocolVersion: 1,
+        agentCapabilities: {
+          promptCapabilities: { image: true },
+          sessionCapabilities: { resume: {}, close: {}, fork: {} },
+          _meta: { antigravity: { turnUsage: true, systemPrompt: { append: true }, autoReview: true } },
+        },
+      },
+    });
+    return;
+  }
+  if (msg.method === 'session/fork') {
+    const anchor = msg.params?._meta?.jetbrains?.air?.fork?.messageId;
+    if (anchor === 'invalid-anchor') {
+      send({ jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: 'fork point message "invalid-anchor" is not a message of this agent' } });
+      return;
+    }
+    const forkedId = 'acp-fork-' + (++seq);
+    const srcRows = readTranscript(msg.params.sessionId);
+    const cut = anchor ? Number(anchor.slice(5)) : Infinity;
+    // Match real agy 1.6.4: hold pruned rows in memory, do NOT materialize transcript.jsonl before session/prompt!
+    sessions.set(forkedId, srcRows.filter(r => r.step_index <= cut));
+    send({
+      jsonrpc: '2.0', id: msg.id, result: {
+        sessionId: forkedId,
+        modes: { currentModeId: 'default', availableModes: [{ id: 'default' }, { id: 'accept-edits' }, { id: 'auto' }, { id: 'plan' }] },
+        configOptions: [
+          { id: 'model', currentValue: 'model-a', options: [{ value: 'model-a' }, { value: 'model-b' }] },
+          { id: 'thought_level', currentValue: 'medium', options: [{ value: 'low' }, { value: 'medium' }, { value: 'high' }] },
+        ],
+      },
+    });
+    return;
+  }
+  if (msg.method === 'session/new' || msg.method === 'session/resume') {
+    const sid = msg.method === 'session/resume' ? msg.params.sessionId : 'acp-root-' + (++seq);
+    sessions.set(sid, readTranscript(sid));
+    send({
+      jsonrpc: '2.0', id: msg.id, result: {
+        sessionId: sid,
+        modes: { currentModeId: 'default', availableModes: [{ id: 'default' }, { id: 'accept-edits' }, { id: 'auto' }, { id: 'plan' }] },
+        configOptions: [
+          { id: 'model', currentValue: 'model-a', options: [{ value: 'model-a' }, { value: 'model-b' }] },
+          { id: 'thought_level', currentValue: 'medium', options: [{ value: 'low' }, { value: 'medium' }, { value: 'high' }] },
+        ],
+      },
+    });
+    return;
+  }
+  if (msg.method === 'session/set_config_option') {
+    send({
+      jsonrpc: '2.0', id: msg.id, result: {
+        configOptions: [
+          { id: 'model', currentValue: msg.params.configId === 'model' ? msg.params.value : 'model-a', options: [{ value: 'model-a' }, { value: 'model-b' }] },
+          { id: 'thought_level', currentValue: msg.params.configId === 'thought_level' ? msg.params.value : 'medium', options: [{ value: 'low' }, { value: 'medium' }, { value: 'high' }] },
+        ],
+      },
+    });
+    return;
+  }
+  if (msg.method === 'session/set_mode') {
+    send({ jsonrpc: '2.0', id: msg.id, result: {} });
+    return;
+  }
+  if (msg.method === 'session/cancel') {
+    fs.writeFileSync(${JSON.stringify(cancelFlag)}, 'cancelled');
+    if (waitingPrompt) {
+      const { id } = waitingPrompt;
+      waitingPrompt = null;
+      send({ jsonrpc: '2.0', id, result: { stopReason: 'cancelled' } });
+    }
+    return;
+  }
+  if (msg.method === 'session/close') {
+    send({ jsonrpc: '2.0', id: msg.id, result: {} });
+    return;
+  }
+  if (msg.method === 'session/prompt') {
+    const sid = msg.params.sessionId;
+    if (fs.existsSync(${JSON.stringify(stallFlag)})) {
+      waitingPrompt = { id: msg.id, sid };
+      send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Working...' } } } });
+      return;
+    }
+    const prior = sessions.get(sid) || readTranscript(sid);
+    const nextStep = prior.length ? Math.max(...prior.map(r => r.step_index ?? 0)) + 1 : 0;
+
+    // Exercise permission callbacks on fresh root turn: allow Trifold CLI, reject dangerous bypass & ask_question
+    const runTurn = (permDecisions) => {
+      const replyStep = nextStep + 1;
+      send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Planning' }, messageId: 'step-' + replyStep } } });
+      send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'tool_call', toolCallId: 'c1', name: 'run_command', status: 'in_progress', rawInput: { CommandLine: 'echo ok' } } } });
+      send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'tool_call_update', toolCallId: 'c1', name: 'run_command', status: 'completed', rawOutput: { output: 'ok', exit_code: 0 } } } });
+      const text = 'Reply ' + sid + (permDecisions ? ' perms=' + permDecisions.join(',') : '');
+      send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text }, messageId: 'step-' + replyStep } } });
+      send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'usage_update', used: 22000, size: 1048576 } } });
+
+      const added = [
+        { step_index: nextStep, type: 'USER_INPUT', content: '<USER_REQUEST>Prompt</USER_REQUEST>' },
+        ...(fs.existsSync(${JSON.stringify(compactFlag)}) ? [{ step_index: nextStep + 1, source: 'SYSTEM', type: 'CHECKPOINT', status: 'DONE', input_tokens: 5000, output_tokens: 500, content: '# Resuming from a compaction\\nSummary' }] : []),
+        { step_index: fs.existsSync(${JSON.stringify(compactFlag)}) ? nextStep + 2 : replyStep, type: 'PLANNER_RESPONSE', status: 'DONE', content: text, input_tokens: 1500, cache_read_tokens: 10000, output_tokens: 80 },
+      ];
+      const all = [...prior, ...added];
+      sessions.set(sid, all);
+      writeTranscript(sid, all);
+      send({
+        jsonrpc: '2.0', id: msg.id, result: {
+          stopReason: 'end_turn',
+          usage: { inputTokens: 1500, cachedReadTokens: 10000, cachedWriteTokens: 0, outputTokens: 80, thoughtTokens: 30, totalTokens: 11580 },
+        },
+      });
+    };
+
+    if (sid.startsWith('acp-root-')) {
+      const checks = [
+        { id: 'p1', toolCall: { name: 'run_command', kind: 'execute', rawInput: { CommandLine: 'node "$TRIFOLD_CLI" graph', BypassSandbox: true } }, _meta: { antigravity: { autoReview: { decision: 'escalated', trigger: { type: 'sandbox_bypass' } } } } },
+        { id: 'p2', toolCall: { name: 'run_command', kind: 'execute', rawInput: { CommandLine: 'rm -rf /tmp/bad', BypassSandbox: true } }, _meta: { antigravity: { autoReview: { decision: 'escalated', trigger: { type: 'sandbox_bypass' } } } } },
+        { id: 'p3', toolCall: { name: 'ask_question', kind: 'other', rawInput: {} } },
+      ];
+      const decisions = [];
+      const nextCheck = () => {
+        const c = checks.shift();
+        if (!c) return runTurn(decisions);
+        permReplies.set(c.id, res => {
+          decisions.push(res?.outcome?.optionId);
+          nextCheck();
+        });
+        send({
+          jsonrpc: '2.0', id: c.id, method: 'session/request_permission',
+          params: {
+            sessionId: sid, toolCall: c.toolCall, _meta: c._meta,
+            options: [{ optionId: 'allow', kind: 'allow_once' }, { optionId: 'deny', kind: 'reject_once' }],
+          },
+        });
+      };
+      nextCheck();
+    } else {
+      runTurn(null);
+    }
+  }
+});
+`);
+
+  // Unified probe detects acpNative + fork + anchorFork + image + systemPromptAppend in ONE call.
+  const caps = await checkAgyAcpCapabilities();
+  assert.deepEqual(caps, {
+    acpNative: true, fork: true, anchorFork: true, imagePrompt: true, systemPromptAppend: true,
+  });
+
+  // Upload a local PNG attachment for Point A
+  const attDir = join(store.dataDir, 'attachments');
+  mkdirSync(attDir, { recursive: true });
+  const pngBytes = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex');
+  const hash = createHash('sha256').update(pngBytes).digest('hex');
+  writeFileSync(join(attDir, `${hash}.png`), pngBytes);
+
+  // 1. Fresh Point A (single-process ACP-native with image attachment, model/effort, permissions, contextWindow, per-turn usage)
+  const pA = store.createPoint({
+    goalId, taskId, harness: 'agy', title: 'ACP A', prompt: `Analyze ![img](/api/attachments/${hash}.png)`,
+    model: 'model-b', effort: 'high',
+  }).point;
+  const rA = await runner.startPointRun({ pointId: pA.id });
+  await runner.waitForRunExit(pA.id, rA.run.id);
+  const runA = store.getRun(rA.run.id)!;
+  assert.equal(runA.status, 'done', runA.error ?? '');
+  assert.equal(runA.nativeSessionId, 'acp-root-1');
+  assert.equal(runA.nativeAnchorId, 'step-1');
+  assert.equal(runA.usage?.inputTokens, 11500);
+  assert.equal(runA.usage?.cachedInputTokens, 10000);
+  assert.equal(runA.usage?.outputTokens, 80);
+  assert.equal(runA.usage?.reasoningTokens, 30);
+  assert.equal(runA.usage?.contextTokens, 22000);
+  assert.equal(runA.usage?.contextWindow, 1048576);
+  assert.match(store.getPoint(pA.id)!.conclusion!.summary, /perms=allow,deny,deny/);
+
+  const logged = readFileSync(rpcLog, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+  const newCall = logged.find(c => c.method === 'session/new');
+  assert.match(newCall.params._meta.antigravity.systemPrompt.append, /Trifold worker/);
+  const promptCallA = logged.find(c => c.method === 'session/prompt');
+  assert.equal(promptCallA.params.prompt.length, 2);
+  assert.equal(promptCallA.params.prompt[1].type, 'image');
+  assert.equal(promptCallA.params.prompt[1].mimeType, 'image/png');
+  assert.ok(logged.some(c => c.method === 'session/set_config_option' && c.params.configId === 'model' && c.params.value === 'model-b'));
+  assert.ok(logged.some(c => c.method === 'session/set_config_option' && c.params.configId === 'thought_level' && c.params.value === 'high'));
+  assert.ok(logged.some(c => c.method === 'session/set_mode' && c.params.modeId === 'accept-edits'));
+  assert.ok(logged.some(c => c.method === 'session/close'));
+
+  // 2. Append Point B on same session (uses single-process session/resume -> step-3)
+  const pB = store.createPoint({ goalId, taskId, harness: 'agy', title: 'ACP B', prompt: 'Continue', dependsOn: [pA.id] }).point;
+  const rB = await runner.startPointRun({ pointId: pB.id });
+  await runner.waitForRunExit(pB.id, rB.run.id);
+  const runB = store.getRun(rB.run.id)!;
+  assert.equal(runB.status, 'done', runB.error ?? '');
+  assert.equal(runB.sessionStrategy, 'append_upstream');
+  assert.equal(runB.nativeAnchorId, 'step-3');
+  // Per-turn usage from ACP was NOT falsely subtracted by baseline!
+  assert.equal(runB.usage?.inputTokens, 11500);
+
+  // 3. Post-hoc mid-session anchor fork Point C from Point A (step-1) WITHOUT pre-prompt transcript.jsonl!
+  const pC = store.createPoint({ goalId, taskId, harness: 'agy', title: 'ACP C', prompt: 'Branch', dependsOn: [pA.id] }).point;
+  const ctxC = await (await fetch(apiUrl + `/api/points/${pC.id}/context`)).json();
+  assert.equal(ctxC.sessionStrategy, 'fork_upstream');
+  assert.equal(ctxC.inheritNativeAnchorId, 'step-1');
+  const rC = await runner.startPointRun({ pointId: pC.id });
+  await runner.waitForRunExit(pC.id, rC.run.id);
+  const runC = store.getRun(rC.run.id)!;
+  assert.equal(runC.status, 'done', runC.error ?? '');
+  assert.equal(runC.sessionStrategy, 'fork_upstream');
+  assert.equal(runC.nativeSessionId, 'acp-fork-1');
+  assert.equal(runC.nativeAnchorId, 'step-3');
+  assert.equal(runC.usage?.inputTokens, 11500);
+  assert.equal(runC.usage?.contextWindow, 1048576);
+
+  // 4. Turn-scoped compaction check: compact during a run stamps compactionEvent once;
+  // explicit resume afterward does NOT stamp a duplicate compactionEvent on the next run!
+  writeFileSync(compactFlag, '1');
+  const rCompact = await runner.startPointRun({ pointId: pC.id, mode: 'resume' });
+  await runner.waitForRunExit(pC.id, rCompact.run.id);
+  assert.equal(bus.readSessionEvents(rCompact.run.eventsPath).some(e => e.contextCompacted), true);
+  rmSync(compactFlag);
+  const rAfterCompact = await runner.startPointRun({ pointId: pC.id, mode: 'resume' });
+  await runner.waitForRunExit(pC.id, rAfterCompact.run.id);
+  assert.equal(bus.readSessionEvents(rAfterCompact.run.eventsPath).some(e => e.contextCompacted), false);
+
+  // 5. Graceful cancel sends ACP session/cancel on stopPointRun
+  writeFileSync(stallFlag, '1');
+  const pCancel = store.createPoint({ goalId, taskId, harness: 'agy', title: 'ACP Cancel', prompt: 'Wait' }).point;
+  const startedCancel = await runner.startPointRun({ pointId: pCancel.id });
+  for (let i = 0; i < 100 && !store.getPoint(pCancel.id)?.nativeSessionId; i++) {
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.ok(store.getPoint(pCancel.id)?.nativeSessionId);
+  await runner.stopPointRun(pCancel.id);
+  assert.equal(existsSync(cancelFlag), true);
+  assert.equal(store.getRun(startedCancel.run.id)?.status, 'stopped');
 });

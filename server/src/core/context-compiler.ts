@@ -8,6 +8,7 @@ import type {
   FreshReason,
   Goal,
   HarnessKind,
+  PermissionMode,
   Point,
   PointContextPlan,
   Run,
@@ -19,7 +20,7 @@ import type {
 import { standingDecisions } from '../../../shared/human-gate.ts';
 import { formatSshExample } from '../harnesses/ssh.ts';
 import { dshSessionCompacted } from '../harnesses/native-sessions.ts';
-import { inspectNativeAnchor } from '../harnesses/parsers.ts';
+import { hasAgySubagentInvocation, inspectNativeAnchor } from '../harnesses/parsers.ts';
 import { nativeSessionCompacted, nativeSessionLines } from './events.ts';
 import { GOAL_CWD_CHANGED, GOAL_DESCRIPTION_CHANGED, GOAL_REMOTE_CHANGED, TASK_DESCRIPTION_CHANGED } from './graph.ts';
 
@@ -39,6 +40,15 @@ export function isTrifoldSkillInstalled(
     ];
   } else if (harness === 'claude' || harness === 'cursor') {
     roots = [homeDir && join(homeDir, '.' + harness), join(cwd, '.' + harness)];
+  } else if (harness === 'agy') {
+    roots = [
+      homeDir && join(homeDir, '.gemini', 'config'),
+      homeDir && join(homeDir, '.gemini', 'antigravity-cli'),
+      homeDir && join(homeDir, '.agents'),
+      join(cwd, '.agents'),
+      join(cwd, '.gemini'),
+      cwd,
+    ];
   } else {
     roots = [homeDir && join(homeDir, '.agents'), join(cwd, '.agents'), cwd];
   }
@@ -113,10 +123,22 @@ function autoInheritanceBlock(source: Point): InheritanceBlock | null {
   }
 }
 
-function freshToolHint(skillInstalled: boolean, upstreams: UpstreamContextItem[], harness: HarnessKind): string {
+function agySessionHasSubagents(source: Point): boolean {
+  if (source.harness !== 'agy') return false;
+  try {
+    return hasAgySubagentInvocation(nativeSessionLines(source));
+  } catch {
+    return false;
+  }
+}
+
+function freshToolHint(
+  skillInstalled: boolean, upstreams: UpstreamContextItem[], harness: HarnessKind, permissionMode?: PermissionMode,
+): string {
   const canRead = upstreams.some((item) => item.delivery === 'card_and_read');
-  // AGY's sandbox blocks this machine's ports. The runner lets only these commands leave it.
-  const bypass = harness === 'agy' && 'Run Trifold CLI commands with BypassSandbox, one per call.';
+  // AGY --sandbox (both legacy -p and ACP-native workspace-write) blocks loopback ports unless the model sets BypassSandbox.
+  const bypass = harness === 'agy' && permissionMode !== 'full-access'
+    && 'Run Trifold CLI commands with BypassSandbox, one per call.';
   if (skillInstalled) return canRead ? ['\nUse the trifold skill to read upstream sessions as needed.', bypass].filter(Boolean).join(' ') : '';
   return [
     '\nReply directly (stream_extract). Trifold CLI (node "$TRIFOLD_CLI"):',
@@ -326,10 +348,12 @@ export function planPointContext(args: {
   inheritStrategy?: InheritStrategy;
   extraInstruction?: string;
   skillInstalled?: boolean;
-  /** Cached AGY ACP session/fork probe result; false degrades automatic fan-out/cross-Task to fresh. */
+  /** Cached AGY ACP capabilities; false degrades automatic fan-out/cross-Task to fresh. */
   agyForkSupported?: boolean | null;
+  agyAnchorForkSupported?: boolean | null;
   codexAnchorForkSupported?: boolean | null;
   claudeAnchorForkSupported?: boolean | null;
+  permissionMode?: PermissionMode;
   /** The run Trifold is resuming by itself after a temporary failure. */
   autoResumeOf?: Run;
 }): PointContextPlan {
@@ -414,7 +438,8 @@ export function planPointContext(args: {
         if ('error' in state) blocked = compactionBlock(chosen, null, state.error);
         else if (!state.atTail) {
           const supported = (harness === 'codex' && args.codexAnchorForkSupported === true) ||
-            (harness === 'claude' && args.claudeAnchorForkSupported === true);
+            (harness === 'claude' && args.claudeAnchorForkSupported === true) ||
+            (harness === 'agy' && args.agyAnchorForkSupported === true);
           if (!supported) {
             blocked = { code: 'anchor_fork_unsupported', reason: `${harness.toUpperCase()} 不支持中间锚点分叉` };
           } else {
@@ -433,13 +458,18 @@ export function planPointContext(args: {
       } else if (!inheritNativeAnchorId && (inheritStrategy === 'append' || (inheritStrategy === 'auto' && singleLine))) {
         sessionStrategy = 'append_upstream';
         inheritBase = chosen;
+      } else if (harness === 'agy' && agySessionHasSubagents(chosen)) {
+        inheritNativeAnchorId = null;
+        fallbackReason = 'AGY 原生会话曾调用过子 Agent，不支持分叉继承';
+        freshReason = 'fork_unsupported';
       } else if (
         harness === 'codex' || harness === 'claude' ||
-        (harness === 'agy' && (inheritStrategy === 'fork' || args.agyForkSupported !== false))
+        (harness === 'agy' && (Boolean(inheritNativeAnchorId) || inheritStrategy === 'fork' || args.agyForkSupported !== false))
       ) {
         sessionStrategy = 'fork_upstream';
         inheritBase = chosen;
       } else {
+        inheritNativeAnchorId = null;
         fallbackReason = `${harness.toUpperCase()} 不支持分叉继承`;
         freshReason = 'fork_unsupported';
       }
@@ -605,7 +635,10 @@ export function planPointContext(args: {
       (failure.status === 'interrupted'
         ? `\nRecovery: run ${failure.id} interrupted (${failure.error ?? 'process stopped'}). Check prior turns and the current workspace, then continue from where it stopped without redoing completed work.`
         : `\nRecovery: run ${failure.id} failed: ${failure.error ?? 'no error recorded'}. Diagnose the cause before retrying.`),
-    needsTrifoldContext && freshToolHint(args.skillInstalled ?? isTrifoldSkillInstalled(goal.cwd, undefined, harness), upstreams, harness),
+    needsTrifoldContext && freshToolHint(
+      args.skillInstalled ?? isTrifoldSkillInstalled(goal.cwd, undefined, harness),
+      upstreams, harness, args.permissionMode,
+    ),
   ]
     .filter(Boolean)
     .join('\n');
