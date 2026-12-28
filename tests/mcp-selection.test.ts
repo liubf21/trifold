@@ -41,6 +41,7 @@ import { createRequestHandler } from '../server/src/api/router.ts';
 import { TrifoldEventBus } from '../server/src/core/events.ts';
 import { TrifoldStore } from '../server/src/core/store.ts';
 import { killProbesNow } from '../server/src/harnesses/detect.ts';
+import { isTransientFailure } from '../server/src/harnesses/parsers.ts';
 import { HarnessRunner } from '../server/src/harnesses/runner.ts';
 
 const cliPath = join(import.meta.dirname, '../bin/trifold.mjs');
@@ -58,7 +59,7 @@ type Stub = {
   version: string; ignoreFlags?: boolean; listError?: string;
   servers: { name: string; source?: string; url?: string; command?: string[]; plugin?: string; enabled?: boolean; needsAuth?: boolean;
     status?: 'pending' | 'failed' | 'disabled' }[];
-  apps: { id: string; name: string; isAccessible: boolean; isEnabled?: boolean }[];
+  apps: { id: string; name: string; description?: string; isAccessible: boolean; isEnabled?: boolean }[];
   /** Codex answers with its whole app store. See appStore() in the stub. */
   list?: { apps?: number; bytes?: number; pages?: number; updates?: number; ignoresOptOut?: boolean; problem?: 'endless' | 'broken' | 'exits' };
 };
@@ -1273,6 +1274,14 @@ for (const [label, list] of [
   await until(() => !alive(Number(readFileSync(join(dir, 'app-server.pid'), 'utf8'))), 'the CLI to end');
 });
 
+// JSON allows both inside a string, and node:readline ends a line at them.
+for (const [label, separator] of [['U+2028', '\u2028'], ['U+2029', '\u2029']]) test(`MCP app store: Codex reads a description that contains ${label}`, async t => {
+  const { catalog, connect } = await fixture(t);
+  connect(state => { for (const app of state.codex.apps) app.description = `One${separator}two`; });
+  const read = await catalog('codex', true);
+  assert.deepEqual([read.error, connectors(read)], [undefined, codexNames]);
+});
+
 test('MCP app store: a slow answer has 180 seconds, the server list 45', async t => {
   const { catalog, connect, dir } = await fixture(t);
   await catalog('codex', true);
@@ -1751,5 +1760,36 @@ test('MCP records: a DSH run names its choice and what it carries, never what wa
     for (const [where, text] of Object.entries(seen)) {
       assert.doesNotMatch(text, /example-(mail|notes|off|resting)|row-|SECRET/, `${outcome}: ${where}`);
     }
+  }
+});
+
+// ---- 16. A worker with a choice fails
+
+/** Of a service that was left out. It has no "mcp" in it, so only the address itself can give it away. */
+const leftOut = 'https://mail.example.com/?key=' + SECRET;
+for (const harness of ['claude', 'codex', 'dsh'] as const) for (const [label, failure, resumes] of [
+  ['a dropped connection', `stream disconnected before completion: error sending request for url (${leftOut})`, true],
+  ['a 503', `unexpected status 503 Service Unavailable: example-mail, url: ${leftOut}`, true],
+  ['a 401', `unexpected status 401 Unauthorized: example-mail, url: ${leftOut}`, false],
+] as const) test(`MCP failure: ${harness} ${resumes ? 'resumes' : 'does not resume'} by itself after ${label}, and no record names what was left out`, async t => {
+  const { choose, set, create, run, next, http, store, runner, goalId, published, logged } = await dshFixture(t);
+  assert.equal(isTransientFailure(failure), resumes, 'what happens without a choice');
+  store().updateGoal(goalId, { autoAdvance: true });
+  for (const choice of ['none', 'custom']) {
+    await (choice === 'none' ? set({ [harness]: 'none' }) : choose(harness, 'example-docs'));
+    published.length = logged.length = 0;
+    next(failure);
+    const pointId = create(harness);
+    assert.equal((await run(pointId)).status, 'failed');
+    // The resume may have started already.
+    const resumed = runner().getResumingPointIds(goalId).includes(pointId) || store().listRunsForPoint(pointId).length > 1;
+    if (resumed) await until(() => store().getPoint(pointId)!.status === 'done', 'the automatic resume');
+    const runs = store().listRunsForPoint(pointId);
+    const seen = {
+      events: runs.map(({ eventsPath }) => readFileSync(eventsPath, 'utf8')).join('\n'), published: published.join('\n'), logged: logged.join('\n'),
+      runs: JSON.stringify(runs), graph: (await http(`/api/goals/${goalId}/graph`)).text, session: (await http(`/api/points/${pointId}/session?level=slice`)).text,
+    };
+    for (const [where, text] of Object.entries(seen)) assert.doesNotMatch(text, /example-mail|mail\.example\.com|SECRET/, `${choice}: ${where}`);
+    assert.deepEqual(runs.map(({ mode }) => mode), resumes ? ['resume', 'fresh'] : ['fresh'], `${choice}: ${runs.at(-1)!.error}`);
   }
 });
