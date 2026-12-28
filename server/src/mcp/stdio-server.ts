@@ -1,5 +1,5 @@
-import { createInterface } from 'node:readline';
 import pkg from '../../../package.json' with { type: 'json' };
+import { readLines } from '../core/lines.ts';
 
 type Request = {
   jsonrpc?: string;
@@ -16,8 +16,7 @@ export async function serveMcp({ tools, callTool }: {
   tools: { name: string }[];
   callTool: (name: string, args?: unknown) => Promise<unknown>;
 }) {
-  const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
-  for await (const line of input) {
+  for await (const line of readLines(process.stdin)) {
     let request: Request;
     try { request = JSON.parse(line); }
     catch {

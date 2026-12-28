@@ -2516,6 +2516,75 @@ function writePortableNodeStub(bin: string, script: string) {
   writeFileSync(bin, '#!/usr/bin/env node\n' + script, { mode: 0o755 });
 }
 
+for (const separator of ['\u2028', '\u2029']) {
+  const label = 'U+' + separator.charCodeAt(0).toString(16);
+  test(`JSONL framing: Codex keeps ${label} in a final answer without a trailing LF`, async t => {
+    const { store, bin, runner, create } = fixture(t);
+    const text = `before${separator}after`;
+    const answer = { type: 'item.completed', item: { type: 'agent_message', phase: 'final_answer', text } };
+    writePortableNodeStub(bin, `
+console.log(JSON.stringify({ type: 'thread.started', thread_id: 'sample' }));
+process.stdout.write(JSON.stringify(${JSON.stringify(answer)}));
+`);
+    const pointId = create('Answer');
+    const { run } = await runner.startPointRun({ pointId });
+    await runner.waitForRunExit(pointId, run.id);
+    assert.equal(store.getPoint(pointId)?.conclusion?.summary, text);
+  });
+}
+
+test('JSONL framing: AGY fork accepts Unicode separators in RPC metadata', async t => {
+  const { goalId, taskId, store, bin, runner } = fixture(t, 'TRIFOLD_AGY_BIN');
+  writePortableNodeStub(bin, `
+if (process.argv[2] === 'acp') {
+  const input = require('node:readline').createInterface({ input: process.stdin });
+  input.on('line', line => {
+    const { id, method } = JSON.parse(line);
+    if (method === 'initialize') {
+      console.log(JSON.stringify({ id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { fork: {} } } } }));
+    } else if (method === 'session/fork') {
+      console.log(JSON.stringify({ id, result: { sessionId: 'branch', title: 'a\\u2028b\\u2029c' } }));
+      process.stdin.destroy();
+    }
+  });
+  return;
+}
+console.log(JSON.stringify({ event: 'init', conversation_id: 'branch', init: {} }));
+console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: 'OK' } }));
+`);
+  const root = store.createPoint({ goalId, taskId, title: 'Root', prompt: 'Seed', harness: 'agy' }).point;
+  store.updatePointRuntime(root.id, { status: 'done', nativeSessionId: 'source' });
+  const { point } = store.createPoint({ goalId, taskId, title: 'Child', prompt: 'Fork', harness: 'agy', dependsOn: [root.id] });
+  const { run } = await runner.startPointRun({ pointId: point.id, inheritStrategy: 'fork' });
+  await runner.waitForRunExit(point.id, run.id);
+  const saved = store.getRun(run.id)!;
+  assert.equal(saved.status, 'done', saved.error ?? '');
+  assert.equal(saved.sessionStrategy, 'fork_upstream');
+  assert.equal(saved.nativeSessionId, 'branch');
+});
+
+test('JSONL framing: MCP accepts a bare CR as JSON whitespace', () => {
+  const reply = spawnSync(process.execPath, [join(import.meta.dirname, '../bin/trifold.mjs'), 'mcp'], {
+    input: '{"jsonrpc":"2.0",\r"id":1,"method":"ping"}\n', encoding: 'utf8',
+  });
+  assert.equal(reply.status, 0, reply.stderr);
+  assert.deepEqual(reply.stdout.trimEnd().split('\n').map(line => JSON.parse(line)), [{ jsonrpc: '2.0', id: 1, result: {} }]);
+});
+
+test('JSONL framing: MCP preserves split UTF-8, Unicode separators and the last request at EOF', async () => {
+  const ping = (id: string) => JSON.stringify({ jsonrpc: '2.0', method: 'ping', id });
+  const id = '猫\u2028line\u2029end';
+  const bytes = Buffer.from(ping('first') + '\r\n' + ping(id));
+  const split = bytes.indexOf('猫') + 1;
+  const result = promisify(execFile)(process.execPath, [join(import.meta.dirname, '../bin/trifold.mjs'), 'mcp'], { timeout: 10000 });
+  // Wait for the first reply so the two writes cannot coalesce into one read.
+  result.child.stdout!.once('data', () => result.child.stdin!.end(bytes.subarray(split)));
+  result.child.stdin!.write(bytes.subarray(0, split));
+  const { stdout } = await result;
+  assert.deepEqual(stdout.trimEnd().split('\n').map(line => JSON.parse(line)),
+    ['first', id].map(id => ({ jsonrpc: '2.0', id, result: {} })));
+});
+
 test('runner deduplicates multi-step concatenated AGY result without dropping distinct answers', async t => {
   const { goalId, taskId, store, bus, bin, runner } = fixture(t, 'TRIFOLD_AGY_BIN');
   isolateHome(t, store.dataDir);
