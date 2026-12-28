@@ -125,10 +125,12 @@ function autoInheritanceBlock(source: Point): InheritanceBlock | null {
 
 function freshToolHint(
   skillInstalled: boolean, upstreams: UpstreamContextItem[], harness: HarnessKind, permissionMode?: PermissionMode,
+  agyAcpNative?: boolean | null,
 ): string {
   const canRead = upstreams.some((item) => item.delivery === 'card_and_read');
-  // AGY's sandbox blocks this machine's ports. The runner lets only these commands leave it.
-  const bypass = harness === 'agy' && permissionMode !== 'full-access'
+  // Legacy AGY -p sandbox blocks loopback ports unless the model sets BypassSandbox.
+  // ACP-native mode handles Trifold CLI permissions programmatically via session/request_permission.
+  const bypass = harness === 'agy' && permissionMode !== 'full-access' && !agyAcpNative
     && 'Run Trifold CLI commands with BypassSandbox, one per call.';
   if (skillInstalled) return canRead ? ['\nUse the trifold skill to read upstream sessions as needed.', bypass].filter(Boolean).join(' ') : '';
   return [
@@ -337,9 +339,10 @@ export function planPointContext(args: {
   inheritStrategy?: InheritStrategy;
   extraInstruction?: string;
   skillInstalled?: boolean;
-  /** Cached AGY ACP session/fork probe result; false degrades automatic fan-out/cross-Task to fresh. */
+  /** Cached AGY ACP capabilities; false degrades automatic fan-out/cross-Task to fresh. */
   agyForkSupported?: boolean | null;
   agyAnchorForkSupported?: boolean | null;
+  agyAcpNative?: boolean | null;
   codexAnchorForkSupported?: boolean | null;
   claudeAnchorForkSupported?: boolean | null;
   permissionMode?: PermissionMode;
@@ -608,7 +611,10 @@ export function planPointContext(args: {
       (failure.status === 'interrupted'
         ? `\nRecovery: run ${failure.id} interrupted (${failure.error ?? 'process stopped'}). Check prior turns and the current workspace, then continue from where it stopped without redoing completed work.`
         : `\nRecovery: run ${failure.id} failed: ${failure.error ?? 'no error recorded'}. Diagnose the cause before retrying.`),
-    needsTrifoldContext && freshToolHint(args.skillInstalled ?? isTrifoldSkillInstalled(goal.cwd, undefined, harness), upstreams, harness, args.permissionMode),
+    needsTrifoldContext && freshToolHint(
+      args.skillInstalled ?? isTrifoldSkillInstalled(goal.cwd, undefined, harness),
+      upstreams, harness, args.permissionMode, args.agyAcpNative,
+    ),
   ]
     .filter(Boolean)
     .join('\n');

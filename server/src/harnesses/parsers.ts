@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { closeSync, constants, createReadStream, fstatSync, openSync, readFileSync, readSync, realpathSync } from 'node:fs';
+import { closeSync, constants, createReadStream, fstatSync, lstatSync, openSync, readFileSync, readSync, realpathSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { Worker, workerData } from 'node:worker_threads';
 import { createZstdDecompress, zstdDecompressSync } from 'node:zlib';
@@ -82,7 +83,12 @@ function isAgyCompaction(type: unknown): boolean {
 function isAgyCompactionCheckpoint(row: Row): boolean {
   if (row.type !== 'CHECKPOINT') return false;
   if (row.status != null && row.status !== 'DONE') return false;
-  return /^\s*#\s*Resuming from a compaction\b/i.test(string(row.content));
+  if (/^\s*#\s*Resuming from a compaction\b/i.test(string(row.content))) return true;
+  // Structural signature fallback: AGY auto-compaction checkpoints are SYSTEM-authored LLM
+  // summarization steps with positive input and output token counts.
+  return row.source === 'SYSTEM'
+    && positiveNumber(row.input_tokens, row.inputTokens) !== undefined
+    && positiveNumber(row.output_tokens, row.outputTokens) !== undefined;
 }
 
 function agyAnchor(row: Row): string | undefined {
@@ -1331,7 +1337,20 @@ export function isCodexContext(body: string): boolean {
   return /^\s*(<environment_context>|# AGENTS\.md instructions)/.test(body);
 }
 
-function nativeToolTitle(name: string, payload: unknown): string {
+/** True when the rows written to `path` after `before` (or the whole file when fresh) contain a native compaction. */
+export function hasNativeCompactionSince(harness: HarnessKind, filePath: string, before?: SessionPrefix): boolean {
+  if (!filePath.endsWith('.jsonl')) return false;
+  try {
+    const sameFile = before?.path === filePath;
+    const rows = rowsAfter(filePath, sameFile ? before : undefined);
+    const detect = nativeCompactionDetector(harness);
+    return rows.some(row => detect(row));
+  } catch {
+    return false;
+  }
+}
+
+export function nativeToolTitle(name: string, payload: unknown): string {
   const clean = (value: string) => value.trim().replace(/\s+/g, ' ').slice(0, 120);
   const label = name || 'tool';
   let obj: Row | null = null;
@@ -1483,14 +1502,27 @@ export function splitNativeTranscriptIntoTurns(harness: HarnessKind, transcript:
   return splitNativeEventsIntoTurns(harness, events);
 }
 
+const AGY_FULL_TRANSCRIPT_MAX_BYTES = 32 * 1024 * 1024;
+
+function resolveAgyReadableTranscript(filePath: string): string {
+  if (basename(filePath) !== 'transcript.jsonl') return filePath;
+  const full = join(dirname(filePath), 'transcript_full.jsonl');
+  try {
+    const stat = lstatSync(full);
+    if (stat.isFile() && stat.size > 0 && stat.size <= AGY_FULL_TRANSCRIPT_MAX_BYTES) return full;
+  } catch { /* No sibling full transcript; read the compact transcript.jsonl. */ }
+  return filePath;
+}
+
 export function parseNativeSessionTurns(
   harness: HarnessKind,
   filePath: string,
   resolveCodexBase?: (threadId: string) => string | null,
 ): ParsedNativeTurn[] {
+  const sourcePath = harness === 'agy' ? resolveAgyReadableTranscript(filePath) : filePath;
   const text = harness === 'codex' && resolveCodexBase
-    ? [...codexRolloutLines(filePath, resolveCodexBase, { strictBase: false })].join('\n')
-    : readTranscriptText(filePath);
+    ? [...codexRolloutLines(sourcePath, resolveCodexBase, { strictBase: false })].join('\n')
+    : readTranscriptText(sourcePath);
   return splitNativeTranscriptIntoTurns(harness, text);
 }
 
@@ -1666,7 +1698,13 @@ export function extractUsageFromEvents(events: SessionEvent[]): RunUsage | undef
 }
 
 export function parseAgyNativeTranscript(filePath: string): SessionEvent[] {
-  return parseAgyText(readTranscriptText(filePath));
+  return parseAgyText(readTranscriptText(resolveAgyReadableTranscript(filePath)));
+}
+
+function agyUserText(raw: unknown): unknown {
+  if (typeof raw !== 'string') return raw;
+  const stripped = raw.replace(/<ADDITIONAL_METADATA>[\s\S]*?(?:<\/ADDITIONAL_METADATA>|$)/gi, '');
+  return (/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/i.exec(stripped)?.[1] ?? stripped).trim();
 }
 
 function parseAgyText(transcript: string, trackTurns = false): SessionEvent[] {
@@ -1684,12 +1722,14 @@ function parseAgyText(transcript: string, trackTurns = false): SessionEvent[] {
       const kind = isAssistant ? 'message'
         : row.type === 'USER_INPUT' ? 'user'
         : row.type === 'GENERIC' ? 'tool_result' : 'system';
+      const cleaned = row.type === 'USER_INPUT' ? agyUserText(row.content) : row.content;
+      const body = row.type === 'USER_INPUT' && !text(cleaned) ? row.content : cleaned;
       const exitCode = finiteNumber(row.exit_code);
       const failedTool = row.type === 'GENERIC'
         && (row.status === 'ERROR' || Boolean(row.error) || (exitCode !== undefined && exitCode !== 0));
       const anchor = trackTurns && isAssistant ? agyAnchor(row) : undefined;
       events.push({
-        ...event(now, kind, string(row.type), row.content, failedTool ? 'error' : undefined),
+        ...event(now, kind, string(row.type), body, failedTool ? 'error' : undefined),
         ...(anchor && { nativeId: anchor }),
       });
     }

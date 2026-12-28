@@ -12,7 +12,7 @@ import type {
   Point, PointConclusion, PointQuestion, ReasoningEffort, Run, RunUsage, SessionEvent, TrifoldSettings,
 } from '../../../shared/types.ts';
 import { autoResumeCount, expandAttachments, planPointContext, sliceSuffix } from '../core/context-compiler.ts';
-import { newEventsPath, removeRunEvents } from '../core/events.ts';
+import { hasCompactionEvent, newEventsPath, removeRunEvents } from '../core/events.ts';
 import {
   gateNotDueReason, getReadyPoints, graphPatchFields, graphPatchProblem, mergeReason, mergeStaleCodes, propagateStale,
   runConclusionPatch, type TransactionalStore,
@@ -20,9 +20,12 @@ import {
 import { onLines } from '../core/lines.ts';
 import { buildDeterministicOrganizePlan, buildOrganizePrompt, validateOrganizePlan } from '../core/session-organizer.ts';
 import { ensureActiveTask, TargetGoalNotFoundError } from '../core/store.ts';
+import { executeAgyAcp } from './agy-acp.ts';
 import {
-  ACP_CLIENT_INFO, cachedAgyAcpAnchorForkSupport, cachedAgyAcpForkSupport, cachedClaudeResumeAtSupport, cachedCodexAppServerForkSupport,
-  checkAgyAcpAnchorForkSupport, checkAgyAcpFork, checkClaudeResumeAtSupport, checkCodexAppServerFork, claudeSandboxError, createCursorConfig, CURSOR_RUN_PID, cursorCliError,
+  ACP_CLIENT_INFO, cachedAgyAcpAnchorForkSupport, cachedAgyAcpCapabilities, cachedAgyAcpForkSupport, cachedAgyAcpNativeSupport,
+  cachedClaudeResumeAtSupport, cachedCodexAppServerForkSupport,
+  checkAgyAcpAnchorForkSupport, checkAgyAcpCapabilities, checkAgyAcpFork, checkClaudeResumeAtSupport, checkCodexAppServerFork,
+  claudeSandboxError, createCursorConfig, CURSOR_RUN_PID, cursorCliError,
   cursorSandboxError,
   detectHarnesses, dshVersionError, harnessCommand, hasAgyAcpForkCapability, lastHarnessModels, launchModel, prepareHarness,
   resolveHarnessBin, sweepCursorConfigs,
@@ -34,7 +37,7 @@ import {
 } from './native-sessions.ts';
 import {
   addDshUsage, compactionEvent, cutShortUsage, extractJsonFromText, extractUsageFromEvents, hasClaudeMainThreadMessage,
-  isTransientFailure, parseAgyStreamLine, parseClaudeStreamLine, parseCodexStreamLine, parseCursorStreamLine,
+  hasNativeCompactionSince, isTransientFailure, parseAgyStreamLine, parseClaudeStreamLine, parseCodexStreamLine, parseCursorStreamLine,
   parseDshStreamLine, parseNativeSessionTurns, readAgyForkBaseline, readAgyLastCompletedAnchor, readAgyTranscriptUsage, readCodexCumulativeUsage,
   readCodexForkBaseline, readCodexLastCompletedTurnId, readCodexRolloutUsage, RUN_TIMED_OUT, sessionPrefix, splitNativeEventsIntoTurns,
   type ParsedNativeTurn, type CumulativeTokenCounts, type SessionPrefix,
@@ -63,6 +66,7 @@ export function anchorForkSupport(harness: HarnessKind) {
     codexAnchorForkSupported: harness === 'codex' && cachedCodexAppServerForkSupport() === true,
     claudeAnchorForkSupported: harness === 'claude' && cachedClaudeResumeAtSupport() === true,
     agyAnchorForkSupported: harness === 'agy' && cachedAgyAcpAnchorForkSupport() === true,
+    agyAcpNative: harness === 'agy' && cachedAgyAcpNativeSupport() === true,
   };
 }
 
@@ -89,6 +93,7 @@ type PreparedSession = Pick<OrganizeSessionItem, 'sessionId' | 'harness' | 'titl
 type Active = {
   child: ChildProcess; goalId: string; pointId: string; runId: string; harness: HarnessKind; sessionId?: string;
   stopping: boolean; finished: Promise<void>;
+  cancel?: () => void;
   /** Stopped by the server exiting, not by a person. */
   shutdown?: boolean;
   /** That, in an unattended Goal: the Point ends `failed`, so a restart cannot dispatch it as new work. */
@@ -99,16 +104,21 @@ type Result = {
   message: string; anchorId?: string; usage?: RunUsage; error?: string; stderr?: string;
   /** The last message may be progress rather than a final reply. */
   unconfirmed?: boolean;
+  /** Usage already reflects this turn only (e.g. AGY ACP-native); do not deduct cumulative baselines. */
+  perTurnUsage?: boolean;
 };
 type Invocation = {
   harness: HarnessKind;
   /** Null: not known, so the CLI is left to its own. */
   model: string | null; effort: ReasoningEffort | null;
-  cwd: string; prompt: string; resumeId?: string; forkId?: string; forkAnchorId?: string;
+  cwd: string; prompt: string; rawPrompt?: string; remote?: boolean;
+  resumeId?: string; forkId?: string; forkAnchorId?: string;
+  agyAcpNative?: boolean;
   onAnchoredFork?: (baseline: CumulativeTokenCounts, path: string) => void;
   env?: NodeJS.ProcessEnv; planning?: { timeoutMs: number }; timeoutMs?: number;
   stopped?: () => boolean;
   onSpawn?: (child: ChildProcess) => void;
+  onCancelReady?: (cancel: () => void) => void;
   onSession?: (id: string) => void;
   onModel?: (model: string) => void;
   onEvent?: (event: Event) => void;
@@ -937,6 +947,12 @@ async function execute(
         'Remove them, or choose full access in Settings (permissionMode: full-access) to run without write limits.');
     }
   }
+  if (harness === 'agy' && args.agyAcpNative) {
+    return executeAgyAcp(bin, {
+      ...args,
+      prompt: args.rawPrompt ?? args.prompt,
+    }, env, spawnHarness, (child, signal) => terminate(child, signal));
+  }
   let launchArgs = args;
   if (args.forkId && args.forkAnchorId && harness === 'codex') {
     const forkedId = await forkCodexSessionAt(bin, args, env, args.forkId, args.forkAnchorId);
@@ -1234,24 +1250,30 @@ export class HarnessRunner implements HarnessRunnerLike {
     if (!point) throw new Error('Point not found');
     const selectedHarness = args.harness ?? point.harness;
     const preparing = prepareHarness(selectedHarness);
-    const anchorProbe = (args.mode ?? 'auto') === 'auto' && preparePointAnchorFork(store, point, selectedHarness);
-    if (preparing || anchorProbe) {
-      await Promise.all([preparing, anchorProbe]);
+    const targetPointId = point.id;
+    const hasAnchoredAgyUpstream = selectedHarness === 'agy' && (args.mode ?? 'auto') === 'auto' &&
+      store.listEdges(point.goalId).some(e => {
+        if (e.toPointId !== targetPointId) return false;
+        const source = store.getPoint(e.fromPointId);
+        return source?.harness === 'agy' && Boolean(source.nativeAnchorId);
+      });
+    const agyCached = selectedHarness === 'agy' ? cachedAgyAcpCapabilities() : null;
+    const agyProbe = selectedHarness === 'agy' && (!agyCached || (hasAnchoredAgyUpstream && agyCached.anchorFork === null))
+      ? checkAgyAcpCapabilities({ probeAnchor: hasAnchoredAgyUpstream }) : undefined;
+    const anchorProbe = (args.mode ?? 'auto') === 'auto' && selectedHarness !== 'agy'
+      && preparePointAnchorFork(store, point, selectedHarness);
+    let agyProbedCaps = agyCached;
+    if (preparing || agyProbe || anchorProbe) {
+      const [, caps] = await Promise.all([preparing, agyProbe, anchorProbe]);
+      if (agyProbe) agyProbedCaps = caps ?? null;
       this.checkDispatch();
       point = store.getPoint(args.pointId);
       if (!point) throw new Error('Point not found');
       if ((args.harness ?? point.harness) !== selectedHarness) throw new WorkerConflictError('Point changed before launch. Refresh and retry.');
     }
-    const targetPointId = point.id;
-    let agyForkSupported = selectedHarness === 'agy' ? cachedAgyAcpForkSupport() : null;
-    if (selectedHarness === 'agy' && (args.mode ?? 'auto') === 'auto' &&
-        (args.inheritStrategy ?? 'auto') === 'auto' && agyForkSupported === null &&
-        store.listEdges(point.goalId).some(e => e.toPointId === targetPointId)) {
-      agyForkSupported = await checkAgyAcpFork();
-      this.checkDispatch();
-      point = store.getPoint(args.pointId);
-      if (!point) throw new Error('Point not found');
-    }
+    const agyForkSupported = selectedHarness === 'agy'
+      ? (agyProbedCaps ? agyProbedCaps.fork : (agyProbe ? false : null))
+      : null;
     if (!applyAnswer && point.status === 'needs_human') {
       throw new WorkerConflictError(gateNotDueReason(store, point) ?? 'This Point is waiting for a decision. Answer the human gate before running');
     }
@@ -1393,7 +1415,11 @@ export class HarnessRunner implements HarnessRunnerLike {
     let liveText = '', liveTimer: NodeJS.Timeout | undefined;
     const clearLive = () => { clearTimeout(liveTimer); liveTimer = undefined; liveText = ''; };
     const execution = execute({
-      harness, model, effort, settings, dataDir: store.dataDir, prompt: expandAttachments(compiledPrompt, join(store.dataDir, 'attachments'), !!goal.remote),
+      harness, model, effort, settings, dataDir: store.dataDir,
+      prompt: expandAttachments(compiledPrompt, join(store.dataDir, 'attachments'), !!goal.remote),
+      rawPrompt: compiledPrompt,
+      remote: Boolean(goal.remote),
+      agyAcpNative: harness === 'agy' && cachedAgyAcpNativeSupport() === true,
       resumeId: resumeId ?? undefined,
       forkId: forkId ?? undefined, forkAnchorId,
       onAnchoredFork: (counts, path) => { baseline = counts; before = sessionPrefix(path); },
@@ -1409,6 +1435,7 @@ export class HarnessRunner implements HarnessRunnerLike {
         } : {}),
       },
       stopped: () => active?.stopping ?? false,
+      onCancelReady: cancel => { if (active) active.cancel = cancel; },
       onSpawn: child => {
         if (!active) {
           active = { child, ...ids, harness, sessionId: resumeId ?? undefined, stopping: false, finished: Promise.resolve() };
@@ -1454,7 +1481,7 @@ export class HarnessRunner implements HarnessRunnerLike {
       .then(result => {
         clearLive();
         const usage = result.usage;
-        if (baseline && usage?.inputTokens !== undefined && usage.inputTokens >= baseline.inputTokens) {
+        if (!result.perTurnUsage && baseline && usage?.inputTokens !== undefined && usage.inputTokens >= baseline.inputTokens) {
           for (const key of ['inputTokens', 'cachedInputTokens', 'cacheWriteTokens', 'outputTokens'] as const) {
             const value = usage[key];
             if (value !== undefined) usage[key] = Math.max(0, value - baseline[key]);
@@ -1500,13 +1527,17 @@ export class HarnessRunner implements HarnessRunnerLike {
             console.warn('Cannot read completed Codex turn for run', run.id, error);
           }
         }
-        if (run.harness === 'agy' && !result.unconfirmed && path?.endsWith('.jsonl')) {
-          try {
-            const completed = readAgyLastCompletedAnchor(path);
-            if (completed !== priorAnchor) anchor = completed;
-          } catch (error) {
-            console.warn('Cannot read completed AGY step anchor for run', run.id, error);
+        if (run.harness === 'agy' && !result.unconfirmed) {
+          let completed: string | null = null;
+          if (path?.endsWith('.jsonl')) {
+            try {
+              completed = readAgyLastCompletedAnchor(path);
+            } catch (error) {
+              console.warn('Cannot read completed AGY step anchor for run', run.id, error);
+            }
           }
+          completed ??= result.anchorId ?? null;
+          if (completed !== priorAnchor) anchor = completed;
         }
       }
       // Headless projects committed steps, but compaction is only in the durable log.
@@ -1515,6 +1546,16 @@ export class HarnessRunner implements HarnessRunnerLike {
           if (dshSessionCompacted(path, run.nativeSessionId)) this.append(run, compactionEvent(endedAt, 'dsh'));
         } catch (error) {
           console.warn('Cannot check DSH compaction for run', run.id, error);
+        }
+      }
+      // Check AGY compaction strictly in rows written by this run (turn-scoped).
+      if (run.harness === 'agy' && path?.endsWith('.jsonl')) {
+        try {
+          if (hasNativeCompactionSince('agy', path, before) && !hasCompactionEvent(run.eventsPath)) {
+            this.append(run, compactionEvent(endedAt, 'agy'));
+          }
+        } catch (error) {
+          console.warn('Cannot check AGY compaction for run', run.id, error);
         }
       }
       if ((run.harness === 'codex' || run.harness === 'agy') && path) {
@@ -1679,13 +1720,20 @@ export class HarnessRunner implements HarnessRunnerLike {
     if (!active.stopping) {
       active.stopping = true;
       const { child } = active;
-      terminate(child, 'SIGTERM');
+      let cancelGrace: NodeJS.Timeout | undefined;
+      if (active.cancel && child.exitCode === null && child.signalCode === null) {
+        try { active.cancel(); } catch { /* Best-effort graceful ACP session/cancel. */ }
+        // Give the ACP process a brief window to read session/cancel and flush before SIGTERM.
+        cancelGrace = setTimeout(() => terminate(child, 'SIGTERM'), 1000);
+      } else {
+        terminate(child, 'SIGTERM');
+      }
       // A stop can arrive after exit, while the normal five-second wait is already running.
       const timer = child.exitCode !== null || child.signalCode !== null
         ? setTimeout(() => closePipes(child), STOP_PIPE_WAIT_MS)
-        : setTimeout(() => terminate(active.child, 'SIGKILL'), 3000);
+        : setTimeout(() => terminate(active.child, 'SIGKILL'), active.cancel ? 4000 : 3000);
       try { await active.finished; }
-      finally { clearTimeout(timer); }
+      finally { clearTimeout(cancelGrace); clearTimeout(timer); }
     } else await active.finished;
   }
 
@@ -1895,9 +1943,21 @@ export class HarnessRunner implements HarnessRunnerLike {
     const requested = new Map(eligible.map(p => [p.id, p.harness]));
     const stillReady = () => wave.candidates.filter(p => requested.get(p.id) === p.harness);
     const preparing: Promise<unknown>[] = [];
+    let agyProbed = false;
     for (const kind of new Set(eligible.map(p => p.harness))) {
       const harness = prepareHarness(kind);
       if (harness) preparing.push(harness);
+      if (kind === 'agy') {
+        const targets = new Set(eligible.filter(p => p.harness === 'agy').map(p => p.id));
+        const anchored = new Set(wave.points.filter(p => p.harness === 'agy' && p.nativeAnchorId).map(p => p.id));
+        const hasAnchor = wave.edges.some(e => targets.has(e.toPointId) && anchored.has(e.fromPointId));
+        const cached = cachedAgyAcpCapabilities();
+        if (!cached || (hasAnchor && cached.anchorFork === null)) {
+          agyProbed = true;
+          preparing.push(checkAgyAcpCapabilities({ probeAnchor: hasAnchor }));
+        }
+        continue;
+      }
       const probe = prepareAnchorFork(kind, () => {
         const targets = new Set(eligible.filter(p => p.harness === kind).map(p => p.id));
         const anchored = new Set(wave.points.filter(p => p.harness === kind && p.nativeAnchorId).map(p => p.id));
@@ -1912,15 +1972,7 @@ export class HarnessRunner implements HarnessRunnerLike {
       if (wave.pausedReason) return report([]);
       eligible = stillReady();
     }
-    let agyForkSupported = cachedAgyAcpForkSupport();
-    if (agyForkSupported === null &&
-        eligible.some(p => p.harness === 'agy' && wave.edges.some(e => e.toPointId === p.id))) {
-      agyForkSupported = await checkAgyAcpFork();
-      if (this.shutdownPromise) return report([]);
-      wave = select();
-      if (wave.pausedReason) return report([]);
-      eligible = stillReady();
-    }
+    const agyForkSupported = cachedAgyAcpForkSupport() ?? (agyProbed ? false : null);
     if (goal.remote && eligible.length) {
       // One SSH check per workspace.
       const checked = await this.preflight(goal.remote, eligible);
@@ -2008,11 +2060,15 @@ export class HarnessRunner implements HarnessRunnerLike {
     this.checkDispatch();
     this.activePlanners++;
     try {
-      await prepareHarness(harness);
+      await Promise.all([
+        prepareHarness(harness),
+        harness === 'agy' && cachedAgyAcpCapabilities() === null ? checkAgyAcpCapabilities() : undefined,
+      ]);
       if (this.shutdownPromise || signal?.aborted) throw new Error('Planner cancelled');
       const choice = resolveModelChoice(harness, lastHarnessModels(harness), settings, null, { model });
       const result = await execute({
         harness, prompt, cwd, planning: { timeoutMs }, stopped: () => !!this.shutdownPromise || !!signal?.aborted,
+        agyAcpNative: harness === 'agy' && cachedAgyAcpNativeSupport() === true,
         onSpawn: child => {
           this.plannerProcesses.add(child);
           const cancel = () => terminate(child, 'SIGKILL');

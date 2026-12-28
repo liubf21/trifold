@@ -508,19 +508,21 @@ test('skill discovery checks only the three supported files under the supplied h
   }
 });
 
-test('AGY BypassSandbox hint is emitted in workspace-write mode and omitted in full-access mode', t => {
+test('AGY BypassSandbox hint is emitted only in legacy workspace-write mode', t => {
   const { goal, task, point, store } = fixture(t);
   const a = point('Upstream'), b = point('Follow-up', a);
   store.updatePoint(b.id, { harness: 'agy' });
   store.updatePointRuntime(a.id, { status: 'done', conclusion, nativeSessionId: 'other-thread' });
-  const compile = (permissionMode: 'workspace-write' | 'full-access', skillInstalled: boolean) => planPointContext({
-    goal, task, point: store.getPoint(b.id)!, mode: 'fresh', harness: 'agy', skillInstalled, permissionMode,
+  const compile = (permissionMode: 'workspace-write' | 'full-access', skillInstalled: boolean, agyAcpNative = false) => planPointContext({
+    goal, task, point: store.getPoint(b.id)!, mode: 'fresh', harness: 'agy', skillInstalled, permissionMode, agyAcpNative,
     previousRuns: [], allPoints: store.listPoints(goal.id), edges: store.listEdges(goal.id), apiUrl: '', cliPath: '',
   }).compiledPrompt;
-  assert.match(compile('workspace-write', true), /BypassSandbox/);
-  assert.match(compile('workspace-write', false), /BypassSandbox/);
-  assert.doesNotMatch(compile('full-access', true), /BypassSandbox/);
-  assert.doesNotMatch(compile('full-access', false), /BypassSandbox/);
+  assert.match(compile('workspace-write', true, false), /BypassSandbox/);
+  assert.match(compile('workspace-write', false, false), /BypassSandbox/);
+  assert.doesNotMatch(compile('workspace-write', true, true), /BypassSandbox/);
+  assert.doesNotMatch(compile('workspace-write', false, true), /BypassSandbox/);
+  assert.doesNotMatch(compile('full-access', true, false), /BypassSandbox/);
+  assert.doesNotMatch(compile('full-access', false, false), /BypassSandbox/);
 });
 
 test('fresh tools depend on skill availability and whether an upstream session can be read', t => {

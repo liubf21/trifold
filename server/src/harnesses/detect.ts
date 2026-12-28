@@ -853,8 +853,17 @@ const inflightModels = new Map<HarnessKind, { key: string; promise: Promise<void
 const inflightProbes = new Map<HarnessKind, { key: string; promise: Promise<RawHarnessProbe> }>();
 const latestProbeSeq = new Map<HarnessKind, number>();
 let nextProbeSeq = 0;
-const agyForkCache = new Map<string, boolean>();
-const agyForkInflight = new Map<string, Promise<boolean>>();
+export interface AgyAcpCapabilities {
+  acpNative: boolean;
+  fork: boolean;
+  /** null when anchor-fork support was not yet probed on a legacy (non-antigravity-meta) ACP binary. */
+  anchorFork: boolean | null;
+  imagePrompt: boolean;
+  systemPromptAppend: boolean;
+}
+
+const agyAcpCache = new Map<string, AgyAcpCapabilities>();
+const agyAcpInflight = new Map<string, Promise<AgyAcpCapabilities | null>>();
 
 export const ACP_CLIENT_INFO = { name: 'trifold', version: pkg.version } as const;
 
@@ -881,51 +890,8 @@ export function parseAgyAcpForkSupport(output: string): boolean | null {
   return null;
 }
 
-export function cachedAgyAcpForkSupport(): boolean | null {
-  const bin = resolveHarnessBin('agy');
-  if (!bin) return null;
-  return agyForkCache.get(cacheKey('agy', bin)) ?? null;
-}
-
-export async function checkAgyAcpFork(): Promise<boolean | null> {
-  const bin = resolveHarnessBin('agy');
-  if (!bin) return null;
-  const key = cacheKey('agy', bin);
-  const cached = agyForkCache.get(key);
-  if (cached !== undefined) return cached;
-  const inflight = agyForkInflight.get(key);
-  if (inflight) return inflight;
-  const promise = runCli(bin, ['acp'], 5000, {
-    stdoutOnly: true,
-    input: JSON.stringify({
-      jsonrpc: '2.0',
-      id: 1,
-      method: 'initialize',
-      params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: ACP_CLIENT_INFO },
-    }) + '\n',
-  })
-    .then(
-      (out) => {
-        const parsed = parseAgyAcpForkSupport(out);
-        if (parsed !== null) {
-          if (agyForkCache.size >= 16) agyForkCache.clear();
-          agyForkCache.set(key, parsed);
-          return parsed;
-        }
-        return false;
-      },
-      // Do not cache probe errors/timeouts so a transient failure cannot stick across later launches.
-      () => false,
-    )
-    .finally(() => {
-      if (agyForkInflight.get(key) === promise) agyForkInflight.delete(key);
-    });
-  agyForkInflight.set(key, promise);
-  return promise;
-}
-
-export function parseAgyAcpAnchorForkSupport(output: string): boolean | null {
-  let initFork: boolean | null = null;
+export function parseAgyAcpCapabilities(output: string): AgyAcpCapabilities | null {
+  let initMsg: Record<string, unknown> | undefined;
   let forkMsg: Record<string, unknown> | undefined;
   for (const line of output.split('\n')) {
     const trimmed = line.trim();
@@ -933,20 +899,195 @@ export function parseAgyAcpAnchorForkSupport(output: string): boolean | null {
     let msg: Record<string, unknown>;
     try { msg = JSON.parse(trimmed) as Record<string, unknown>; } catch { continue; }
     if (typeof msg.method === 'string') continue;
-    if (msg.id === 1) {
-      initFork = msg.error ? null : hasAgyAcpForkCapability(msg);
-    } else if (msg.id === 2) {
-      forkMsg = msg;
-    }
+    if (msg.id === 1) initMsg = msg;
+    else if (msg.id === 2) forkMsg = msg;
   }
-  if (initFork === false) return false;
-  if (initFork !== true || !forkMsg) return null;
-  const err = forkMsg.error as { code?: unknown; message?: unknown } | undefined;
-  if (!err || typeof err !== 'object') return false;
-  return err.code === -32602 && /fork point message|messageId/i.test(String(err.message ?? ''));
+  if (!initMsg || initMsg.error || !initMsg.result || typeof initMsg.result !== 'object') return null;
+  const result = initMsg.result as {
+    agentCapabilities?: {
+      promptCapabilities?: { image?: unknown };
+      sessionCapabilities?: { fork?: Record<string, unknown> | null; resume?: unknown; close?: unknown };
+      session_capabilities?: { fork?: Record<string, unknown> | null; resume?: unknown; close?: unknown };
+      _meta?: { antigravity?: { turnUsage?: unknown; anchorFork?: unknown; systemPrompt?: { append?: unknown } } };
+    };
+  };
+  const caps = result.agentCapabilities;
+  const sessionCaps = caps?.sessionCapabilities ?? caps?.session_capabilities;
+  const agyMeta = caps?._meta?.antigravity;
+  const fork = hasAgyAcpForkCapability(initMsg);
+  const declarativeAnchor = fork && (
+    Boolean((sessionCaps?.fork as Record<string, unknown> | undefined)?.messageId) ||
+    agyMeta?.anchorFork === true
+  );
+  let anchorFork: boolean | null = !fork ? false : declarativeAnchor ? true : null;
+  if (fork && !declarativeAnchor && forkMsg) {
+    const err = forkMsg.error as { code?: unknown; message?: unknown } | undefined;
+    anchorFork = Boolean(err && typeof err === 'object' && err.code === -32602
+      && /fork point message|messageId/i.test(String(err.message ?? '')));
+  }
+  const hasResume = typeof sessionCaps?.resume === 'object' && sessionCaps.resume !== null;
+  const acpNative = hasResume && agyMeta?.turnUsage === true;
+  return {
+    acpNative,
+    fork,
+    anchorFork,
+    imagePrompt: caps?.promptCapabilities?.image === true,
+    systemPromptAppend: agyMeta?.systemPrompt?.append === true,
+  };
 }
 
-type AnchorHarness = 'codex' | 'claude' | 'agy';
+export function parseAgyAcpAnchorForkSupport(output: string): boolean | null {
+  return parseAgyAcpCapabilities(output)?.anchorFork ?? null;
+}
+
+export function cachedAgyAcpCapabilities(): AgyAcpCapabilities | null {
+  const bin = resolveHarnessBin('agy');
+  if (!bin) return null;
+  return agyAcpCache.get(cacheKey('agy', bin)) ?? null;
+}
+
+function runAgyAcpProbe(bin: string, probeAnchor: boolean): Promise<AgyAcpCapabilities | null> {
+  return new Promise(resolve => {
+    const probeHome = mkdtempSync(join(tmpdir(), 'trifold-agy-acp-'));
+    let launch;
+    try {
+      launch = harnessCommand(bin, ['acp'], process.cwd());
+    } catch {
+      rmSync(probeHome, { recursive: true, force: true });
+      resolve(null);
+      return;
+    }
+    const env = withHarnessPath(process.env, bin);
+    for (const key of Object.keys(env)) if (key.startsWith('TRIFOLD_')) delete env[key];
+    Object.assign(env, { HOME: probeHome, USERPROFILE: probeHome });
+    const child = spawn(launch.file, launch.args, {
+      env, windowsVerbatimArguments: launch.windowsVerbatimArguments,
+    });
+    probes.add(child);
+    let settled = false;
+    let output = '';
+    let sentForkProbe = false;
+    let initCaps: AgyAcpCapabilities | null = null;
+    const finish = (result: AgyAcpCapabilities | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      child.stdin?.end();
+      terminateProcess(child, 'SIGKILL');
+      rmSync(probeHome, { recursive: true, force: true });
+      resolve(result);
+    };
+    const timer = setTimeout(() => finish(initCaps), 5000);
+    child.stderr?.resume();
+    child.stdin?.on('error', () => { /* ACP exited before reading. */ });
+    let pending = '';
+    child.stdout?.setEncoding('utf8').on('data', chunk => {
+      output += chunk;
+      const lines = (pending + chunk).split('\n');
+      pending = lines.pop() ?? '';
+      for (const raw of lines) {
+        const trimmed = raw.trim();
+        if (!trimmed) continue;
+        let msg: Record<string, unknown>;
+        try { msg = JSON.parse(trimmed) as Record<string, unknown>; } catch { continue; }
+        if (typeof msg.method === 'string') continue;
+        if (msg.id === 1) {
+          initCaps = parseAgyAcpCapabilities(trimmed);
+          if (!initCaps) return finish(null);
+          const hasAgyMeta = Boolean((msg.result as { agentCapabilities?: { _meta?: { antigravity?: unknown } } } | undefined)
+            ?.agentCapabilities?._meta?.antigravity);
+          if (initCaps.fork && initCaps.anchorFork === null && (probeAnchor || hasAgyMeta)) {
+            sentForkProbe = true;
+            child.stdin?.write(JSON.stringify({
+              jsonrpc: '2.0',
+              id: 2,
+              method: 'session/fork',
+              params: {
+                sessionId: 'trifold-anchor-probe',
+                cwd: probeHome,
+                mcpServers: [],
+                _meta: { jetbrains: { air: { fork: { messageId: 'invalid-anchor' } } } },
+              },
+            }) + '\n');
+          } else {
+            return finish(initCaps);
+          }
+        } else if (msg.id === 2 && sentForkProbe) {
+          return finish(parseAgyAcpCapabilities(output));
+        }
+      }
+    });
+    child.once('error', () => finish(null));
+    child.once('close', () => {
+      probes.delete(child);
+      if (pending.trim()) output += '\n' + pending;
+      const parsed = parseAgyAcpCapabilities(output);
+      finish(sentForkProbe && parsed?.anchorFork === null ? null : parsed);
+    });
+    child.stdin?.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: ACP_CLIENT_INFO },
+    }) + '\n');
+  });
+}
+
+export async function checkAgyAcpCapabilities(opts?: { probeAnchor?: boolean }): Promise<AgyAcpCapabilities | null> {
+  const bin = resolveHarnessBin('agy');
+  if (!bin) return null;
+  const wantAnchor = Boolean(opts?.probeAnchor);
+  const key = cacheKey('agy', bin);
+  const cached = agyAcpCache.get(key);
+  if (cached && (!wantAnchor || cached.anchorFork !== null)) return cached;
+  const inflightKey = key + '\0' + (wantAnchor ? '1' : '0');
+  const inflight = agyAcpInflight.get(inflightKey);
+  if (inflight) return inflight;
+  const promise = runAgyAcpProbe(bin, wantAnchor)
+    .then(parsed => {
+      if (parsed) {
+        if (agyAcpCache.size >= 16) agyAcpCache.clear();
+        agyAcpCache.set(key, parsed);
+      }
+      return parsed;
+    })
+    .finally(() => {
+      if (agyAcpInflight.get(inflightKey) === promise) agyAcpInflight.delete(inflightKey);
+    });
+  agyAcpInflight.set(inflightKey, promise);
+  return promise;
+}
+
+export function cachedAgyAcpForkSupport(): boolean | null {
+  return cachedAgyAcpCapabilities()?.fork ?? null;
+}
+
+export async function checkAgyAcpFork(): Promise<boolean | null> {
+  const bin = resolveHarnessBin('agy');
+  if (!bin) return null;
+  const caps = await checkAgyAcpCapabilities();
+  return caps ? caps.fork : false;
+}
+
+export function cachedAgyAcpAnchorForkSupport(): boolean | null {
+  return cachedAgyAcpCapabilities()?.anchorFork ?? null;
+}
+
+export async function checkAgyAcpAnchorForkSupport(): Promise<boolean> {
+  const caps = await checkAgyAcpCapabilities({ probeAnchor: true });
+  return caps?.anchorFork === true;
+}
+
+export function cachedAgyAcpNativeSupport(): boolean | null {
+  return cachedAgyAcpCapabilities()?.acpNative ?? null;
+}
+
+export async function checkAgyAcpNativeSupport(): Promise<boolean> {
+  const caps = await checkAgyAcpCapabilities();
+  return caps?.acpNative === true;
+}
+
+type AnchorHarness = 'codex' | 'claude';
 const anchorCache = new Map<string, boolean>();
 const anchorInflight = new Map<string, Promise<boolean>>();
 
@@ -956,36 +1097,14 @@ function cachedAnchorSupport(kind: AnchorHarness): boolean | null {
 }
 
 async function probeAnchorSupport(kind: AnchorHarness, bin: string) {
-  // All probes stop at argument parsing, schema generation, or invalid-anchor validation.
-  // Isolate even CLI startup logs and config migrations from the user's actual state.
+  // Both probes stop at argument parsing/schema generation. Isolate even CLI
+  // startup logs and config migrations from the user's actual state.
   const probeHome = mkdtempSync(join(tmpdir(), 'trifold-anchor-'));
   try {
     if (kind === 'claude') {
       const output = await runCli(bin, ['--resume-session-at'], 5000, { anyExit: true, probeHome });
       return /--resume-session-at[^\n]*(?:argument missing|missing argument|requires (?:an? )?argument)/i.test(output)
         && !/(?:unknown|unrecognized) option/i.test(output);
-    }
-    if (kind === 'agy') {
-      const input = JSON.stringify({
-        jsonrpc: '2.0',
-        id: 1,
-        method: 'initialize',
-        params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: ACP_CLIENT_INFO },
-      }) + '\n' + JSON.stringify({
-        jsonrpc: '2.0',
-        id: 2,
-        method: 'session/fork',
-        params: {
-          sessionId: 'trifold-anchor-probe',
-          cwd: probeHome,
-          mcpServers: [],
-          _meta: { jetbrains: { air: { fork: { messageId: 'invalid-anchor' } } } },
-        },
-      }) + '\n';
-      const output = await runCli(bin, ['acp'], 5000, { stdoutOnly: true, probeHome, input });
-      const parsed = parseAgyAcpAnchorForkSupport(output);
-      if (parsed === null) throw new Error('Inconclusive AGY ACP anchor fork probe');
-      return parsed;
     }
     const dir = join(probeHome, 'schema');
     await runCli(bin, ['app-server', 'generate-json-schema', '--out', dir], 5000, { probeHome });
@@ -1020,8 +1139,6 @@ export const checkCodexAppServerFork = () => checkAnchorSupport('codex');
 export const cachedCodexAppServerForkSupport = () => cachedAnchorSupport('codex');
 export const checkClaudeResumeAtSupport = () => checkAnchorSupport('claude');
 export const cachedClaudeResumeAtSupport = () => cachedAnchorSupport('claude');
-export const checkAgyAcpAnchorForkSupport = () => checkAnchorSupport('agy');
-export const cachedAgyAcpAnchorForkSupport = () => cachedAnchorSupport('agy');
 
 function fileStamp(path: string | null): string {
   if (!path) return '';
@@ -1062,7 +1179,7 @@ function cacheKey(kind: HarnessKind, bin: string | null): string {
 
 /** AGY lists one name per model and effort. Group them, and read which one its settings file names. */
 export function parseAgyModels(out: string, settings: unknown): KnownModels {
-  const known = noModels();
+  const known: KnownModels = { ...noModels(), defaultEfforts: {} };
   const listed: { model: string; effort: ReasoningEffort | null; label: string }[] = [];
   for (const rawLine of out.split('\n')) {
     const cleaned = (rawLine.split('\r').pop() ?? '').replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '').trim();
@@ -1079,8 +1196,13 @@ export function parseAgyModels(out: string, settings: unknown): KnownModels {
       const short = effort ? label.replace(/\s*\([^()]*\)$/, '') : label;
       if (short) known.labels[model] = short;
     }
-    if (effort) known.efforts[model] = EFFORT_LEVELS.filter(level => level === effort || known.efforts[model].includes(level));
+    if (effort) {
+      // AGY lists each model family's server-default effort first.
+      known.defaultEfforts![model] ??= effort;
+      known.efforts[model] = EFFORT_LEVELS.filter(level => level === effort || known.efforts[model].includes(level));
+    }
   }
+  if (!Object.keys(known.defaultEfforts!).length) delete known.defaultEfforts;
   // The settings hold the listed label. Without one, or with one no longer listed, AGY starts on the first of its list.
   const chosen = (settings as { model?: unknown } | null)?.model;
   const current = listed.find(item => item.label && item.label === chosen) ?? listed[0];

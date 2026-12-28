@@ -84,13 +84,18 @@ export function findCodexSessionFile(threadId: string): string | null {
 
 export function findAgySessionFile(id: string): string | null {
   if (!/^[\w-]+$/.test(id)) return null;
+  let best: { path: string; mtimeMs: number } | null = null;
   for (const root of [brainRoot(), cliBrainRoot()]) {
     const dir = join(root, id);
     for (const relative of ['.system_generated/logs/transcript.jsonl', 'transcript.jsonl']) {
       const path = join(dir, relative);
-      if (safeFile(root, path)) return path;
+      if (!safeFile(root, path)) continue;
+      const mtimeMs = lstatSync(path, { throwIfNoEntry: false })?.mtimeMs ?? 0;
+      if (!best || mtimeMs > best.mtimeMs) best = { path, mtimeMs };
+      break;
     }
   }
+  if (best) return best.path;
   const db = join(cliRoot(), id + '.db');
   return safeFile(cliRoot(), db) ? db : null;
 }

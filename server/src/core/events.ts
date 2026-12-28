@@ -175,16 +175,16 @@ export class TrifoldEventBus implements EventBusLike {
     }
   }
 
-  // Some versions of codex exec --json and agy -p omit compaction items. Check the
-  // finalized native transcript before notifying clients, without materializing it.
+  // Some versions of codex exec --json omit compaction items. Check the finalized
+  // rollout before notifying clients, without materializing the conversation.
   private checkCodexRollout(run: Run) {
-    if ((run.harness !== 'codex' && run.harness !== 'agy') || !run.endedAt) return;
+    if (run.harness !== 'codex' || !run.endedAt) return;
     try {
       if (!nativeSessionCompacted(run) || hasCompactionEvent(run.eventsPath)) return;
       const payload = this.appendSessionEvent(run.eventsPath, compactionEvent(run.endedAt, run.harness));
       this.publish({ type: 'run.event', goalId: run.goalId, pointId: run.pointId, runId: run.id, payload });
     } catch (error) {
-      console.warn(`Failed to check ${run.harness} compaction for run`, run.id, error);
+      console.warn('Failed to check Codex compaction for run', run.id, error);
     }
   }
 
