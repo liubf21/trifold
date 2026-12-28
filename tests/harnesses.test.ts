@@ -4809,19 +4809,28 @@ console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_messag
   assert.equal(store.listRunsForPoint(p.id)[0]!.effort, 'max');
 
   // Planner calls never run in persistent mode even when Codex default is persistent, and never advertise persistent.
+  const pLong = store.createPoint({ goalId, taskId, title: 'Long eligible', prompt: 'Work', harness: 'codex', model: 'model-long' }).point;
+  const pPersisted = store.createPoint({
+    goalId, taskId, title: 'Human persistent', prompt: 'Keep', harness: 'codex', model: 'model-long', effort: 'persistent',
+  }).point;
   const add = (title: string, more: object = {}) => ({ op: 'create_point' as const, taskId, title, prompt: title, ...more });
   const why = { effortReason: 'Very long task' };
   writeFileSync(reply, JSON.stringify({
     summary: 'ok',
     ops: [
       add('ai-persistent', { effort: 'persistent', ...why }),
-      { op: 'update_point', pointId: p.id, effort: 'persistent' },
+      { op: 'update_point', pointId: pLong.id, effort: 'persistent' },
+      { op: 'update_point', pointId: pPersisted.id, prompt: 'Keep updated', effort: 'persistent' },
     ],
   }));
   const planned = await runner.planGraph({ goalId, instruction: 'plan', harness: 'codex' });
   assert.match(readFileSync(seenArgs, 'utf8'), /model_reasoning_effort="max"/, 'planner itself never runs in persistent mode');
   assert.match(readFileSync(seenPrompt, 'utf8'), /"codex":\{"model":"model-long","effort":"persistent","efforts":\["low","medium","high","xhigh","max"\]\}/);
-  assert.deepEqual(planned.ops, [add('ai-persistent'), { op: 'update_point', pointId: p.id, effort: 'max' }]);
+  assert.deepEqual(planned.ops, [
+    add('ai-persistent'),
+    { op: 'update_point', pointId: pLong.id, effort: 'max' },
+    { op: 'update_point', pointId: pPersisted.id, prompt: 'Keep updated', effort: 'persistent' },
+  ]);
 
   // Under a lower default, AI-suggested persistent is capped to max, while a human-edited persistent in previous is preserved.
   store.updateSettings({ defaultEfforts: { codex: 'high' } });

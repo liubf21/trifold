@@ -1066,14 +1066,10 @@ async function execute(
 
 /** Planning is a bounded single-turn JSON call, and planners must never auto-select `persistent`. */
 function capPlannerEffort(
-  harness: HarnessKind,
   choice: { effort: ReasoningEffort | null; efforts: ReasoningEffort[] | null },
 ): ReasoningEffort | null {
   if (choice.effort !== 'persistent') return choice.effort;
-  const levels = (choice.efforts ?? EFFORT_LEVELS).filter(level =>
-    level !== 'persistent' && !(level === 'max' && !choice.efforts && (harness === 'codex' || harness === 'agy')),
-  );
-  return fitEffort('max', levels);
+  return fitEffort('max', (choice.efforts ?? []).filter(level => level !== 'persistent'));
 }
 
 /**
@@ -1099,7 +1095,8 @@ function settleEfforts(ops: unknown, points: Point[], settings: TrifoldSettings,
       if (!isReasoningEffort(op.effort)) delete op.effort;
       else if (isHarness(harness)) {
         const resolved = resolveModelChoice(harness, lastHarnessModels(harness), settings, point, op);
-        const effort = byPerson ? resolved.effort : capPlannerEffort(harness, resolved);
+        const keepsOwn = op.op === 'update_point' && point != null && op.effort === point.effort && (!op.harness || op.harness === point.harness);
+        const effort = byPerson || keepsOwn ? resolved.effort : capPlannerEffort(resolved);
         if (effort) op.effort = effort;
         else if (resolved.efforts) delete op.effort;
         const usual = resolveModelChoice(harness, lastHarnessModels(harness), settings, null, { model: op.model }).effort;
@@ -1996,7 +1993,7 @@ export class HarnessRunner implements HarnessRunnerLike {
           child.once('close', () => { this.plannerProcesses.delete(child); signal?.removeEventListener('abort', cancel); });
           if (this.shutdownPromise || signal?.aborted) terminate(child, 'SIGKILL');
         },
-        model: choice.model, effort: capPlannerEffort(harness, choice), settings, dataDir: this.options.store.dataDir,
+        model: choice.model, effort: capPlannerEffort(choice), settings, dataDir: this.options.store.dataDir,
       });
       if (signal?.aborted) throw new Error('Planner cancelled');
       if (result.error) throw new Error(result.error);
