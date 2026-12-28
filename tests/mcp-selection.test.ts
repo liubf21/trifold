@@ -1008,6 +1008,25 @@ test('MCP rework: a missing command plugin is recorded separately from a disable
   assert.match(readFileSync(missing.eventsPath, 'utf8'), /"Done"/, 'the worker could finish its reply');
 });
 
+for (const [part, command] of [['argument', ['node', 'My Tools/docs.js']], ['command', ['My Tools/docs']]] as const) {
+  test(`MCP rework: a local service with a space in its ${part} cannot silently disappear next to a command plugin`, async t => {
+    const { choose, create, done, run } = await fixture(t, ({ claude }) => { claude.servers[0].command = [...command]; });
+    const plugin = 'plugin:example:example-docs';
+    await choose('claude', 'example-docs');
+    assert.deepEqual((await done(create('claude'))).started, ['example-docs'], 'alone, it matches by name');
+
+    // The plugin makes Claude Code match every local service by its command, and the inventory lost where each part ends.
+    const selection = await choose('claude', 'example-docs', plugin);
+    const result = await run(create('claude'));
+    assert.deepEqual(result.started, [plugin]);
+    assert.deepEqual(mcpRecord(result), { selection, enabled: [plugin], notEnabledAtInit: ['example-docs'] });
+    assert.equal(result.status, 'failed', 'a selected service is missing');
+    assert.match(result.error!, /command.*spaces/i);
+    assert.doesNotMatch(result.error!, /My Tools/);
+    assert.match(readFileSync(result.eventsPath, 'utf8'), /"Done"/, 'the worker could finish its reply');
+  });
+}
+
 test('MCP rework: a selected service that fails authentication is not reported as enabled', async t => {
   const { choose, connect, create, done } = await fixture(t);
   const selection = await choose('claude', 'example-docs');
