@@ -1296,7 +1296,7 @@ export class HarnessRunner implements HarnessRunnerLike {
       this.append(run, {
         timestamp: now(),
         kind: 'system',
-        title: sessionStrategy === 'fork_upstream' ? 'Fork 继承上游会话（复用 KV Cache）' : '同任务续接上游会话（复用 KV Cache）',
+        title: sessionStrategy === 'fork_upstream' ? '尝试分叉继承上游会话' : '尝试在同一任务内续接上游会话',
         text: plan.strategySummary,
         targetPointId: plan.inheritFromPointId ?? undefined,
         status: 'ok',
