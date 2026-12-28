@@ -33,11 +33,11 @@ import {
   codexRolloutId, extractNativeSessionDigest, findAgySessionFile, findClaudeSessionFile, findCodexSessionFile, listNativeSessions,
 } from './native-sessions.ts';
 import {
-  addDshUsage, compactionEvent, extractJsonFromText, extractUsageFromEvents, hasClaudeMainThreadMessage,
+  addDshUsage, compactionEvent, cutShortUsage, extractJsonFromText, extractUsageFromEvents, hasClaudeMainThreadMessage,
   isTransientFailure, parseAgyStreamLine, parseClaudeStreamLine, parseCodexStreamLine, parseCursorStreamLine,
   parseDshStreamLine, parseNativeSessionTurns, readAgyTranscriptUsage, readCodexCumulativeUsage,
-  readCodexForkBaseline, readCodexLastCompletedTurnId, readCodexRolloutUsage, RUN_TIMED_OUT, splitNativeEventsIntoTurns,
-  type ParsedNativeTurn, type CumulativeTokenCounts,
+  readCodexForkBaseline, readCodexLastCompletedTurnId, readCodexRolloutUsage, RUN_TIMED_OUT, sessionPrefix, splitNativeEventsIntoTurns,
+  type ParsedNativeTurn, type CumulativeTokenCounts, type SessionPrefix,
 } from './parsers.ts';
 import { readRemoteSession, RemoteSessionChangedError } from './remote-sessions.ts';
 import { sameGoalRemote, testSshWorkspace } from './ssh.ts';
@@ -103,7 +103,7 @@ type Invocation = {
   /** Null: not known, so the CLI is left to its own. */
   model: string | null; effort: ReasoningEffort | null;
   cwd: string; prompt: string; resumeId?: string; forkId?: string; forkAnchorId?: string;
-  onCodexFork?: (baseline: CumulativeTokenCounts) => void;
+  onCodexFork?: (baseline: CumulativeTokenCounts, path: string) => void;
   env?: NodeJS.ProcessEnv; planning?: { timeoutMs: number }; timeoutMs?: number;
   stopped?: () => boolean;
   onSpawn?: (child: ChildProcess) => void;
@@ -920,7 +920,7 @@ async function execute(
     const path = findCodexSessionFile(forkedId);
     if (!path || codexRolloutId(path) !== forkedId) throw new Error('Missing or mismatched Codex fork rollout');
     const baseline = readCodexForkBaseline(path, forkedId, args.forkAnchorId, findCodexSessionFile);
-    args.onCodexFork?.(baseline);
+    args.onCodexFork?.(baseline, path);
     args.onSession?.(forkedId);
     launchArgs = { ...args, resumeId: forkedId, forkId: undefined };
   } else if (args.forkId && args.forkAnchorId && harness === 'claude') {
@@ -1285,6 +1285,7 @@ export class HarnessRunner implements HarnessRunnerLike {
         ? readCodexCumulativeUsage(baselinePath)
         : readAgyTranscriptUsage(baselinePath)?.cumulative ?? null
       : null;
+    let before = baselinePath ? sessionPrefix(baselinePath) : undefined;
     const priorAnchor = harness === 'codex' && inheritedId
       ? (plan.inheritFromPointId ? store.getPoint(plan.inheritFromPointId)?.nativeAnchorId : point.nativeAnchorId)
       : null;
@@ -1337,7 +1338,7 @@ export class HarnessRunner implements HarnessRunnerLike {
       harness, model, effort, settings, dataDir: store.dataDir, prompt: expandAttachments(compiledPrompt, join(store.dataDir, 'attachments'), !!goal.remote),
       resumeId: resumeId ?? undefined,
       forkId: forkId ?? undefined, forkAnchorId,
-      onCodexFork: counts => { baseline = counts; },
+      onCodexFork: (counts, path) => { baseline = counts; before = sessionPrefix(path); },
       cwd: goal.cwd,
       // Nobody watches an unattended Goal, so a hung worker must not hold it forever. Other Goals keep no limit.
       timeoutMs: goal.autoAdvance ? runTimeoutMs() : undefined,
@@ -1403,7 +1404,7 @@ export class HarnessRunner implements HarnessRunnerLike {
         }
         // The leader is gone, but a tool child in its group may not be: clean the group before `finish` releases it.
         if (active) terminate(active.child, 'SIGKILL');
-        this.finish(run, point, result, active, baseline, priorAnchor);
+        this.finish(run, point, result, active, baseline, before, priorAnchor);
       })
       .catch(error => console.error('Failed to finalize run', run.id, error));
     if (active) active.finished = finished;
@@ -1414,7 +1415,7 @@ export class HarnessRunner implements HarnessRunnerLike {
 
   private finish(
     run: Run, initial: Point, result: Result, active: Active | undefined,
-    baseline: CumulativeTokenCounts | null, priorAnchor?: string | null,
+    baseline: CumulativeTokenCounts | null, before: SessionPrefix | undefined, priorAnchor?: string | null,
   ) {
     const { stopping: stopped = false, shutdown = false, interrupted = false } = active ?? {};
     const { store, eventBus } = this.options;
@@ -1466,6 +1467,9 @@ export class HarnessRunner implements HarnessRunnerLike {
         } catch (error) {
           console.warn('Cannot read native context usage for run', run.id, error);
         }
+      }
+      if (stopped || result.error === RUN_TIMED_OUT) {
+        result.usage = cutShortUsage(run, result.usage, path, before, findCodexSessionFile);
       }
       updated = store.transaction(() => {
         const point = store.getPoint(pointId);

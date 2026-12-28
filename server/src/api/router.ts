@@ -398,6 +398,24 @@ function requireRunId(req: http.IncomingMessage, value: unknown): string {
   return runId;
 }
 
+function requireRunningPoint(store: TransactionalStore, pointId: string, runId: string, action: 'commit' | 'ask-human') {
+  const point = store.getPoint(pointId);
+  const run = store.getRun(runId);
+  if (!point || point.activeRunId !== runId || !run || run.pointId !== pointId || run.status !== 'running') {
+    throw new WorkerConflictError(`Active run is missing or no longer matches ${action}`);
+  }
+  if (point.status !== 'running') {
+    const reason = point.pendingQuestion?.runId === runId ? 'this Run already asked a question'
+      : point.conclusion?.source === 'agent_commit' && point.conclusion.updatedAt >= run.startedAt
+        ? 'this Run already committed a conclusion'
+        : `the Point is now ${point.status}`;
+    const [lost, next] = action === 'commit'
+      ? ['conclusion', 'End your turn.'] : ['question', 'Write the question in your final reply and end your turn.'];
+    throw new WorkerConflictError(`The ${lost} was not saved: ${reason}. A Run can use commit or ask-human, once. ${next}`);
+  }
+  return { point, run };
+}
+
 function graphWorkerRun(store: TransactionalStore, goalId: string, req: http.IncomingMessage, body: GraphCaller): Run | null {
   const runId = readRunId(req, body.runId);
   if (!runId) {
@@ -1088,6 +1106,21 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
         }
         const result = await (deps.testSsh?.(remote) ?? testSshWorkspace(remote, { diagnoseReuse: true }));
         sendJson(res, 200, result);
+        return;
+      }
+
+      // GET /api/inbox
+      if (method === 'GET' && pathname === '/api/inbox') {
+        sendJson(res, 200, store.getInboxSummary(runner.getLiveRunIds()));
+        return;
+      }
+
+      // GET /api/runs/:runId
+      const runMatch = pathname.match(/^\/api\/runs\/([^/]+)$/);
+      if (runMatch && method === 'GET') {
+        const run = store.getRun(decodeURIComponent(runMatch[1]));
+        if (!run) return sendError(res, 404, 'Run not found');
+        sendJson(res, 200, { run });
         return;
       }
 
@@ -2199,11 +2232,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           const requestedRunId = requireRunId(req, body.runId);
           const now = new Date().toISOString();
           const committed = store.transaction(() => {
-            const point = store.getPoint(pointId);
-            // Only the currently executing run matching requestedRunId may commit; legacy or delayed commits are rejected.
-            if (!point || point.status !== 'running' || point.activeRunId !== requestedRunId) return null;
-            const run = store.getRun(requestedRunId);
-            if (!run || run.pointId !== pointId || run.status !== 'running') return null;
+            const { point, run } = requireRunningPoint(store, pointId, requestedRunId, 'commit');
             const updated = store.updatePointRuntime(pointId, runConclusionPatch(store, point, run, {
               summary,
               artifacts: Array.isArray(body.artifacts) ? body.artifacts.filter(Boolean) : [],
@@ -2216,7 +2245,6 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             );
             return { point: updated, staledPointIds, run };
           });
-          if (!committed) return sendError(res, 409, 'Active run is missing or no longer matches commit');
           const { point: updated, staledPointIds, run } = committed;
           publishGraphOp(run, { title: COMMIT_GRAPH_OP_TITLE, text: summary }, now);
           eventBus.publish({ type: 'graph.changed', goalId: existing.goalId, pointId });
@@ -2231,10 +2259,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           const requestedRunId = requireRunId(req, body.runId);
           const now = new Date().toISOString();
           const asked = store.transaction(() => {
-            const point = store.getPoint(pointId);
-            if (!point || point.status !== 'running' || point.activeRunId !== requestedRunId) return null;
-            const run = store.getRun(requestedRunId);
-            if (!run || run.pointId !== pointId || run.status !== 'running') return null;
+            const { run } = requireRunningPoint(store, pointId, requestedRunId, 'ask-human');
             const updated = store.updatePoint(pointId, {
               status: 'needs_human',
               pendingQuestion: {
@@ -2246,7 +2271,6 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             })!;
             return { point: updated, activeRun: run };
           });
-          if (!asked) return sendError(res, 409, 'Active run no longer matches ask-human');
           const { point: updated, activeRun } = asked;
           runner.scheduleAskHumanStop(pointId, activeRun.id);
           publishGraphOp(activeRun, { title: '发起人类拍板请求 (ask-human)', text: body.question.trim() }, now);

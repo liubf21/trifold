@@ -40,7 +40,7 @@ import { computeGraphLayout, projectTasks } from '../web/src/lib/layout.ts';
 import { dropItem, keptOps, restoreItem, withTempIds } from '../web/src/lib/plan-preview.ts';
 import {
   isRecentDone, RECENT_DONE_PREVIEW_LIMIT, RECENT_DONE_WINDOW_MS, selectGlobalInboxPoints, sortGlobalInboxSections,
-} from '../web/src/lib/global-inbox.ts';
+} from '../shared/global-inbox.ts';
 
 const conclusion: PointConclusion = {
   summary: 'Validated the data', artifacts: ['report.csv'], highlights: ['OK'],
@@ -173,7 +173,11 @@ test('CRUD round-trips structured data, hydrates snapshots and cascades deletion
   assert.deepEqual(snapshot.goal, goal);
   assert.deepEqual(snapshot.tasks, [updated]);
   assert.equal(snapshot.points.length, 2);
-  assert.deepEqual(snapshot.runsByPoint[a.id], [r2, finished]);
+  assert.deepEqual(
+    snapshot.runsByPoint[a.id],
+    [r2, finished].map(({ compiledPrompt: _, ...summary }) => summary),
+  );
+  assert.equal('compiledPrompt' in snapshot.runsByPoint[a.id][0], false);
   assert.deepEqual(snapshot.liveRunIds, [r2.id]);
   assert.deepEqual(store.listRunsForPoint(a.id), [r2, finished]);
   assert.deepEqual(snapshot.crossReads, [{ ...read, targetTitle: 'Renamed' }]);
@@ -528,6 +532,38 @@ test('resume keeps dependency snapshots but sends only new instructions for unch
   for (const token of [goal.description, b.prompt, a.id, conclusion.summary, 'SYNC DELTA', 'TRIFOLD_CLI']) {
     assert.ok(!plan.compiledPrompt.includes(token), token);
   }
+});
+
+test('resume omits Recovery when a successful run follows a failure', t => {
+  const { goal, task, point, store, run } = fixture(t);
+  const p = point('Analyze');
+  const current = store.updatePointRuntime(p.id, { nativeSessionId: 'self', sessionVersion: p.version })!;
+  const plan = planPointContext({
+    goal, task, point: current, mode: 'resume', allPoints: [current], edges: [], apiUrl: '', cliPath: '',
+    previousRuns: [
+      { ...run(p), status: 'failed', nativeSessionId: 'self', startedAt: '2026-01-01', error: 'CSV missing' },
+      { ...run(p), status: 'done', nativeSessionId: 'self', startedAt: '2026-01-02' },
+    ],
+  });
+  assert.equal(plan.sessionStrategy, 'resume_self');
+  assert.doesNotMatch(plan.compiledPrompt, /^Recovery:/m);
+});
+
+test('resume reports the latest interrupted run in Recovery instead of an older failure', t => {
+  const { goal, task, point, store, run } = fixture(t);
+  const p = point('Analyze');
+  const current = store.updatePointRuntime(p.id, { nativeSessionId: 'self', sessionVersion: p.version })!;
+  const interrupted = run(p);
+  const plan = planPointContext({
+    goal, task, point: current, mode: 'resume', allPoints: [current], edges: [], apiUrl: '', cliPath: '',
+    previousRuns: [
+      { ...run(p), status: 'failed', nativeSessionId: 'self', startedAt: '2026-01-01', error: 'CSV missing' },
+      { ...interrupted, status: 'interrupted', nativeSessionId: 'self', startedAt: '2026-01-02', error: 'Server restart' },
+    ],
+  });
+  assert.equal(plan.sessionStrategy, 'resume_self');
+  assert.ok(plan.compiledPrompt.includes(`Recovery: run ${interrupted.id} interrupted (Server restart)`));
+  assert.doesNotMatch(plan.compiledPrompt, /CSV missing/);
 });
 
 test('resume compares direct inputs to the latest run of this session and replays all without a match', t => {
@@ -2035,7 +2071,7 @@ test('cross-goal move keeps Point identity and Run history, removes incident lin
   assert.deepEqual(store.listRunsForGoal(goalId), []);
   const history = before.runsByPoint[moving.id];
   assert.deepEqual(target.runsByPoint[moving.id], history.map(r => ({ ...r, goalId: targetGoalId })));
-  assert.throws(() => store.createRun({ ...history[0], goalId }), /foreign key/i);
+  assert.throws(() => store.createRun({ ...history[0], compiledPrompt: 'p', goalId }), /foreign key/i);
   assert.deepEqual(source.edges, before.edges.filter(e => e.toPointId !== moving.id && e.fromPointId !== moving.id));
   assert.deepEqual(source.crossReads, before.crossReads.filter(r => r.callerPointId === end.id));
   assert.deepEqual(target.edges, []);
@@ -3366,6 +3402,27 @@ test('a past run does not open a manual gate or let a PATCH claim a worker quest
   await request('DELETE', 'edges/' + store.listEdges(gate.goalId)[0].id);
   assert.equal((await request('POST', path + '/answer', { answer: 'Yes' })).point.status, 'done');
 });
+
+for (const order of [['commit', 'ask-human'], ['ask-human', 'commit']] as const) {
+  test(`same active Run explains conflict and preserves first action: ${order.join(' then ')}`, async t => {
+    const { store, point, run, request } = apiFixture(t);
+    const worker = point('Worker');
+    const { id: runId } = run(worker);
+    store.updatePointRuntime(worker.id, { status: 'running', activeRunId: runId });
+    const post = (action: typeof order[number], status: number) =>
+      request('POST', `points/${worker.id}/agent/${action}`,
+        action === 'commit' ? { runId, summary: 'Ready' } : { runId, question: 'Ship?' }, status);
+    await post(order[0], 200);
+    const saved = store.getPoint(worker.id)!;
+    assert.equal(saved.activeRunId, runId);
+    assert.equal(store.getRun(runId)?.status, 'running');
+    const { error } = await post(order[1], 409);
+    assert.equal(error, order[1] === 'ask-human'
+      ? 'The question was not saved: this Run already committed a conclusion. A Run can use commit or ask-human, once. Write the question in your final reply and end your turn.'
+      : 'The conclusion was not saved: this Run already asked a question. A Run can use commit or ask-human, once. End your turn.');
+    assert.deepEqual(store.getPoint(worker.id), saved);
+  });
+}
 
 test('an unanswered worker question survives the last input completing after restart', async t => {
   const { store, point, run, request } = apiFixture(t);
@@ -5182,6 +5239,124 @@ test('centralized model ID validation rejects invalid models across all 6 API en
   assert.equal(created.point.model, 'claude-sonnet-4-5');
   const cleared = await request('PATCH', `points/${created.point.id}`, { model: null }, 200) as { point: Point };
   assert.equal(cleared.point.model, null);
+});
+
+test('GET /api/goals/:id/graph omits compiledPrompt and GET /api/runs/:runId returns full run detail', async t => {
+  const { store, goalId, point, request } = apiFixture(t);
+  const p = point('Prompt check');
+  const fullPrompt = 'FULL COMPILED PROMPT BODY ' + 'x'.repeat(2048);
+  const created = store.createRun({
+    goalId, pointId: p.id, harness: 'codex', model: 'default', mode: 'fresh',
+    sessionStrategy: 'fresh', eventsPath: join(store.runsDir, 'r1.jsonl'), compiledPrompt: fullPrompt,
+  });
+
+  const graph = await request('GET', `goals/${goalId}/graph`);
+  const summary = graph.runsByPoint[p.id]?.[0];
+  assert.ok(summary);
+  assert.equal(summary.id, created.id);
+  assert.equal('compiledPrompt' in summary, false);
+
+  const detail = await request('GET', `runs/${created.id}`);
+  assert.equal(detail.run.id, created.id);
+  assert.equal(detail.run.compiledPrompt, fullPrompt);
+
+  await request('GET', 'runs/r_missing', {}, 404);
+});
+
+test('GET /api/inbox summarizes actionable and recent frontier items across unarchived goals in one read', async t => {
+  const { store, goalId, task, point, request } = apiFixture(t);
+  const now = Date.now();
+  const iso = (minutesAgo: number) => new Date(now - minutesAgo * 60_000).toISOString();
+
+  // Goal 1 (unarchived): active gate with upstream + downstream, future gate, failed point, superseded done, recent frontier done.
+  const upstream = point('Upstream done');
+  store.updatePoint(upstream.id, {
+    status: 'done',
+    conclusion: { summary: 'Done upstream', artifacts: [], highlights: [], updatedAt: iso(20), source: 'agent_commit' },
+  });
+  const dueGate = store.createPoint({
+    goalId, taskId: task.id, title: 'Due gate', prompt: 'Decide', harness: 'codex', dependsOn: [upstream.id],
+  }).point;
+  store.updatePoint(dueGate.id, {
+    status: 'needs_human',
+    pendingQuestion: { question: 'Approve?', options: ['Yes', 'No'], askedAt: iso(10) },
+  });
+  const downstream = store.createPoint({
+    goalId, taskId: task.id, title: 'After gate', prompt: 'Ship', harness: 'codex', dependsOn: [dueGate.id],
+  }).point;
+  const futureGate = store.createPoint({
+    goalId, taskId: task.id, title: 'Future gate', prompt: 'Later', harness: 'codex', dependsOn: [downstream.id],
+  }).point;
+  store.updatePoint(futureGate.id, {
+    status: 'needs_human',
+    pendingQuestion: { question: 'Later?', options: ['Ok'], askedAt: iso(9) },
+  });
+
+  const failedPoint = point('Failed task');
+  const failedRun = store.createRun({
+    goalId, pointId: failedPoint.id, harness: 'codex', model: 'default', mode: 'fresh',
+    eventsPath: join(store.runsDir, 'failed.jsonl'), compiledPrompt: 'HUGE PROMPT '.repeat(200),
+  });
+  store.updateRun(failedRun.id, { status: 'failed', error: 'Boom line 1\nline 2', endedAt: iso(5) });
+  store.updatePointRuntime(failedPoint.id, { status: 'failed', lastRunId: failedRun.id });
+
+  const frontierDone = point('Recent frontier');
+  store.updatePoint(frontierDone.id, {
+    status: 'done',
+    conclusion: { summary: 'Fresh summary', artifacts: [], highlights: [], updatedAt: iso(4), source: 'agent_commit' },
+  });
+
+  const oldDone = point('Old done');
+  store.updatePoint(oldDone.id, {
+    status: 'done',
+    conclusion: { summary: 'Old summary', artifacts: [], highlights: [], updatedAt: iso(180), source: 'agent_commit' },
+  });
+
+  // Goal 2 (archived): must be excluded from GET /api/inbox.
+  const archivedGoal = store.createGoal({ title: 'Archived goal', cwd: store.dataDir });
+  const archivedTask = store.createTask({ goalId: archivedGoal.id, title: 'Main' });
+  const archivedFailed = store.createPoint({
+    goalId: archivedGoal.id, taskId: archivedTask.id, title: 'Archived failed', prompt: 'p', harness: 'codex',
+  }).point;
+  store.updatePoint(archivedFailed.id, { status: 'failed' });
+  store.updateGoal(archivedGoal.id, { archived: true });
+
+  // Goal 3 (unarchived): single recent done point.
+  const secondGoal = store.createGoal({ title: 'Second active goal', cwd: store.dataDir });
+  const secondTask = store.createTask({ goalId: secondGoal.id, title: 'Main' });
+  const secondDone = store.createPoint({
+    goalId: secondGoal.id, taskId: secondTask.id, title: 'Second done', prompt: 'p', harness: 'codex',
+  }).point;
+  store.updatePoint(secondDone.id, {
+    status: 'done',
+    conclusion: { summary: 'Done in goal 2', artifacts: [], highlights: [], updatedAt: iso(2), source: 'agent_commit' },
+  });
+
+  const inbox = await request('GET', 'inbox');
+  const goalIds = inbox.goals.map((g: { goal: { id: string } }) => g.goal.id);
+  assert.equal(goalIds.includes(archivedGoal.id), false);
+  assert.equal(goalIds.includes(goalId), true);
+  assert.equal(goalIds.includes(secondGoal.id), true);
+
+  const g1 = inbox.goals.find((g: { goal: { id: string } }) => g.goal.id === goalId);
+  assert.deepEqual(
+    g1.items.map((item: { point: { status: string; title: string } }) => `${item.point.status}:${item.point.title}`),
+    ['needs_human:Due gate', 'failed:Failed task', 'done:Recent frontier'],
+  );
+  const gateItem = g1.items[0];
+  assert.ok(gateItem.point.questionId);
+  assert.deepEqual(gateItem.inputs.map((p: { id: string }) => p.id), [upstream.id]);
+  assert.equal(gateItem.downstreamCount, 2); // downstream + futureGate
+
+  const failedItem = g1.items[1];
+  assert.equal(failedItem.latestRun?.error, 'Boom line 1\nline 2');
+  assert.equal('compiledPrompt' in failedItem.latestRun, false);
+
+  const g2 = inbox.goals.find((g: { goal: { id: string } }) => g.goal.id === secondGoal.id);
+  assert.deepEqual(
+    g2.items.map((item: { point: { status: string; title: string } }) => `${item.point.status}:${item.point.title}`),
+    ['done:Second done'],
+  );
 });
 
 test('GET /api/native-sessions matches nativeSessionPoints across points, historical runs, path-derived cursor/dsh IDs, deduplication, and archived goals', async t => {
