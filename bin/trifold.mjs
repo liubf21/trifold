@@ -118,8 +118,8 @@ export const tools = [
   tool('restore_task', 'Restore an archived task in the current goal.', {
     taskId: string,
   }, ['taskId']),
-  tool('ask_human', 'Pause the calling point for a human decision.', { question: string, options: strings }, ['question']),
-  tool('commit', 'Commit a conclusion for the calling point.', {
+  tool('ask_human', 'Pause the calling point for a human decision, then end the turn. Do not combine with commit in one run.', { question: string, options: strings }, ['question']),
+  tool('commit', 'Commit a conclusion for the calling point. Do not combine with ask_human in one run.', {
     summary: string, artifacts: strings, highlights: strings,
   }, ['summary']),
 ];

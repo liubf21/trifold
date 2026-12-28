@@ -120,7 +120,7 @@ function freshToolHint(skillInstalled: boolean, upstreams: UpstreamContextItem[]
   if (skillInstalled) return canRead ? ['\nUse the trifold skill to read upstream sessions as needed.', bypass].filter(Boolean).join(' ') : '';
   return [
     '\nReply directly (stream_extract). Trifold CLI (node "$TRIFOLD_CLI"):',
-    "ask-human --question '...' [--options 'A|B'] for decisions;",
+    "ask-human --question '...' [--options 'A|B'] for blocking decisions (then stop, never combine with commit in one Run);",
     "optional commit --summary '...' [--artifacts 'a,b'] [--highlights 'h1|h2'] only for structured results.",
     canRead && 'read-session <upstream pointId> --level card|index|slice [--event-index N] [--query ...] [--max-chars N]',
     bypass,

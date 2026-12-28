@@ -3399,6 +3399,27 @@ test('a past run does not open a manual gate or let a PATCH claim a worker quest
   assert.equal((await request('POST', path + '/answer', { answer: 'Yes' })).point.status, 'done');
 });
 
+for (const order of [['commit', 'ask-human'], ['ask-human', 'commit']] as const) {
+  test(`same active Run explains conflict and preserves first action: ${order.join(' then ')}`, async t => {
+    const { store, point, run, request } = apiFixture(t);
+    const worker = point('Worker');
+    const { id: runId } = run(worker);
+    store.updatePointRuntime(worker.id, { status: 'running', activeRunId: runId });
+    const post = (action: typeof order[number], status: number) =>
+      request('POST', `points/${worker.id}/agent/${action}`,
+        action === 'commit' ? { runId, summary: 'Ready' } : { runId, question: 'Ship?' }, status);
+    await post(order[0], 200);
+    const saved = store.getPoint(worker.id)!;
+    assert.equal(saved.activeRunId, runId);
+    assert.equal(store.getRun(runId)?.status, 'running');
+    const { error } = await post(order[1], 409);
+    assert.equal(error, order[1] === 'ask-human'
+      ? 'The question was not saved: this Run already committed a conclusion. A Run can use commit or ask-human, once. Write the question in your final reply and end your turn.'
+      : 'The conclusion was not saved: this Run already asked a question. A Run can use commit or ask-human, once. End your turn.');
+    assert.deepEqual(store.getPoint(worker.id), saved);
+  });
+}
+
 test('an unanswered worker question survives the last input completing after restart', async t => {
   const { store, point, run, request } = apiFixture(t);
   const input = point('Input'), gate = point('Worker', input);
