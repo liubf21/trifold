@@ -4,6 +4,9 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { SQLInputValue, SQLOutputValue } from 'node:sqlite';
+import {
+  buildOutgoingAdjacency, directInputPoints, downstreamPointIds, selectGlobalInboxCandidates, selectGlobalInboxPoints,
+} from '../../../shared/global-inbox.ts';
 import type {
   CreateGoalInput, CreatePointInput, CreateRunInput, CreateTaskInput, MovePointInput, MovePointResult,
   MoveTaskInput, MoveTaskResult, StoreLike,
@@ -12,8 +15,8 @@ import type {
 import {
   agyModelEffort, AUTO_SPAWNS, CONCURRENCY, FRESH_REASONS, HARNESSES, isAutoSpawnLimit, isBulkEffort, isConcurrencyLimit, isHarness, isReasoningEffort, parseAutoSpawnLimit,
   parseConcurrencyLimit, PERMISSION_MODES, REASONING_EFFORTS, supportsSeparateEffort,
-  type BulkEffort, type CrossReadRecord, type Edge, type FreshReason, type Goal, type GoalGraphSnapshot, type GoalUsageLedger, type GoalUsageSummary,
-  type HarnessKind, type PermissionMode, type Point, type ReasoningEffort, type Run, type StaleCode, type Task, type TrifoldSettings, type UsageSummary,
+  type BulkEffort, type CrossReadRecord, type Edge, type FreshReason, type GlobalInboxResponse, type Goal, type GoalGraphSnapshot, type GoalInboxSummary, type GoalUsageLedger, type GoalUsageSummary,
+  type HarnessKind, type InboxItemSummary, type InboxRunSummary, type PermissionMode, type Point, type ReasoningEffort, type Run, type RunSummary, type StaleCode, type Task, type TrifoldSettings, type UsageSummary,
 } from '../../../shared/types.ts';
 import { InvalidRemoteConfigError, normalizeGoalRemote } from '../harnesses/ssh.ts';
 import { hasCompactionEvent, removeRunEvents } from './events.ts';
@@ -100,6 +103,7 @@ function hydrate<T>(row: Record<string, SQLOutputValue>): T {
 }
 
 const edgeFields = 'id, goal_id AS goalId, from_point_id AS fromPointId, to_point_id AS toPointId, created_at AS createdAt';
+const runSummaryFields = 'id, pointId, pointVersion, upstreamVersions, goalId, harness, model, effort, mode, sessionStrategy, freshReason, status, pid, nativeSessionId, nativeAnchorId, nativeSessionPath, eventsPath, answer, error, usage, startedAt, endedAt';
 
 const crossReadQuery = `
   SELECT cr.*, target.title AS targetTitle FROM cross_reads cr
@@ -1014,6 +1018,10 @@ export class TrifoldStore implements StoreLike {
     return this.all('SELECT * FROM runs WHERE goalId = ? ORDER BY startedAt DESC, rowid DESC', goalId);
   }
 
+  listRunSummariesForGoal(goalId: string): RunSummary[] {
+    return this.all(`SELECT ${runSummaryFields} FROM runs WHERE goalId = ? ORDER BY startedAt DESC, rowid DESC`, goalId);
+  }
+
   listImportedNativeSessionRefs(): ImportedNativeSessionRef[] {
     return this.db.prepare(`
       SELECT g.id AS goalId, g.title AS goalTitle, ref.harness, ref.nativeSessionId, ref.nativeSessionPath
@@ -1125,11 +1133,11 @@ export class TrifoldStore implements StoreLike {
       for (const p of points) {
         if (p.status === 'needs_human') p.questionId = questionId(p, goal, descriptions.get(p.taskId)!, edges, byId);
       }
-      const runsByPoint: Record<string, Run[]> = {};
+      const runsByPoint: Record<string, RunSummary[]> = {};
       for (const point of points) runsByPoint[point.id] = [];
       const live = new Set(liveRunIds);
       const active: string[] = [];
-      for (const run of this.listRunsForGoal(goalId)) {
+      for (const run of this.listRunSummariesForGoal(goalId)) {
         runsByPoint[run.pointId].push(run);
         if (live.has(run.id)) active.push(run.id);
       }
@@ -1137,6 +1145,129 @@ export class TrifoldStore implements StoreLike {
         goal, tasks, points, edges,
         runsByPoint, crossReads: this.listCrossReadsForGoal(goalId), liveRunIds: active,
       };
+    }, 'read');
+  }
+
+  getInboxSummary(liveRunIds: string[], nowMs = Date.now()): GlobalInboxResponse {
+    return this.transaction(() => {
+      const goals = this.all<Goal>(
+        'SELECT * FROM goals WHERE archived = 0 ORDER BY (pinned > 0) DESC, pinned ASC, updatedAt DESC, rowid DESC',
+      );
+      if (!goals.length) return { goals: [] };
+
+      const tasksByGoal = new Map<string, Task[]>();
+      const pointsByGoal = new Map<string, Point[]>();
+      const edgesByGoal = new Map<string, Edge[]>();
+      for (const goal of goals) {
+        tasksByGoal.set(goal.id, []);
+        pointsByGoal.set(goal.id, []);
+        edgesByGoal.set(goal.id, []);
+      }
+
+      for (const task of this.all<Task>(
+        'SELECT t.* FROM tasks t JOIN goals g ON g.id = t.goalId WHERE g.archived = 0 ORDER BY t.position, t.rowid',
+      )) {
+        tasksByGoal.get(task.goalId)?.push(task);
+      }
+      for (const point of this.all<Point>(
+        'SELECT p.* FROM points p JOIN goals g ON g.id = p.goalId WHERE g.archived = 0 ORDER BY p.rowid',
+      )) {
+        pointsByGoal.get(point.goalId)?.push(point);
+      }
+      for (const edge of this.all<Edge>(`
+        SELECT e.id, e.goal_id AS goalId, e.from_point_id AS fromPointId, e.to_point_id AS toPointId, e.created_at AS createdAt
+        FROM edges e JOIN goals g ON g.id = e.goal_id WHERE g.archived = 0 ORDER BY e.rowid
+      `)) {
+        edgesByGoal.get(edge.goalId)?.push(edge);
+      }
+
+      const live = new Set(liveRunIds);
+      const runLookupPointIds: string[] = [];
+      for (const goal of goals) {
+        const candidates = selectGlobalInboxCandidates({
+          points: pointsByGoal.get(goal.id)!,
+          tasks: tasksByGoal.get(goal.id)!,
+          edges: edgesByGoal.get(goal.id)!,
+        });
+        for (const point of candidates) {
+          if (point.status === 'failed' || point.status === 'done') {
+            runLookupPointIds.push(point.id);
+          }
+        }
+      }
+
+      type ProjectedInboxRun = InboxRunSummary & {
+        pointId: string;
+        model: string;
+        sessionStrategy: Run['sessionStrategy'];
+      };
+      const runsByPoint: Record<string, ProjectedInboxRun[]> = {};
+      for (let i = 0; i < runLookupPointIds.length; i += 500) {
+        const chunk = runLookupPointIds.slice(i, i + 500);
+        const placeholders = chunk.map(() => '?').join(', ');
+        const rows = this.all<ProjectedInboxRun>(
+          `SELECT id, pointId, status, model, sessionStrategy, error, startedAt, endedAt
+           FROM runs WHERE pointId IN (${placeholders}) ORDER BY startedAt DESC, rowid DESC`,
+          ...chunk,
+        );
+        for (const run of rows) {
+          const list = runsByPoint[run.pointId];
+          if (!list) {
+            runsByPoint[run.pointId] = [run];
+          } else if (run.status === 'done' && !list.some(r => r.status === 'done')) {
+            list.push(run);
+          }
+        }
+      }
+
+      const result: GoalInboxSummary[] = [];
+      for (const goal of goals) {
+        const tasks = tasksByGoal.get(goal.id)!;
+        const points = pointsByGoal.get(goal.id)!;
+        const edges = edgesByGoal.get(goal.id)!;
+        const entries = selectGlobalInboxPoints({ points, tasks, edges, runsByPoint }, nowMs);
+        const tasksById = new Map(tasks.map(t => [t.id, t]));
+        const pointsById = new Map(points.map(p => [p.id, p]));
+        let adj: Map<string, string[]> | null = null;
+
+        const items: InboxItemSummary[] = [];
+        for (const { point, doneAt } of entries) {
+          const task = tasksById.get(point.taskId);
+          if (!task) continue;
+
+          let inputs: Point[] | undefined;
+          let downstreamCount: number | undefined;
+          if (point.status === 'needs_human') {
+            point.questionId = questionId(point, goal, task.description, edges, pointsById);
+            inputs = directInputPoints(point.id, edges, pointsById);
+            adj ??= buildOutgoingAdjacency(edges);
+            downstreamCount = downstreamPointIds(point.id, edges, adj).size;
+          }
+
+          const latest = point.status === 'failed' ? runsByPoint[point.id]?.[0] : undefined;
+          const latestRun: InboxRunSummary | null = latest ? {
+            id: latest.id,
+            status: latest.status,
+            error: latest.error,
+            startedAt: latest.startedAt,
+            endedAt: latest.endedAt,
+          } : null;
+
+          items.push({
+            point,
+            task,
+            live: Boolean(point.activeRunId && live.has(point.activeRunId)),
+            doneAt,
+            latestRun,
+            ...(inputs !== undefined && { inputs }),
+            ...(downstreamCount !== undefined && { downstreamCount }),
+          });
+        }
+
+        result.push({ goal, items });
+      }
+
+      return { goals: result };
     }, 'read');
   }
 }

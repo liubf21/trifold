@@ -1,8 +1,8 @@
-import type { Edge, Point, Run } from './types.ts';
+import type { Edge, Point, RunSummary } from './types.ts';
 
 // Shutdown is not a user stop. Only the latter rules out automatic dispatch.
 export const SHUT_DOWN = 'Trifold shut down before completion';
-export function stoppedByPerson(run: Run | undefined): boolean {
+export function stoppedByPerson(run: RunSummary | undefined): boolean {
   return run?.status === 'stopped' && run.error !== SHUT_DOWN;
 }
 
