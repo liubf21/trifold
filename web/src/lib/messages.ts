@@ -860,7 +860,6 @@ export const english = {
   '置顶': 'Pin',
   '取消置顶': 'Unpin',
   '远端 SSH 目标': 'Remote SSH goal',
-  '已置顶': 'Pinned',
   'SSH 目标': 'SSH target',
   'SSH 目标 (alias 或 user@host)': 'SSH target (alias or user@host)',
   '+ 手动输入…': '+ Enter manually…',
