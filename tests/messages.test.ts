@@ -53,7 +53,7 @@ test('fresh session reason labels exist in English dictionary', () => {
     '会话冲突',
     '执行器不支持分叉',
     '不支持中间锚点分叉',
-    '上游位于共享会话中间锚点，当前执行器不支持从历史锚点热分叉，已安全降级为洁净新会话。',
+    '上游位于共享会话历史回合，当前执行器不支持从历史锚点分叉，已安全降级为洁净新会话。',
     '原因未记录',
   ]) {
     assert.ok(dict[key], `missing English translation for ${key}`);
@@ -75,14 +75,16 @@ test('chained import and anchor fork labels exist in English dictionary', () => 
     '确认追加（{0} 条会话 + {1} 个待办）',
     '确认创建 {0} 个 Goal（{1} 条会话）',
     '确认追加（{0} 条会话）',
-    '锚点热分叉',
-    '下次重跑预编译',
+    '即将运行上下文',
+    '若再次运行',
     '本次运行实际输入',
+    '从上游历史锚点切出',
     '本节点上次已写入该会话，按自动模式重跑将从上游历史锚点切出干净分支。',
     '原会话后续回合可能已改动工作区文件，运行时将自动注入工作区核对提示（[BRANCH NOTICE]）。',
   ]) {
     assert.ok(dict[key], `missing English translation for ${key}`);
   }
+  assert.equal('锚点热分叉' in dict, false);
 });
 
 test('move task labels exist in English dictionary', () => {

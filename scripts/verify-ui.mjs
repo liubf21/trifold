@@ -2005,7 +2005,7 @@ function createPageChecks(fixture, width, height) {
       await click(actions, '重跑');
       await audit('live rerun', () => !!find(actions + ':enabled', '停止') &&
         !!find('.tf-context-head', '本次运行实际输入') &&
-        !find('.tf-context-head', '下次重跑预编译') && !find('.tf-context-head', '下次运行预编译'));
+        !find('.tf-context-head', '若再次运行') && !find('.tf-context-head', '即将运行上下文'));
       phase = 'committed';
       await refresh();
       await audit('committed before exit', () => !!find('.tf-node-card[data-status="done"]', fixture.session.title));
@@ -5414,19 +5414,25 @@ function createPageChecks(fixture, width, height) {
         after.goal.description === before.goal.description && after.goal.cwd === before.goal.cwd,
         'unexpected recovered session, duplicate edge, follow-up, task or goal metadata');
       await click('.tf-node-card', 'Refine alpha design');
-      await audit('anchor fork preview', () => {
+      await audit('rerun preview collapsed on done point', () => {
         const heads = all('.tf-context-head').map(el => el.textContent ?? '');
+        const toggle = $('.tf-context-toggle');
         return heads.length >= 2 && heads[0].includes('Last run input') &&
-          heads[1].includes('Next rerun preview') && heads[1].includes('Anchor fork') &&
-          !!find('.tf-context-anchor', 'design-start') &&
-          !!find('.tf-context-anchor', 'already wrote to that session') &&
-          !!find('.tf-context-anchor', '[BRANCH NOTICE]');
+          heads[1].includes('If rerun') && heads[1].includes('Fork') &&
+          toggle?.getAttribute('aria-expanded') === 'false' && !$('.tf-context-anchor');
       });
+      await click('.tf-context-toggle', 'If rerun');
+      await audit('anchor fork preview expanded', () =>
+        $('.tf-context-toggle')?.getAttribute('aria-expanded') === 'true' &&
+        !!find('.tf-context-anchor', 'design-start') &&
+        !!find('.tf-context-anchor', 'already wrote to that session') &&
+        !!find('.tf-context-anchor', '[BRANCH NOTICE]'));
       choose('.tf-language', 'zh-CN');
-      await audit('锚点热分叉', () => {
+      await audit('分叉继承与历史锚点提示', () => {
         const heads = all('.tf-context-head').map(el => el.textContent ?? '');
         return heads.length >= 2 && heads[0].includes('上次运行实际输入') &&
-          heads[1].includes('下次重跑预编译') && heads[1].includes('锚点热分叉');
+          heads[1].includes('若再次运行') && heads[1].includes('分叉继承') &&
+          !!find('.tf-context-anchor', '从上游历史锚点切出');
       });
       await closeDrawer();
     } finally {

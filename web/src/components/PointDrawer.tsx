@@ -329,6 +329,7 @@ export function PointDrawer({
 
   // Context composition & KV-cache inheritance preview
   const [nextMode, setNextMode] = useState<PointContextPlan['requestedMode'] | null>(null);
+  const [rerunPreviewOpen, setRerunPreviewOpen] = useState<boolean | null>(null);
   const runContextMode = nextMode === 'resume' && !point.nativeSessionId ? 'auto' : nextMode ?? 'auto';
   const [preview, setPreview] = useState<PointContextPlan | null>(null);
   const contextPlan = !live && preview?.pointId === point.id && preview.requestedMode === runContextMode &&
@@ -336,6 +337,7 @@ export function PointDrawer({
 
   useLayoutEffect(() => {
     setNextMode(null);
+    setRerunPreviewOpen(null);
   }, [point.id, latestRun?.id]);
 
   useEffect(() => {
@@ -1122,7 +1124,10 @@ export function PointDrawer({
                     title={tr('仅影响下次手动运行')}
                     value={runContextMode}
                     disabled={gated || actionBusy !== null || savingPrompt}
-                    onChange={(e) => setNextMode(e.target.value as PointContextPlan['requestedMode'])}
+                    onChange={(e) => {
+                      setNextMode(e.target.value as PointContextPlan['requestedMode']);
+                      setRerunPreviewOpen(null);
+                    }}
                   >
                     <option value="auto">{tr('自动')}</option>
                     <option value="fresh">{tr('洁净新建')}</option>
@@ -1162,88 +1167,116 @@ export function PointDrawer({
               })()}
 
               {contextPlan && (() => {
-                const previewLabel = latestRun ? tr('下次重跑预编译') : tr('下次运行预编译');
+                const collapsibleRerun = Boolean(latestRun);
+                const previewLabel = collapsibleRerun ? tr('若再次运行') : tr('即将运行上下文');
+                const strategyLabel = tr(SESSION_STRATEGY_LABEL[contextPlan.sessionStrategy]);
+                const rerunExpanded = !collapsibleRerun
+                  ? true
+                  : (rerunPreviewOpen ?? (
+                      point.status !== 'done' ||
+                      nextMode !== null ||
+                      promptDirty ||
+                      contextPlan.hasSelfSyncDelta
+                    ));
                 const rerunFromOwnAppend = Boolean(
                   contextPlan.inheritNativeAnchorId &&
                   latestRun?.nativeSessionId &&
                   latestRun.nativeSessionId === contextPlan.inheritNativeSessionId,
                 );
                 return (
-                  <div className="tf-context" role="group" aria-label={previewLabel}>
-                    <div className="tf-context-head">
-                      <span>{previewLabel}</span>
-                      <strong>
-                        {contextPlan.sessionStrategy === 'fork_upstream' && contextPlan.inheritNativeAnchorId
-                          ? tr('锚点热分叉')
-                          : tr(SESSION_STRATEGY_LABEL[contextPlan.sessionStrategy])}
-                      </strong>
-                    </div>
-                    {contextPlan.inheritNativeAnchorId && (
-                      <div className="tf-context-anchor" role="note">
-                        <p className="tf-context-reason" data-tone="accent">
-                          <strong>{tr('尝试从上游历史锚点分叉')}</strong>
-                          {' · '}
-                          <span className="tf-mono" title={contextPlan.inheritNativeAnchorId}>
-                            {contextPlan.inheritNativeAnchorId.slice(0, 12)}
-                          </span>
-                        </p>
-                        {rerunFromOwnAppend && (
-                          <p className="tf-context-reason">
-                            {tr('本节点上次已写入该会话，按自动模式重跑将从上游历史锚点切出干净分支。')}
-                          </p>
-                        )}
-                        <p className="tf-context-reason">
-                          {tr('原会话后续回合可能已改动工作区文件，运行时将自动注入工作区核对提示（[BRANCH NOTICE]）。')}
-                        </p>
+                  <div
+                    className="tf-context"
+                    data-collapsed={collapsibleRerun && !rerunExpanded ? 'true' : undefined}
+                    role="group"
+                    aria-label={previewLabel}
+                  >
+                    {collapsibleRerun ? (
+                      <button
+                        type="button"
+                        className="tf-context-head tf-context-toggle"
+                        aria-expanded={rerunExpanded}
+                        onClick={() => setRerunPreviewOpen(!rerunExpanded)}
+                      >
+                        <span className="tf-context-toggle-label">
+                          <ChevronRight size={14} aria-hidden="true" />
+                          {previewLabel}
+                        </span>
+                        <strong>{strategyLabel}</strong>
+                      </button>
+                    ) : (
+                      <div className="tf-context-head">
+                        <span>{previewLabel}</span>
+                        <strong>{strategyLabel}</strong>
                       </div>
                     )}
-                    {/* Each input below gives its own reason, and a clean session needs none. */}
-                    {!contextPlan.upstreams.length && contextPlan.sessionStrategy !== 'fresh' && (
-                      <p className="tf-context-reason">{diagnostic(contextPlan.strategySummary)}</p>
+                    {rerunExpanded && (
+                      <>
+                        {contextPlan.inheritNativeAnchorId && (
+                          <div className="tf-context-anchor" role="note">
+                            <p className="tf-context-reason" data-tone="accent">
+                              <strong>{tr('从上游历史锚点切出')}</strong>
+                              {' · '}
+                              <span className="tf-mono" title={contextPlan.inheritNativeAnchorId}>
+                                {contextPlan.inheritNativeAnchorId.slice(0, 12)}
+                              </span>
+                            </p>
+                            {rerunFromOwnAppend && (
+                              <p className="tf-context-reason">
+                                {tr('本节点上次已写入该会话，按自动模式重跑将从上游历史锚点切出干净分支。')}
+                              </p>
+                            )}
+                            <p className="tf-context-reason">
+                              {tr('原会话后续回合可能已改动工作区文件，运行时将自动注入工作区核对提示（[BRANCH NOTICE]）。')}
+                            </p>
+                          </div>
+                        )}
+                        {/* Each input below gives its own reason, and a clean session needs none. */}
+                        {!contextPlan.upstreams.length && contextPlan.sessionStrategy !== 'fresh' && (
+                          <p className="tf-context-reason">{diagnostic(contextPlan.strategySummary)}</p>
+                        )}
+                        {contextPlan.fallbackReason && (
+                          <p className="tf-context-reason" data-tone="warning">
+                            <strong>
+                              {tr('下次降级为洁净新会话')}
+                              {contextPlan.freshReason === 'anchor_fork_unsupported' && ` · ${tr(FRESH_REASON_LABEL.anchor_fork_unsupported)}`}
+                            </strong>{' '}
+                            {diagnostic(contextPlan.fallbackReason)}{tr('。将重新注入目标和任务要求，使用上游 L0 卡片并按需跨读。')}
+                          </p>
+                        )}
+                        {contextPlan.hasSelfSyncDelta && (
+                          <p className="tf-context-reason" data-tone="accent">{tr('下次将注入人工修订增量（Sync Delta）')} {tr('· 当前探索点')}</p>
+                        )}
+                        {contextPlan.upstreams.length > 0 && (
+                          <ul className="tf-context-list">
+                            {contextPlan.upstreams.map((up) => {
+                              const title = pointsById.get(up.pointId)?.title ?? up.title;
+                              return (
+                                <li key={up.pointId}>
+                                  <div>
+                                    <button type="button" className="tf-clamp-1" title={tr('跳转到 {0}', title)}
+                                      onClick={() => onNavigatePoint(up.pointId, 'overview', true)}>
+                                      {title}
+                                    </button>
+                                    <span>
+                                      {up.delivery === 'inherited_prefix'
+                                        ? strategyLabel
+                                        : up.delivery === 'inline_text' ? tr('直接内联文本') : tr('摘要 + 按需跨读')}
+                                    </span>
+                                  </div>
+                                  <p className="tf-context-reason">{diagnostic(up.reason)}</p>
+                                  {up.hasSyncDelta && (
+                                    <p className="tf-context-reason" data-tone="accent">
+                                      Sync Delta · {up.syncDeltaReason ? diagnostic(up.syncDeltaReason) : tr('已同步上游修订')}
+                                    </p>
+                                  )}
+                                </li>
+                              );
+                            })}
+                          </ul>
+                        )}
+                        <PromptText key={`next-${point.id}-${latestRun?.id}`} label={tr('查看将要发送的 Prompt')} text={contextPlan.compiledPrompt} />
+                      </>
                     )}
-                    {contextPlan.fallbackReason && (
-                      <p className="tf-context-reason" data-tone="warning">
-                        <strong>
-                          {tr('下次降级为洁净新会话')}
-                          {contextPlan.freshReason === 'anchor_fork_unsupported' && ` · ${tr(FRESH_REASON_LABEL.anchor_fork_unsupported)}`}
-                        </strong>{' '}
-                        {diagnostic(contextPlan.fallbackReason)}{tr('。将重新注入目标和任务要求，使用上游 L0 卡片并按需跨读。')}
-                      </p>
-                    )}
-                    {contextPlan.hasSelfSyncDelta && (
-                      <p className="tf-context-reason" data-tone="accent">{tr('下次将注入人工修订增量（Sync Delta）')} {tr('· 当前探索点')}</p>
-                    )}
-                    {contextPlan.upstreams.length > 0 && (
-                      <ul className="tf-context-list">
-                        {contextPlan.upstreams.map((up) => {
-                          const title = pointsById.get(up.pointId)?.title ?? up.title;
-                          return (
-                            <li key={up.pointId}>
-                              <div>
-                                <button type="button" className="tf-clamp-1" title={tr('跳转到 {0}', title)}
-                                  onClick={() => onNavigatePoint(up.pointId, 'overview', true)}>
-                                  {title}
-                                </button>
-                                <span>
-                                  {up.delivery === 'inherited_prefix'
-                                    ? (contextPlan.sessionStrategy === 'fork_upstream' && contextPlan.inheritNativeAnchorId
-                                      ? tr('锚点热分叉')
-                                      : tr(SESSION_STRATEGY_LABEL[contextPlan.sessionStrategy]))
-                                    : up.delivery === 'inline_text' ? tr('直接内联文本') : tr('摘要 + 按需跨读')}
-                                </span>
-                              </div>
-                              <p className="tf-context-reason">{diagnostic(up.reason)}</p>
-                              {up.hasSyncDelta && (
-                                <p className="tf-context-reason" data-tone="accent">
-                                  Sync Delta · {up.syncDeltaReason ? diagnostic(up.syncDeltaReason) : tr('已同步上游修订')}
-                                </p>
-                              )}
-                            </li>
-                          );
-                        })}
-                      </ul>
-                    )}
-                    <PromptText key={`next-${point.id}-${latestRun?.id}`} label={tr('查看将要发送的 Prompt')} text={contextPlan.compiledPrompt} />
                   </div>
                 );
               })()}
