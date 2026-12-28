@@ -21,8 +21,8 @@ import { onLines } from '../core/lines.ts';
 import { buildDeterministicOrganizePlan, buildOrganizePrompt, validateOrganizePlan } from '../core/session-organizer.ts';
 import { ensureActiveTask, TargetGoalNotFoundError } from '../core/store.ts';
 import {
-  ACP_CLIENT_INFO, cachedAgyAcpForkSupport, cachedClaudeResumeAtSupport, cachedCodexAppServerForkSupport,
-  checkAgyAcpFork, checkClaudeResumeAtSupport, checkCodexAppServerFork, claudeSandboxError, createCursorConfig, CURSOR_RUN_PID, cursorCliError,
+  ACP_CLIENT_INFO, cachedAgyAcpAnchorForkSupport, cachedAgyAcpForkSupport, cachedClaudeResumeAtSupport, cachedCodexAppServerForkSupport,
+  checkAgyAcpAnchorForkSupport, checkAgyAcpFork, checkClaudeResumeAtSupport, checkCodexAppServerFork, claudeSandboxError, createCursorConfig, CURSOR_RUN_PID, cursorCliError,
   cursorSandboxError,
   detectHarnesses, dshVersionError, harnessCommand, hasAgyAcpForkCapability, lastHarnessModels, launchModel, prepareHarness,
   resolveHarnessBin, sweepCursorConfigs,
@@ -35,7 +35,7 @@ import {
 import {
   addDshUsage, compactionEvent, cutShortUsage, extractJsonFromText, extractUsageFromEvents, hasClaudeMainThreadMessage,
   isTransientFailure, parseAgyStreamLine, parseClaudeStreamLine, parseCodexStreamLine, parseCursorStreamLine,
-  parseDshStreamLine, parseNativeSessionTurns, readAgyTranscriptUsage, readCodexCumulativeUsage,
+  parseDshStreamLine, parseNativeSessionTurns, readAgyForkBaseline, readAgyLastCompletedAnchor, readAgyTranscriptUsage, readCodexCumulativeUsage,
   readCodexForkBaseline, readCodexLastCompletedTurnId, readCodexRolloutUsage, RUN_TIMED_OUT, sessionPrefix, splitNativeEventsIntoTurns,
   type ParsedNativeTurn, type CumulativeTokenCounts, type SessionPrefix,
 } from './parsers.ts';
@@ -55,12 +55,14 @@ export function preparePointAnchorFork(store: TransactionalStore, point: Point, 
 function prepareAnchorFork(harness: HarnessKind, hasAnchor: () => boolean) {
   if (harness === 'codex' && cachedCodexAppServerForkSupport() === null && hasAnchor()) return checkCodexAppServerFork();
   if (harness === 'claude' && cachedClaudeResumeAtSupport() === null && hasAnchor()) return checkClaudeResumeAtSupport();
+  if (harness === 'agy' && cachedAgyAcpAnchorForkSupport() === null && hasAnchor()) return checkAgyAcpAnchorForkSupport();
 }
 
 export function anchorForkSupport(harness: HarnessKind) {
   return {
     codexAnchorForkSupported: harness === 'codex' && cachedCodexAppServerForkSupport() === true,
     claudeAnchorForkSupported: harness === 'claude' && cachedClaudeResumeAtSupport() === true,
+    agyAnchorForkSupported: harness === 'agy' && cachedAgyAcpAnchorForkSupport() === true,
   };
 }
 
@@ -103,7 +105,7 @@ type Invocation = {
   /** Null: not known, so the CLI is left to its own. */
   model: string | null; effort: ReasoningEffort | null;
   cwd: string; prompt: string; resumeId?: string; forkId?: string; forkAnchorId?: string;
-  onCodexFork?: (baseline: CumulativeTokenCounts, path: string) => void;
+  onAnchoredFork?: (baseline: CumulativeTokenCounts, path: string) => void;
   env?: NodeJS.ProcessEnv; planning?: { timeoutMs: number }; timeoutMs?: number;
   stopped?: () => boolean;
   onSpawn?: (child: ChildProcess) => void;
@@ -180,21 +182,30 @@ function forkCodexSessionAt(bin: string, args: Invocation, env: NodeJS.ProcessEn
     flags: ['app-server', '--stdio'], name: 'Codex app-server', method: 'thread/fork',
     initialize: { clientInfo: ACP_CLIENT_INFO, capabilities: {} },
     params: { threadId, lastTurnId, excludeTurns: true },
+    requireCleanExit: true,
   });
 }
 
 // AGY print mode has no fork flag. Only the short-lived ACP client performs the fork.
-function forkAgySession(bin: string, args: Invocation, env: NodeJS.ProcessEnv, sessionId: string) {
+function forkAgySession(bin: string, args: Invocation, env: NodeJS.ProcessEnv, sessionId: string, anchorId?: string) {
   return forkSession(bin, args, env, sessionId, {
     flags: ['acp'], name: 'AGY ACP', method: 'session/fork',
     initialize: { protocolVersion: 1, clientCapabilities: {}, clientInfo: ACP_CLIENT_INFO },
-    params: { sessionId, mcpServers: [] },
+    params: {
+      sessionId,
+      mcpServers: [],
+      ...(anchorId ? { _meta: { jetbrains: { air: { fork: { messageId: anchorId } } } } } : {}),
+    },
+    requireCleanExit: Boolean(anchorId),
   });
 }
 
 async function forkSession(
   bin: string, args: Invocation, env: NodeJS.ProcessEnv, sourceSessionId: string,
-  rpc: { flags: string[]; name: string; method: 'thread/fork' | 'session/fork'; initialize: object; params: object },
+  rpc: {
+    flags: string[]; name: string; method: 'thread/fork' | 'session/fork';
+    initialize: object; params: object; requireCleanExit?: boolean;
+  },
 ): Promise<string> {
   const label = rpc.name + ' ' + rpc.method;
   const codex = rpc.method === 'thread/fork';
@@ -299,7 +310,7 @@ async function forkSession(
     terminate(child, 'SIGKILL');
   }
   if (args.stopped?.()) throw new Error('Stopped before launch');
-  if (codex && exitCode !== 0) throw new Error(label + ' did not exit cleanly');
+  if (rpc.requireCleanExit && exitCode !== 0) throw new Error(label + ' did not exit cleanly');
   return forkedId;
 }
 
@@ -932,7 +943,7 @@ async function execute(
     const path = findCodexSessionFile(forkedId);
     if (!path || codexRolloutId(path) !== forkedId) throw new Error('Missing or mismatched Codex fork rollout');
     const baseline = readCodexForkBaseline(path, forkedId, args.forkAnchorId, findCodexSessionFile);
-    args.onCodexFork?.(baseline, path);
+    args.onAnchoredFork?.(baseline, path);
     args.onSession?.(forkedId);
     launchArgs = { ...args, resumeId: forkedId, forkId: undefined };
   } else if (args.forkId && args.forkAnchorId && harness === 'claude') {
@@ -941,7 +952,14 @@ async function execute(
       throw new Error('Claude fork anchor is not a completed main-thread message');
     }
   } else if (harness === 'agy' && args.forkId) {
-    const forkedId = await forkAgySession(bin, args, env, args.forkId);
+    const forkedId = await forkAgySession(bin, args, env, args.forkId, args.forkAnchorId);
+    if (args.forkAnchorId) {
+      const path = findAgySessionFile(forkedId);
+      if (!path || !path.endsWith('.jsonl')) throw new Error('Missing or unreadable AGY fork transcript');
+      const baseline = readAgyForkBaseline(path, args.forkAnchorId);
+      args.onAnchoredFork?.(baseline, path);
+      args.onSession?.(forkedId);
+    }
     launchArgs = { ...args, resumeId: forkedId, forkId: undefined };
   }
   let cursorConfig: string | undefined;
@@ -1279,11 +1297,13 @@ export class HarnessRunner implements HarnessRunnerLike {
     if (goal.remote && goal.cwd === join(store.dataDir, 'remote-workspaces', goal.id)) {
       mkdirSync(goal.cwd, { recursive: true });
     }
+    const settings = store.getSettings();
     const compilePlan = (target: Point) => planPointContext({
       goal, task, point: target, allPoints: store.listPoints(goalId), edges: store.listEdges(goalId),
       previousRuns: store.listRunsForPoint(pointId), apiUrl, cliPath, harness, mode, inheritFromPointId, inheritStrategy, extraInstruction,
       ...anchorForkSupport(harness),
       agyForkSupported: harness === 'agy' ? (agyForkSupported ?? cachedAgyAcpForkSupport()) : null,
+      permissionMode: settings.permissionMode,
       autoResumeOf,
     });
     const preview = compilePlan(current);
@@ -1308,7 +1328,6 @@ export class HarnessRunner implements HarnessRunnerLike {
     }
     const decision = applyAnswer?.();
     const point = decision?.point ?? current;
-    const settings = store.getSettings();
     const { model, effort } = resolveModelChoice(harness, lastHarnessModels(harness), settings, point, args);
     const plan = applyAnswer ? compilePlan(point) : preview;
     const { compiledPrompt, sessionStrategy, inheritNativeSessionId: inheritedId } = plan;
@@ -1316,7 +1335,7 @@ export class HarnessRunner implements HarnessRunnerLike {
     const resumeId = sessionStrategy === 'fork_upstream' ? null : inheritedId;
     const forkAnchorId = plan.inheritNativeAnchorId ?? undefined;
     // For an anchored fork the source also contains excluded turns. Snapshot
-    // only the new rollout, after app-server exits and before exec resumes it.
+    // only the new rollout/transcript, after RPC fork exits and before the worker resumes it.
     const baselinePath = (harness === 'codex' || harness === 'agy') && inheritedId && !forkAnchorId
       ? nativeFile(harness, inheritedId) : null;
     let baseline = baselinePath
@@ -1325,7 +1344,7 @@ export class HarnessRunner implements HarnessRunnerLike {
         : readAgyTranscriptUsage(baselinePath)?.cumulative ?? null
       : null;
     let before = baselinePath ? sessionPrefix(baselinePath) : undefined;
-    const priorAnchor = harness === 'codex' && inheritedId
+    const priorAnchor = (harness === 'codex' || harness === 'agy') && inheritedId
       ? (plan.inheritFromPointId ? store.getPoint(plan.inheritFromPointId)?.nativeAnchorId : point.nativeAnchorId)
       : null;
     const persistedMode: 'fresh' | 'resume' = inheritedId ? 'resume' : 'fresh';
@@ -1377,7 +1396,7 @@ export class HarnessRunner implements HarnessRunnerLike {
       harness, model, effort, settings, dataDir: store.dataDir, prompt: expandAttachments(compiledPrompt, join(store.dataDir, 'attachments'), !!goal.remote),
       resumeId: resumeId ?? undefined,
       forkId: forkId ?? undefined, forkAnchorId,
-      onCodexFork: (counts, path) => { baseline = counts; before = sessionPrefix(path); },
+      onAnchoredFork: (counts, path) => { baseline = counts; before = sessionPrefix(path); },
       cwd: goal.cwd,
       // Nobody watches an unattended Goal, so a hung worker must not hold it forever. Other Goals keep no limit.
       timeoutMs: goal.autoAdvance ? runTimeoutMs() : undefined,
@@ -1479,6 +1498,14 @@ export class HarnessRunner implements HarnessRunnerLike {
             if (completed !== priorAnchor) anchor = completed;
           } catch (error) {
             console.warn('Cannot read completed Codex turn for run', run.id, error);
+          }
+        }
+        if (run.harness === 'agy' && !result.unconfirmed && path?.endsWith('.jsonl')) {
+          try {
+            const completed = readAgyLastCompletedAnchor(path);
+            if (completed !== priorAnchor) anchor = completed;
+          } catch (error) {
+            console.warn('Cannot read completed AGY step anchor for run', run.id, error);
           }
         }
       }

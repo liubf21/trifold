@@ -491,6 +491,36 @@ test('skill discovery checks only the three supported files under the supplied h
   assert.equal(installed(), false);
   assert.equal(isTrifoldSkillInstalled(cwd, home, 'claude'), true);
   assert.equal(isTrifoldSkillInstalled(cwd, null, 'claude'), false);
+
+  for (const agyRoot of [
+    join(home, '.gemini', 'config'),
+    join(home, '.gemini', 'antigravity-cli'),
+    join(cwd, '.gemini'),
+  ]) {
+    const dir = join(agyRoot, 'skills', 'trifold');
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, 'SKILL.md');
+    appendFileSync(file, '# Trifold');
+    assert.equal(isTrifoldSkillInstalled(cwd, home, 'agy'), true, agyRoot);
+    assert.equal(installed(), false, agyRoot);
+    rmSync(file);
+    assert.equal(isTrifoldSkillInstalled(cwd, home, 'agy'), false, agyRoot);
+  }
+});
+
+test('AGY BypassSandbox hint is emitted in workspace-write mode and omitted in full-access mode', t => {
+  const { goal, task, point, store } = fixture(t);
+  const a = point('Upstream'), b = point('Follow-up', a);
+  store.updatePoint(b.id, { harness: 'agy' });
+  store.updatePointRuntime(a.id, { status: 'done', conclusion, nativeSessionId: 'other-thread' });
+  const compile = (permissionMode: 'workspace-write' | 'full-access', skillInstalled: boolean) => planPointContext({
+    goal, task, point: store.getPoint(b.id)!, mode: 'fresh', harness: 'agy', skillInstalled, permissionMode,
+    previousRuns: [], allPoints: store.listPoints(goal.id), edges: store.listEdges(goal.id), apiUrl: '', cliPath: '',
+  }).compiledPrompt;
+  assert.match(compile('workspace-write', true), /BypassSandbox/);
+  assert.match(compile('workspace-write', false), /BypassSandbox/);
+  assert.doesNotMatch(compile('full-access', true), /BypassSandbox/);
+  assert.doesNotMatch(compile('full-access', false), /BypassSandbox/);
 });
 
 test('fresh tools depend on skill availability and whether an upstream session can be read', t => {

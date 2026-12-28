@@ -16,9 +16,11 @@ const codexRoot = () => join(codexHome(), 'sessions');
 const codexArchivedRoot = () => join(codexHome(), 'archived_sessions');
 const agyRoot = () => join(homedir(), '.gemini/antigravity');
 const brainRoot = () => join(agyRoot(), 'brain');
-const cliBrainRoot = () => join(homedir(), '.gemini/antigravity-cli/brain');
+const agyCliRoot = () => join(homedir(), '.gemini/antigravity-cli');
+const cliBrainRoot = () => join(agyCliRoot(), 'brain');
 const agySummariesDb = () => join(agyRoot(), 'conversation_summaries.db');
-const cliRoot = () => join(homedir(), '.gemini/antigravity-cli/conversations');
+const agyCliSummariesDb = () => join(agyCliRoot(), 'conversation_summaries.db');
+const cliRoot = () => join(agyCliRoot(), 'conversations');
 
 const claudeRoot = () => join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'), 'projects');
 const cursorDataDir = () => process.env.CURSOR_DATA_DIR?.trim() || join(homedir(), '.cursor');
@@ -197,32 +199,48 @@ function toAgySummaryMeta(row: Record<string, unknown>): AgySummaryMeta {
     : typeof row.preview === 'string' && row.preview.trim() ? compact(row.preview, 120) : undefined;
   const depth = typeof row.nesting_depth === 'number' ? row.nesting_depth : Number(row.nesting_depth ?? 0);
   const parent = typeof row.parent_conversation_id === 'string' ? row.parent_conversation_id.trim() : '';
+  const nonTopLevel = row.non_top_level === true || Number(row.non_top_level ?? 0) > 0;
+  const spawner = typeof row.spawner_conversation_id === 'string' ? row.spawner_conversation_id.trim() : '';
   return {
     cwd: parseWorkspaceUris(row.workspace_uris),
     title,
-    isSubagent: depth > 0 || Boolean(parent),
+    isSubagent: depth > 0 || Boolean(parent) || nonTopLevel || Boolean(spawner),
   };
 }
 
-function readAgySummaryMetadata(conversationId?: string): Map<string, AgySummaryMeta> {
-  const result = new Map<string, AgySummaryMeta>();
-  const dbPath = agySummariesDb();
-  if (!safeFile(agyRoot(), dbPath)) return result;
+function readAgySummaryDb(root: string, dbPath: string, result: Map<string, AgySummaryMeta>, conversationId?: string) {
+  if (!safeFile(root, dbPath)) return;
   let db: DatabaseSync | undefined;
   try {
     db = new DatabaseSync(dbPath, { readOnly: true });
+    const cols = new Set(
+      (db.prepare('PRAGMA table_info(conversation_summaries)').all() as Array<{ name?: unknown }>)
+        .map(col => (typeof col.name === 'string' ? col.name : '')),
+    );
+    const extra = ['non_top_level', 'spawner_conversation_id'].filter(name => cols.has(name));
+    const fields = ['conversation_id', 'title', 'preview', 'workspace_uris', 'nesting_depth', 'parent_conversation_id', ...extra].join(', ');
     const sql = conversationId
-      ? 'SELECT conversation_id, title, preview, workspace_uris, nesting_depth, parent_conversation_id FROM conversation_summaries WHERE conversation_id = ?'
-      : 'SELECT conversation_id, title, preview, workspace_uris, nesting_depth, parent_conversation_id FROM conversation_summaries';
+      ? `SELECT ${fields} FROM conversation_summaries WHERE conversation_id = ?`
+      : `SELECT ${fields} FROM conversation_summaries`;
     const rows = (conversationId ? db.prepare(sql).all(conversationId) : db.prepare(sql).all()) as Record<string, unknown>[];
     for (const row of rows) {
       if (typeof row.conversation_id !== 'string' || !row.conversation_id) continue;
-      result.set(row.conversation_id, toAgySummaryMeta(row));
+      const next = toAgySummaryMeta(row);
+      const prev = result.get(row.conversation_id);
+      result.set(row.conversation_id, prev
+        ? { cwd: next.cwd ?? prev.cwd, title: next.title ?? prev.title, isSubagent: prev.isSubagent || next.isSubagent }
+        : next);
     }
   } catch { /* Missing, locked, or different-schema Antigravity DB degrades cleanly to transcript scanning. */ }
   finally {
     try { db?.close(); } catch { /* Ignore close errors. */ }
   }
+}
+
+function readAgySummaryMetadata(conversationId?: string): Map<string, AgySummaryMeta> {
+  const result = new Map<string, AgySummaryMeta>();
+  readAgySummaryDb(agyRoot(), agySummariesDb(), result, conversationId);
+  readAgySummaryDb(agyCliRoot(), agyCliSummariesDb(), result, conversationId);
   return result;
 }
 

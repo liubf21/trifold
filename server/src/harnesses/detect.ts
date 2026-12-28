@@ -924,7 +924,29 @@ export async function checkAgyAcpFork(): Promise<boolean | null> {
   return promise;
 }
 
-type AnchorHarness = 'codex' | 'claude';
+export function parseAgyAcpAnchorForkSupport(output: string): boolean | null {
+  let initFork: boolean | null = null;
+  let forkMsg: Record<string, unknown> | undefined;
+  for (const line of output.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    let msg: Record<string, unknown>;
+    try { msg = JSON.parse(trimmed) as Record<string, unknown>; } catch { continue; }
+    if (typeof msg.method === 'string') continue;
+    if (msg.id === 1) {
+      initFork = msg.error ? null : hasAgyAcpForkCapability(msg);
+    } else if (msg.id === 2) {
+      forkMsg = msg;
+    }
+  }
+  if (initFork === false) return false;
+  if (initFork !== true || !forkMsg) return null;
+  const err = forkMsg.error as { code?: unknown; message?: unknown } | undefined;
+  if (!err || typeof err !== 'object') return false;
+  return err.code === -32602 && /fork point message|messageId/i.test(String(err.message ?? ''));
+}
+
+type AnchorHarness = 'codex' | 'claude' | 'agy';
 const anchorCache = new Map<string, boolean>();
 const anchorInflight = new Map<string, Promise<boolean>>();
 
@@ -934,14 +956,36 @@ function cachedAnchorSupport(kind: AnchorHarness): boolean | null {
 }
 
 async function probeAnchorSupport(kind: AnchorHarness, bin: string) {
-  // Both probes stop at argument parsing/schema generation. Isolate even CLI
-  // startup logs and config migrations from the user's actual state.
+  // All probes stop at argument parsing, schema generation, or invalid-anchor validation.
+  // Isolate even CLI startup logs and config migrations from the user's actual state.
   const probeHome = mkdtempSync(join(tmpdir(), 'trifold-anchor-'));
   try {
     if (kind === 'claude') {
       const output = await runCli(bin, ['--resume-session-at'], 5000, { anyExit: true, probeHome });
       return /--resume-session-at[^\n]*(?:argument missing|missing argument|requires (?:an? )?argument)/i.test(output)
         && !/(?:unknown|unrecognized) option/i.test(output);
+    }
+    if (kind === 'agy') {
+      const input = JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: ACP_CLIENT_INFO },
+      }) + '\n' + JSON.stringify({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'session/fork',
+        params: {
+          sessionId: 'trifold-anchor-probe',
+          cwd: probeHome,
+          mcpServers: [],
+          _meta: { jetbrains: { air: { fork: { messageId: 'invalid-anchor' } } } },
+        },
+      }) + '\n';
+      const output = await runCli(bin, ['acp'], 5000, { stdoutOnly: true, probeHome, input });
+      const parsed = parseAgyAcpAnchorForkSupport(output);
+      if (parsed === null) throw new Error('Inconclusive AGY ACP anchor fork probe');
+      return parsed;
     }
     const dir = join(probeHome, 'schema');
     await runCli(bin, ['app-server', 'generate-json-schema', '--out', dir], 5000, { probeHome });
@@ -976,6 +1020,8 @@ export const checkCodexAppServerFork = () => checkAnchorSupport('codex');
 export const cachedCodexAppServerForkSupport = () => cachedAnchorSupport('codex');
 export const checkClaudeResumeAtSupport = () => checkAnchorSupport('claude');
 export const cachedClaudeResumeAtSupport = () => cachedAnchorSupport('claude');
+export const checkAgyAcpAnchorForkSupport = () => checkAnchorSupport('agy');
+export const cachedAgyAcpAnchorForkSupport = () => cachedAnchorSupport('agy');
 
 function fileStamp(path: string | null): string {
   if (!path) return '';

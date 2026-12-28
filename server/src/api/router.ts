@@ -2073,10 +2073,11 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             mode,
             inheritFromPointId,
             inheritStrategy,
+            permissionMode: store.getSettings().permissionMode,
           };
           let agyForkSupported = harness === 'agy' ? cachedAgyAcpForkSupport() : null;
           let plan = planPointContext({ ...planArgs, agyForkSupported });
-          if (plan.sessionStrategy === 'fork_upstream' && harness === 'agy' &&
+          if (plan.sessionStrategy === 'fork_upstream' && !plan.inheritNativeAnchorId && harness === 'agy' &&
               (inheritStrategy ?? 'auto') === 'auto' && agyForkSupported === null) {
             agyForkSupported = await checkAgyAcpFork();
             if (agyForkSupported === false) {

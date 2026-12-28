@@ -45,11 +45,16 @@ function remoteReader(target: string, limit: number, pageSize: number, selection
     }
   }
   rollouts(codex, 0);
-  const brain = join(home, '.gemini/antigravity/brain');
-  for (const id of names(brain).slice(0, 4000)) {
-    if (!/^[\w-]+$/.test(id)) continue;
-    const logs = join(brain, id, '.system_generated/logs/transcript.jsonl');
-    add(brain, fs.existsSync(logs) ? logs : join(brain, id, 'transcript.jsonl'), 'agy', id);
+  const seenAgy = new Set<string>();
+  for (const brain of [join(home, '.gemini/antigravity/brain'), join(home, '.gemini/antigravity-cli/brain')]) {
+    for (const id of names(brain).slice(0, 4000)) {
+      if (!/^[\w-]+$/.test(id) || seenAgy.has(id)) continue;
+      const logs = join(brain, id, '.system_generated/logs/transcript.jsonl');
+      const path = fs.existsSync(logs) ? logs : join(brain, id, 'transcript.jsonl');
+      const beforeCount = candidates.length;
+      add(brain, path, 'agy', id);
+      if (candidates.length > beforeCount) seenAgy.add(id);
+    }
   }
 
   function titleFor(header: string, harness: HarnessKind, id: string) {
