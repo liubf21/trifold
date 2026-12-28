@@ -538,6 +538,9 @@ async function launchChrome(home, width, height) {
   return browser;
 }
 
+// The demo stores are the default directory of a temporary home, which a server inside a worker refuses to open.
+delete process.env.TRIFOLD_RUN_ID;
+
 async function captureGettingStarted(locale) {
   const starterCwd = './.trifold/starter';
   const assets = join(root, 'docs/assets');
