@@ -1722,6 +1722,7 @@ function RunTelemetry({ run, sessionEvents }: {
         {run.usage?.reasoningTokens !== undefined && <div><dt>{tr('推理')}</dt><dd>{run.usage.reasoningTokens.toLocaleString()}</dd></div>}
         {costUsd !== undefined && <div><dt title={tr(COST_NOTE)}>{tr('费用')}</dt><dd>{formatCost(costUsd)}</dd></div>}
       </dl>
+      {run.usage?.partial && <span>{tr('用量不完整')}</span>}
       {zeroOutput(run) && <strong className="tf-zero-output">{tr('有输入但输出为零')}</strong>}
       {calls > 0 && (
         <span title={tr('仅统计当前已加载的时间线事件')}>{tr('工具')} <b>{calls}</b> {tr('次')}</span>

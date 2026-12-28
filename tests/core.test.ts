@@ -534,6 +534,38 @@ test('resume keeps dependency snapshots but sends only new instructions for unch
   }
 });
 
+test('resume omits Recovery when a successful run follows a failure', t => {
+  const { goal, task, point, store, run } = fixture(t);
+  const p = point('Analyze');
+  const current = store.updatePointRuntime(p.id, { nativeSessionId: 'self', sessionVersion: p.version })!;
+  const plan = planPointContext({
+    goal, task, point: current, mode: 'resume', allPoints: [current], edges: [], apiUrl: '', cliPath: '',
+    previousRuns: [
+      { ...run(p), status: 'failed', nativeSessionId: 'self', startedAt: '2026-01-01', error: 'CSV missing' },
+      { ...run(p), status: 'done', nativeSessionId: 'self', startedAt: '2026-01-02' },
+    ],
+  });
+  assert.equal(plan.sessionStrategy, 'resume_self');
+  assert.doesNotMatch(plan.compiledPrompt, /^Recovery:/m);
+});
+
+test('resume reports the latest interrupted run in Recovery instead of an older failure', t => {
+  const { goal, task, point, store, run } = fixture(t);
+  const p = point('Analyze');
+  const current = store.updatePointRuntime(p.id, { nativeSessionId: 'self', sessionVersion: p.version })!;
+  const interrupted = run(p);
+  const plan = planPointContext({
+    goal, task, point: current, mode: 'resume', allPoints: [current], edges: [], apiUrl: '', cliPath: '',
+    previousRuns: [
+      { ...run(p), status: 'failed', nativeSessionId: 'self', startedAt: '2026-01-01', error: 'CSV missing' },
+      { ...interrupted, status: 'interrupted', nativeSessionId: 'self', startedAt: '2026-01-02', error: 'Server restart' },
+    ],
+  });
+  assert.equal(plan.sessionStrategy, 'resume_self');
+  assert.ok(plan.compiledPrompt.includes(`Recovery: run ${interrupted.id} interrupted (Server restart)`));
+  assert.doesNotMatch(plan.compiledPrompt, /CSV missing/);
+});
+
 test('resume compares direct inputs to the latest run of this session and replays all without a match', t => {
   const { goal, task, point, store, run } = fixture(t);
   const stable = point('Stable'), changed = point('Changed'), added = point('Added');
@@ -3370,6 +3402,27 @@ test('a past run does not open a manual gate or let a PATCH claim a worker quest
   await request('DELETE', 'edges/' + store.listEdges(gate.goalId)[0].id);
   assert.equal((await request('POST', path + '/answer', { answer: 'Yes' })).point.status, 'done');
 });
+
+for (const order of [['commit', 'ask-human'], ['ask-human', 'commit']] as const) {
+  test(`same active Run explains conflict and preserves first action: ${order.join(' then ')}`, async t => {
+    const { store, point, run, request } = apiFixture(t);
+    const worker = point('Worker');
+    const { id: runId } = run(worker);
+    store.updatePointRuntime(worker.id, { status: 'running', activeRunId: runId });
+    const post = (action: typeof order[number], status: number) =>
+      request('POST', `points/${worker.id}/agent/${action}`,
+        action === 'commit' ? { runId, summary: 'Ready' } : { runId, question: 'Ship?' }, status);
+    await post(order[0], 200);
+    const saved = store.getPoint(worker.id)!;
+    assert.equal(saved.activeRunId, runId);
+    assert.equal(store.getRun(runId)?.status, 'running');
+    const { error } = await post(order[1], 409);
+    assert.equal(error, order[1] === 'ask-human'
+      ? 'The question was not saved: this Run already committed a conclusion. A Run can use commit or ask-human, once. Write the question in your final reply and end your turn.'
+      : 'The conclusion was not saved: this Run already asked a question. A Run can use commit or ask-human, once. End your turn.');
+    assert.deepEqual(store.getPoint(worker.id), saved);
+  });
+}
 
 test('an unanswered worker question survives the last input completing after restart', async t => {
   const { store, point, run, request } = apiFixture(t);

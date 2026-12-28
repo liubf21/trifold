@@ -96,6 +96,7 @@ export function UsagePanel({ usage, runs, point = false }: {
   point?: boolean;
 }) {
   const zero = useMemo(() => runs.filter(zeroOutput).length, [runs]);
+  const partial = useMemo(() => runs.filter(run => run.usage?.partial).length, [runs]);
   if (!usage) return <span className="tf-ledger-note">{usage === null ? tr('用量账本加载失败') : tr('正在加载用量…')}</span>;
   const { hitRate, observed, strategies, runCount } = usage;
   const title = tr('KV Cache 命中率 {0}（{1}/{2} 次运行可比）',
@@ -115,6 +116,7 @@ export function UsagePanel({ usage, runs, point = false }: {
         })}
       </dl>
       <div className="tf-ledger-note">{tr('Token 与费用按已报告次数汇总。命中率按可比输入加权，推理可能已含在输出中。')}</div>
+      {partial > 0 && <div className="tf-ledger-note">{tr('用量不完整的运行：{0} 次', partial)}</div>}
       <strong>{tr('实际启动策略')}</strong>
       <div className="tf-strategies">
         {Object.entries(strategies).map(([key, count]) => count > 0 &&
