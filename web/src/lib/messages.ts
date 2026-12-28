@@ -53,6 +53,8 @@ export const english = {
   '原因未记录': 'Reason unrecorded',
   '有输入但输出为零：{0} 次': 'Runs with input but zero output: {0}',
   '有输入但输出为零': 'Input but zero output',
+  '用量不完整': 'Partial usage',
+  '用量不完整的运行：{0} 次': 'Runs with partial usage: {0}',
   '归档任务「{0}」': 'Archive task “{0}”',
   '恢复任务「{0}」': 'Restore task “{0}”',
   '恢复': 'Restore',

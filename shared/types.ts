@@ -257,6 +257,8 @@ export interface RunUsage {
   ttftMs?: number;
   durationMs?: number;
   costUsd?: number;
+  /** The run was stopped or timed out, so its token counts are a lower bound. */
+  partial?: true;
 }
 
 type UsageMetric = 'inputTokens' | 'cachedInputTokens' | 'uncachedInputTokens' | 'outputTokens'
