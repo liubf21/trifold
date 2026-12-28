@@ -524,7 +524,8 @@ export function planPointContext(args: {
   });
 
   const runsByRecency = previousRuns.toSorted((a, b) => b.startedAt.localeCompare(a.startedAt));
-  const failure = runsByRecency.find(r => r.status === 'failed' || r.status === 'interrupted');
+  const latestRun = runsByRecency[0];
+  const failure = latestRun?.status === 'failed' || latestRun?.status === 'interrupted' ? latestRun : undefined;
   const prevSessionRun = isResumeSelf
     ? runsByRecency.find(r => r.status === 'done' && r.nativeSessionId === point.nativeSessionId)
     : undefined;
@@ -626,7 +627,7 @@ export function planPointContext(args: {
     strategySummary,
     upstreams,
     compiledPrompt,
-    lastRunPrompt: runsByRecency[0]?.compiledPrompt ?? null,
+    lastRunPrompt: latestRun?.compiledPrompt ?? null,
   };
 }
 
