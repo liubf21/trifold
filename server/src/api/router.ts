@@ -2055,26 +2055,11 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           if (!validInheritStrategy(inheritStrategy)) {
             return sendError(res, 400, 'inheritStrategy must be one of: auto, append, fork');
           }
-          let agyForkSupported = harness === 'agy' ? cachedAgyAcpForkSupport() : null;
-          let agyAcpNative = harness === 'agy' ? (cachedAgyAcpCapabilities()?.acpNative ?? null) : null;
-          if (harness === 'agy' && resolveHarnessBin('agy')) {
-            const hasAnchoredUpstream = mode === 'auto' && store.listEdges(existing.goalId).some(e => {
-              if (e.toPointId !== existing.id) return false;
-              const src = store.getPoint(e.fromPointId);
-              return src?.harness === 'agy' && Boolean(src.nativeAnchorId);
-            });
-            const cached = cachedAgyAcpCapabilities();
-            if (!cached || (hasAnchoredUpstream && cached.anchorFork === null)) {
-              const caps = await checkAgyAcpCapabilities({ probeAnchor: hasAnchoredUpstream });
-              agyForkSupported = caps ? caps.fork : false;
-              agyAcpNative = caps ? caps.acpNative : false;
-            }
-          } else if (harness !== 'agy' && mode === 'auto') {
+          if (harness !== 'agy' && mode === 'auto') {
             const probe = preparePointAnchorFork(store, existing, harness);
             if (probe) await probe;
           }
           const planArgs = {
-            ...anchorForkSupport(harness),
             goal,
             task,
             point: existing,
@@ -2089,7 +2074,18 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             inheritStrategy,
             permissionMode: store.getSettings().permissionMode,
           };
-          const plan = planPointContext({ ...planArgs, agyForkSupported, agyAcpNative });
+          let agyForkSupported = harness === 'agy' ? cachedAgyAcpForkSupport() : null;
+          let plan = planPointContext({ ...planArgs, ...anchorForkSupport(harness), agyForkSupported });
+          if (harness === 'agy' && resolveHarnessBin('agy')) {
+            const cached = cachedAgyAcpCapabilities();
+            const needsAnchorProbe = plan.freshReason === 'anchor_fork_unsupported' && (!cached || cached.anchorFork === null);
+            const needsForkProbe = plan.sessionStrategy === 'fork_upstream' && (inheritStrategy ?? 'auto') === 'auto' && agyForkSupported === null;
+            if (needsAnchorProbe || needsForkProbe) {
+              const caps = await checkAgyAcpCapabilities({ probeAnchor: needsAnchorProbe });
+              agyForkSupported = caps ? caps.fork : false;
+              plan = planPointContext({ ...planArgs, ...anchorForkSupport(harness), agyForkSupported });
+            }
+          }
           sendJson(res, 200, plan);
           return;
         }

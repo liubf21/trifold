@@ -134,12 +134,10 @@ function agySessionHasSubagents(source: Point): boolean {
 
 function freshToolHint(
   skillInstalled: boolean, upstreams: UpstreamContextItem[], harness: HarnessKind, permissionMode?: PermissionMode,
-  agyAcpNative?: boolean | null,
 ): string {
   const canRead = upstreams.some((item) => item.delivery === 'card_and_read');
-  // Legacy AGY -p sandbox blocks loopback ports unless the model sets BypassSandbox.
-  // ACP-native mode handles Trifold CLI permissions programmatically via session/request_permission.
-  const bypass = harness === 'agy' && permissionMode !== 'full-access' && !agyAcpNative
+  // AGY --sandbox (both legacy -p and ACP-native workspace-write) blocks loopback ports unless the model sets BypassSandbox.
+  const bypass = harness === 'agy' && permissionMode !== 'full-access'
     && 'Run Trifold CLI commands with BypassSandbox, one per call.';
   if (skillInstalled) return canRead ? ['\nUse the trifold skill to read upstream sessions as needed.', bypass].filter(Boolean).join(' ') : '';
   return [
@@ -351,7 +349,6 @@ export function planPointContext(args: {
   /** Cached AGY ACP capabilities; false degrades automatic fan-out/cross-Task to fresh. */
   agyForkSupported?: boolean | null;
   agyAnchorForkSupported?: boolean | null;
-  agyAcpNative?: boolean | null;
   codexAnchorForkSupported?: boolean | null;
   claudeAnchorForkSupported?: boolean | null;
   permissionMode?: PermissionMode;
@@ -627,7 +624,7 @@ export function planPointContext(args: {
         : `\nRecovery: run ${failure.id} failed: ${failure.error ?? 'no error recorded'}. Diagnose the cause before retrying.`),
     needsTrifoldContext && freshToolHint(
       args.skillInstalled ?? isTrifoldSkillInstalled(goal.cwd, undefined, harness),
-      upstreams, harness, args.permissionMode, args.agyAcpNative,
+      upstreams, harness, args.permissionMode,
     ),
   ]
     .filter(Boolean)

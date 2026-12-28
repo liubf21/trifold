@@ -66,7 +66,6 @@ export function anchorForkSupport(harness: HarnessKind) {
     codexAnchorForkSupported: harness === 'codex' && cachedCodexAppServerForkSupport() === true,
     claudeAnchorForkSupported: harness === 'claude' && cachedClaudeResumeAtSupport() === true,
     agyAnchorForkSupported: harness === 'agy' && cachedAgyAcpAnchorForkSupport() === true,
-    agyAcpNative: harness === 'agy' && cachedAgyAcpNativeSupport() === true,
   };
 }
 
@@ -1576,7 +1575,7 @@ export class HarnessRunner implements HarnessRunnerLike {
         }
       }
       if (stopped || result.error === RUN_TIMED_OUT) {
-        result.usage = cutShortUsage(run, result.usage, path, before, findCodexSessionFile);
+        result.usage = cutShortUsage(run, result.usage, path, before, findCodexSessionFile, result.perTurnUsage);
       }
       updated = store.transaction(() => {
         const point = store.getPoint(pointId);

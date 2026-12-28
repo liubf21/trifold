@@ -177,7 +177,7 @@ function advancesHistory(harness: HarnessKind, row: Row): boolean {
     if (isAgyCompaction(row.type) || isAgyCompactionCheckpoint(row)) return true;
     const type = string(row.type);
     return type === 'USER_INPUT' || type === 'PLANNER_RESPONSE' || type === 'AGENT_RESPONSE'
-      || type === 'GENERIC' || type === 'CHECKPOINT';
+      || type === 'GENERIC';
   }
   return isCodexCompaction(row) || row.type === 'turn_context' || row.type === 'response_item' ||
     (row.type === 'event_msg' && ['task_started', 'user_message', 'agent_message', 'task_complete', 'turn_aborted']
@@ -534,6 +534,43 @@ export function readAgyLastCompletedAnchor(filePath: string): string | null {
   return last;
 }
 
+/**
+ * Verify a lazily materialized AGY ACP anchored fork transcript actually cut off at `anchorId`
+ * (no compaction before `anchorId`, and at most the single new turn after `anchorId`).
+ */
+export function verifyAgyAcpForkCutoff(filePath: string | null, anchorId: string): void {
+  if (!filePath || !filePath.endsWith('.jsonl')) {
+    throw new Error('Cannot verify AGY ACP fork cutoff: missing fork transcript');
+  }
+  const detect = nativeCompactionDetector('agy');
+  let found = false;
+  let compacted = false;
+  let sawFirstTurnAfter = false;
+  let userInputsAfter = 0;
+  for (const row of checkedRows(jsonlLines(filePath))) {
+    if (!found) {
+      if (detect(row)) compacted = true;
+      if (agyAnchor(row) === anchorId) found = true;
+      continue;
+    }
+    if (!advancesHistory('agy', row)) continue;
+    if (string(row.type) === 'USER_INPUT') {
+      userInputsAfter++;
+      sawFirstTurnAfter = true;
+      if (userInputsAfter > 1) {
+        throw new Error('Cannot verify AGY ACP fork cutoff: forked transcript contains excluded turns');
+      }
+      continue;
+    }
+    if (!sawFirstTurnAfter) {
+      throw new Error('Cannot verify AGY ACP fork cutoff: forked transcript contains history after anchor');
+    }
+  }
+  if (!found || compacted) {
+    throw new Error('Cannot verify AGY ACP fork cutoff or compaction state');
+  }
+}
+
 /** Verify an anchored AGY fork transcript stops cleanly at `anchorId` without compaction and sum its baseline usage. */
 export function readAgyForkBaseline(filePath: string, anchorId: string): CumulativeTokenCounts {
   if (!filePath.endsWith('.jsonl')) throw new Error('Missing or unreadable AGY fork transcript');
@@ -810,10 +847,10 @@ function stepUsage(steps: Iterable<Row>) {
  */
 export function cutShortUsage(
   run: Pick<Run, 'harness' | 'mode' | 'startedAt'>, reported: RunUsage | undefined, path: string | null,
-  before: SessionPrefix | undefined, resolveBase: (id: string) => string | null,
+  before: SessionPrefix | undefined, resolveBase: (id: string) => string | null, perTurnUsage = false,
 ): RunUsage | undefined {
   const { costUsd, ...counts }: RunUsage = reported ?? {}; // The cost covers only the turns the CLI reported.
-  const cumulative = run.harness === 'codex' || run.harness === 'agy';
+  const cumulative = !perTurnUsage && (run.harness === 'codex' || run.harness === 'agy');
   const inherited = cumulative && run.mode === 'resume';
   // The CLI can report totals of the whole session here.
   if (inherited) for (const key of tokenKeys) delete counts[key];

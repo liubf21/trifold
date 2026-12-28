@@ -24,8 +24,9 @@ import { ensureStarterGoal } from '../server/src/api/seed.ts';
 import { HarnessRunner, nativeSessionKey, nativeSessionPoints } from '../server/src/harnesses/runner.ts';
 import { extractNativeSessionDigest, readDshSession } from '../server/src/harnesses/native-sessions.ts';
 import {
-  hasAgySubagentInvocation, hasClaudeMainThreadMessage, hasNativeCompactionBefore, parseClaudeStreamLine, parseNativeSessionTurns,
-  parseNativeTranscript, readCodexLastCompletedTurnId, splitNativeTranscriptIntoTurns,
+  hasAgySubagentInvocation, hasClaudeMainThreadMessage, hasNativeCompactionBefore, inspectNativeAnchor,
+  parseClaudeStreamLine, parseNativeSessionTurns, parseNativeTranscript, readAgyLastCompletedAnchor,
+  readCodexLastCompletedTurnId, splitNativeTranscriptIntoTurns,
 } from '../server/src/harnesses/parsers.ts';
 import { listSshHosts } from '../server/src/harnesses/ssh.ts';
 import { InvalidEdgeEndpointError, TrifoldStore } from '../server/src/core/store.ts';
@@ -508,21 +509,19 @@ test('skill discovery checks only the three supported files under the supplied h
   }
 });
 
-test('AGY BypassSandbox hint is emitted only in legacy workspace-write mode', t => {
+test('AGY BypassSandbox hint is emitted in workspace-write mode', t => {
   const { goal, task, point, store } = fixture(t);
   const a = point('Upstream'), b = point('Follow-up', a);
   store.updatePoint(b.id, { harness: 'agy' });
   store.updatePointRuntime(a.id, { status: 'done', conclusion, nativeSessionId: 'other-thread' });
-  const compile = (permissionMode: 'workspace-write' | 'full-access', skillInstalled: boolean, agyAcpNative = false) => planPointContext({
-    goal, task, point: store.getPoint(b.id)!, mode: 'fresh', harness: 'agy', skillInstalled, permissionMode, agyAcpNative,
+  const compile = (permissionMode: 'workspace-write' | 'full-access', skillInstalled: boolean) => planPointContext({
+    goal, task, point: store.getPoint(b.id)!, mode: 'fresh', harness: 'agy', skillInstalled, permissionMode,
     previousRuns: [], allPoints: store.listPoints(goal.id), edges: store.listEdges(goal.id), apiUrl: '', cliPath: '',
   }).compiledPrompt;
-  assert.match(compile('workspace-write', true, false), /BypassSandbox/);
-  assert.match(compile('workspace-write', false, false), /BypassSandbox/);
-  assert.doesNotMatch(compile('workspace-write', true, true), /BypassSandbox/);
-  assert.doesNotMatch(compile('workspace-write', false, true), /BypassSandbox/);
-  assert.doesNotMatch(compile('full-access', true, false), /BypassSandbox/);
-  assert.doesNotMatch(compile('full-access', false, false), /BypassSandbox/);
+  assert.match(compile('workspace-write', true), /BypassSandbox/);
+  assert.match(compile('workspace-write', false), /BypassSandbox/);
+  assert.doesNotMatch(compile('full-access', true), /BypassSandbox/);
+  assert.doesNotMatch(compile('full-access', false), /BypassSandbox/);
 });
 
 test('fresh tools depend on skill availability and whether an upstream session can be read', t => {
@@ -5625,4 +5624,39 @@ test('AGY sessions that invoked subagents keep append/resume but degrade forks c
   const proseForkPlan = planFor(store.getPoint(pProse2.id)!);
   assert.equal(proseForkPlan.sessionStrategy, 'fork_upstream');
   assert.equal(proseForkPlan.inheritFromPointId, pProse.id);
+});
+
+test('trailing ordinary AGY CHECKPOINT keeps the completed anchor at session tail', t => {
+  const { store, goal, task } = fixture(t);
+  const transcript = join(store.dataDir, 'agy-trailing-checkpoint.jsonl');
+  const lines = [
+    JSON.stringify({ step_index: 0, type: 'USER_INPUT', status: 'DONE', content: 'Run task' }),
+    JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Done' }),
+    JSON.stringify({ step_index: 2, type: 'CHECKPOINT', status: 'DONE', content: 'Ordinary checkpoint' }),
+  ];
+  writeFileSync(transcript, lines.join('\n') + '\n');
+
+  assert.equal(readAgyLastCompletedAnchor(transcript), 'step-1');
+  assert.deepEqual(inspectNativeAnchor('agy', lines, 'step-1', true), { compacted: false, atTail: true });
+
+  const pA = store.createPoint({ goalId: goal.id, taskId: task.id, harness: 'agy', title: 'A', prompt: 'Run task' }).point;
+  store.updatePointRuntime(pA.id, {
+    status: 'done', nativeSessionId: 'agy-ckpt-1', nativeAnchorId: 'step-1', nativeSessionPath: transcript, sessionVersion: 1,
+  });
+  const pB = store.createPoint({
+    goalId: goal.id, taskId: task.id, harness: 'agy', title: 'B', prompt: 'Next', dependsOn: [pA.id],
+  }).point;
+
+  const resumePlan = planPointContext({
+    goal, task, point: store.getPoint(pA.id)!, allPoints: store.listPoints(goal.id), edges: store.listEdges(goal.id),
+    previousRuns: [], apiUrl: 'http://127.0.0.1:4319', cliPath: 'trifold', mode: 'resume',
+  });
+  assert.equal(resumePlan.sessionStrategy, 'resume_self');
+
+  const appendPlan = planPointContext({
+    goal, task, point: store.getPoint(pB.id)!, allPoints: store.listPoints(goal.id), edges: store.listEdges(goal.id),
+    previousRuns: [], apiUrl: 'http://127.0.0.1:4319', cliPath: 'trifold', mode: 'auto',
+  });
+  assert.equal(appendPlan.sessionStrategy, 'append_upstream');
+  assert.equal(appendPlan.inheritNativeAnchorId, null);
 });

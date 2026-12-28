@@ -8,7 +8,8 @@ import type { ReasoningEffort, RunUsage, SessionEvent, TrifoldSettings } from '.
 import { expandAttachments } from '../core/context-compiler.ts';
 import { onLines } from '../core/lines.ts';
 import { ACP_CLIENT_INFO, hasAgyAcpForkCapability } from './detect.ts';
-import { nativeToolTitle, RUN_TIMED_OUT } from './parsers.ts';
+import { findAgySessionFile } from './native-sessions.ts';
+import { nativeToolTitle, readAgyForkBaseline, RUN_TIMED_OUT, verifyAgyAcpForkCutoff } from './parsers.ts';
 
 type Event = Omit<SessionEvent, 'index'>;
 type Row = Record<string, unknown>;
@@ -101,7 +102,7 @@ function positiveNumber(...candidates: unknown[]): number | undefined {
 
 /**
  * Strictly validate a single `node "$TRIFOLD_CLI" <subcommand> ...` worker command
- * without shell chaining, redirection, subshells, or unclosed quotes.
+ * without shell chaining, redirection, parameter/command expansion, or unclosed quotes.
  */
 export function isAllowedTrifoldCliCommand(cmd: string): boolean {
   const trimmed = cmd.trim();
@@ -116,29 +117,31 @@ export function isAllowedTrifoldCliCommand(cmd: string): boolean {
       continue;
     }
     if (quote === '"') {
-      if (c === '\\' && i + 1 < rest.length) {
-        i++;
-        continue;
-      }
       if (c === '"') {
         quote = null;
         continue;
       }
-      if (c === '`' || (c === '$' && rest[i + 1] === '(')) return false;
+      // Reject all shell expansion and escape syntax inside double quotes (e.g. $x, ${...}, $(...), `...`, \...).
+      if (c === '$' || c === '`' || c === '\\' || c === '\n' || c === '\r') return false;
       continue;
     }
     if (c === "'" || c === '"') {
       quote = c;
       continue;
     }
-    if (c === '\\' && i + 1 < rest.length) {
-      if (rest[i + 1] === '\n' || rest[i + 1] === '\r') return false;
-      i++;
-      continue;
-    }
-    if (/[;&|<>`$\n\r()]/.test(c)) return false;
+    if (/[;&|<>`$\n\r()\\]/.test(c)) return false;
   }
   return quote === null;
+}
+
+function hasBypassFlag(value: unknown, depth = 0): boolean {
+  if (!value || typeof value !== 'object' || depth > 5) return false;
+  if (Array.isArray(value)) return value.some(item => hasBypassFlag(item, depth + 1));
+  for (const [key, entry] of Object.entries(value as Row)) {
+    if (/bypass/i.test(key) && entry && entry !== 'false') return true;
+    if (hasBypassFlag(entry, depth + 1)) return true;
+  }
+  return false;
 }
 
 /** Programmatic fail-closed decision for AGY ACP `session/request_permission` callbacks. */
@@ -159,16 +162,15 @@ export function decideAgyAcpPermission(params: unknown, mode: AgyAcpPermissionMo
   const rawInput = object(toolCall.rawInput);
   const args = object(toolCall.args);
   const cmd = str(rawInput.CommandLine ?? rawInput.command ?? args.CommandLine ?? args.command);
-  const bypass = Boolean(rawInput.BypassSandbox || args.BypassSandbox);
+  const bypass = hasBypassFlag(toolCall.rawInput) || hasBypassFlag(toolCall.args);
   const autoReview = object(object(object(p._meta).antigravity).autoReview);
   const triggerType = str(object(autoReview.trigger).type);
-  const isSandboxEscape = bypass || (Boolean(triggerType) && triggerType !== 'default_fallback');
 
-  if (isSandboxEscape) {
-    return cmd && isAllowedTrifoldCliCommand(cmd) ? 'allow' : 'reject';
+  // Fail closed: allow a non-Trifold command only when metadata positively confirms it stayed in-sandbox.
+  if (!bypass && triggerType === 'default_fallback') {
+    return 'allow';
   }
-  // Normal command running inside `--sandbox` escalated only by accept-edits' default_fallback.
-  return 'allow';
+  return cmd && isAllowedTrifoldCliCommand(cmd) ? 'allow' : 'reject';
 }
 
 /** Build ACP prompt content blocks, attaching local images natively when supported by ACP. */
@@ -261,19 +263,17 @@ function extractToolOutputText(update: Row): unknown {
   return Object.keys(rawOutput).length ? rawOutput : '';
 }
 
-function pickPermissionOptionId(options: unknown, decision: 'allow' | 'reject'): string | null {
+export function pickPermissionOptionId(options: unknown, decision: 'allow' | 'reject'): string | null {
   if (!Array.isArray(options)) return null;
   const wantKind = decision === 'allow' ? 'allow_once' : 'reject_once';
   const exact = options.map(object).find(opt => str(opt.kind) === wantKind && str(opt.optionId));
   if (exact) return str(exact.optionId);
-  const fallbackPrefix = decision === 'allow' ? 'allow' : 'reject';
-  const match = options.map(object).find(opt => str(opt.kind).startsWith(fallbackPrefix) && str(opt.optionId));
+  // Never fall back to allow_always, which could bypass future permission checks.
+  if (decision === 'allow') return null;
+  const match = options.map(object).find(opt => str(opt.kind).startsWith('reject') && str(opt.optionId));
   if (match) return str(match.optionId);
-  if (decision === 'reject') {
-    const deny = options.map(object).find(opt => /deny|reject|cancel/i.test(str(opt.optionId)) || /deny|reject|cancel/i.test(str(opt.name)));
-    if (deny) return str(deny.optionId);
-  }
-  return null;
+  const deny = options.map(object).find(opt => /deny|reject|cancel/i.test(str(opt.optionId)) || /deny|reject|cancel/i.test(str(opt.name)));
+  return deny ? str(deny.optionId) : null;
 }
 
 function resolveOptionChange(
@@ -554,6 +554,7 @@ export async function executeAgyAcp(
 
     // 2. Open session (fork / resume / new) in the same process
     let sessionRes: Row;
+    let verifiedForkPrePrompt = false;
     if (args.forkId) {
       sessionRes = await callRpc('session/fork', {
         sessionId: args.forkId,
@@ -564,6 +565,13 @@ export async function executeAgyAcp(
       const forkedId = str(sessionRes.sessionId);
       if (!forkedId || !/^\w[\w-]*$/.test(forkedId) || forkedId === args.forkId) {
         throw new Error('AGY ACP session/fork did not return a distinct valid session ID');
+      }
+      if (args.forkAnchorId) {
+        const prePath = findAgySessionFile(forkedId);
+        if (prePath?.endsWith('.jsonl')) {
+          readAgyForkBaseline(prePath, args.forkAnchorId);
+          verifiedForkPrePrompt = true;
+        }
       }
       sessionId = forkedId;
     } else if (args.resumeId) {
@@ -655,6 +663,10 @@ export async function executeAgyAcp(
     try {
       await callRpc('session/close', { sessionId }, 3_000);
     } catch { /* Best-effort flush; exiting stdin below also closes cleanly. */ }
+
+    if (args.forkId && args.forkAnchorId && !failure && !verifiedForkPrePrompt) {
+      verifyAgyAcpForkCutoff(findAgySessionFile(sessionId), args.forkAnchorId);
+    }
   } catch (error) {
     promptRunning = false;
     flushThought();

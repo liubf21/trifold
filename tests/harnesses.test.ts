@@ -31,7 +31,7 @@ import { setLanguage } from '../web/src/lib/i18n.ts';
 import { english } from '../web/src/lib/messages.ts';
 import { nativeSessionCompacted, TrifoldEventBus } from '../server/src/core/events.ts';
 import {
-  buildAgyAcpPromptBlocks, decideAgyAcpPermission, isAllowedTrifoldCliCommand, parseAgyAcpUsage,
+  buildAgyAcpPromptBlocks, decideAgyAcpPermission, isAllowedTrifoldCliCommand, parseAgyAcpUsage, pickPermissionOptionId,
 } from '../server/src/harnesses/agy-acp.ts';
 import {
   checkAgyAcpAnchorForkSupport, checkAgyAcpCapabilities, cursorSandboxError, detectHarnesses, discoverCodexModels, HARNESS_PROBE_TIMEOUT_MS, harnessCommand, harnessPath,
@@ -42,6 +42,7 @@ import {
   cutShortUsage, decodeZstdTranscript, extractJsonFromText, extractUsageFromEvents, parseAgyNativeTranscript, parseAgyStreamLine, parseClaudeNativeTranscript,
   parseClaudeStreamLine, parseCodexNativeRollout, parseCodexStreamLine, parseNativeSessionTurns, parseNativeTranscript, readAgyForkBaseline,
   readAgyLastCompletedAnchor, readAgyTranscriptUsage, readCodexCumulativeUsage, readCodexForkBaseline, readCodexRolloutUsage, sessionPrefix,
+  verifyAgyAcpForkCutoff,
 } from '../server/src/harnesses/parsers.ts';
 
 const now = '2026-12-14T00:00:00Z';
@@ -8535,27 +8536,68 @@ test('AGY ACP-native helpers: CLI command validator, permission policy, multimod
   assert.equal(isAllowedTrifoldCliCommand('node "$TRIFOLD_CLI" graph | cat'), false);
   assert.equal(isAllowedTrifoldCliCommand('node "$TRIFOLD_CLI" commit --summary "$(whoami)"'), false);
   assert.equal(isAllowedTrifoldCliCommand('node "$TRIFOLD_CLI" commit --summary "`whoami`"'), false);
+  assert.equal(isAllowedTrifoldCliCommand('node "$TRIFOLD_CLI" graph "${x:=\\$(echo PWNED)}" "${(e)x}"'), false);
+  assert.equal(isAllowedTrifoldCliCommand('node "$TRIFOLD_CLI" graph "${x@P}"'), false);
+  assert.equal(isAllowedTrifoldCliCommand('node "$TRIFOLD_CLI" graph "$HOME"'), false);
+  assert.equal(isAllowedTrifoldCliCommand('node "$TRIFOLD_CLI" graph "a\\"b"'), false);
   assert.equal(isAllowedTrifoldCliCommand('node "$TRIFOLD_CLI" graph > /tmp/out'), false);
   assert.equal(isAllowedTrifoldCliCommand('node "$TRIFOLD_CLI" graph "unclosed'), false);
   assert.equal(isAllowedTrifoldCliCommand('curl http://127.0.0.1:4319'), false);
 
-  // 2. Programmatic permission policy across planning, workspace-write, and full-access
-  const req = (name: string, kind: string, rawInput: object, triggerType = 'default_fallback') => ({
+  // 2. Programmatic permission policy across planning, workspace-write, and full-access (fail-closed)
+  const req = (name: string, kind: string, rawInput: object, triggerType?: string) => ({
     toolCall: { name, kind, rawInput },
-    _meta: { antigravity: { autoReview: { decision: 'escalated', trigger: { type: triggerType } } } },
+    ...(triggerType !== undefined ? { _meta: { antigravity: { autoReview: { decision: 'escalated', trigger: { type: triggerType } } } } } : {}),
   });
   for (const mode of ['planning', 'workspace-write', 'full-access'] as const) {
-    assert.equal(decideAgyAcpPermission(req('ask_question', 'other', {}), mode), 'reject', `ask_question in ${mode}`);
-    assert.equal(decideAgyAcpPermission(req('read_file', 'read', { Path: 'a.ts' }), mode), 'allow', `read_file in ${mode}`);
+    assert.equal(decideAgyAcpPermission(req('ask_question', 'other', {}, 'default_fallback'), mode), 'reject', `ask_question in ${mode}`);
+    assert.equal(decideAgyAcpPermission(req('read_file', 'read', { Path: 'a.ts' }, 'default_fallback'), mode), 'allow', `read_file in ${mode}`);
   }
-  assert.equal(decideAgyAcpPermission(req('run_command', 'execute', { CommandLine: 'npm test' }), 'planning'), 'reject');
-  assert.equal(decideAgyAcpPermission(req('run_command', 'execute', { CommandLine: 'npm test' }), 'workspace-write'), 'allow');
-  assert.equal(decideAgyAcpPermission(req('run_command', 'execute', { CommandLine: 'curl evil', BypassSandbox: true }), 'workspace-write'), 'reject');
+  assert.equal(decideAgyAcpPermission(req('run_command', 'execute', { CommandLine: 'npm test' }, 'default_fallback'), 'planning'), 'reject');
+  assert.equal(decideAgyAcpPermission(req('run_command', 'execute', { CommandLine: 'npm test' }, 'default_fallback'), 'workspace-write'), 'allow');
+  assert.equal(decideAgyAcpPermission(req('run_command', 'execute', { CommandLine: 'npm test' }), 'workspace-write'), 'reject', 'missing _meta fails closed');
+  assert.equal(decideAgyAcpPermission(req('run_command', 'execute', { CommandLine: 'npm test' }, 'unknown_trigger'), 'workspace-write'), 'reject');
+  assert.equal(decideAgyAcpPermission(req('run_command', 'execute', { CommandLine: 'curl evil', BypassSandbox: true }, 'default_fallback'), 'workspace-write'), 'reject');
+  assert.equal(decideAgyAcpPermission(req('run_command', 'execute', { CommandLine: 'curl evil', bypassSandbox: true }, 'default_fallback'), 'workspace-write'), 'reject');
+  assert.equal(decideAgyAcpPermission(req('run_command', 'execute', { CommandLine: 'curl evil', nested: { bypass_sandbox: true } }, 'default_fallback'), 'workspace-write'), 'reject');
   assert.equal(decideAgyAcpPermission(req('run_command', 'execute', { CommandLine: 'curl evil' }, 'sandbox_bypass'), 'workspace-write'), 'reject');
-  assert.equal(decideAgyAcpPermission(req('run_command', 'execute', { CommandLine: 'node "$TRIFOLD_CLI" graph', BypassSandbox: true }), 'workspace-write'), 'allow');
-  assert.equal(decideAgyAcpPermission(req('run_command', 'execute', { CommandLine: 'node "$TRIFOLD_CLI" graph; id', BypassSandbox: true }), 'workspace-write'), 'reject');
-  assert.equal(decideAgyAcpPermission(req('edit_file', 'edit', { Path: '/etc/hosts' }), 'workspace-write'), 'reject');
-  assert.equal(decideAgyAcpPermission(req('run_command', 'execute', { CommandLine: 'ssh box', BypassSandbox: true }), 'full-access'), 'allow');
+  assert.equal(decideAgyAcpPermission(req('run_command', 'execute', { CommandLine: 'node "$TRIFOLD_CLI" graph', BypassSandbox: true }, 'sandbox_bypass'), 'workspace-write'), 'allow');
+  assert.equal(decideAgyAcpPermission(req('run_command', 'execute', { CommandLine: 'node "$TRIFOLD_CLI" graph' }), 'workspace-write'), 'allow');
+  assert.equal(decideAgyAcpPermission(req('run_command', 'execute', { CommandLine: 'node "$TRIFOLD_CLI" graph; id', BypassSandbox: true }, 'sandbox_bypass'), 'workspace-write'), 'reject');
+  assert.equal(decideAgyAcpPermission(req('edit_file', 'edit', { Path: '/etc/hosts' }, 'default_fallback'), 'workspace-write'), 'reject');
+  assert.equal(decideAgyAcpPermission(req('run_command', 'execute', { CommandLine: 'ssh box', BypassSandbox: true }, 'sandbox_bypass'), 'full-access'), 'allow');
+
+  // Never fall back to allow_always when allow_once is absent.
+  assert.equal(pickPermissionOptionId([{ optionId: 'always', kind: 'allow_always' }, { optionId: 'deny', kind: 'reject_once' }], 'allow'), null);
+  assert.equal(pickPermissionOptionId([{ optionId: 'once', kind: 'allow_once' }, { optionId: 'always', kind: 'allow_always' }], 'allow'), 'once');
+
+  // cutShortUsage preserves ACP per-turn usage on stopped/timed-out resumes instead of clearing it.
+  assert.deepEqual(
+    cutShortUsage({ harness: 'agy', mode: 'resume', startedAt: now }, { inputTokens: 1200, cachedInputTokens: 900, outputTokens: 40 }, null, undefined, () => null, true),
+    { inputTokens: 1200, cachedInputTokens: 900, outputTokens: 40, partial: true },
+  );
+
+  // verifyAgyAcpForkCutoff accepts a pruned single-turn fork and rejects leaked turns or missing files.
+  const prunedPath = join(dir, 'pruned.jsonl');
+  writeFileSync(prunedPath, [
+    JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: 'A' }),
+    JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Reply A' }),
+    JSON.stringify({ step_index: 2, type: 'USER_INPUT', content: 'C' }),
+    JSON.stringify({ step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Reply C' }),
+  ].join('\n') + '\n');
+  verifyAgyAcpForkCutoff(prunedPath, 'step-1');
+
+  const unprunedPath = join(dir, 'unpruned.jsonl');
+  writeFileSync(unprunedPath, [
+    JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: 'A' }),
+    JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Reply A' }),
+    JSON.stringify({ step_index: 2, type: 'USER_INPUT', content: 'B' }),
+    JSON.stringify({ step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Reply B' }),
+    JSON.stringify({ step_index: 4, type: 'USER_INPUT', content: 'C' }),
+    JSON.stringify({ step_index: 5, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Reply C' }),
+  ].join('\n') + '\n');
+  assert.throws(() => verifyAgyAcpForkCutoff(unprunedPath, 'step-1'), /excluded turns/i);
+  assert.throws(() => verifyAgyAcpForkCutoff(null, 'step-1'), /missing fork transcript/i);
 
   // 3. Multimodal prompt blocks: native image block locally, text fallback on remote or unsupported ACP
   const attDir = join(dir, 'attachments');
@@ -8866,7 +8908,6 @@ rl.on('line', line => {
   const ctxC = await (await fetch(apiUrl + `/api/points/${pC.id}/context`)).json();
   assert.equal(ctxC.sessionStrategy, 'fork_upstream');
   assert.equal(ctxC.inheritNativeAnchorId, 'step-1');
-  assert.doesNotMatch(ctxC.compiledPrompt, /BypassSandbox/);
   const rC = await runner.startPointRun({ pointId: pC.id });
   await runner.waitForRunExit(pC.id, rC.run.id);
   const runC = store.getRun(rC.run.id)!;
