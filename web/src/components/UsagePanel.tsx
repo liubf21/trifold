@@ -25,7 +25,7 @@ export const FRESH_REASON_LABEL: Record<FreshReason | 'unknown', Message> = {
   unknown: '原因未记录',
 };
 export const FRESH_REASON_DETAIL: Partial<Record<FreshReason, Message>> = {
-  anchor_fork_unsupported: '上游位于共享会话中间锚点，当前执行器不支持从历史锚点热分叉，已安全降级为洁净新会话。',
+  anchor_fork_unsupported: '上游位于共享会话历史回合，当前执行器不支持从历史锚点分叉，已安全降级为洁净新会话。',
 };
 
 export function useUsageLedger(snapshot: GoalGraphSnapshot | null) {

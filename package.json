@@ -34,7 +34,7 @@
     "server/src/api/{router,seed}.js",
     "server/src/cli/{client,operator}.js",
     "server/src/core/{attention,context-compiler,events,graph,lines,session-organizer,store}.js",
-    "server/src/harnesses/{detect,native-sessions,parsers,remote-sessions,runner,ssh}.js",
+    "server/src/harnesses/{agy-acp,detect,native-sessions,parsers,remote-sessions,runner,ssh}.js",
     "server/src/mcp/stdio-server.js",
     "shared/types.js",
     "shared/global-inbox.js",
