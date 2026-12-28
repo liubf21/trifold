@@ -38,7 +38,7 @@ import {
   ensureActiveTask, InvalidPointEffortError, InvalidEdgeEndpointError, InvalidRemoteConfigError, InvalidTargetTaskError, PointRunConflictError, TargetGoalNotFoundError,
   type TrifoldStore,
 } from '../core/store.ts';
-import { cachedAgyAcpCapabilities, cachedAgyAcpForkSupport, checkAgyAcpCapabilities } from '../harnesses/detect.ts';
+import { cachedAgyAcpCapabilities, cachedAgyAcpForkSupport, checkAgyAcpCapabilities, resolveHarnessBin } from '../harnesses/detect.ts';
 import {
   anchorForkSupport, type HarnessRunner, InvalidNativeSessionError, nativeReference, nativeSessionKey, preparePointAnchorFork,
   SessionPlannerError, SshPrecheckError, WorkerConflictError,
@@ -2057,7 +2057,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           }
           let agyForkSupported = harness === 'agy' ? cachedAgyAcpForkSupport() : null;
           let agyAcpNative = harness === 'agy' ? (cachedAgyAcpCapabilities()?.acpNative ?? null) : null;
-          if (harness === 'agy') {
+          if (harness === 'agy' && resolveHarnessBin('agy')) {
             const hasAnchoredUpstream = mode === 'auto' && store.listEdges(existing.goalId).some(e => {
               if (e.toPointId !== existing.id) return false;
               const src = store.getPoint(e.fromPointId);
@@ -2069,7 +2069,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
               agyForkSupported = caps ? caps.fork : false;
               agyAcpNative = caps ? caps.acpNative : false;
             }
-          } else if (mode === 'auto') {
+          } else if (harness !== 'agy' && mode === 'auto') {
             const probe = preparePointAnchorFork(store, existing, harness);
             if (probe) await probe;
           }
