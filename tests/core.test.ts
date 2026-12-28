@@ -3568,7 +3568,7 @@ test('planPointContext distinguishes KV-cache fork/append, inline human decision
   });
   assert.equal(autoPlan.sessionStrategy, 'fork_upstream');
   assert.equal(autoPlan.inheritFromPointId, uCodex.id);
-  assert.equal(autoPlan.kvCacheReuse, true);
+  assert.equal(autoPlan.kvCacheAttempted, true);
   assert.equal(autoPlan.upstreams.find(u => u.pointId === uCodex.id)?.delivery, 'inherited_prefix');
   assert.equal(autoPlan.upstreams.find(u => u.pointId === uGate.id)?.delivery, 'inline_text');
   assert.equal(autoPlan.upstreams.find(u => u.pointId === uAgy.id)?.delivery, 'card_and_read');
@@ -3583,7 +3583,7 @@ test('planPointContext distinguishes KV-cache fork/append, inline human decision
     previousRuns: [], apiUrl: 'http://127.0.0.1:4319', cliPath: '/bin/trifold.mjs', mode: 'fresh',
   });
   assert.equal(freshPlan.sessionStrategy, 'fresh');
-  assert.equal(freshPlan.kvCacheReuse, false);
+  assert.equal(freshPlan.kvCacheAttempted, false);
   assert.equal(freshPlan.upstreams.find(u => u.pointId === uCodex.id)?.delivery, 'card_and_read');
 
   // AGY already feeds the synthesis point; only an explicit append can reuse this branch.
@@ -3596,7 +3596,6 @@ test('planPointContext distinguishes KV-cache fork/append, inline human decision
     previousRuns: [], apiUrl: 'http://localhost', cliPath: 'trifold', mode: 'auto',
   });
   assert.equal(agySamePlan.sessionStrategy, 'append_upstream');
-  assert.equal(agySamePlan.kvCacheReuse, true);
   assert.equal(agySamePlan.kvCacheAttempted, true);
   assert.equal(agySamePlan.upstreams[0].hasSyncDelta, true, 'unknown session version requires synchronization');
   assert.match(agySamePlan.compiledPrompt, /\[SYNC DELTA[^]*Validated the data/);

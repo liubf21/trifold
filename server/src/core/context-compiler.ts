@@ -82,8 +82,8 @@ function sessionConflict(source: Point, others: Point[], edges: Edge[]): string 
 function anchorState(source: Point, checkTail = true) {
   try {
     return inspectNativeAnchor(source.harness, nativeSessionLines(source), source.nativeAnchorId!, checkTail);
-  } catch {
-    return null;
+  } catch (error) {
+    return { error: error instanceof Error ? error.message : String(error) };
   }
 }
 
@@ -92,10 +92,10 @@ type InheritanceBlock = {
   reason: string;
 };
 
-function compactionBlock(source: Point, compacted: boolean | null): InheritanceBlock | null {
+function compactionBlock(source: Point, compacted: boolean | null, detail?: string): InheritanceBlock | null {
   if (compacted === null) return {
     code: 'compaction_unverifiable',
-    reason: `无法验证 ${source.harness.toUpperCase()} 原生会话的压缩状态`,
+    reason: `无法验证 ${source.harness.toUpperCase()} 原生会话的压缩状态` + (detail ? '：' + detail : ''),
   };
   return compacted
     ? { code: 'compaction_fallback', reason: `「${source.title}」的原生上下文已发生有损压缩` }
@@ -108,8 +108,8 @@ function autoInheritanceBlock(source: Point): InheritanceBlock | null {
       ? dshSessionCompacted(source.nativeSessionPath, source.nativeSessionId)
       : nativeSessionCompacted(source));
     return compactionBlock(source, compacted);
-  } catch {
-    return compactionBlock(source, null);
+  } catch (error) {
+    return compactionBlock(source, null, error instanceof Error ? error.message : String(error));
   }
 }
 
@@ -361,7 +361,11 @@ export function planPointContext(args: {
   if (requestedMode === 'resume') {
     if (canReuse(point)) {
       // A self-resume writes at the native tip; it cannot mean "rewind".
-      if (point.nativeAnchorId && !anchorState(point)?.atTail) {
+      const state = point.nativeAnchorId && anchorState(point);
+      if (state && 'error' in state) {
+        freshReason = 'compaction_unverifiable';
+        fallbackReason = 'Cannot verify native session anchor: ' + state.error;
+      } else if (state && !state.atTail) {
         freshReason = 'session_conflict';
         fallbackReason = '本节点的历史锚点不是可验证的会话末端，无法原地续跑';
       } else sessionStrategy = 'resume_self';
@@ -405,7 +409,7 @@ export function planPointContext(args: {
       } else if (anchor) {
         // The session-wide flag may refer to later turns, not the inherited prefix.
         const state = anchorState(chosen, !conflict);
-        if (!state) blocked = compactionBlock(chosen, null);
+        if ('error' in state) blocked = compactionBlock(chosen, null, state.error);
         else if (!state.atTail) {
           const supported = (harness === 'codex' && args.codexAnchorForkSupported === true) ||
             (harness === 'claude' && args.claudeAnchorForkSupported === true);
@@ -461,9 +465,9 @@ export function planPointContext(args: {
   const inheritanceReason =
     sessionStrategy === 'fork_upstream'
       ? inheritNativeAnchorId
-        ? '从上游历史锚点分叉（隔离后续回合，尝试复用 KV Cache）'
-        : '分叉继承上下文（隔离不污染上游，尝试在新线程内复用 KV Cache）'
-      : '同线程续接（首轮尝试直接命中上游 KV Cache）';
+        ? '尝试从上游历史锚点分叉（隔离后续回合）'
+        : '尝试通过分叉继承上下文（不改变上游会话）'
+      : '尝试在同一线程续接上游会话';
 
   const upstreams: UpstreamContextItem[] = upstreamPoints.map((u) => {
     const sameTask = u.taskId === point.taskId;
@@ -593,14 +597,12 @@ export function planPointContext(args: {
     .filter(Boolean)
     .join('\n');
 
-  const kvCacheAttempted = hasPriorPrefix;
-  const kvCacheReuse = kvCacheAttempted;
   let strategySummary: string;
   if (isResumeSelf) {
-    strategySummary = '续跑本节点原会话：尝试复用 KV Cache（以运行遥测为准）';
+    strategySummary = '尝试续跑本节点原会话（缓存用量以运行遥测为准）';
     if (selfSyncDelta.hasSyncDelta) strategySummary += '；已注入人工修订增量';
   } else if (inheritBase) {
-    strategySummary = `「${inheritBase.title}」：${inheritanceReason}，以运行遥测为准`;
+    strategySummary = `「${inheritBase.title}」：${inheritanceReason}，缓存用量以运行遥测为准`;
     if (upstreamSyncDelta.hasSyncDelta) strategySummary += '；已注入同步增量';
   } else {
     strategySummary = fallbackReason ? `${fallbackReason}，新建洁净会话` : '新建洁净会话';
@@ -621,8 +623,7 @@ export function planPointContext(args: {
       sessionStrategy === 'resume_self'
         ? point.nativeSessionId
         : inheritBase?.nativeSessionId ?? null,
-    kvCacheReuse,
-    kvCacheAttempted,
+    kvCacheAttempted: hasPriorPrefix,
     hasSelfSyncDelta: selfSyncDelta.hasSyncDelta,
     strategySummary,
     upstreams,

@@ -4,7 +4,6 @@ import { closeSync, mkdirSync, mkdtempSync, openSync, realpathSync, rmSync, stat
 import { blockedPointIds, SHUT_DOWN, stoppedByPerson } from '../../../shared/ready-points.ts';
 import { tmpdir, uptime } from 'node:os';
 import { basename, dirname, join } from 'node:path';
-import { createInterface } from 'node:readline';
 import { isDeepStrictEqual } from 'node:util';
 import type { EventBusLike, HarnessRunnerLike, ImportGranularity, UpdatePointRuntimeInput } from '../../../shared/interfaces.ts';
 import { agyModelEffort, archivedTaskIds, EFFORT_LEVELS, HARNESSES, HARNESS_NAMES, isHarness, isReasoningEffort, isValidModelId, resolveModelChoice } from '../../../shared/types.ts';
@@ -18,6 +17,7 @@ import {
   gateNotDueReason, getReadyPoints, graphPatchFields, graphPatchProblem, mergeReason, mergeStaleCodes, propagateStale,
   runConclusionPatch, type TransactionalStore,
 } from '../core/graph.ts';
+import { onLines } from '../core/lines.ts';
 import { buildDeterministicOrganizePlan, buildOrganizePrompt, validateOrganizePlan } from '../core/session-organizer.ts';
 import { ensureActiveTask, TargetGoalNotFoundError } from '../core/store.ts';
 import {
@@ -216,7 +216,6 @@ async function forkSession(
     await closed;
     throw error;
   }
-  const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
   const send = (payload: unknown) => {
     if (!child.stdin.destroyed && child.stdin.writable) {
       child.stdin.write(JSON.stringify(payload) + '\n');
@@ -243,7 +242,7 @@ async function forkSession(
           ? `${label} exited early: ${detail}`
           : label + ' exited before returning a session ID'));
       }));
-      lines.on('line', line => {
+      onLines(child.stdout, line => {
         if (done) return;
         const trimmed = line.trim();
         if (!trimmed) return;
@@ -289,8 +288,6 @@ async function forkSession(
     });
   } finally {
     clearTimeout(timer);
-    lines.close();
-    child.stdout.resume();
     child.stdin.end();
     const term = setTimeout(() => terminate(child, 'SIGTERM'), 3000);
     const kill = setTimeout(() => terminate(child, 'SIGKILL'), 4500);
@@ -622,6 +619,7 @@ function stream(args: Invocation, markFirstEvent: () => void) {
   let lastNonBlank = -1;
   let turnStart = 0;
   let turnEnded = false;
+  let turnComplete = false;
   // Only a tool call that starts after the text counts: one that started earlier can finish while the reply is written.
   let answered = false;
   /** DSH shortened a block of this turn, so only its final frame has the full text. */
@@ -704,6 +702,10 @@ function stream(args: Invocation, markFirstEvent: () => void) {
 
   function line(value: string) {
     const frame = streamParsers[args.harness](value);
+    // A previous turn's result cannot confirm a later, unfinished reply.
+    if (frame.turnComplete !== undefined) turnComplete = frame.turnComplete;
+    else if (frame.finalMessage !== undefined) turnComplete = !!frame.finalMessage.trim();
+    else if (frame.delta || frame.events.some(e => e.kind === 'message')) turnComplete = false;
     if (args.forkAnchorId && frame.sessionId && (!/^\w[\w-]*$/.test(frame.sessionId) ||
         frame.sessionId === args.forkId || (args.resumeId && frame.sessionId !== args.resumeId) ||
         (sessionId && frame.sessionId !== sessionId))) {
@@ -822,7 +824,7 @@ function stream(args: Invocation, markFirstEvent: () => void) {
         emit({ kind: 'usage', title: 'DSH', timestamp: now(), text: JSON.stringify(result.usage) });
       }
     }
-    return { result, lastError, seen, missingFinal, sessionId };
+    return { result, lastError, seen, missingFinal, sessionId, turnComplete };
   } };
 }
 
@@ -834,7 +836,14 @@ function unconfirmedReply(text: string, runId: string, askedAt: string): PointQu
   };
 }
 
-// Tool subprocesses can keep the harness pipes open even after the leader exits.
+// Even a tool outside the worker's process group can hold its pipes. Let 'close' finish the run as usual.
+const STOP_PIPE_WAIT_MS = 500;
+function closePipes(child: ChildProcess) {
+  child.stdin?.destroy();
+  child.stdout?.destroy();
+  child.stderr?.destroy();
+}
+
 const processGroups = process.platform !== 'win32';
 function terminate(child: ChildProcess, signal: NodeJS.Signals, sync = false) {
   terminateProcess(child, signal, { detached: processGroups, sync });
@@ -888,6 +897,9 @@ async function execute(
   const bin = resolveHarnessBin(harness);
   if (!bin) throw new Error(`${harness} executable not found`);
   const env: NodeJS.ProcessEnv = withHarnessPath({ ...process.env, ...args.env }, bin);
+  // These configure this server. A server started by the worker must not open the same store or take the same address.
+  // Windows ignores the letter case of variable names, but this copy does not.
+  for (const key of Object.keys(env)) if (/^TRIFOLD_(DATA_DIR|PORT|HOST)$/i.test(key)) delete env[key];
   if (planning) {
     for (const key of Object.keys(env)) if (key.startsWith('TRIFOLD_')) delete env[key];
   } else if (!args.env?.TRIFOLD_SSH_TARGET) {
@@ -971,16 +983,29 @@ async function execute(
     terminate(child, 'SIGTERM');
     killTimer = setTimeout(() => terminate(child, 'SIGKILL'), 3000);
   }, limit) : undefined;
-  child.once('close', () => { clearTimeout(timeout); clearTimeout(killTimer); });
+  let pipeTimer: NodeJS.Timeout | undefined;
+  let pipesCut = false;
+  child.once('exit', () => {
+    clearTimeout(timeout);
+    pipeTimer = setTimeout(() => {
+      pipesCut = true;
+      if (planning) terminate(child, 'SIGKILL');
+      closePipes(child);
+    }, args.stopped?.() ? STOP_PIPE_WAIT_MS : 5000);
+  });
   let ttftMs: number | undefined;
   const markFirstEvent = () => { ttftMs ??= Math.round(performance.now() - start); };
   const parser = stream(launchArgs, markFirstEvent);
-  const closed = new Promise<number | null>(resolve => child.once('close', resolve));
+  const closed = new Promise<number | null>(resolve => child.once('close', code => {
+    clearTimeout(timeout);
+    clearTimeout(killTimer);
+    clearTimeout(pipeTimer);
+    resolve(code);
+  }));
   child.on('error', error => { failure = error.message; });
   child.stdin.on('error', (error: NodeJS.ErrnoException) => { if (error.code !== 'EPIPE') failure = error.message; });
   child.stderr.setEncoding('utf8').on('data', chunk => { stderr = (stderr + chunk).slice(-8192); });
-  const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
-  lines.on('line', line => {
+  onLines(child.stdout, line => {
     if (failure) return;
     try {
       if (plain) {
@@ -1001,7 +1026,7 @@ async function execute(
   }
 
   const code = await closed;
-  const { result, seen, lastError, missingFinal, sessionId } = parser.finish();
+  const { result, seen, lastError, missingFinal, sessionId, turnComplete } = parser.finish();
   // Never replay a turn after a model/transport failure: only retry an argument parser rejection.
   if (code && harness === 'codex' && (args.resumeId || args.forkId) && !plain && !failure && !seen &&
       /(?:unexpected|unknown|unrecognized|unsupported)[^\n]*--json\b|--json\b[^\n]*not supported/i.test(stderr)) {
@@ -1032,6 +1057,7 @@ async function execute(
     result.error ||= [missingFinalError, detail || lastError].filter(Boolean).join('\n');
   }
   if (!result.message && lastError) result.error ||= lastError;
+  if (pipesCut && !turnComplete) result.error ||= 'Worker output cut off before a confirmed final reply';
   result.stderr = stderr.trim();
   result.usage = { ...result.usage, durationMs: Math.round(performance.now() - start) };
   if (ttftMs !== undefined) result.usage.ttftMs = ttftMs;
@@ -1252,6 +1278,9 @@ export class HarnessRunner implements HarnessRunnerLike {
     });
     const preview = compilePlan(current);
     if (mode === 'resume' && preview.sessionStrategy !== 'resume_self') {
+      if (preview.freshReason === 'compaction_unverifiable') {
+        throw new WorkerConflictError(preview.fallbackReason!);
+      }
       if (preview.freshReason === 'session_conflict') {
         throw new WorkerConflictError('Cannot resume at a historical anchor. Create a downstream Point to fork, or run fresh.');
       }
@@ -1305,7 +1334,7 @@ export class HarnessRunner implements HarnessRunnerLike {
       this.append(run, {
         timestamp: now(),
         kind: 'system',
-        title: sessionStrategy === 'fork_upstream' ? 'Fork 继承上游会话（复用 KV Cache）' : '同任务续接上游会话（复用 KV Cache）',
+        title: sessionStrategy === 'fork_upstream' ? '尝试分叉继承上游会话' : '尝试在同一任务内续接上游会话',
         text: plan.strategySummary,
         targetPointId: plan.inheritFromPointId ?? undefined,
         status: 'ok',
@@ -1358,7 +1387,7 @@ export class HarnessRunner implements HarnessRunnerLike {
         } else active.child = child;
         // A compatibility retry can respawn after a stop was requested; it must not outlive that stop.
         if (active.stopping) terminate(child, 'SIGKILL');
-        run = store.updateRun(run.id, { pid: child.pid ?? null })!;
+        run = store.updateRun(run.id, { pid: child.pid ?? null }) ?? run;
       },
       onModel: reported => {
         if (!model) run = store.updateRun(run.id, { model: reported }) ?? run;
@@ -1612,8 +1641,12 @@ export class HarnessRunner implements HarnessRunnerLike {
   private async stopActive(active: Active) {
     if (!active.stopping) {
       active.stopping = true;
-      terminate(active.child, 'SIGTERM');
-      const timer = setTimeout(() => terminate(active.child, 'SIGKILL'), 3000);
+      const { child } = active;
+      terminate(child, 'SIGTERM');
+      // A stop can arrive after exit, while the normal five-second wait is already running.
+      const timer = child.exitCode !== null || child.signalCode !== null
+        ? setTimeout(() => closePipes(child), STOP_PIPE_WAIT_MS)
+        : setTimeout(() => terminate(active.child, 'SIGKILL'), 3000);
       try { await active.finished; }
       finally { clearTimeout(timer); }
     } else await active.finished;

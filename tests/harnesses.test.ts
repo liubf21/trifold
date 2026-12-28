@@ -26,6 +26,9 @@ import { applyGraphPatch, getReadyPoints } from '../server/src/core/graph.ts';
 import { claudeWriteGrantsFromEffective, HarnessRunner, nativeSessionKey, nativeSessionPoints, unsafeClaudeWriteAllowRule } from '../server/src/harnesses/runner.ts';
 import { cursorWorkspaceSlug, extractNativeSessionDigest, findAgySessionFile, findCodexSessionFile, findCursorSessionFile } from '../server/src/harnesses/native-sessions.ts';
 import { TrifoldStore } from '../server/src/core/store.ts';
+import { diagnostic } from '../web/src/lib/diagnostics.ts';
+import { setLanguage } from '../web/src/lib/i18n.ts';
+import { english } from '../web/src/lib/messages.ts';
 import { nativeSessionCompacted, TrifoldEventBus } from '../server/src/core/events.ts';
 import {
   cursorSandboxError, detectHarnesses, discoverCodexModels, HARNESS_PROBE_TIMEOUT_MS, harnessCommand, harnessPath,
@@ -777,10 +780,11 @@ function setEnv(t: TestContext, key: string, value: string) {
   });
 }
 
-function fixture(t: TestContext, key = 'TRIFOLD_CODEX_BIN', apiUrl = 'http://127.0.0.1:1') {
+function fixture(t: TestContext, key = 'TRIFOLD_CODEX_BIN', apiUrl = 'http://127.0.0.1:1', dataDirFromEnv = false) {
   const dir = mkdtempSync(join(tmpdir(), 'trifold-run-'));
   isolateHome(t, dir);
-  const store = new TrifoldStore(dir);
+  if (dataDirFromEnv) setEnv(t, 'TRIFOLD_DATA_DIR', dir);
+  const store = new TrifoldStore(dataDirFromEnv ? undefined : dir);
   const bus = new TrifoldEventBus();
   const bin = join(dir, 'stub');
   setEnv(t, key, bin);
@@ -1201,7 +1205,9 @@ const append = agy ? agyConv === 'seed' : claude ? args.includes('--resume') && 
 const inherited = fork || append;
 const prompt = agy ? args.at(-1) : fs.readFileSync(0, 'utf8');
 const send = row => console.log(JSON.stringify(row));
-if (!process.env.TRIFOLD_API_URL.endsWith(':' + process.env.TRIFOLD_PORT)) process.exit(2);
+// The URL must reach the server that started this worker: only that one knows the Goal.
+require('node:child_process').execFileSync(process.execPath, ['-e',
+  "fetch(process.env.TRIFOLD_API_URL + '/api/goals/' + process.env.TRIFOLD_GOAL_ID + '/status').then(r => process.exit(r.ok ? 0 : 2))"]);
 const seed = prompt.includes('Seed the lookup table');
 if (seed) fs.writeFileSync('table', prompt);
 const source_id = agy ? agyConv : claude ? args[args.indexOf('--resume') + 1] : args.at(-2);
@@ -1428,6 +1434,56 @@ if (args[0] === 'models') console.log('alpha-high Alpha (High)');
   const afterSlowSettled = await read();
   assert.equal(afterSlowSettled.available, true);
   assert.equal(afterSlowSettled.version, '1.6.3');
+});
+
+test('worker isolation: a parent configured by environment passes only client settings to the worker', async t => {
+  setEnv(t, 'TRIFOLD_HOST', '127.0.0.1');
+  setEnv(t, 'TRIFOLD_PORT', '0');
+  const apiUrl = 'http://127.0.0.1:1';
+  const { store, runner, bin, create, completed } = fixture(t, 'TRIFOLD_CODEX_BIN', apiUrl, true);
+  assert.equal(store.dataDir, process.env.TRIFOLD_DATA_DIR);
+  writePortableNodeStub(bin, `
+    const { TRIFOLD_API_URL, TRIFOLD_RUN_ID, TRIFOLD_DATA_DIR, TRIFOLD_PORT, TRIFOLD_HOST } = process.env;
+    require('node:fs').writeFileSync('worker.json', JSON.stringify({
+      TRIFOLD_API_URL, TRIFOLD_RUN_ID, TRIFOLD_DATA_DIR, TRIFOLD_PORT, TRIFOLD_HOST
+    }));
+    console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'OK'}}));
+  `);
+  const { run } = await runner.startPointRun({ pointId: create('Inspect environment'), harness: 'codex' });
+  await completed;
+  assert.deepEqual(JSON.parse(readFileSync(join(store.dataDir, 'worker.json'), 'utf8')), {
+    TRIFOLD_API_URL: apiUrl, TRIFOLD_RUN_ID: run.id,
+  });
+});
+
+// Windows ignores the letter case of variable names but keeps it when listing them.
+test('worker isolation: server settings are dropped whatever their letter case', async t => {
+  setEnv(t, 'Trifold_Data_Dir', 'parent-data');
+  setEnv(t, 'trifold_port', '4319');
+  setEnv(t, 'Trifold_Host', '127.0.0.1');
+  const { store, runner, bin, create, completed } = fixture(t);
+  writePortableNodeStub(bin, `
+    require('node:fs').writeFileSync('worker.json', JSON.stringify(
+      Object.keys(process.env).filter(key => /^trifold_(data_dir|port|host)$/i.test(key))));
+    console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'OK'}}));
+  `);
+  await runner.startPointRun({ pointId: create('Inspect environment'), harness: 'codex' });
+  await completed;
+  assert.deepEqual(JSON.parse(readFileSync(join(store.dataDir, 'worker.json'), 'utf8')), []);
+});
+
+test('worker isolation: losing the Run before recording its PID does not crash finalization', async t => {
+  const { store, runner, bin, create, goalId } = fixture(t);
+  writePortableNodeStub(bin, '');
+  const update = store.updateRun.bind(store);
+  store.updateRun = (id, patch) => {
+    if (patch.pid) store.deleteGoal(goalId);
+    return update(id, patch);
+  };
+  await runner.startPointRun({ pointId: create('Lost run'), harness: 'codex' });
+  await runner.shutdown();
+  assert.equal(store.getGoal(goalId), null);
+  assert.deepEqual(runner.getLiveRunIds(), []);
 });
 
 function stubSuccessfulWorker(bin: string) {
@@ -2460,6 +2516,75 @@ function writePortableNodeStub(bin: string, script: string) {
   writeFileSync(bin, '#!/usr/bin/env node\n' + script, { mode: 0o755 });
 }
 
+for (const separator of ['\u2028', '\u2029']) {
+  const label = 'U+' + separator.charCodeAt(0).toString(16);
+  test(`JSONL framing: Codex keeps ${label} in a final answer without a trailing LF`, async t => {
+    const { store, bin, runner, create } = fixture(t);
+    const text = `before${separator}after`;
+    const answer = { type: 'item.completed', item: { type: 'agent_message', phase: 'final_answer', text } };
+    writePortableNodeStub(bin, `
+console.log(JSON.stringify({ type: 'thread.started', thread_id: 'sample' }));
+process.stdout.write(JSON.stringify(${JSON.stringify(answer)}));
+`);
+    const pointId = create('Answer');
+    const { run } = await runner.startPointRun({ pointId });
+    await runner.waitForRunExit(pointId, run.id);
+    assert.equal(store.getPoint(pointId)?.conclusion?.summary, text);
+  });
+}
+
+test('JSONL framing: AGY fork accepts Unicode separators in RPC metadata', async t => {
+  const { goalId, taskId, store, bin, runner } = fixture(t, 'TRIFOLD_AGY_BIN');
+  writePortableNodeStub(bin, `
+if (process.argv[2] === 'acp') {
+  const input = require('node:readline').createInterface({ input: process.stdin });
+  input.on('line', line => {
+    const { id, method } = JSON.parse(line);
+    if (method === 'initialize') {
+      console.log(JSON.stringify({ id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { fork: {} } } } }));
+    } else if (method === 'session/fork') {
+      console.log(JSON.stringify({ id, result: { sessionId: 'branch', title: 'a\\u2028b\\u2029c' } }));
+      process.stdin.destroy();
+    }
+  });
+  return;
+}
+console.log(JSON.stringify({ event: 'init', conversation_id: 'branch', init: {} }));
+console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: 'OK' } }));
+`);
+  const root = store.createPoint({ goalId, taskId, title: 'Root', prompt: 'Seed', harness: 'agy' }).point;
+  store.updatePointRuntime(root.id, { status: 'done', nativeSessionId: 'source' });
+  const { point } = store.createPoint({ goalId, taskId, title: 'Child', prompt: 'Fork', harness: 'agy', dependsOn: [root.id] });
+  const { run } = await runner.startPointRun({ pointId: point.id, inheritStrategy: 'fork' });
+  await runner.waitForRunExit(point.id, run.id);
+  const saved = store.getRun(run.id)!;
+  assert.equal(saved.status, 'done', saved.error ?? '');
+  assert.equal(saved.sessionStrategy, 'fork_upstream');
+  assert.equal(saved.nativeSessionId, 'branch');
+});
+
+test('JSONL framing: MCP accepts a bare CR as JSON whitespace', () => {
+  const reply = spawnSync(process.execPath, [join(import.meta.dirname, '../bin/trifold.mjs'), 'mcp'], {
+    input: '{"jsonrpc":"2.0",\r"id":1,"method":"ping"}\n', encoding: 'utf8',
+  });
+  assert.equal(reply.status, 0, reply.stderr);
+  assert.deepEqual(reply.stdout.trimEnd().split('\n').map(line => JSON.parse(line)), [{ jsonrpc: '2.0', id: 1, result: {} }]);
+});
+
+test('JSONL framing: MCP preserves split UTF-8, Unicode separators and the last request at EOF', async () => {
+  const ping = (id: string) => JSON.stringify({ jsonrpc: '2.0', method: 'ping', id });
+  const id = '猫\u2028line\u2029end';
+  const bytes = Buffer.from(ping('first') + '\r\n' + ping(id));
+  const split = bytes.indexOf('猫') + 1;
+  const result = promisify(execFile)(process.execPath, [join(import.meta.dirname, '../bin/trifold.mjs'), 'mcp'], { timeout: 10000 });
+  // Wait for the first reply so the two writes cannot coalesce into one read.
+  result.child.stdout!.once('data', () => result.child.stdin!.end(bytes.subarray(split)));
+  result.child.stdin!.write(bytes.subarray(0, split));
+  const { stdout } = await result;
+  assert.deepEqual(stdout.trimEnd().split('\n').map(line => JSON.parse(line)),
+    ['first', id].map(id => ({ jsonrpc: '2.0', id, result: {} })));
+});
+
 test('runner deduplicates multi-step concatenated AGY result without dropping distinct answers', async t => {
   const { goalId, taskId, store, bus, bin, runner } = fixture(t, 'TRIFOLD_AGY_BIN');
   isolateHome(t, store.dataDir);
@@ -3339,6 +3464,87 @@ send({type:'turn.completed', usage});
   assert.equal(store.getPoint(a)?.nativeAnchorId, 'A');
 });
 
+/** Clauses that state cache reuse or a hit as fact. An attempt, a measured rate or a pointer to run metrics is fine. */
+function cacheClaims(text: string): string[] {
+  return text.split(/[。；，：（）;,:()]|\.\s/).filter(clause => /缓存|cache/i.test(clause)
+    && /复用|命中(?!率)|reus|\bhits?\b(?! rate)/i.test(clause)
+    && !/尝试|\btry\b|\battempt|\bcheck\b/i.test(clause));
+}
+
+/** A Codex source with two later inputs: `tail` can continue or fork the whole session, `anchored` only its first turn. */
+async function codexInheritance(t: TestContext) {
+  const setup = fixture(t);
+  const { store, goalId, taskId, runner, create } = setup;
+  const item = writeNative(store.dataDir, 'chain', store.dataDir);
+  writeFileSync(item.path, codexTurn('one') + codexTurn('two'));
+  const { points } = await runner.importNativeSession({ ...item, goalId, taskId });
+  const [first, last] = points;
+  const tail = create('tail', last.id), anchored = create('anchored', first.id);
+  const plan = (pointId: string, options: Partial<Parameters<typeof planPointContext>[0]> = {}) => planPointContext({
+    goal: store.getGoal(goalId)!, task: store.getTask(taskId)!, point: store.getPoint(pointId)!,
+    allPoints: store.listPoints(goalId), edges: store.listEdges(goalId), previousRuns: [], apiUrl: '', cliPath: '',
+    codexAnchorForkSupported: true, ...options,
+  });
+  const plans = {
+    fork: plan(tail, { inheritStrategy: 'fork' }), anchorFork: plan(anchored),
+    append: plan(tail, { inheritStrategy: 'append' }), resume: plan(last.id, { mode: 'resume' }),
+  };
+  assert.deepEqual(Object.values(plans).map(p => [p.sessionStrategy, p.inheritNativeAnchorId]), [
+    ['fork_upstream', null], ['fork_upstream', 'one'], ['append_upstream', null], ['resume_self', null],
+  ]);
+  return { ...setup, tail, last, plans };
+}
+
+test('cache wording: a context plan records the attempt to inherit and never reports reuse', async t => {
+  const { plans } = await codexInheritance(t);
+  for (const [name, plan] of Object.entries(plans)) {
+    assert.equal(plan.kvCacheAttempted, true, name);
+    // Read as API JSON: the field may be false or gone, but a plan has no measurement to back `true`.
+    assert.notEqual(JSON.parse(JSON.stringify(plan)).kvCacheReuse, true, name + ' claims cache reuse before any run');
+  }
+});
+
+for (const inheritStrategy of ['fork', 'append'] as const) {
+  test(`cache wording: the Codex ${inheritStrategy} launch event does not claim reuse without usage data`, async t => {
+    const { store, bus, bin, runner, tail, last } = await codexInheritance(t);
+    writePortableNodeStub(bin, 'process.exit(1);'); // Ends before any usage arrives.
+    const { run } = await runner.startPointRun({ pointId: tail, inheritStrategy });
+    await runner.waitForRunExit(tail, run.id);
+    const saved = store.getRun(run.id)!;
+    assert.equal(saved.sessionStrategy, inheritStrategy + '_upstream');
+    assert.equal(saved.usage?.cachedInputTokens, undefined);
+    const launch = bus.readSessionEvents(saved.eventsPath).find(e => e.targetPointId === last.id);
+    assert.ok(launch, 'the launch event names its source');
+    assert.deepEqual(cacheClaims(launch.title + '。' + launch.text), []);
+  });
+}
+
+test('cache wording: the drawer describes inheritance as an attempt in both languages', async t => {
+  assert.equal(cacheClaims('Fork 继承上游会话（复用 KV Cache）').length, 1);
+  assert.equal(cacheClaims('Reuses the KV cache.').length, 1);
+  const { plans } = await codexInheritance(t);
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: new EventTarget() });
+  t.after(() => {
+    setLanguage('zh-CN');
+    if (previous) Object.defineProperty(globalThis, 'window', previous);
+    else Reflect.deleteProperty(globalThis, 'window');
+  });
+  for (const lang of ['zh-CN', 'en']) {
+    setLanguage(lang);
+    for (const [name, plan] of Object.entries(plans)) {
+      for (const text of [plan.strategySummary, ...plan.upstreams.map(u => u.reason)].map(diagnostic)) {
+        assert.deepEqual(cacheClaims(text), [], `${lang} ${name}`);
+        if (lang === 'en') assert.doesNotMatch(text, /\p{Script=Han}/u, name + ' has no English wording');
+      }
+    }
+  }
+  // Labels the drawer renders itself, such as the anchor fork note.
+  for (const pair of Object.entries(english).filter(([key]) => /KV Cache/i.test(key))) {
+    assert.deepEqual(pair.flatMap(cacheClaims), []);
+  }
+});
+
 test('turn import: an unanswered middle query stays read-only without breaking normal inheritance from the tail', async t => {
   const { store, goalId, taskId, runner, create } = fixture(t);
   const item = writeNative(store.dataDir, 'mixed', store.dataDir);
@@ -3401,6 +3607,226 @@ test('anchor fork: a later open turn or compaction invalidates a native tip even
   assert.equal(plan(true).freshReason, 'compaction_unverifiable');
 });
 
+// Codex compresses idle rollouts to .jsonl.zst and restores .jsonl when a session continues.
+function codexRow(type: string, payload: object = {}) {
+  return JSON.stringify({ type, payload }) + '\n';
+}
+
+function writeCodexRollout(home: string, id: string, body: string, suffix: '.jsonl' | '.jsonl.zst') {
+  const base = join(home, '.codex/sessions/2026/12/14/rollout-2026-12-14T00-00-00-' + id);
+  mkdirSync(dirname(base), { recursive: true });
+  for (const ext of ['.jsonl', '.jsonl.zst']) rmSync(base + ext, { force: true });
+  const text = codexRow('session_meta', { id, cwd: home }) + body;
+  writeFileSync(base + suffix, suffix === '.jsonl' ? text : zstdCompressSync(Buffer.from(text)));
+  return base + suffix;
+}
+
+const rolloutRenames = [['.jsonl', '.jsonl.zst'], ['.jsonl.zst', '.jsonl']] as const;
+
+for (const [stored, onDisk] of rolloutRenames) {
+  test(`renamed Codex rollout: a child forks from an anchored Point stored as ${stored} with only ${onDisk} left`, async t => {
+    const { store, goalId, taskId, create } = fixture(t);
+    const missing = writeCodexRollout(store.dataDir, 'renamed', codexTurn('one'), stored);
+    const parent = create('Parent');
+    store.updatePointRuntime(parent, {
+      status: 'done', nativeSessionId: 'renamed', nativeSessionPath: missing, nativeAnchorId: 'one',
+    });
+    const child = store.getPoint(create('Child', parent))!;
+    writeCodexRollout(store.dataDir, 'renamed', codexTurn('one'), onDisk);
+    assert.equal(existsSync(missing), false);
+    const plan = planPointContext({
+      goal: store.getGoal(goalId)!, task: store.getTask(taskId)!, point: child,
+      allPoints: store.listPoints(goalId), edges: store.listEdges(goalId), previousRuns: [], apiUrl: '', cliPath: '',
+      inheritStrategy: 'fork', codexAnchorForkSupported: true,
+    });
+    assert.deepEqual([plan.sessionStrategy, plan.freshReason ?? null], ['fork_upstream', null]);
+  });
+
+  test(`renamed Codex rollout: an anchored Point stored as ${stored} resumes from ${onDisk} without a 409`, async t => {
+    const { store, bin, apiUrl, create, runner } = await httpFixture(t);
+    const missing = writeCodexRollout(store.dataDir, 'renamed', codexTurn('one'), stored);
+    const parent = create('Parent');
+    store.updatePointRuntime(parent, {
+      status: 'done', nativeSessionId: 'renamed', nativeSessionPath: missing, nativeAnchorId: 'one',
+    });
+    writeCodexRollout(store.dataDir, 'renamed', codexTurn('one'), onDisk);
+    assert.equal(existsSync(missing), false);
+
+    // Like Codex, restore the plain file before appending the resumed turn.
+    const plain = missing.replace(/\.zst$/, '');
+    writePortableNodeStub(bin, `
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+if (args[0] !== 'exec') process.exit(0);
+if (args[1] !== 'resume' || args.at(-2) !== 'renamed') process.exit(2);
+fs.writeFileSync(${JSON.stringify(plain)}, ${JSON.stringify(
+      codexRow('session_meta', { id: 'renamed', cwd: store.dataDir }) + codexTurn('one') + codexTurn('two'))});
+fs.rmSync(${JSON.stringify(plain + '.zst')}, { force: true });
+console.log(JSON.stringify({type:'thread.started',thread_id:'renamed'}));
+console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'OK'}}));
+`);
+    const response = await fetch(apiUrl + '/api/points/' + parent + '/run', {
+      method: 'POST', body: JSON.stringify({ mode: 'resume' }),
+    });
+    const body = await response.json() as { run: { id: string }; error?: string };
+    assert.equal(response.status, 200, body.error);
+    await runner.waitForRunExit(parent, body.run.id);
+    const saved = store.getRun(body.run.id)!;
+    assert.deepEqual([saved.status, saved.sessionStrategy, saved.nativeAnchorId, saved.nativeSessionPath],
+      ['done', 'resume_self', 'two', plain], saved.error ?? '');
+  });
+
+  test(`renamed Codex rollout: compaction stored as ${stored} is still found in ${onDisk} without an anchor`, async t => {
+    const { store, goalId, taskId, create } = fixture(t);
+    const compacted = codexTurn('one') + codexRow('compacted') + codexTurn('two');
+    const missing = writeCodexRollout(store.dataDir, 'squeezed', compacted, stored);
+    const parent = create('Parent');
+    store.updatePointRuntime(parent, { status: 'done', nativeSessionId: 'squeezed', nativeSessionPath: missing });
+    const child = store.getPoint(create('Child', parent))!;
+    const plan = () => planPointContext({
+      goal: store.getGoal(goalId)!, task: store.getTask(taskId)!, point: child,
+      allPoints: store.listPoints(goalId), edges: store.listEdges(goalId), previousRuns: [], apiUrl: '', cliPath: '',
+    });
+    assert.equal(plan().freshReason, 'compaction_fallback');
+    writeCodexRollout(store.dataDir, 'squeezed', compacted, onDisk);
+    assert.equal(existsSync(missing), false);
+    assert.equal(plan().freshReason, 'compaction_fallback');
+    // A clean session must not be mistaken for a compacted or unreadable one.
+    writeCodexRollout(store.dataDir, 'squeezed', codexTurn('one'), onDisk);
+    assert.equal(plan().sessionStrategy, 'append_upstream');
+  });
+}
+
+test('renamed Codex rollout: a missing path is found by session ID, not by swapping its extension', t => {
+  const { store } = fixture(t);
+  const missing = writeCodexRollout(store.dataDir, 'moved', codexTurn('one') + codexRow('compacted'), '.jsonl');
+  const archived = join(store.dataDir, '.codex/archived_sessions', basename(missing) + '.zst');
+  mkdirSync(dirname(archived), { recursive: true });
+  writeFileSync(archived, zstdCompressSync(readFileSync(missing)));
+  rmSync(missing);
+  assert.equal(nativeSessionCompacted({ harness: 'codex', nativeSessionPath: missing }), true);
+});
+
+for (const strategy of ['resume', 'fork'] as const) {
+  test(`compressed Codex rollout: ${strategy} charges only the new turn`, async t => {
+    const { store, bin, runner, completed, create } = fixture(t);
+    const path = writeCodexRollout(store.dataDir, 'parent', '', '.jsonl.zst');
+    const plain = path.slice(0, -'.zst'.length);
+    const before = codexRow('session_meta', { id: 'parent', cwd: store.dataDir })
+      + tokenCount({ input_tokens: 40000, cached_input_tokens: 30000, output_tokens: 200 }) + '\n'
+      + tokenCount({ input_tokens: 100000, cached_input_tokens: 90000, output_tokens: 500 }) + '\n';
+    // The last count sits in a second Zstd frame.
+    const cut = before.indexOf('\n', before.indexOf('token_count')) + 1;
+    writeFileSync(path, Buffer.concat([before.slice(0, cut), before.slice(cut)].map(s => zstdCompressSync(Buffer.from(s)))));
+    const total = { input_tokens: 114632, cached_input_tokens: 104592, output_tokens: 525 };
+    const parent = create('Parent');
+    store.updatePointRuntime(parent, { status: 'done', nativeSessionId: 'parent', nativeSessionPath: path });
+    const target = strategy === 'resume' ? parent : create('Child', parent);
+    writePortableNodeStub(bin, `
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+if (args[0] !== 'exec') process.exit(0);
+if (args[1] !== '${strategy}' || args.at(-2) !== 'parent') process.exit(2);
+if (args[1] === 'resume') {
+  fs.writeFileSync(${JSON.stringify(plain)}, ${JSON.stringify(before + tokenCount(total) + '\n')});
+  fs.rmSync(${JSON.stringify(path)});
+}
+const send = row => console.log(JSON.stringify(row));
+send({type:'thread.started',thread_id:args[1] === 'fork' ? 'child' : 'parent'});
+send({type:'item.completed',item:{type:'agent_message',text:'OK'}});
+send({type:'turn.completed',usage:${JSON.stringify(total)}});
+`);
+    const { run } = await runner.startPointRun({
+      pointId: target, ...(strategy === 'resume' ? { mode: 'resume' } : { inheritStrategy: 'fork' }),
+    });
+    await completed;
+    const saved = store.getRun(run.id)!;
+    assert.equal(saved.status, 'done', saved.error ?? '');
+    assert.equal(saved.sessionStrategy, strategy === 'resume' ? 'resume_self' : 'fork_upstream');
+    assert.deepEqual([saved.usage?.inputTokens, saved.usage?.cachedInputTokens, saved.usage?.outputTokens], [14632, 14592, 25]);
+  });
+}
+
+test('compressed Codex rollout: an unreadable or oversized baseline warns once and never blocks a start', async t => {
+  const warn = t.mock.method(console, 'warn', () => {});
+  const valid = zstdCompressSync(Buffer.from(tokenCount({ input_tokens: 100 }) + '\n'));
+  // Valid usage plus one byte over 128 MiB once decompressed.
+  const oversized = Buffer.concat([zstdCompressSync(Buffer.alloc(128 * 1024 * 1024 + 1 - tokenCount({ input_tokens: 100 }).length - 1, '\n')), valid]);
+  for (const [name, bytes] of [['corrupt', Buffer.from('not zstd')], ['oversized', oversized]] as const) {
+    await t.test(name, async t => {
+      const { store, bin, runner, completed, create } = fixture(t);
+      const path = writeCodexRollout(store.dataDir, 'broken', '', '.jsonl.zst');
+      writeFileSync(path, bytes);
+      warn.mock.resetCalls();
+      assert.equal(readCodexCumulativeUsage(path), null);
+      assert.equal(warn.mock.callCount(), 1, 'the unreadable baseline is reported');
+
+      const id = create('Resume');
+      store.updatePointRuntime(id, { status: 'done', nativeSessionId: 'broken', nativeSessionPath: path });
+      stubSuccessfulWorker(bin);
+      const { run } = await runner.startPointRun({ pointId: id, mode: 'resume' });
+      await completed;
+      const saved = store.getRun(run.id)!;
+      assert.deepEqual([saved.status, saved.sessionStrategy], ['done', 'resume_self'], saved.error ?? '');
+    });
+  }
+});
+
+test('large Codex rollout: resume and compaction checks reach past 128 MiB, and report corrupt data', async t => {
+  const { store, bin, apiUrl, create, runner } = await httpFixture(t);
+  const plain = writeCodexRollout(store.dataDir, 'large', '', '.jsonl');
+  const header = zstdCompressSync(readFileSync(plain));
+  rmSync(plain);
+  const block = zstdCompressSync(codexRow('response_item', { text: 'x'.repeat(4096) }).repeat(256));
+  const path = plain + '.zst';
+  writeFileSync(path, Buffer.concat([header, ...Array(128).fill(block), zstdCompressSync(codexTurn('one'))]));
+  const parent = create('Parent');
+  store.updatePointRuntime(parent, {
+    status: 'done', nativeSessionId: 'large', nativeSessionPath: plain, nativeAnchorId: 'one',
+  });
+  const child = create('Child', parent);
+  const preview = async () => (await fetch(apiUrl + '/api/points/' + child + '/context')).json();
+  const resume = () => fetch(apiUrl + '/api/points/' + parent + '/run', {
+    method: 'POST', body: JSON.stringify({ mode: 'resume' }),
+  });
+  const plan = await preview();
+  const warn = t.mock.method(console, 'warn', () => {});
+  writePortableNodeStub(bin, `
+if (process.argv[2] !== 'exec') process.exit(0);
+require('node:fs').writeFileSync(${JSON.stringify(plain)}, ${JSON.stringify(codexTurn('two'))});
+console.log(JSON.stringify({type:'thread.started',thread_id:'large'}));
+console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'OK'}}));
+`);
+  const response = await resume();
+  const body = await response.json();
+  assert.deepEqual([plan.sessionStrategy, response.status], ['append_upstream', 200], body.error ?? plan.fallbackReason);
+  await runner.waitForRunExit(parent, body.run.id);
+  const saved = store.getRun(body.run.id)!;
+  assert.deepEqual([saved.status, saved.sessionStrategy], ['done', 'resume_self'], saved.error ?? '');
+  assert.ok(warn.mock.calls.some(call => String(call.arguments[0]).includes('compressed Codex rollout')));
+
+  rmSync(plain);
+  fs.appendFileSync(path, zstdCompressSync(codexRow('compacted')));
+  assert.equal(nativeSessionCompacted(store.getPoint(parent)!), true);
+  writeFileSync(path, 'not zstd');
+  const rejected = await resume();
+  assert.equal(rejected.status, 409);
+  assert.match((await rejected.json()).error, /zstd/i);
+});
+
+test('duplicate Codex rollout: prefer plain history and usage even with a saved compressed path', t => {
+  const { store } = fixture(t);
+  const path = writeCodexRollout(store.dataDir, 'duplicate',
+    codexRow('compacted') + tokenCount({ input_tokens: 100 }), '.jsonl.zst');
+  const plain = path.slice(0, -4);
+  writeFileSync(plain, codexRow('session_meta', { id: 'duplicate' }) + codexTurn('one')
+    + tokenCount({ input_tokens: 500 }));
+  const selected = findCodexSessionFile('duplicate')!;
+  assert.equal(readCodexCumulativeUsage(selected)?.inputTokens, 500);
+  assert.equal(selected, plain);
+  assert.equal(nativeSessionCompacted({ harness: 'codex', nativeSessionPath: path }, 'one'), false);
+});
+
 test('AGY two-step fork calls ACP session/fork, then runs print mode on the isolated forked conversation', async t => {
   const { goalId, taskId, store, bus, bin, runner } = fixture(t, 'TRIFOLD_AGY_BIN');
   const log = bin + '.log';
@@ -3456,7 +3882,8 @@ console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', respo
   const printRun = entries.filter(e => Array.isArray(e.args) && e.args[0] !== 'acp').at(-1);
   assert.ok(printRun?.args.includes('--conversation'));
   assert.equal(printRun.args[printRun.args.indexOf('--conversation') + 1], 'forked-agy-1');
-  assert.equal(bus.readSessionEvents(saved2.eventsPath)[0].title, 'Fork 继承上游会话（复用 KV Cache）');
+  const launch = bus.readSessionEvents(saved2.eventsPath)[0];
+  assert.deepEqual([launch.kind, launch.targetPointId], ['system', root.id]);
 });
 
 test('AGY two-step fork fails closed when ACP lacks fork capability or returns the source session ID', async t => {
