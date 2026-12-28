@@ -1,4 +1,4 @@
-import { ATTACHMENT_URL, validMcpSelection, type TrifoldSettings } from '../../../shared/types.ts';
+import { ATTACHMENT_URL, isMcpHarness, validMcpSelection, type TrifoldSettings } from '../../../shared/types.ts';
 import { statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -452,9 +452,9 @@ export function planPointContext(args: {
   const isInherited = sessionStrategy === 'fork_upstream' || sessionStrategy === 'append_upstream';
   const isResumeSelf = sessionStrategy === 'resume_self';
   const hasPriorPrefix = isInherited || isResumeSelf;
-  const configured = harness === 'codex' || harness === 'claude' ? args.mcpSettings?.[harness] ?? 'all' : 'all';
+  const configured = isMcpHarness(harness) ? args.mcpSettings?.[harness] ?? 'all' : 'all';
   const source = isResumeSelf ? point : inheritBase;
-  const runs = inheritBase && (harness === 'claude' || harness === 'codex')
+  const runs = inheritBase && isMcpHarness(harness)
     ? args.runsForPoint?.(inheritBase.id) : previousRuns;
   const mcpSelection = source
     ? (runs?.find(run => run.harness === harness && run.nativeSessionId === source.nativeSessionId)?.mcpSelection ?? 'all')
@@ -623,7 +623,7 @@ export function planPointContext(args: {
     pointId: point.id,
     harness,
     requestedMode,
-    ...(harness === 'claude' || harness === 'codex' ? { mcpSelection, mcpSelectionChanged } : {}),
+    ...(isMcpHarness(harness) ? { mcpSelection, mcpSelectionChanged } : {}),
     sessionStrategy,
     freshReason,
     fallbackReason,

@@ -13,7 +13,7 @@ import type {
   MoveTaskInput, UpdateGoalInput, UpdatePointInput, UpdateTaskInput,
 } from '../../../shared/interfaces.ts';
 import {
-  validMcpSettings, ATTACHMENT_NAME, COMMIT_GRAPH_OP_TITLE, IMAGE_FORMATS, MAX_IMAGE_BYTES, AUTO_SPAWNS, CONCURRENCY, EFFORT_LEVELS, HARNESSES, isAutoSpawnLimit, isBulkEffort, isConcurrencyLimit, isHarness, isReasoningEffort, isStaleCode, PERMISSION_MODES, POINT_STATUSES, REASONING_EFFORTS, SESSION_EVENT_KINDS,
+  isMcpHarness, validMcpSettings, ATTACHMENT_NAME, COMMIT_GRAPH_OP_TITLE, IMAGE_FORMATS, MAX_IMAGE_BYTES, AUTO_SPAWNS, CONCURRENCY, EFFORT_LEVELS, HARNESSES, isAutoSpawnLimit, isBulkEffort, isConcurrencyLimit, isHarness, isReasoningEffort, isStaleCode, PERMISSION_MODES, POINT_STATUSES, REASONING_EFFORTS, SESSION_EVENT_KINDS,
   type Edge, type GraphPatchOp, type Point, type PointConclusion, type PreviousPlan, type PointQuestion, type GoalRemoteConfig, type HarnessKind, type OrganizedGoalDraft, type PointStatus, type ReasoningEffort,
   type Run, type SessionEvent, type SessionEventKind, type SshHostEntry, type SshTestResult, type StaleCode,
 } from '../../../shared/types.ts';
@@ -938,7 +938,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
 
       if (method === 'GET' && pathname === '/api/mcp-servers') {
         const harness = url.searchParams.get('harness');
-        if (harness !== 'claude' && harness !== 'codex') return sendError(res, 400, 'Expected claude or codex');
+        if (!isMcpHarness(harness)) return sendError(res, 400, 'Expected claude, codex or dsh');
         if (url.searchParams.get('refresh') === 'true') {
           if (!refreshing.has(harness)) {
             const before = store.getMcpCatalog(harness);
@@ -968,7 +968,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
       if (method === 'PATCH' && pathname === '/api/settings') {
         const body = await readJsonBody<Parameters<TrifoldStore['updateSettings']>[0]>(req);
         if (body.mcpSelection !== undefined && !validMcpSettings(body.mcpSelection)) {
-          return sendError(res, 400, 'Invalid mcpSelection. Use claude or codex with all, none or an array of service IDs.');
+          return sendError(res, 400, 'Invalid mcpSelection. Use claude, codex or dsh with all, none or an array of service IDs.');
         }
         validateAutoSpawnLimit(body.maxAutoSpawns);
         validateConcurrencyLimit(body.maxConcurrency);

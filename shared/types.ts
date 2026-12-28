@@ -36,7 +36,13 @@ export const CURSOR_AUTO = 'auto';
 export const PERMISSION_MODES = ['workspace-write', 'full-access'] as const;
 export type PermissionMode = (typeof PERMISSION_MODES)[number];
 
-export type McpHarness = 'claude' | 'codex';
+export const MCP_HARNESSES = ['claude', 'codex', 'dsh'] as const;
+export type McpHarness = (typeof MCP_HARNESSES)[number];
+
+export function isMcpHarness(value: unknown): value is McpHarness {
+  return (MCP_HARNESSES as readonly unknown[]).includes(value);
+}
+
 export type McpSelection = 'all' | 'none' | string[];
 export interface McpService {
   id: string;
@@ -57,7 +63,7 @@ export function validMcpSelection(value: unknown): value is McpSelection {
 
 export function validMcpSettings(value: unknown): value is NonNullable<TrifoldSettings['mcpSelection']> {
   return !!value && typeof value === 'object' && !Array.isArray(value) && Object.entries(value).every(
-    ([key, choice]) => (key === 'claude' || key === 'codex') && validMcpSelection(choice));
+    ([key, choice]) => isMcpHarness(key) && validMcpSelection(choice));
 }
 
 export interface TrifoldSettings {

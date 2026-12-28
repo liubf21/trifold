@@ -7,7 +7,7 @@ import { basename, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { isDeepStrictEqual } from 'node:util';
 import type { EventBusLike, HarnessRunnerLike, ImportGranularity, UpdatePointRuntimeInput } from '../../../shared/interfaces.ts';
-import { agyModelEffort, archivedTaskIds, EFFORT_LEVELS, HARNESSES, HARNESS_NAMES, isHarness, isReasoningEffort, resolveModelChoice } from '../../../shared/types.ts';
+import { agyModelEffort, archivedTaskIds, EFFORT_LEVELS, HARNESSES, HARNESS_NAMES, isHarness, isMcpHarness, isReasoningEffort, resolveModelChoice } from '../../../shared/types.ts';
 import type {
   CommitOrganizedGoalsResult, Edge, Goal, GoalRemoteConfig, GraphPatchOp, HarnessKind, NativeSessionSummary, OrganizeSessionItem,
   McpCatalog, Point, PointConclusion, PointQuestion, ReasoningEffort, Run, RunUsage, SessionEvent, TrifoldSettings,
@@ -173,8 +173,15 @@ async function cliProbe(
     child.once('error', () => resolve(null));
   });
   // Stopping the run must also stop this check.
-  args.onSpawn?.(child);
-  child.stdin.end(input);
+  try {
+    args.onSpawn?.(child);
+    child.stdin.end(input);
+  } catch (error) {
+    terminate(child, 'SIGKILL');
+    await closed;
+    clearTimeout(timer);
+    throw error;
+  }
   const code = await closed;
   clearTimeout(timer);
   if (args.stopped?.()) throw new Error('Stopped before launch');
@@ -473,17 +480,12 @@ function sessionDigests(sessions: OrganizeSessionItem[]): NativeSessionSummary[]
   return [...digests.values()];
 }
 
-function spawnDsh(bin: string, args: Invocation, env: NodeJS.ProcessEnv) {
-  const mode = args.planning ? 'read-only' : args.settings.permissionMode === 'full-access'
-    ? 'danger-full-access' : 'workspace-write';
+function writeDshPatch(args: Invocation, mode: string, patch: string, disabled: string[]) {
   // Override the profile's presets, not just their names. Session-log upload
   // and feedback telemetry are separate from the model's normal request.
   const { model, provider } = args.model ? launchModel('dsh', args.model, args.effort) : {};
   if (model && !provider) throw new Error('DSH did not report its model provider, so this run was not started. Check `dsh headless --dump-config`.');
-  const dir = mkdtempSync(join(tmpdir(), 'trifold-dsh-'));
-  const patch = join(dir, 'policy.yml');
-  try {
-    writeFileSync(patch, `- id: session-log-deepseek
+  writeFileSync(patch, `- id: session-log-deepseek
   config:
     enabled: false
 - id: permission
@@ -502,21 +504,8 @@ ${model ? `- id: agent-default-model
   config:
     provider: ${JSON.stringify(provider)}
     model: ${JSON.stringify(model)}
-${args.effort ? `    reasoningEffort: ${JSON.stringify(args.effort)}\n` : ''}` : ''}`, { mode: 0o600 });
-    const child = spawnHarness(bin, ['--profile', 'headless', '--patch', patch, '--json',
-      '--permission-mode', mode, '--approval-policy', 'never',
-      ...(args.resumeId ? ['--session-id', args.resumeId] : []), '-'], {
-      cwd: args.cwd, env: { ...env, DSH_PERMISSION_MODE: mode, DSH_TELEMETRY_MODE: 'DISABLED' },
-    });
-    child.once('close', () => {
-      try { rmSync(dir, { recursive: true, force: true }); }
-      catch (error) { console.warn('Cannot remove DSH policy directory', error); }
-    });
-    return child;
-  } catch (error) {
-    rmSync(dir, { recursive: true, force: true });
-    throw error;
-  }
+${args.effort ? `    reasoningEffort: ${JSON.stringify(args.effort)}\n` : ''}` : ''}${disabled.map(id => `- id: ${JSON.stringify(id)}\n  disabled: true\n`).join('')}`, { mode: 0o600 });
+  return patch;
 }
 
 function command(args: Invocation, plain: boolean, noEphemeral = false) {
@@ -908,22 +897,15 @@ async function execute(
     const error = cursorCliError(await cliProbe(bin, args, env, ['--help']));
     if (error) throw new Error(error);
   }
-  if (harness === 'dsh') {
-    const error = dshVersionError(await cliProbe(bin, args, env, ['--version']));
-    if (error) throw new Error(error);
-  }
   const selection = args.mcpSelection;
-  if (selection && selection !== 'all' && (harness === 'claude' || harness === 'codex')) {
+  const restricted = selection && selection !== 'all';
+  if (restricted && harness !== 'dsh') {
+    if (!isMcpHarness(harness)) throw new Error('Unsupported MCP harness');
     const probeEnv = { ...env };
     for (const key of Object.keys(probeEnv)) if (key.startsWith('TRIFOLD_')) delete probeEnv[key];
-    const mcp = await prepareMcp(harness, selection, cwd, flags => cliProbe(bin, args, probeEnv, flags), env, args.claudeRules);
+    const mcp = await prepareMcp(harness, selection, cwd, flags => cliProbe(bin, args, probeEnv, flags), env, args);
     args = { ...args, mcp };
-    if (harness === 'codex') {
-      const apps = Array.isArray(selection) && selection.some(id => id.startsWith('connector:'))
-        ? args.codexCatalog?.().servers.filter(s => s.type === 'connector' && s.connected && selection.includes(s.id)) ?? []
-        : [];
-      recordMcp(args, [...mcp.names, ...apps.map(s => s.name)]);
-    }
+    if (harness === 'codex') recordMcp(args, mcp.names);
   }
   if (limitClaude) {
     const grants = await claudeWriteGrants(bin, args, env);
@@ -968,13 +950,43 @@ async function execute(
       throw new Error(error);
     }
   }
-  // Start TTFT/duration at worker spawn, excluding any pre-turn fork.
-  const start = retry.start ?? performance.now();
+  let start: number;
   let child: ReturnType<typeof spawnHarness>;
+  let dshDir: string | undefined;
+  const removeDshPatch = () => {
+    if (!dshDir) return;
+    try { rmSync(dshDir, { recursive: true, force: true }); }
+    catch (error) { console.warn('Cannot remove DSH policy directory', error); }
+  };
   try {
-    child = harness === 'dsh' ? spawnDsh(bin, launchArgs, env)
-      : spawnHarness(bin, command(launchArgs, plain, noEphemeral), { cwd, env });
+    let flags: string[];
+    if (harness === 'dsh') {
+      const mode = planning ? 'read-only' : args.settings.permissionMode === 'full-access' ? 'danger-full-access' : 'workspace-write';
+      const writePatch = (disabled: string[]) => {
+        dshDir = mkdtempSync(join(tmpdir(), 'trifold-dsh-'));
+        return writeDshPatch(args, mode, join(dshDir, 'policy.yml'), disabled);
+      };
+      if (!restricted) {
+        const error = dshVersionError(await cliProbe(bin, args, env, ['--version']));
+        if (error) throw new Error(error);
+      }
+      Object.assign(env, { DSH_PERMISSION_MODE: mode, DSH_TELEMETRY_MODE: 'DISABLED' });
+      if (restricted) {
+        const mcp = await prepareMcp(harness, selection, cwd, flags => cliProbe(bin, args, env, flags), env, { writePatch });
+        args = { ...args, mcp };
+        launchArgs = args;
+        recordMcp(args, mcp.names);
+        flags = mcp.flags;
+      } else flags = ['--profile', 'headless', '--patch', writePatch([])];
+      flags.push('--json', '--permission-mode', mode, '--approval-policy', 'never',
+        ...(args.resumeId ? ['--session-id', args.resumeId] : []), '-');
+    } else flags = command(launchArgs, plain, noEphemeral);
+    // Start TTFT/duration at worker spawn, excluding any pre-turn fork or check.
+    start = retry.start ?? performance.now();
+    child = spawnHarness(bin, flags, { cwd, env });
+    if (dshDir) child.once('close', removeDshPatch);
   } catch (error) {
+    removeDshPatch();
     removeCursorConfig();
     throw error;
   }
@@ -1974,7 +1986,8 @@ export class HarnessRunner implements HarnessRunnerLike {
           child.once('close', () => { this.plannerProcesses.delete(child); signal?.removeEventListener('abort', cancel); });
           if (this.shutdownPromise || signal?.aborted) terminate(child, 'SIGKILL');
         },
-        mcpSelection: harness === 'codex' ? settings.mcpSelection?.codex : undefined,
+        mcpSelection: isMcpHarness(harness) && harness !== 'claude' ? settings.mcpSelection?.[harness] : undefined,
+        codexCatalog: () => this.options.store.getMcpCatalog('codex'),
         model: choice.model, effort: choice.effort, settings, dataDir: this.options.store.dataDir,
       });
       if (signal?.aborted) throw new Error('Planner cancelled');

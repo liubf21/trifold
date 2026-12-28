@@ -12,7 +12,7 @@ import type {
 import {
   agyModelEffort, AUTO_SPAWNS, CONCURRENCY, FRESH_REASONS, HARNESSES, isAutoSpawnLimit, isBulkEffort, isConcurrencyLimit, isHarness, isReasoningEffort, parseAutoSpawnLimit,
   parseConcurrencyLimit, PERMISSION_MODES, REASONING_EFFORTS, supportsSeparateEffort,
-  validMcpSettings, type McpCatalog, type McpHarness,
+  MCP_HARNESSES, validMcpSettings, type McpCatalog, type McpHarness,
   type BulkEffort, type CrossReadRecord, type Edge, type FreshReason, type Goal, type GoalGraphSnapshot, type GoalUsageLedger, type GoalUsageSummary,
   type HarnessKind, type PermissionMode, type Point, type ReasoningEffort, type Run, type StaleCode, type Task, type TrifoldSettings, type UsageSummary,
 } from '../../../shared/types.ts';
@@ -644,7 +644,7 @@ export class TrifoldStore implements StoreLike {
       if (input.mcpSelection !== undefined) {
         if (!validMcpSettings(input.mcpSelection)) throw new Error('Invalid mcpSelection');
         const next = { ...current.mcpSelection, ...input.mcpSelection };
-        for (const key of ['claude', 'codex'] as const) {
+        for (const key of MCP_HARNESSES) {
           const choice = next[key];
           if (Array.isArray(choice)) next[key] = choice.length ? [...new Set(choice)] : 'none';
         }

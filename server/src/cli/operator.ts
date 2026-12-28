@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 import {
-  validMcpSelection, type McpCatalog, archivedTaskIds, AUTO_SPAWNS, CONCURRENCY, EFFORT_LEVELS, HARNESSES, parseAutoSpawnLimit, parseConcurrencyLimit, REASONING_EFFORTS, resolveModelChoice,
+  isMcpHarness, MCP_HARNESSES, validMcpSelection, type McpCatalog, archivedTaskIds, AUTO_SPAWNS, CONCURRENCY, EFFORT_LEVELS, HARNESSES, parseAutoSpawnLimit, parseConcurrencyLimit, REASONING_EFFORTS, resolveModelChoice,
 } from '../../../shared/types.ts';
 import type {
   Edge, Goal, GoalGraphSnapshot, GraphPatchOp, GoalUsageSummary, HarnessKind, HarnessStatus, ModelChoice, Point, PointContextPlan,
@@ -245,7 +245,7 @@ async function launchPlan(
     points: await Promise.all(points.map(async point => {
       const harness = override?.harness ?? point.harness;
       // Single runs already preview the requested mode. A wave can inherit only along an incoming edge.
-      const mayDiffer = !override && (harness === 'claude' || harness === 'codex') && edges.some(e =>
+      const mayDiffer = !override && isMcpHarness(harness) && edges.some(e =>
         e.toPointId === point.id && runsByPoint[e.fromPointId]?.some(run => run.nativeSessionId && run.harness === harness &&
           (run.mcpSelection ?? 'all') !== (settings.mcpSelection?.[harness] ?? 'all')));
       const context = mayDiffer ? await request<PointContextPlan>('points/' + id(point.id) + '/context') : null;
@@ -732,8 +732,8 @@ async function settings(argv: string[]) {
   const mcpSelection: TrifoldSettings['mcpSelection'] = {};
   for (const pair of values.mcp ?? []) {
     const [, harness, value] = /^([^=]+)=(.+)$/.exec(pair) ?? [];
-    if ((harness !== 'claude' && harness !== 'codex') || !validMcpSelection([value])) {
-      throw new CliError('Use --mcp <claude|codex>=<all|none|service-id>.', EXIT.usage);
+    if (!isMcpHarness(harness) || !validMcpSelection([value])) {
+      throw new CliError('Use --mcp <claude|codex|dsh>=<all|none|service-id>.', EXIT.usage);
     }
     const previous = mcpSelection[harness];
     const mode = value === 'all' || value === 'none';
@@ -751,7 +751,7 @@ async function settings(argv: string[]) {
     harness, ...resolveModelChoice(harness, harnesses.find(h => h.kind === harness), settings),
   }));
   if (values.json) return printJson({ settings, harnesses: choices });
-  const mcp = await Promise.all((['claude', 'codex'] as const).map(async harness => {
+  const mcp = await Promise.all(MCP_HARNESSES.map(async harness => {
     const choice = settings.mcpSelection?.[harness] ?? 'all';
     if (!Array.isArray(choice)) return '  ' + harness + ': ' + choice;
     const { servers } = await request<McpCatalog>('mcp-servers?harness=' + harness);

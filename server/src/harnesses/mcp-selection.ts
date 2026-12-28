@@ -2,11 +2,13 @@ import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
-import type { McpHarness, McpSelection, McpService } from '../../../shared/types.ts';
-import { ACP_CLIENT_INFO, codexHome, resolveHarnessBin, runCli } from './detect.ts';
+import type { McpCatalog, McpHarness, McpSelection, McpService } from '../../../shared/types.ts';
+import { ACP_CLIENT_INFO, codexHome, dshVersionError, resolveHarnessBin, runCli } from './detect.ts';
 
 const listClaude = ['mcp', 'list'];
 const listCodex = ['mcp', 'list', '--json'];
+const dshProfile = ['--profile', 'headless'];
+const dumpDsh = [...dshProfile, '--dump-config'];
 const timeout = 45_000;
 
 function service(type: McpService['type'], name: string, connected: boolean, key = name): McpService {
@@ -90,20 +92,28 @@ function codexServers(output: string, config: ReturnType<typeof codexConfig>) {
 async function codexApps(bin: string) {
   const apps: McpService[] = [];
   let complete = false;
-  await runCli(bin, ['app-server', '--stdio'], timeout, { cwd: homedir(), input: child => {
+  await runCli(bin, ['app-server', '--stdio'], 180_000, { cwd: homedir(), input: (child, abort) => {
     let id = 1;
     const send = (method: string, params?: object) => child.stdin!.write(JSON.stringify({
       jsonrpc: '2.0', id: method === 'initialized' ? undefined : id, method, params,
     }) + '\n');
+    let bytes = 0;
+    child.stdout!.on('data', (chunk: Buffer) => {
+      bytes += chunk.length;
+      if (bytes > 64 * 1024 * 1024) abort(new McpConfigurationError('output too large (64 MB limit)'));
+    });
     const lines = createInterface({ input: child.stdout! });
+    lines.on('error', abort);
     lines.on('line', line => {
       try {
         const msg = JSON.parse(line);
-        if (msg.method || msg.id !== id || complete) return;
-        if (!msg.result || msg.error) throw new Error();
+        if (msg.method || complete) return;
+        if (msg.id !== id || !msg.result || msg.error) throw new Error();
         if (id === 1) send('initialized');
         else {
+          if (!Array.isArray(msg.result.data)) throw new Error();
           for (const app of msg.result.data) {
+            if (typeof app.isAccessible !== 'boolean') throw new Error();
             if (!app.isAccessible) continue;
             if (typeof app.id !== 'string' || !/^[\w-]+$/.test(app.id) || app.id === '_default') throw new Error();
             apps.push(service('connector', app.name, app.isEnabled !== false, app.id));
@@ -118,12 +128,12 @@ async function codexApps(bin: string) {
         send('app/list', { cursor: msg.result.nextCursor ?? null });
       } catch {
         lines.close();
-        child.stdin!.end();
+        abort(new McpConfigurationError('invalid app list response'));
       }
     });
-    send('initialize', { clientInfo: ACP_CLIENT_INFO, capabilities: {} });
+    send('initialize', { clientInfo: ACP_CLIENT_INFO, capabilities: { optOutNotificationMethods: ['app/list/updated'] } });
   } });
-  if (!complete) throw new Error('Incomplete app list');
+  if (!complete) throw new McpConfigurationError('incomplete app list');
   return apps;
 }
 
@@ -132,20 +142,30 @@ export async function readMcpServices(harness: McpHarness) {
   if (!bin) throw new Error(harness + ' executable not found');
   let phase = 'MCP list';
   try {
-    const output = await runCli(bin, harness === 'claude' ? listClaude : listCodex, timeout, { cwd: homedir(), stdoutOnly: true });
-    const { servers, rules } = harness === 'claude'
-      ? claudeServers(output)
-      : { servers: codexServers(output, codexConfig()), rules: undefined };
-    if (harness === 'codex') {
-      phase = 'app list';
-      servers.push(...await codexApps(bin));
+    const list = (flags: string[]) => runCli(bin, flags, timeout, { cwd: homedir(), stdoutOnly: true });
+    let servers: McpService[], rules: ClaudeRules | undefined;
+    switch (harness) {
+      case 'claude':
+        ({ servers, rules } = claudeServers(await list(listClaude)));
+        break;
+      case 'codex':
+        servers = codexServers(await list(listCodex), codexConfig());
+        phase = 'app list';
+        servers.push(...await codexApps(bin));
+        break;
+      case 'dsh':
+        servers = [...dshServers(await list(dumpDsh)).values()];
+        break;
+      default: throw new Error('Unsupported MCP harness');
     }
     if (new Set(servers.map(s => s.id)).size !== servers.length) throw new Error();
     return { servers, rules };
   } catch (error) {
     // CLI diagnostics and JSON parse errors may contain credentials.
     const code = (error as NodeJS.ErrnoException).code;
-    const reason = code !== undefined ? 'exit ' + code : (error as Error).message === 'CLI probe timed out' ? 'timeout' : 'invalid response';
+    const reason = error instanceof McpConfigurationError ? error.message
+      : code !== undefined ? 'exit ' + code
+      : (error as Error).message === 'CLI probe timed out' ? 'timeout' : 'invalid response';
     throw new Error(harness + ' ' + phase + ': ' + reason);
   }
 }
@@ -159,6 +179,112 @@ export interface McpLaunch {
 }
 
 class McpConfigurationError extends Error {}
+
+// Read only the row layout emitted by --dump-config. Never evaluate !!js or echo profile data.
+function dshServers(output: string) {
+  const servers = new Map<string, McpService>();
+  const names = new Set<string>();
+  const ids = new Set<string>();
+  const lines: { indent: number; item: boolean; key: string; value: string }[] = [];
+  const unchecked = new Set<number>();
+  let block = -1;
+  for (const raw of output.split(/\r?\n/)) {
+    const text = raw.trim();
+    const indent = raw.length - raw.trimStart().length;
+    if (!text || text.startsWith('#') || (block >= 0 && indent > block)) continue;
+    const item = text.startsWith('- ');
+    const [, key, value = ''] = /^([\w-]+):(?:\s+(.*))?$/.exec(item ? text.slice(2) : text) ?? [];
+    block = /^[|>][+-]?\d?$/.test(value || (item ? text.slice(2) : '')) ? indent + (item && key ? 2 : 0) : -1;
+    if (key === 'name' && /dsh-(?:mcp-|cua-mcp)|cordis:include|cordis-plugin-include/.test(value)) unchecked.add(lines.length);
+    lines.push({ indent, item, key, value });
+  }
+  if (!lines.length) throw new McpConfigurationError('empty MCP profile');
+  if (output.replace(/^#.*$/gm, '').trim() === '[]') return servers;
+
+  function scalar(value: string) {
+    if (value.startsWith('!!')) throw new McpConfigurationError('MCP expression cannot be verified');
+    if (value.startsWith("'") && value.endsWith("'")) return value.slice(1, -1).replaceAll("''", "'");
+    if (value.startsWith('"')) return JSON.parse(value) as string;
+    if (/^[|>&*!{\[]/.test(value)) throw new McpConfigurationError('unsupported MCP value');
+    return value;
+  }
+  function rows(start: number, end: number, indent: number, parent: 'on' | 'off' | 'unknown') {
+    for (let i = start; i < end;) {
+      if (!lines[i].item || lines[i].indent !== indent || !lines[i].key) throw new McpConfigurationError('invalid MCP profile row');
+      let next = i + 1;
+      while (next < end && lines[next].indent > indent) next++;
+      const fields = new Map<string, number>();
+      for (let j = i; j < next; j++) {
+        const line = lines[j];
+        if (j !== i && (line.indent !== indent + 2 || line.item)) continue;
+        if (fields.has(line.key)) throw new McpConfigurationError('duplicate MCP row field');
+        fields.set(line.key, j);
+      }
+      const field = (key: string) => lines[fields.get(key) ?? -1]?.value ?? '';
+      const id = scalar(field('id'));
+      if (id && ids.has(id)) throw new McpConfigurationError('duplicate MCP row ID');
+      if (id) ids.add(id);
+      const name = scalar(field('name'));
+      const disabled = field('disabled') || 'false';
+      const state = parent === 'unknown' || !['true', 'false'].includes(disabled) ? 'unknown'
+        : parent === 'off' || disabled === 'true' ? 'off' : 'on';
+      const config = fields.get('config');
+      const first = config === undefined ? next : config + 1;
+      let limit = first;
+      while (limit < next && lines[limit].indent > indent + 2) limit++;
+      if (name === 'cordis:include' || name === '@deepseek-ai/cordis-plugin-include') {
+        if (state !== 'off') throw new McpConfigurationError('enabled MCP include cannot be checked');
+        unchecked.delete(fields.get('name')!);
+      } else if (name === '@deepseek-ai/dsh-mcp-client' || name === 'dsh-mcp-client') {
+        unchecked.delete(fields.get('name')!);
+        if (!id) throw new McpConfigurationError('missing MCP row ID');
+        if (state === 'unknown' || field('config').startsWith('!!')) throw new McpConfigurationError('MCP expression cannot be verified');
+        let serverName = '';
+        for (let j = first; j < limit; j++) {
+          const line = lines[j];
+          if (line.indent === indent + 4 && !line.item && line.key === 'serverName') {
+            if (serverName) throw new McpConfigurationError('duplicate MCP server name');
+            serverName = scalar(line.value);
+          }
+        }
+        if (!serverName) throw new McpConfigurationError('missing MCP server name');
+        if (names.has(serverName)) throw new McpConfigurationError('duplicate MCP server name');
+        names.add(serverName);
+        servers.set(id, service('server', serverName, state === 'on'));
+      } else if (field('group') === 'true' && config !== undefined && !field('config')) {
+        rows(first, limit, indent + 4, state);
+      }
+      i = next;
+    }
+  }
+  rows(0, lines.length, 0, 'on');
+  for (const index of unchecked) {
+    const name = scalar(lines[index].value);
+    if (/^(?:@deepseek-ai\/)?dsh-mcp-resources$/.test(name)) continue;
+    throw new McpConfigurationError('unsupported or nested MCP plugin or include');
+  }
+  return servers;
+}
+
+async function dshLaunch(choice: Exclude<McpSelection, 'all'>, probe: Probe, writePatch: (disabled: string[]) => string) {
+  const expected = dshServers(await probe(dumpDsh));
+  const disabled: string[] = [], names: string[] = [];
+  for (const [id, server] of expected) {
+    if (!server.connected) continue;
+    if (choice !== 'none' && choice.includes(server.id)) names.push(server.name);
+    else {
+      disabled.push(id);
+      server.connected = false;
+    }
+  }
+  const flags = [...dshProfile, '--patch', writePatch(disabled)];
+  const actual = dshServers(await probe([...flags, '--dump-config']));
+  if (actual.size !== expected.size || [...expected].some(([id, server]) =>
+    actual.get(id)?.name !== server.name || actual.get(id)?.connected !== server.connected)) {
+    throw new McpConfigurationError('DSH MCP profile disagrees with the selection');
+  }
+  return { flags, names };
+}
 
 function projectClaudeUrl(url: string, env: NodeJS.ProcessEnv) {
   const expanded = url.replace(/\$\{([A-Za-z_]\w*)(?::-([^}]*))?\}/g, (_: string, key: string, fallback?: string) => {
@@ -228,18 +354,23 @@ function claudeLaunch(choice: Exclude<McpSelection, 'all'>, cwd: string, env: No
   return { flags: [], names: [...keep.keys()], claudeSelected, claudeSettings: { allowedMcpServers, deniedMcpServers } };
 }
 
-async function codexLaunch(choice: Exclude<McpSelection, 'all'>, cwd: string, probe: Probe): Promise<McpLaunch> {
+async function codexLaunch(
+  choice: Exclude<McpSelection, 'all'>, cwd: string, probe: Probe, catalog?: () => McpCatalog,
+): Promise<McpLaunch> {
   const selected = new Set(choice === 'none' ? [] : choice);
+  const apps = Array.isArray(choice) && choice.some(id => id.startsWith('connector:'))
+    ? catalog?.().servers.filter(s => s.type === 'connector' && s.connected && selected.has(s.id)) ?? []
+    : [];
   const config = codexConfig(cwd);
   const servers = codexServers(await probe(listCodex), config);
   const flags = ['-c', 'apps._default.enabled=false'];
   // An explicit app setting overrides the CLI's default.
   for (const app of config.apps) {
-    if (app === '_default' || selected.has('connector:' + app)) continue;
+    if (app === '_default' || apps.some(s => s.id === 'connector:' + app)) continue;
     if (!/^[\w-]+$/.test(app)) throw new Error('Invalid app key');
     flags.push('-c', 'apps.' + app + '.enabled=false');
   }
-  for (const id of selected) {
+  for (const { id } of apps) {
     const app = /^connector:([\w-]+)$/.exec(id)?.[1];
     if (app && app !== '_default') flags.push('-c', 'apps.' + app + '.enabled=true');
   }
@@ -261,21 +392,38 @@ async function codexLaunch(choice: Exclude<McpSelection, 'all'>, cwd: string, pr
   if (actual.length !== names.length || actual.some(s => !names.includes(s.name))) {
     throw new Error('MCP list disagrees with the selection');
   }
-  return { flags, names };
+  return { flags, names: [...names, ...apps.map(s => s.name)] };
 }
 
 export async function prepareMcp(
-  harness: McpHarness, choice: Exclude<McpSelection, 'all'>, cwd: string, probe: Probe, env: NodeJS.ProcessEnv, readRules?: () => ClaudeRules,
-) {
+  harness: McpHarness, choice: Exclude<McpSelection, 'all'>, cwd: string, probe: Probe, env: NodeJS.ProcessEnv,
+  { claudeRules, codexCatalog, writePatch }: {
+    claudeRules?: () => ClaudeRules; codexCatalog?: () => McpCatalog; writePatch?: (disabled: string[]) => string;
+  },
+): Promise<McpLaunch> {
   const output = await probe(['--version']);
-  const minimum = harness === 'claude' ? '2.1.358' : '0.180.0';
-  const format = harness === 'claude' ? /^(\d+\.\d+\.\d+)(?: \(Claude Code\))?$/ : /^codex-cli (\d+\.\d+\.\d+)$/;
-  const version = format.exec(output)?.[1];
-  if (!version || version.localeCompare(minimum, 'en', { numeric: true }) < 0) {
-    throw new Error('MCP selection requires ' + harness + ' version ' + minimum + ' or later (stable releases only).');
+  function stable(minimum: string, format: RegExp) {
+    const version = format.exec(output)?.[1];
+    if (!version || version.localeCompare(minimum, 'en', { numeric: true }) < 0) {
+      throw new McpConfigurationError('MCP selection requires ' + harness + ' version ' + minimum + ' or later (stable releases only).');
+    }
   }
   try {
-    return harness === 'claude' ? claudeLaunch(choice, cwd, env, readRules) : await codexLaunch(choice, cwd, probe);
+    switch (harness) {
+      case 'claude':
+        stable('2.1.358', /^(\d+\.\d+\.\d+)(?: \(Claude Code\))?$/);
+        return claudeLaunch(choice, cwd, env, claudeRules);
+      case 'codex':
+        stable('0.180.0', /^codex-cli (\d+\.\d+\.\d+)$/);
+        return await codexLaunch(choice, cwd, probe, codexCatalog);
+      case 'dsh': {
+        const error = dshVersionError(output, '0.3.0', 2);
+        if (error) throw new McpConfigurationError('MCP selection: ' + error);
+        if (!writePatch) throw new Error('Missing DSH patch writer');
+        return await dshLaunch(choice, probe, writePatch);
+      }
+      default: throw new Error('Unsupported MCP harness');
+    }
   } catch (error) {
     if (error instanceof McpConfigurationError) throw error;
     throw new Error('Could not verify the ' + harness + ' MCP selection. Check the CLI configuration and refresh the service list.');
