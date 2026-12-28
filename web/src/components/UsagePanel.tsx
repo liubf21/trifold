@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { FreshReason, GoalGraphSnapshot, GoalUsageLedger, Run, SessionStrategy, UsageSummary } from '../../../shared/types.ts';
+import type { FreshReason, GoalGraphSnapshot, GoalUsageLedger, RunSummary, SessionStrategy, UsageSummary } from '../../../shared/types.ts';
 import { fetchGoalUsage } from '../lib/api.ts';
 import { tr, type Message } from '../lib/i18n.ts';
 
@@ -86,16 +86,17 @@ const metrics = [
   ['outputTokens', '输出'], ['reasoningTokens', '推理'], ['costUsd', '费用'],
 ] as const;
 
-export function zeroOutput(run: Run) {
+export function zeroOutput(run: RunSummary) {
   return run.status !== 'running' && (run.usage?.inputTokens ?? 0) > 0 && run.usage?.outputTokens === 0;
 }
 
 export function UsagePanel({ usage, runs, point = false }: {
   usage: UsageSummary | null | undefined;
-  runs: Run[];
+  runs: RunSummary[];
   point?: boolean;
 }) {
   const zero = useMemo(() => runs.filter(zeroOutput).length, [runs]);
+  const partial = useMemo(() => runs.filter(run => run.usage?.partial).length, [runs]);
   if (!usage) return <span className="tf-ledger-note">{usage === null ? tr('用量账本加载失败') : tr('正在加载用量…')}</span>;
   const { hitRate, observed, strategies, runCount } = usage;
   const title = tr('KV Cache 命中率 {0}（{1}/{2} 次运行可比）',
@@ -115,6 +116,7 @@ export function UsagePanel({ usage, runs, point = false }: {
         })}
       </dl>
       <div className="tf-ledger-note">{tr('Token 与费用按已报告次数汇总。命中率按可比输入加权，推理可能已含在输出中。')}</div>
+      {partial > 0 && <div className="tf-ledger-note">{tr('用量不完整的运行：{0} 次', partial)}</div>}
       <strong>{tr('实际启动策略')}</strong>
       <div className="tf-strategies">
         {Object.entries(strategies).map(([key, count]) => count > 0 &&

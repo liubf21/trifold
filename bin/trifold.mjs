@@ -75,6 +75,16 @@ const usage = `Usage: trifold [--host <host>] [--port <port>] [--data-dir <dir>]
   install-skill [--dir <path>]  Write SKILL.md in this directory (default: ~/.agents/skills/trifold)
   mcp`;
 
+/** The usage entries for one subcommand: a line indented by two spaces plus its deeper continuation lines. */
+function commandUsage(command) {
+  // serve takes the top-level options, which are described across the first entries.
+  if (command === 'serve') return usage;
+  // Parameter names (taskId) and prose (Start) in the usage are not commands.
+  if (!/^[a-z-]+$/.test(command)) return null;
+  const entries = usage.split(/\n(?=  \S)/).filter(entry => entry.split(/^  | \| /m).some(part => part.split(/\s/)[0] === command));
+  return entries.length ? ['Usage: trifold <command>', ...entries].join('\n') : null;
+}
+
 const string = { type: 'string' };
 const strings = { type: 'array', items: string };
 const tool = (name, description, properties, required = []) => ({
@@ -108,8 +118,8 @@ export const tools = [
   tool('restore_task', 'Restore an archived task in the current goal.', {
     taskId: string,
   }, ['taskId']),
-  tool('ask_human', 'Pause the calling point for a human decision.', { question: string, options: strings }, ['question']),
-  tool('commit', 'Commit a conclusion for the calling point.', {
+  tool('ask_human', 'Pause the calling point for a human decision, then end the turn. Do not combine with commit in one run.', { question: string, options: strings }, ['question']),
+  tool('commit', 'Commit a conclusion for the calling point. Do not combine with ask_human in one run.', {
     summary: string, artifacts: strings, highlights: strings,
   }, ['summary']),
 ];
@@ -288,6 +298,11 @@ function openBrowser(url) {
 
 async function main([command, ...argv]) {
   if (['--help', '-h', 'help'].includes(command)) return console.log(usage);
+  const terminator = argv.indexOf('--');
+  if (argv.some((arg, i) => ['--help', '-h'].includes(arg) && (terminator < 0 || i < terminator))) {
+    const help = commandUsage(command);
+    if (help) return console.log(help);
+  }
   if (command === '--version' || command === '-v') return console.log(version);
   if (command === undefined || command === 'serve' || command.startsWith('-')) {
     const { values } = parseArgs({

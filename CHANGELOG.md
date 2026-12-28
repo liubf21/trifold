@@ -15,10 +15,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Overview's Recently done list now covers the last 2 hours instead of the last hour.
 
 ### Fixed
+- `trifold <command> --help` (or `-h`) now prints that command's usage instead of failing with `Unknown option '--help'`.
 - When a worker exits, its run timer stops immediately. If a tool keeps output pipes open, Trifold waits up to five seconds for remaining output, or half a second during stop or shutdown. A cut-off reply needs a completion signal before it can finish the Point.
 - A run that ends on a tool call or only reports progress now asks whether to use its last text or continue, instead of finishing the Point. The previous conclusion stays until you decide. The planner rejects a draft that ends this way. The timeline also shows failed AGY tools and their errors.
 - When a worker adds a prerequisite to its own Point, auto-advance now runs the prerequisite and then reruns the Point with the new input. Previously the Goal could stall.
 - Opening a plan's details right as a new plan arrives keeps them open and moves the keyboard focus into them. On a slow machine they could close again or leave the focus on the button.
+- When a worker uses both `commit` and `ask-human` in one run, the second call is still refused, but the error now says that nothing was saved, why, and what to do next. Before, it wrongly said the run no longer matched.
+- Stopped and timed-out Claude Code, Codex and AGY runs keep partial token counts, including reported zeros. Counters that cannot be attributed to the current run stay unknown.
 
 ## [0.13.0] - 2026-12-22
 

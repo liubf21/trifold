@@ -1,7 +1,7 @@
 import {
   COMMIT_GRAPH_OP_TITLE,
   type Point,
-  type Run,
+  type RunSummary,
   type SessionEvent,
   type SessionEventKind,
   type SessionView,
@@ -33,11 +33,11 @@ export type SessionFetcher = (
 const COMMIT_REPLY_KINDS: SessionEventKind[] = ['graph_op', 'message'];
 
 /** Find the finished Run whose execution window produced an explicit agent_commit conclusion. */
-export function findCommitRun(
+export function findCommitRun<R extends RunSummary = RunSummary>(
   point: Pick<Point, 'conclusion'>,
-  runs: readonly Run[],
+  runs: readonly R[],
   liveRunIds: readonly string[] = [],
-): Run | undefined {
+): R | undefined {
   if (point.conclusion?.source !== 'agent_commit') return undefined;
   const commitMs = Date.parse(point.conclusion.updatedAt);
   if (!Number.isFinite(commitMs)) return undefined;
