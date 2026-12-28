@@ -432,6 +432,21 @@ pre {
   transform: scale(1);
 }
 
+@media (hover: none) {
+  .tf-nav-row.tf-nav-goal[data-current="false"] > .tf-nav-pin-btn {
+    pointer-events: none;
+  }
+
+  .tf-nav-row.tf-nav-goal[data-current="true"] > .tf-nav-pin-btn > .tf-nav-pin-icon {
+    opacity: 0;
+  }
+
+  .tf-nav-row.tf-nav-goal[data-current="true"] > .tf-nav-pin-btn > .tf-nav-unpin-icon {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
 .tf-nav-confirm {
   position: relative;
   z-index: 1;
