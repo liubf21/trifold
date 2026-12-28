@@ -257,6 +257,8 @@ export interface RunUsage {
   ttftMs?: number;
   durationMs?: number;
   costUsd?: number;
+  /** The run was stopped or timed out, so its token counts are a lower bound. */
+  partial?: true;
 }
 
 type UsageMetric = 'inputTokens' | 'cachedInputTokens' | 'uncachedInputTokens' | 'outputTokens'
@@ -327,6 +329,36 @@ export interface Run {
   usage: RunUsage | null;
   startedAt: string;
   endedAt: string | null;
+}
+
+/** Projected Run included in graph snapshots; omits `compiledPrompt` to keep snapshots small. */
+export type RunSummary = Omit<Run, 'compiledPrompt'> & { compiledPrompt?: string };
+
+export interface InboxRunSummary {
+  id: string;
+  status: RunStatus;
+  error: string | null;
+  startedAt: string;
+  endedAt: string | null;
+}
+
+export interface InboxItemSummary {
+  point: Point;
+  task: Task;
+  live: boolean;
+  doneAt: string | null;
+  latestRun: InboxRunSummary | null;
+  inputs?: Point[];
+  downstreamCount?: number;
+}
+
+export interface GoalInboxSummary {
+  goal: Goal;
+  items: InboxItemSummary[];
+}
+
+export interface GlobalInboxResponse {
+  goals: GoalInboxSummary[];
 }
 
 export const SESSION_EVENT_KINDS = [
@@ -586,7 +618,7 @@ export interface GoalGraphSnapshot {
   tasks: Task[];
   points: Point[];
   edges: Edge[];
-  runsByPoint: Record<string, Run[]>;
+  runsByPoint: Record<string, RunSummary[]>;
   crossReads: CrossReadRecord[];
   liveRunIds: string[];
   /** Failed Points with an automatic resume scheduled. Server memory, like `liveRunIds`; only the graph endpoint adds it. */
@@ -697,7 +729,6 @@ export interface PointContextPlan {
   inheritFromTitle: string | null;
   inheritNativeSessionId: string | null;
   inheritNativeAnchorId?: string | null;
-  kvCacheReuse: boolean;
   kvCacheAttempted?: boolean;
   hasSelfSyncDelta?: boolean;
   strategySummary: string;

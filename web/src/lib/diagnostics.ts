@@ -1,5 +1,5 @@
 import { COMMIT_GRAPH_OP_TITLE } from '../../../shared/types.ts';
-import type { PointConclusion, Run, SessionEventKind } from '../../../shared/types.ts';
+import type { InboxRunSummary, PointConclusion, RunSummary, SessionEventKind } from '../../../shared/types.ts';
 import { language, tr, type Message } from './i18n.ts';
 
 export const EVENT_KIND_LABEL: Record<SessionEventKind, Message> = {
@@ -22,7 +22,7 @@ export const SOURCE_LABEL: Record<PointConclusion['source'], Message> = {
   native_import: '导入',
 };
 
-export function terminalResumeCommand(run?: Run): string | null {
+export function terminalResumeCommand(run?: RunSummary): string | null {
   const id = run?.nativeSessionId;
   // Imported IDs are untrusted. Only copy a single plain, non-option argument.
   if (!id || !/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(id)) return null;
@@ -35,7 +35,7 @@ export function terminalResumeCommand(run?: Run): string | null {
   }
 }
 
-export function failureMessage(latestRun?: Run): string {
+export function failureMessage(latestRun?: RunSummary | InboxRunSummary | null): string {
   if (latestRun?.status === 'interrupted') return tr('上次执行被意外中断，请先查看轨迹确认进度。');
   const error = latestRun?.status === 'failed' && latestRun.error?.trim();
   return error || tr('运行异常终止，请打开 Session 轨迹检查原始日志。');
@@ -59,11 +59,11 @@ const explanations = new Map([
   ['目标远端 SSH 配置已变更', 'SSH workspace changed'],
   ['任务描述已变更', 'Task description changed'],
   ['无法验证 DSH 原生会话的压缩状态', 'Could not verify DSH session compaction'],
-  ['从上游历史锚点分叉（隔离后续回合，尝试复用 KV Cache）', 'Fork from an earlier upstream turn anchor (isolates later turns, attempts KV cache reuse).'],
+  ['尝试从上游历史锚点分叉（隔离后续回合）', 'Try to fork from an earlier upstream turn, excluding later turns.'],
   ['本节点的历史锚点不是可验证的会话末端，无法原地续跑', 'This point’s anchor is not a verified session tail, so it cannot resume in place'],
-  ['分叉继承上下文（隔离不污染上游，尝试在新线程内复用 KV Cache）', 'Try to reuse the KV cache in a fork without changing the original session.'],
-  ['同线程续接（首轮尝试直接命中上游 KV Cache）', 'Continue in the same thread to try to reuse its KV cache.'],
-  ['续跑本节点原会话：尝试复用 KV Cache（以运行遥测为准）', 'Resume this session. Check run metrics for actual cache reuse.'],
+  ['尝试通过分叉继承上下文（不改变上游会话）', 'Try to inherit context in a fork without changing the upstream session.'],
+  ['尝试在同一线程续接上游会话', 'Try to continue the upstream session in the same thread.'],
+  ['尝试续跑本节点原会话（缓存用量以运行遥测为准）', 'Try to resume this session. Check run metrics for cache usage.'],
   ['已注入同步增量', 'Changes included.'],
   ['已注入人工修订增量', 'Manual edits included.'],
   ['新建洁净会话', 'Start a fresh session'],
@@ -118,7 +118,7 @@ function label(text: string): string {
 
 function explain(text: string) {
   return label(text)
-    .replace(/^「(.+)」：(.+)，以运行遥测为准$/, (_, title, reason) => `“${title}”: ${label(reason)} Check run metrics for actual usage.`)
+    .replace(/^「(.+)」：(.+)，缓存用量以运行遥测为准$/, (_, title, reason) => `“${title}”: ${label(reason)} Check run metrics for cache usage.`)
     .replace(/^(.+)，注入摘要 \+ 按需 read-session$/, (_, reason) => `${label(reason)}. Use the summary and read-session as needed.`)
     .replace(/^(?:(.+)，)?新建洁净会话(（隔离上下文，通过上游摘要 \+ 按需 read-session 组织）)?$/, (_, reason, inputs) =>
       (reason ? label(reason) + '. ' : '') + 'Start a fresh session' + (inputs ? ' with summaries and on-demand reads.' : ''));

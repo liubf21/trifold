@@ -1,4 +1,5 @@
 import { tr } from './i18n.ts';
+import { directInputPoints, downstreamPointIds } from '../../../shared/global-inbox.ts';
 import { isActiveHumanGate } from '../../../shared/human-gate.ts';
 import { agyModelEffort, CURSOR_AUTO, HARNESS_NAMES } from '../../../shared/types.ts';
 import type {
@@ -8,7 +9,7 @@ import type {
   HarnessStatus,
   Point,
   PointStatus,
-  Run,
+  RunSummary,
   Task,
 } from '../../../shared/types.ts';
 
@@ -113,9 +114,7 @@ export function runningRunId(point: Point, liveRunIds: string[]): string | null 
 }
 
 export function directInputs(pointId: string, edges: Edge[], points: ReadonlyMap<string, Point>) {
-  return edges.filter(e => e.toPointId === pointId)
-    .map(e => points.get(e.fromPointId))
-    .filter(p => p !== undefined);
+  return directInputPoints(pointId, edges, points);
 }
 
 export interface StatusPresentation {
@@ -211,7 +210,7 @@ export function modelName(info: HarnessStatus | undefined, model: string): strin
 }
 
 /** What a Run recorded about its model: null for what it did not, never what the settings say now. */
-export function runModel(run: Run, info: HarnessStatus | undefined) {
+export function runModel(run: RunSummary, info: HarnessStatus | undefined) {
   if (run.model === 'default' || run.model === 'native') return { model: null, effort: run.effort ?? null, fixed: false };
   // Older AGY runs recorded the effort as the end of the model's name.
   const inName = run.harness === 'agy' && !run.effort && !info?.modelEfforts?.[run.model] ? agyModelEffort(run.model) : null;
@@ -226,7 +225,7 @@ export function runModel(run: Run, info: HarnessStatus | undefined) {
   };
 }
 
-export function runModelText(run: Run, info: HarnessStatus | undefined): string {
+export function runModelText(run: RunSummary, info: HarnessStatus | undefined): string {
   const { model, effort, fixed } = runModel(run, info);
   if (!model && !effort) return tr('未记录');
   return [model ?? tr('模型未记录'), effort ?? (fixed ? null : tr('强度未记录'))].filter(Boolean).join(' · ');
@@ -240,26 +239,7 @@ export function computeStaleBlastRadius(
   pointId: string,
   edges: Edge[],
 ): Set<string> {
-  const adj = new Map<string, string[]>();
-  for (const e of edges) {
-    const list = adj.get(e.fromPointId);
-    if (list) list.push(e.toPointId);
-    else adj.set(e.fromPointId, [e.toPointId]);
-  }
-
-  const visited = new Set<string>();
-  const queue: string[] = [pointId];
-  while (queue.length > 0) {
-    const cur = queue.shift()!;
-    const nexts = adj.get(cur);
-    if (!nexts) continue;
-    for (const next of nexts) {
-      if (next === pointId || visited.has(next)) continue;
-      visited.add(next);
-      queue.push(next);
-    }
-  }
-  return visited;
+  return downstreamPointIds(pointId, edges);
 }
 
 /**

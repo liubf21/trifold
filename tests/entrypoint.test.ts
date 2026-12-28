@@ -2,7 +2,7 @@ import './clean-env.ts';
 import assert from 'node:assert/strict';
 import { fork, spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { appendFileSync, cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -24,6 +24,73 @@ function fixture(t: TestContext) {
     CODEX_HOME: join(cwd, 'codex'),
   };
   return { cwd, env };
+}
+
+for (const source of ['implicit', 'environment', 'option']) {
+  test(`worker isolation: reject the ${source} default data directory before opening SQLite`, t => {
+    const { cwd, env } = fixture(t);
+    const start = (dir?: string) => spawnSync(process.execPath, ['--experimental-strip-types', '--input-type=module', '-e', `
+      import { startServer } from './server/src/index.ts';
+      const app = startServer({ seed: false, dataDir: process.argv[1] });
+      app.store.close();
+    `, ...(source === 'option' && dir ? [dir] : [])], {
+      cwd, encoding: 'utf8',
+      env: { ...env, HOME: cwd, USERPROFILE: cwd, TRIFOLD_RUN_ID: 'worker',
+        TRIFOLD_DATA_DIR: source === 'environment' ? dir : undefined },
+    });
+    if (source !== 'implicit') {
+      const isolated = start(env.TRIFOLD_DATA_DIR);
+      assert.equal(isolated.status, 0, isolated.stderr);
+      assert.ok(existsSync(join(env.TRIFOLD_DATA_DIR, 'trifold.sqlite')));
+    }
+    const result = start(source === 'implicit' ? undefined : './data/../.trifold');
+    assert.ifError(result.error);
+    assert.equal(result.signal, null);
+    assert.equal(existsSync(join(cwd, '.trifold', 'trifold.sqlite')), false, 'opened the default database');
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /data.dir|TRIFOLD_DATA_DIR|\.trifold|worker|TRIFOLD_RUN_ID/i);
+  });
+}
+
+test('worker isolation: reject another letter case of a default data directory that does not exist yet', t => {
+  const { cwd, env } = fixture(t);
+  const result = spawnSync(process.execPath, ['--experimental-strip-types', '--input-type=module', '-e', `
+    import { startServer } from './server/src/index.ts';
+    startServer({ seed: false, dataDir: '.TRIFOLD' }).store.close();
+  `], { cwd, encoding: 'utf8', env: { ...env, HOME: cwd, USERPROFILE: cwd, TRIFOLD_RUN_ID: 'worker' } });
+  assert.ifError(result.error);
+  for (const dir of ['.trifold', '.TRIFOLD']) assert.equal(existsSync(join(cwd, dir)), false, `created ${dir}`);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /Refusing to open the default data directory/);
+});
+
+// Each layout lists links as [path, target], in a home where the target of the last hop does not exist yet.
+const danglingDefaults: { name: string; links: [string, string][]; dir: string; allowed?: boolean; skip?: boolean }[] = [
+  { name: 'a dangling link', links: [['.trifold', 'store/trifold']], dir: 'store/trifold' },
+  { name: 'a chain of links', links: [['.trifold', 'one'], ['one', 'two/'], ['two', 'store/trifold']], dir: 'store/trifold' },
+  { name: 'a link below a dangling link', links: [['.trifold', 'one/trifold'], ['one', 'store']], dir: 'store/trifold' },
+  { name: 'the first link of the chosen directory', links: [['alias', '.trifold']], dir: 'alias' },
+  // The system applies ".." after following "shelf". Windows junctions resolve it when they are created.
+  { name: 'a target with ".." after a link', links: [['shelf', 'real/deep'], ['.trifold', 'shelf/../trifold']], dir: 'real/trifold',
+    skip: process.platform === 'win32' },
+  { name: 'a loop, which names no directory', links: [['.trifold', 'one'], ['one', '.trifold']], dir: 'store/trifold' },
+  { name: 'a dangling link to another directory', links: [['.trifold', 'store/trifold']], dir: 'store/other', allowed: true },
+];
+for (const { name, links, dir, allowed = false, skip = false } of danglingDefaults) {
+  test(`worker isolation: ${allowed ? 'allow' : 'reject'} a data directory when links involve ${name}`, { skip }, t => {
+    const { cwd, env } = fixture(t);
+    mkdirSync(join(cwd, 'real/deep'), { recursive: true });
+    for (const [link, target] of links) symlinkSync(target, join(cwd, link), 'junction');
+    const result = spawnSync(process.execPath, ['--experimental-strip-types', '--input-type=module', '-e', `
+      import { startServer } from './server/src/index.ts';
+      startServer({ seed: false }).store.close();
+    `], { cwd, encoding: 'utf8', env: { ...env, HOME: cwd, USERPROFILE: cwd, TRIFOLD_RUN_ID: 'worker', TRIFOLD_DATA_DIR: join(cwd, dir) } });
+    assert.ifError(result.error);
+    assert.equal(existsSync(join(cwd, dir, 'trifold.sqlite')), allowed, result.stderr);
+    if (allowed) return assert.equal(result.status, 0, result.stderr);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /Refusing to open/);
+  });
 }
 
 test('direct execution serves /api/health from a path containing spaces and #', async t => {
@@ -75,6 +142,66 @@ test('importing the server entry point does not start a listener', t => {
   });
   assert.ifError(result.error);
   assert.equal(result.status, 0, result.stderr);
+});
+
+test('every subcommand answers --help with its usage instead of an error', { timeout: 60000 }, t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'trifold-help-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true, maxRetries: 5 }));
+  // Help must work without a server, so the API address is unusable. HOME keeps install-skill out of the real one.
+  const env = {
+    ...process.env, HOME: cwd, USERPROFILE: cwd, TRIFOLD_API_URL: 'invalid', TRIFOLD_PORT: '0', TRIFOLD_DATA_DIR: join(cwd, 'data'),
+  };
+  const failures = [
+    'serve', 'doctor', 'reload', 'status', 'wait', 'answer', 'run', 'run-ready', 'auto', 'stop', 'create-goal', 'apply', 'edit',
+    'archive-task', 'restore-task', 'unlink', 'move', 'fork', 'delete', 'settings', 'graph', 'read-session', 'create-task',
+    'spawn-point', 'link', 'ask-human', 'commit', 'install-skill',
+  ].flatMap(command => {
+    const { status, stdout, stderr } = spawnSync(process.execPath, [join(import.meta.dirname, '../bin/trifold.mjs'), command, '--help'], {
+      cwd, env, encoding: 'utf8', timeout: 10000,
+    });
+    return status === 0 && !stderr && /usage/i.test(stdout) && stdout.includes(command) ? []
+      : [`${command} --help: exit ${status}, ${(stderr || stdout).split('\n')[0]}`];
+  });
+  assert.deepEqual(failures, []);
+});
+
+test('subcommand help shows only its own entries, also as -h and for a worker', () => {
+  const run = (...args: string[]) => spawnSync(process.execPath, [join(import.meta.dirname, '../bin/trifold.mjs'), ...args], {
+    env: { ...process.env, TRIFOLD_POINT_ID: 'p_worker', TRIFOLD_API_URL: 'invalid' }, encoding: 'utf8', timeout: 10000,
+  });
+  assert.equal(run('commit', '-h').stdout,
+    "Usage: trifold <command>\n  commit --summary '...' [--artifacts 'a,b'] [--highlights 'h1|h2']\n");
+  const edit = run('edit', '--help').stdout;
+  for (const target of ['goalId', 'taskId', 'pointId']) assert.match(edit, new RegExp(`^  edit <${target}>`, 'm'));
+  assert.doesNotMatch(edit, /^  (?!edit )\S/m);
+  assert.match(run('restore-task', '--help').stdout, /restore-task <taskId>/);
+  assert.match(run('mcp', '--help').stdout, /^  mcp$/m);
+  const unknown = run('bogus', '--help');
+  assert.equal(unknown.status, 1);
+  assert.match(unknown.stderr, /Usage: trifold/);
+});
+
+test('--help on a word that is only a parameter or description in the usage is an unknown command', () => {
+  for (const word of ['taskId', 'pointId>', 'Start', '']) {
+    const result = spawnSync(process.execPath, [join(import.meta.dirname, '../bin/trifold.mjs'), word, '--help'], {
+      env: { ...process.env, TRIFOLD_API_URL: 'invalid' }, encoding: 'utf8', timeout: 10000,
+    });
+    assert.equal(result.status, 1, word);
+    assert.equal(result.stdout, '', word);
+    assert.match(result.stderr, /Usage: trifold \[--host/, word);
+  }
+});
+
+test('--help after -- is an ordinary argument', () => {
+  const run = (...args: string[]) => spawnSync(process.execPath, [join(import.meta.dirname, '../bin/trifold.mjs'), ...args], {
+    env: { ...process.env, TRIFOLD_API_URL: 'invalid' }, encoding: 'utf8', timeout: 10000,
+  });
+  for (const flag of ['--help', '-h']) {
+    const result = run('commit', '--', flag);
+    assert.equal(result.status, 1, flag);
+    assert.equal(result.stdout, '', flag);
+  }
+  assert.equal(run('commit', '--help', '--').status, 0);
 });
 
 test('serve --watch drains workers and planners, resumes only deferred Goals and survives bad edits',
