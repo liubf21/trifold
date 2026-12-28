@@ -30,6 +30,13 @@ export function isBulkEffort(value: unknown): value is BulkEffort {
   return (REASONING_EFFORTS as readonly unknown[]).includes(value);
 }
 
+/** Valid model identifier: non-empty trimmed string without leading dash or control characters. */
+export function isValidModelId(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  return trimmed.length > 0 && !/^-|[\0\r\n]/.test(trimmed);
+}
+
 /** Cursor picks the model itself. A real choice, unlike `default`, which stands for whatever the CLI is set to. */
 export const CURSOR_AUTO = 'auto';
 

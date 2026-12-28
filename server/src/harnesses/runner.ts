@@ -6,7 +6,7 @@ import { tmpdir, uptime } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { EventBusLike, HarnessRunnerLike, ImportGranularity, UpdatePointRuntimeInput } from '../../../shared/interfaces.ts';
-import { agyModelEffort, archivedTaskIds, EFFORT_LEVELS, HARNESSES, HARNESS_NAMES, isHarness, isReasoningEffort, resolveModelChoice } from '../../../shared/types.ts';
+import { agyModelEffort, archivedTaskIds, EFFORT_LEVELS, HARNESSES, HARNESS_NAMES, isHarness, isReasoningEffort, isValidModelId, resolveModelChoice } from '../../../shared/types.ts';
 import type {
   CommitOrganizedGoalsResult, Edge, Goal, GoalRemoteConfig, GraphPatchOp, HarnessKind, NativeSessionSummary, OrganizeSessionItem,
   Point, PointConclusion, PointQuestion, ReasoningEffort, Run, RunUsage, SessionEvent, TrifoldSettings,
@@ -303,6 +303,40 @@ async function forkSession(
   return forkedId;
 }
 
+export function unsafeClaudeWriteAllowRule(rule: unknown): string | null {
+  const trimmed = String(rule ?? '').trim();
+  const match = /^(Edit|Write|MultiEdit|NotebookEdit)\(([\s\S]*)\)$/.exec(trimmed);
+  if (!match) return null;
+  const [, tool, rawArg] = match;
+  const target = rawArg.trim();
+  const unsafe = !target
+    || /^[\\/]/.test(target)
+    || /^~/.test(target)
+    || /^[a-zA-Z]:/.test(target)
+    || target.split(/[\\/]/).some(segment => segment === '..')
+    || /^\*+(?:[\\/]\*+)*$/.test(target);
+  return unsafe ? `permissions.allow: ${tool}(...)` : null;
+}
+
+export function claudeWriteGrantsFromEffective(effective: {
+  permissions?: { additionalDirectories?: unknown[]; allow?: unknown };
+  sandbox?: { filesystem?: { allowWrite?: unknown[]; disabled?: boolean }; excludedCommands?: unknown[]; allowAppleEvents?: boolean };
+}): string[] {
+  const { permissions, sandbox } = effective;
+  const writeAllowGrants = Array.isArray(permissions?.allow)
+    ? [...new Set(permissions.allow.map(unsafeClaudeWriteAllowRule).filter((g: string | null): g is string => g !== null))]
+    : [];
+  return [
+    permissions?.additionalDirectories?.length && 'permissions.additionalDirectories',
+    // The sandbox also lets shell commands write to the paths of these rules.
+    ...writeAllowGrants,
+    sandbox?.filesystem?.allowWrite?.length && 'sandbox.filesystem.allowWrite',
+    sandbox?.filesystem?.disabled && 'sandbox.filesystem.disabled',
+    sandbox?.excludedCommands?.length && 'sandbox.excludedCommands',
+    sandbox?.allowAppleEvents && 'sandbox.allowAppleEvents',
+  ].filter((name): name is string => typeof name === 'string');
+}
+
 async function claudeWriteGrants(bin: string, args: Invocation, env: NodeJS.ProcessEnv): Promise<string[]> {
   const error = claudeSandboxError(await cliProbe(bin, args, env, ['--version']));
   if (error) throw new Error(error + ' Update Claude Code before running this Point.');
@@ -322,16 +356,7 @@ async function claudeWriteGrants(bin: string, args: Invocation, env: NodeJS.Proc
     throw new Error('Claude Code did not confirm its write limits, so this run was not started. Update Claude Code, ' +
       'or choose full access in Settings (permissionMode: full-access) to run it without write limits.');
   }
-  const { permissions, sandbox } = effective;
-  return [
-    permissions?.additionalDirectories?.length && 'permissions.additionalDirectories',
-    // The sandbox also lets shell commands write to the paths of these rules.
-    permissions?.allow?.some((rule: unknown) => /^Edit\(\s*(?:[/~]|.*\.\.)/.test(String(rule))) && 'permissions.allow: Edit(...)',
-    sandbox.filesystem?.allowWrite?.length && 'sandbox.filesystem.allowWrite',
-    sandbox.filesystem?.disabled && 'sandbox.filesystem.disabled',
-    sandbox.excludedCommands?.length && 'sandbox.excludedCommands',
-    sandbox.allowAppleEvents && 'sandbox.allowAppleEvents',
-  ].filter(name => typeof name === 'string');
+  return claudeWriteGrantsFromEffective(effective);
 }
 
 const tokenKeys = ['inputTokens', 'cachedInputTokens', 'cacheWriteTokens', 'outputTokens'] as const;
@@ -467,7 +492,14 @@ function spawnDsh(bin: string, args: Invocation, env: NodeJS.ProcessEnv) {
     ? 'danger-full-access' : 'workspace-write';
   // Override the profile's presets, not just their names. Session-log upload
   // and feedback telemetry are separate from the model's normal request.
-  const { model, provider } = args.model ? launchModel('dsh', args.model, args.effort) : {};
+  if (args.model != null && args.model !== '' && !isValidModelId(args.model)) {
+    throw new Error('Invalid model identifier');
+  }
+  const { model: rawModel, provider } = args.model ? launchModel('dsh', args.model.trim(), args.effort) : {};
+  const model = rawModel?.trim();
+  if (model && !isValidModelId(model)) {
+    throw new Error('Invalid model identifier');
+  }
   if (model && !provider) throw new Error('DSH did not report its model provider, so this run was not started. Check `dsh headless --dump-config`.');
   const dir = mkdtempSync(join(tmpdir(), 'trifold-dsh-'));
   const patch = join(dir, 'policy.yml');
@@ -511,7 +543,14 @@ ${args.effort ? `    reasoningEffort: ${JSON.stringify(args.effort)}\n` : ''}` :
 function command(args: Invocation, plain: boolean, noEphemeral = false) {
   const { harness, effort, prompt, resumeId, forkId, cwd, planning, settings } = args;
   const fullAccess = !planning && settings.permissionMode === 'full-access';
-  const model = args.model && launchModel(harness, args.model, effort).model;
+  if (args.model != null && args.model !== '' && !isValidModelId(args.model)) {
+    throw new Error('Invalid model identifier');
+  }
+  const resolvedModel = args.model ? launchModel(harness, args.model.trim(), effort).model : undefined;
+  const model = resolvedModel?.trim();
+  if (model && !isValidModelId(model)) {
+    throw new Error('Invalid model identifier');
+  }
   if (harness === 'cursor') {
     return ['--print', '--output-format', 'stream-json', '--sandbox', fullAccess ? 'disabled' : 'enabled',
       ...(planning ? ['--mode', 'ask'] : fullAccess ? ['--force'] : []),
@@ -1959,7 +1998,7 @@ export class HarnessRunner implements HarnessRunnerLike {
   }: Args<'organizeNativeSessions'> & { model?: string }) {
     if (mode !== 'deterministic' && mode !== 'ai') throw new InvalidNativeSessionError('Invalid organization mode');
     if (!isHarness(harness)) throw new InvalidNativeSessionError('Invalid planner harness');
-    if (model !== undefined && (typeof model !== 'string' || !model.trim() || /^-|[\0\r\n]/.test(model.trim()))) {
+    if (model !== undefined && !isValidModelId(model)) {
       throw new InvalidNativeSessionError('Invalid planner model');
     }
     const digests = sessionDigests(sessions);

@@ -4,7 +4,7 @@ import { execFile, execFileSync } from 'node:child_process';
 import { EventEmitter, once } from 'node:events';
 import fs, { appendFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer, ServerResponse, IncomingMessage } from 'node:http';
-import { Socket } from 'node:net';
+import { createConnection, Socket } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -5186,6 +5186,60 @@ test('selectGlobalInboxPoints keeps recent unarchived completion frontiers and o
   assert.equal(isRecentDone(iso(120 + 1), now, RECENT_DONE_WINDOW_MS), false);
 });
 
+test('malformed request URL returns HTTP 400 on raw socket without crashing the server', async t => {
+  const { handle } = apiFixture(t);
+  const server = createServer(handle).listen(0, '127.0.0.1');
+  t.after(() => server.close());
+  await once(server, 'listening');
+  const port = (server.address() as { port: number }).port;
+
+  const rawResponse = await new Promise<string>((resolve, reject) => {
+    let data = '';
+    const socket = createConnection({ host: '127.0.0.1', port }, () => {
+      socket.write(`GET //[::1 HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n`);
+    });
+    socket.setEncoding('utf8');
+    socket.on('data', chunk => { data += chunk; });
+    socket.on('end', () => resolve(data));
+    socket.on('error', reject);
+  });
+  assert.match(rawResponse, /^HTTP\/1\.1 400 /);
+  assert.match(rawResponse, /Invalid request URL/);
+
+  const health = await fetch(`http://127.0.0.1:${port}/api/health`);
+  assert.equal(health.status, 200);
+  assert.equal((await health.json() as { ok: boolean }).ok, true);
+});
+
+test('centralized model ID validation rejects invalid models across all 6 API endpoints while allowing valid IDs', async t => {
+  const { store, goalId, task, request } = apiFixture(t);
+  const point = store.createPoint({ goalId, taskId: task.id, title: 'Base', prompt: 'Do work' }).point;
+  const badModels = ['--marker-flag', '-m', '   ', '', 'gpt\0-5', 'gpt\n5', 'gpt\r5'];
+
+  for (const bad of badModels) {
+    await request('PATCH', 'settings', { defaultModels: { codex: bad } }, 400);
+    await request('POST', `goals/${goalId}/points`, { taskId: task.id, title: 'P', prompt: 'x', model: bad }, 400);
+    await request('PATCH', `points/${point.id}`, { model: bad }, 400);
+    await request('POST', `points/${point.id}/fork`, { model: bad }, 400);
+    await request('POST', `goals/${goalId}/preview-patch`, {
+      ops: [{ type: 'add_point', taskId: task.id, title: 'Patch', prompt: 'x', model: bad }],
+    }, 400);
+    await request('POST', `goals/${goalId}/apply-patch`, {
+      ops: [{ type: 'add_point', taskId: task.id, title: 'Patch', prompt: 'x', model: bad }],
+    }, 400);
+    await request('POST', `points/${point.id}/run`, { model: bad }, 400);
+  }
+
+  // Valid hyphenated model IDs are trimmed and accepted, and null clears Point.model.
+  await request('PATCH', 'settings', { defaultModels: { codex: '  gpt-5  ', claude: 'claude-sonnet-4-5' } }, 200);
+  const created = await request('POST', `goals/${goalId}/points`, {
+    taskId: task.id, title: 'Valid Model', prompt: 'x', model: '  claude-sonnet-4-5  ',
+  }, 201) as { point: Point };
+  assert.equal(created.point.model, 'claude-sonnet-4-5');
+  const cleared = await request('PATCH', `points/${created.point.id}`, { model: null }, 200) as { point: Point };
+  assert.equal(cleared.point.model, null);
+});
+
 test('GET /api/goals/:id/graph omits compiledPrompt and GET /api/runs/:runId returns full run detail', async t => {
   const { store, goalId, point, request } = apiFixture(t);
   const p = point('Prompt check');
@@ -5448,4 +5502,3 @@ test('GET /api/native-sessions matches nativeSessionPoints across points, histor
   assert.deepEqual(byKey.get('codex:never-imported')!.importedGoalIds, []);
   assert.deepEqual(byKey.get('codex:never-imported')!.importedGoalTitles, []);
 });
-

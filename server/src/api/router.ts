@@ -13,7 +13,7 @@ import type {
   MoveTaskInput, UpdateGoalInput, UpdatePointInput, UpdateTaskInput,
 } from '../../../shared/interfaces.ts';
 import {
-  ATTACHMENT_NAME, COMMIT_GRAPH_OP_TITLE, IMAGE_FORMATS, MAX_IMAGE_BYTES, AUTO_SPAWNS, CONCURRENCY, EFFORT_LEVELS, HARNESSES, isAutoSpawnLimit, isBulkEffort, isConcurrencyLimit, isHarness, isReasoningEffort, isStaleCode, PERMISSION_MODES, POINT_STATUSES, REASONING_EFFORTS, SESSION_EVENT_KINDS,
+  ATTACHMENT_NAME, COMMIT_GRAPH_OP_TITLE, IMAGE_FORMATS, MAX_IMAGE_BYTES, AUTO_SPAWNS, CONCURRENCY, EFFORT_LEVELS, HARNESSES, isAutoSpawnLimit, isBulkEffort, isConcurrencyLimit, isHarness, isReasoningEffort, isStaleCode, isValidModelId, PERMISSION_MODES, POINT_STATUSES, REASONING_EFFORTS, SESSION_EVENT_KINDS,
   type Edge, type GraphPatchOp, type Point, type PointConclusion, type PreviousPlan, type PointQuestion, type GoalRemoteConfig, type HarnessKind, type OrganizedGoalDraft, type PointStatus, type ReasoningEffort,
   type Run, type SessionEvent, type SessionEventKind, type SshHostEntry, type SshTestResult, type StaleCode,
 } from '../../../shared/types.ts';
@@ -833,52 +833,62 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
   }
 
   return async (req, res) => {
-    const method = req.method || 'GET';
-    const url = new URL(req.url || '/', 'http://127.0.0.1');
-    const pathname = url.pathname;
-    const idleOnly = url.searchParams.get('refuseLive') === 'true';
-
-    if (!pathname.startsWith('/api')) {
-      serveStatic(res, staticDir, pathname);
-      return;
-    }
-
-    const pointMatch = pathname.match(/^\/api\/points\/([^/]+)(?:\/(.*))?$/);
-    if (pointMatch?.[2] === 'file' || pointMatch?.[2] === 'reveal-file' || pathname === '/api/attachments' || pathname.startsWith('/api/attachments/')) {
-      res.setHeader('X-Content-Type-Options', 'nosniff');
-      res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
-      res.setHeader('Cache-Control', 'no-store');
-      const site = req.headers['sec-fetch-site'];
-      if (site !== undefined && site !== 'same-origin' && site !== 'none') {
-        return sendError(res, 403, 'Cross-origin file request rejected');
-      }
-    }
-
-    if (!isTrustedRequest(req.headers, configuredHostname)) {
-      sendError(res, 403, 'Cross-origin request or untrusted Host rejected');
-      return;
-    }
-
-    const batchId = req.headers['x-trifold-upload'];
-    if (batchId !== undefined && (typeof batchId !== 'string' || !/^[a-f0-9]{32}$/.test(batchId))) {
-      return sendError(res, 400, 'Invalid attachment batch');
-    }
-    const uploading = method === 'POST' && pathname === '/api/attachments';
-    function publishImages(text: string) {
-      if (!batchId) return;
-      const batch = batches.get(String(batchId));
-      if (!batch || !Array.from(batch.files.values()).every(name => text.includes('/api/attachments/' + name))) {
-        throw new InvalidRequestError('Missing or expired attachment batch');
-      }
-      for (const [temp, name] of batch.files) publishAttachment(temp, path.join(attachments, name));
-    }
+    let batchId: string | undefined;
+    let uploading = false;
     try {
+      const method = req.method || 'GET';
+      let url: URL;
+      try {
+        url = new URL(req.url || '/', 'http://127.0.0.1');
+      } catch {
+        sendError(res, 400, 'Invalid request URL');
+        return;
+      }
+      const pathname = url.pathname;
+      const idleOnly = url.searchParams.get('refuseLive') === 'true';
+
+      if (!pathname.startsWith('/api')) {
+        serveStatic(res, staticDir, pathname);
+        return;
+      }
+
+      const pointMatch = pathname.match(/^\/api\/points\/([^/]+)(?:\/(.*))?$/);
+      if (pointMatch?.[2] === 'file' || pointMatch?.[2] === 'reveal-file' || pathname === '/api/attachments' || pathname.startsWith('/api/attachments/')) {
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+        res.setHeader('Cache-Control', 'no-store');
+        const site = req.headers['sec-fetch-site'];
+        if (site !== undefined && site !== 'same-origin' && site !== 'none') {
+          return sendError(res, 403, 'Cross-origin file request rejected');
+        }
+      }
+
+      if (!isTrustedRequest(req.headers, configuredHostname)) {
+        sendError(res, 403, 'Cross-origin request or untrusted Host rejected');
+        return;
+      }
+
+      const rawBatchId = req.headers['x-trifold-upload'];
+      if (rawBatchId !== undefined && (typeof rawBatchId !== 'string' || !/^[a-f0-9]{32}$/.test(rawBatchId))) {
+        return sendError(res, 400, 'Invalid attachment batch');
+      }
+      batchId = rawBatchId;
+      uploading = method === 'POST' && pathname === '/api/attachments';
+      function publishImages(text: string) {
+        if (!batchId) return;
+        const batch = batches.get(String(batchId));
+        if (!batch || !Array.from(batch.files.values()).every(name => text.includes('/api/attachments/' + name))) {
+          throw new InvalidRequestError('Missing or expired attachment batch');
+        }
+        for (const [temp, name] of batch.files) publishAttachment(temp, path.join(attachments, name));
+      }
       if (uploading) {
-        const result = await uploadAttachment(req, attachments, batchId ? (temp, name) => {
-          let batch = batches.get(batchId);
+        const activeBatchId = batchId;
+        const result = await uploadAttachment(req, attachments, activeBatchId ? (temp, name) => {
+          let batch = batches.get(activeBatchId);
           if (!batch) {
-            batch = { files: new Map(), timer: setTimeout(() => discard(batchId), 600_000).unref() };
-            batches.set(batchId, batch);
+            batch = { files: new Map(), timer: setTimeout(() => discard(activeBatchId), 600_000).unref() };
+            batches.set(activeBatchId, batch);
           }
           batch.files.set(temp, name);
         } : undefined);
@@ -986,8 +996,8 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             if (!isHarness(k)) {
               return sendError(res, 400, `Invalid harness in defaultModels: ${k}`);
             }
-            if (v !== null && v !== undefined && typeof v !== 'string') {
-              return sendError(res, 400, `defaultModels.${k} must be a string or null`);
+            if (v !== null && v !== undefined && !isValidModelId(v)) {
+              return sendError(res, 400, `defaultModels.${k} must be a valid model ID or null`);
             }
           }
         }
@@ -1310,6 +1320,9 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
         if (sub === 'points' && method === 'POST') {
           const body = await readJsonBody<Partial<CreatePointInput> & GraphCaller>(req);
           if (body.harness !== undefined && !isHarness(body.harness)) return sendError(res, 400, 'Invalid harness');
+          if (body.model !== undefined && body.model !== null && !isValidModelId(body.model)) {
+            return sendError(res, 400, 'Invalid model');
+          }
           if (body.lockedByHuman !== undefined && typeof body.lockedByHuman !== 'boolean') {
             return sendError(res, 400, 'lockedByHuman must be a boolean');
           }
@@ -1344,7 +1357,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             const created = store.createPoint({
               goalId, taskId, title, prompt,
               harness: body.harness,
-              model: body.model ?? null, effort: body.effort, lockedByHuman: body.lockedByHuman,
+              model: typeof body.model === 'string' ? body.model.trim() : (body.model ?? null), effort: body.effort, lockedByHuman: body.lockedByHuman,
               dependsOn: body.dependsOn, insertBefore: body.insertBefore, spawnedByRunId: run?.id,
             });
             publishImages(created.point.prompt);
@@ -1710,10 +1723,10 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             patch.harness = body.harness;
           }
           if (body.model !== undefined) {
-            if (body.model !== null && typeof body.model !== 'string') {
-              return sendError(res, 400, 'model must be a string or null');
+            if (body.model !== null && !isValidModelId(body.model)) {
+              return sendError(res, 400, 'Invalid model');
             }
-            patch.model = body.model;
+            patch.model = body.model === null ? null : body.model.trim();
           }
           if (body.effort !== undefined) {
             if (body.effort !== null && !isReasoningEffort(body.effort)) {
@@ -2018,6 +2031,9 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
 
         if (sub === 'fork' && method === 'POST') {
           const body = await readJsonBody<Parameters<typeof forkPoint>[2]>(req);
+          if (body?.model !== undefined && body.model !== null && !isValidModelId(body.model)) {
+            return sendError(res, 400, 'Invalid model');
+          }
           const forked = forkPoint(store, pointId, body);
           eventBus.publish({ type: 'graph.changed', goalId: existing.goalId, pointId: forked.point.id });
           sendJson(res, 201, forked);
@@ -2084,6 +2100,9 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           if (!validInheritStrategy(body.inheritStrategy)) {
             return sendError(res, 400, 'inheritStrategy must be one of: auto, append, fork');
           }
+          if (body.model !== undefined && !isValidModelId(body.model)) {
+            return sendError(res, 400, 'Invalid model');
+          }
           if (
             body.effort !== undefined &&
             !isReasoningEffort(body.effort)
@@ -2094,7 +2113,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             pointId,
             mode: body.mode || 'auto',
             harness: body.harness,
-            model: body.model,
+            model: body.model?.trim(),
             effort: body.effort,
             inheritFromPointId: body.inheritFromPointId,
             inheritStrategy: body.inheritStrategy,
@@ -2263,6 +2282,10 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
 
       sendError(res, 404, `Route not found: ${method} ${pathname}`);
     } catch (err) {
+      if (res.headersSent || res.writableEnded) {
+        if (!res.writableEnded) res.destroy();
+        return;
+      }
       const message = err instanceof Error ? err.message : String(err);
       if (err instanceof TargetGoalNotFoundError) return sendError(res, 404, message);
       if (err instanceof InvalidRequestError || err instanceof InvalidPatchError || err instanceof InvalidPointEffortError || err instanceof InvalidEdgeEndpointError ||

@@ -23,7 +23,7 @@ import { HARNESSES } from '../shared/types.ts';
 import { createRequestHandler, removeStagedAttachments } from '../server/src/api/router.ts';
 import { expandAttachments, planPointContext } from '../server/src/core/context-compiler.ts';
 import { applyGraphPatch, getReadyPoints } from '../server/src/core/graph.ts';
-import { HarnessRunner, nativeSessionKey, nativeSessionPoints } from '../server/src/harnesses/runner.ts';
+import { claudeWriteGrantsFromEffective, HarnessRunner, nativeSessionKey, nativeSessionPoints, unsafeClaudeWriteAllowRule } from '../server/src/harnesses/runner.ts';
 import { cursorWorkspaceSlug, extractNativeSessionDigest, findAgySessionFile, findCodexSessionFile, findCursorSessionFile } from '../server/src/harnesses/native-sessions.ts';
 import { TrifoldStore } from '../server/src/core/store.ts';
 import { diagnostic } from '../web/src/lib/diagnostics.ts';
@@ -7928,4 +7928,62 @@ test('Codex reference-backed history_base rollouts verify baselines, chained for
     payload: { id: 'codex-cycle', history_base: { thread_id: 'codex-cycle', end_ordinal_exclusive: 1, end_byte_offset: 10 } },
   }) + '\n');
   assert.throws(() => readCodexForkBaseline(cycPath, 'codex-cycle', 'turn-1', findCodexSessionFile), /Cycle in Codex history_base/);
+});
+
+test('claudeWriteGrants blocks outside-workspace and wildcard rules across Edit, Write, MultiEdit, and NotebookEdit', async () => {
+  for (const unsafe of [
+    'Write(/outside/**)',
+    'Edit(/etc/passwd)',
+    'MultiEdit(../outside/**)',
+    'NotebookEdit(~/outside/**)',
+    'Edit(*)',
+    'Write(**)',
+    'Write(**/*)',
+    '  Write( /outside/** )  ',
+    'Write(C:\\outside\\**)',
+    'MultiEdit(a/../../outside.ts)',
+  ]) {
+    assert.ok(unsafeClaudeWriteAllowRule(unsafe), `${unsafe} must be treated as unsafe`);
+  }
+  for (const safe of [
+    'Edit',
+    'Write',
+    'MultiEdit',
+    'NotebookEdit',
+    'Edit(src/**)',
+    'Write(src/index.ts)',
+    'MultiEdit(src/foo..bar.ts)',
+    'NotebookEdit(notebooks/demo.ipynb)',
+    'Read(/etc/passwd)',
+  ]) {
+    assert.equal(unsafeClaudeWriteAllowRule(safe), null, `${safe} must be allowed`);
+  }
+
+  for (const [allow, expected] of [
+    [['Write(/outside/**)'], ['permissions.allow: Write(...)']],
+    [['MultiEdit(../outside/**)'], ['permissions.allow: MultiEdit(...)']],
+    [['NotebookEdit(~/outside/**)'], ['permissions.allow: NotebookEdit(...)']],
+    [['Edit(*)'], ['permissions.allow: Edit(...)']],
+    [[123, null, 'Write(**)', 'Write(/etc/hosts)'], ['permissions.allow: Write(...)']],
+    [['Edit', 'Write(src/**)', 'MultiEdit(src/foo..bar.ts)', 'NotebookEdit(nb.ipynb)'], []],
+  ] as const) {
+    const grants = claudeWriteGrantsFromEffective({
+      sandbox: { filesystem: {}, excludedCommands: [], allowAppleEvents: false },
+      permissions: { allow: [...allow] },
+    });
+    assert.deepEqual(grants, expected, `unexpected grants for ${JSON.stringify(allow)}`);
+  }
+});
+
+test('HarnessRunner rejects tainted leading-dash or newline model IDs from SQLite before spawning CLI', async t => {
+  const { store, runner, bin, create } = fixture(t);
+  const spawned = join(store.dataDir, 'should-not-spawn');
+  writeFileSync(bin, `#!/usr/bin/env node\nrequire('node:fs').writeFileSync(${JSON.stringify(spawned)}, '1');\n`, { mode: 0o755 });
+  const pointId = create('Tainted Model');
+  // Persist a tainted model directly in the store bypassing API validation.
+  store.updatePoint(pointId, { model: '--marker-flag' });
+  const { run } = await runner.startPointRun({ pointId });
+  await t.waitFor(() => assert.equal(store.getRun(run.id)?.status, 'failed'), { timeout: 5000 });
+  assert.match(store.getRun(run.id)?.error ?? '', /Invalid model identifier/);
+  assert.equal(existsSync(spawned), false, 'CLI must not be spawned with an invalid model ID');
 });
