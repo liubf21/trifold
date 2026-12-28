@@ -695,9 +695,9 @@ function stream(args: Invocation, markFirstEvent: () => void) {
       checkedMcp = true;
       const enabled = frame.mcpServers.filter(s => s.status === 'connected').map(s => s.name);
       recordMcp(args, enabled);
-      // A missing command plugin may have lost argument boundaries in the CLI list. Let Claude finish its reply.
+      // The CLI list may have lost command argument boundaries. Let Claude finish its reply.
       if (mcp.claudeSelected?.some(s => s.ambiguousCommand && !reported.has(s.name))) {
-        result.error ||= 'Claude did not report a selected MCP plugin. Check its command for arguments containing spaces and refresh the service list.';
+        result.error ||= 'Claude did not report a selected MCP service. Check its command and arguments for spaces and refresh the service list.';
       }
     }
     if (args.forkAnchorId && frame.sessionId && (!/^\w[\w-]*$/.test(frame.sessionId) ||

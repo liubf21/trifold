@@ -197,21 +197,24 @@ function claudeLaunch(choice: Exclude<McpSelection, 'all'>, cwd: string, env: No
   if (choice === 'none' || !choice.length) return { flags: ['--strict-mcp-config'], names: [] };
   const rules = readRules?.() ?? {};
   const keep = projectClaudeRules(cwd);
-  const claudeSelected = choice.map(id => {
+  for (const id of choice) {
     if (!Object.hasOwn(rules, id)) throw new Error('Missing Claude MCP rule');
     const { name, match } = rules[id];
     if (match !== null) keep.set(name, match);
-    const ambiguousCommand = id.startsWith('plugin:') && match !== null && 'serverCommand' in match && match.serverCommand.length > 1;
-    return { name, ambiguousCommand };
-  });
-
-  if (!keep.size) return { flags: ['--strict-mcp-config'], names: [], claudeSelected };
+  }
 
   // A connector or plugin name cannot be a serverName. Once matching by URL or command,
   // Claude requires that form for every server of the same transport, even project servers.
   const simple = /^[\w-]+$/;
   const transport = (match: LaunchRule) => 'serverUrl' in match || 'projectUrl' in match ? 'url' : 'command';
   const strict = new Set([...keep].filter(([name]) => !simple.test(name)).map(([, match]) => transport(match)));
+  const claudeSelected = choice.map(id => {
+    const { name, match } = rules[id];
+    const ambiguousCommand = strict.has('command') && match !== null && 'serverCommand' in match && match.serverCommand.length > 1;
+    return { name, ambiguousCommand };
+  });
+  if (!keep.size) return { flags: ['--strict-mcp-config'], names: [], claudeSelected };
+
   const allowedMcpServers = [...keep].map(([name, match]) => {
     if (!strict.has(transport(match))) return { serverName: name };
     if ('projectUrl' in match) return projectClaudeUrl(match.projectUrl, env);
