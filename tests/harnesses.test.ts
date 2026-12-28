@@ -777,10 +777,11 @@ function setEnv(t: TestContext, key: string, value: string) {
   });
 }
 
-function fixture(t: TestContext, key = 'TRIFOLD_CODEX_BIN', apiUrl = 'http://127.0.0.1:1') {
+function fixture(t: TestContext, key = 'TRIFOLD_CODEX_BIN', apiUrl = 'http://127.0.0.1:1', dataDirFromEnv = false) {
   const dir = mkdtempSync(join(tmpdir(), 'trifold-run-'));
   isolateHome(t, dir);
-  const store = new TrifoldStore(dir);
+  if (dataDirFromEnv) setEnv(t, 'TRIFOLD_DATA_DIR', dir);
+  const store = new TrifoldStore(dataDirFromEnv ? undefined : dir);
   const bus = new TrifoldEventBus();
   const bin = join(dir, 'stub');
   setEnv(t, key, bin);
@@ -1201,7 +1202,9 @@ const append = agy ? agyConv === 'seed' : claude ? args.includes('--resume') && 
 const inherited = fork || append;
 const prompt = agy ? args.at(-1) : fs.readFileSync(0, 'utf8');
 const send = row => console.log(JSON.stringify(row));
-if (!process.env.TRIFOLD_API_URL.endsWith(':' + process.env.TRIFOLD_PORT)) process.exit(2);
+// The URL must reach the server that started this worker: only that one knows the Goal.
+require('node:child_process').execFileSync(process.execPath, ['-e',
+  "fetch(process.env.TRIFOLD_API_URL + '/api/goals/' + process.env.TRIFOLD_GOAL_ID + '/status').then(r => process.exit(r.ok ? 0 : 2))"]);
 const seed = prompt.includes('Seed the lookup table');
 if (seed) fs.writeFileSync('table', prompt);
 const source_id = agy ? agyConv : claude ? args[args.indexOf('--resume') + 1] : args.at(-2);
@@ -1428,6 +1431,56 @@ if (args[0] === 'models') console.log('alpha-high Alpha (High)');
   const afterSlowSettled = await read();
   assert.equal(afterSlowSettled.available, true);
   assert.equal(afterSlowSettled.version, '1.6.3');
+});
+
+test('worker isolation: a parent configured by environment passes only client settings to the worker', async t => {
+  setEnv(t, 'TRIFOLD_HOST', '127.0.0.1');
+  setEnv(t, 'TRIFOLD_PORT', '0');
+  const apiUrl = 'http://127.0.0.1:1';
+  const { store, runner, bin, create, completed } = fixture(t, 'TRIFOLD_CODEX_BIN', apiUrl, true);
+  assert.equal(store.dataDir, process.env.TRIFOLD_DATA_DIR);
+  writePortableNodeStub(bin, `
+    const { TRIFOLD_API_URL, TRIFOLD_RUN_ID, TRIFOLD_DATA_DIR, TRIFOLD_PORT, TRIFOLD_HOST } = process.env;
+    require('node:fs').writeFileSync('worker.json', JSON.stringify({
+      TRIFOLD_API_URL, TRIFOLD_RUN_ID, TRIFOLD_DATA_DIR, TRIFOLD_PORT, TRIFOLD_HOST
+    }));
+    console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'OK'}}));
+  `);
+  const { run } = await runner.startPointRun({ pointId: create('Inspect environment'), harness: 'codex' });
+  await completed;
+  assert.deepEqual(JSON.parse(readFileSync(join(store.dataDir, 'worker.json'), 'utf8')), {
+    TRIFOLD_API_URL: apiUrl, TRIFOLD_RUN_ID: run.id,
+  });
+});
+
+// Windows ignores the letter case of variable names but keeps it when listing them.
+test('worker isolation: server settings are dropped whatever their letter case', async t => {
+  setEnv(t, 'Trifold_Data_Dir', 'parent-data');
+  setEnv(t, 'trifold_port', '4319');
+  setEnv(t, 'Trifold_Host', '127.0.0.1');
+  const { store, runner, bin, create, completed } = fixture(t);
+  writePortableNodeStub(bin, `
+    require('node:fs').writeFileSync('worker.json', JSON.stringify(
+      Object.keys(process.env).filter(key => /^trifold_(data_dir|port|host)$/i.test(key))));
+    console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'OK'}}));
+  `);
+  await runner.startPointRun({ pointId: create('Inspect environment'), harness: 'codex' });
+  await completed;
+  assert.deepEqual(JSON.parse(readFileSync(join(store.dataDir, 'worker.json'), 'utf8')), []);
+});
+
+test('worker isolation: losing the Run before recording its PID does not crash finalization', async t => {
+  const { store, runner, bin, create, goalId } = fixture(t);
+  writePortableNodeStub(bin, '');
+  const update = store.updateRun.bind(store);
+  store.updateRun = (id, patch) => {
+    if (patch.pid) store.deleteGoal(goalId);
+    return update(id, patch);
+  };
+  await runner.startPointRun({ pointId: create('Lost run'), harness: 'codex' });
+  await runner.shutdown();
+  assert.equal(store.getGoal(goalId), null);
+  assert.deepEqual(runner.getLiveRunIds(), []);
 });
 
 function stubSuccessfulWorker(bin: string) {

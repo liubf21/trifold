@@ -861,6 +861,9 @@ async function execute(
   const bin = resolveHarnessBin(harness);
   if (!bin) throw new Error(`${harness} executable not found`);
   const env: NodeJS.ProcessEnv = withHarnessPath({ ...process.env, ...args.env }, bin);
+  // These configure this server. A server started by the worker must not open the same store or take the same address.
+  // Windows ignores the letter case of variable names, but this copy does not.
+  for (const key of Object.keys(env)) if (/^TRIFOLD_(DATA_DIR|PORT|HOST)$/i.test(key)) delete env[key];
   if (planning) {
     for (const key of Object.keys(env)) if (key.startsWith('TRIFOLD_')) delete env[key];
   } else if (!args.env?.TRIFOLD_SSH_TARGET) {
@@ -1346,7 +1349,7 @@ export class HarnessRunner implements HarnessRunnerLike {
         } else active.child = child;
         // A compatibility retry can respawn after a stop was requested; it must not outlive that stop.
         if (active.stopping) terminate(child, 'SIGKILL');
-        run = store.updateRun(run.id, { pid: child.pid ?? null })!;
+        run = store.updateRun(run.id, { pid: child.pid ?? null }) ?? run;
       },
       onModel: reported => {
         if (!model) run = store.updateRun(run.id, { model: reported }) ?? run;
