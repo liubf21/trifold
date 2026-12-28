@@ -15,7 +15,7 @@ export function supportsSeparateEffort(harness: HarnessKind): boolean {
 }
 
 /** Every level a model may offer, lowest first. `off`, `none` and `minimal` are real levels, not "no setting". */
-export const EFFORT_LEVELS = ['off', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
+export const EFFORT_LEVELS = ['off', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'persistent'] as const;
 export type ReasoningEffort = (typeof EFFORT_LEVELS)[number];
 
 export function isReasoningEffort(value: unknown): value is ReasoningEffort {
@@ -28,6 +28,13 @@ export type BulkEffort = (typeof REASONING_EFFORTS)[number];
 
 export function isBulkEffort(value: unknown): value is BulkEffort {
   return (REASONING_EFFORTS as readonly unknown[]).includes(value);
+}
+
+/** Valid model identifier: non-empty trimmed string without leading dash or control characters. */
+export function isValidModelId(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  return trimmed.length > 0 && !/^-|[\0\r\n]/.test(trimmed);
 }
 
 /** Cursor picks the model itself. A real choice, unlike `default`, which stands for whatever the CLI is set to. */
@@ -288,6 +295,8 @@ export interface RunUsage {
   ttftMs?: number;
   durationMs?: number;
   costUsd?: number;
+  /** The run was stopped or timed out, so its token counts are a lower bound. */
+  partial?: true;
 }
 
 type UsageMetric = 'inputTokens' | 'cachedInputTokens' | 'uncachedInputTokens' | 'outputTokens'
@@ -360,6 +369,36 @@ export interface Run {
   usage: RunUsage | null;
   startedAt: string;
   endedAt: string | null;
+}
+
+/** Projected Run included in graph snapshots; omits `compiledPrompt` to keep snapshots small. */
+export type RunSummary = Omit<Run, 'compiledPrompt'> & { compiledPrompt?: string };
+
+export interface InboxRunSummary {
+  id: string;
+  status: RunStatus;
+  error: string | null;
+  startedAt: string;
+  endedAt: string | null;
+}
+
+export interface InboxItemSummary {
+  point: Point;
+  task: Task;
+  live: boolean;
+  doneAt: string | null;
+  latestRun: InboxRunSummary | null;
+  inputs?: Point[];
+  downstreamCount?: number;
+}
+
+export interface GoalInboxSummary {
+  goal: Goal;
+  items: InboxItemSummary[];
+}
+
+export interface GlobalInboxResponse {
+  goals: GoalInboxSummary[];
 }
 
 export const SESSION_EVENT_KINDS = [
@@ -522,8 +561,10 @@ export function resolveModelChoice(
   const levelOf = (layer: typeof layers[number]) => layer.set ?? (layer === source ? layer.effort : undefined);
   const wanted = layers.map(levelOf).find(Boolean) ?? (harness === 'agy' ? settings?.agyOtherEffort : undefined) ?? cliEffort
     ?? (model ? status?.modelDefaultEfforts?.[model] : undefined) ?? 'high';
-  // Codex and AGY refuse a run at `max` on a model without it, so ask for that only when the model is known to have it.
-  const levels = efforts ?? (harness === 'codex' || harness === 'agy' ? EFFORT_LEVELS.filter(level => level !== 'max') : EFFORT_LEVELS);
+  // Only ask for `persistent` (and `max` on Codex/AGY) when the model is known to have it.
+  const levels = efforts ?? EFFORT_LEVELS.filter(level =>
+    level !== 'persistent' && !(level === 'max' && (harness === 'codex' || harness === 'agy')),
+  );
   return { model, effort: fitEffort(wanted, levels), efforts };
 }
 
@@ -619,7 +660,7 @@ export interface GoalGraphSnapshot {
   tasks: Task[];
   points: Point[];
   edges: Edge[];
-  runsByPoint: Record<string, Run[]>;
+  runsByPoint: Record<string, RunSummary[]>;
   crossReads: CrossReadRecord[];
   liveRunIds: string[];
   /** Failed Points with an automatic resume scheduled. Server memory, like `liveRunIds`; only the graph endpoint adds it. */
@@ -732,7 +773,6 @@ export interface PointContextPlan {
   inheritFromTitle: string | null;
   inheritNativeSessionId: string | null;
   inheritNativeAnchorId?: string | null;
-  kvCacheReuse: boolean;
   kvCacheAttempted?: boolean;
   hasSelfSyncDelta?: boolean;
   strategySummary: string;

@@ -23,9 +23,12 @@ import { HARNESSES } from '../shared/types.ts';
 import { createRequestHandler, removeStagedAttachments } from '../server/src/api/router.ts';
 import { expandAttachments, planPointContext } from '../server/src/core/context-compiler.ts';
 import { applyGraphPatch, getReadyPoints } from '../server/src/core/graph.ts';
-import { HarnessRunner, nativeSessionKey, nativeSessionPoints } from '../server/src/harnesses/runner.ts';
+import { claudeWriteGrantsFromEffective, HarnessRunner, nativeSessionKey, nativeSessionPoints, unsafeClaudeWriteAllowRule } from '../server/src/harnesses/runner.ts';
 import { cursorWorkspaceSlug, extractNativeSessionDigest, findAgySessionFile, findCodexSessionFile, findCursorSessionFile } from '../server/src/harnesses/native-sessions.ts';
 import { TrifoldStore } from '../server/src/core/store.ts';
+import { diagnostic } from '../web/src/lib/diagnostics.ts';
+import { setLanguage } from '../web/src/lib/i18n.ts';
+import { english } from '../web/src/lib/messages.ts';
 import { nativeSessionCompacted, TrifoldEventBus } from '../server/src/core/events.ts';
 import {
   cursorSandboxError, detectHarnesses, discoverCodexModels, HARNESS_PROBE_TIMEOUT_MS, harnessCommand, harnessPath,
@@ -33,9 +36,9 @@ import {
   sweepCursorConfigs, withHarnessPath,
 } from '../server/src/harnesses/detect.ts';
 import {
-  decodeZstdTranscript, extractJsonFromText, extractUsageFromEvents, parseAgyNativeTranscript, parseAgyStreamLine, parseClaudeNativeTranscript,
+  cutShortUsage, decodeZstdTranscript, extractJsonFromText, extractUsageFromEvents, parseAgyNativeTranscript, parseAgyStreamLine, parseClaudeNativeTranscript,
   parseClaudeStreamLine, parseCodexNativeRollout, parseCodexStreamLine, parseNativeSessionTurns, parseNativeTranscript, readAgyTranscriptUsage,
-  readCodexCumulativeUsage, readCodexForkBaseline, readCodexRolloutUsage,
+  readCodexCumulativeUsage, readCodexForkBaseline, readCodexRolloutUsage, sessionPrefix,
 } from '../server/src/harnesses/parsers.ts';
 
 const now = '2026-12-14T00:00:00Z';
@@ -81,6 +84,49 @@ test('Codex baseline uses the last complete cumulative record, not the last turn
   ].join('\n'));
   assert.deepEqual(readCodexCumulativeUsage(file),
     { inputTokens: 500, cachedInputTokens: 320, cacheWriteTokens: 0, outputTokens: 50 });
+});
+
+test('A cut-short run counts only rows it can prove are its own', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'trifold-usage-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'session.jsonl'), child = join(dir, 'child.jsonl');
+  const read = (harness: HarnessKind, path = file, before = sessionPrefix(file)) =>
+    cutShortUsage({ harness, mode: 'resume', startedAt: now }, undefined, path, before, id => id === 'parent' ? file : null);
+  const write = (path: string, ...rows: string[]) => writeFileSync(path, rows.join('\n') + '\n');
+
+  const step = '{"input_tokens":100}', added = ['{"output_tokens":3}', '{"cache_read_tokens":0}'];
+  write(file, step);
+  const agy = sessionPrefix(file);
+  assert.equal(read('agy', file, agy), undefined);
+  write(file, step, ...added);
+  assert.deepEqual(read('agy', file, agy), { outputTokens: 3, cachedInputTokens: 0, partial: true });
+  write(file, step.replace('100', '200'), ...added);
+  assert.equal(read('agy', file, agy), undefined, 'rewritten history');
+  assert.equal(cutShortUsage({ harness: 'agy', mode: 'resume', startedAt: now }, { inputTokens: 9 }, file, undefined, () => null), undefined);
+
+  const block = (timestamp: string, id: string, usage: object) =>
+    JSON.stringify({ type: 'assistant', timestamp, message: { id, usage } });
+  write(file,
+    block('unknown', 'a', { input_tokens: 500 }),
+    block('2026-12-14T01:00:00+02:00', 'b', { output_tokens: 100 }),
+    block(now, 'c', { input_tokens: 5, cache_read_input_tokens: 0 }),
+    block(now, 'c', { input_tokens: 5, output_tokens: 4 }),
+    block(now, 'd', { output_tokens: 3 }));
+  assert.deepEqual(read('claude'), { inputTokens: 5, cachedInputTokens: 0, outputTokens: 7, partial: true });
+
+  const meta = (payload: object) => JSON.stringify({ type: 'session_meta', payload });
+  write(file, meta({ id: 'parent' }), tokenCount({ input_tokens: 1000, output_tokens: 50 }));
+  const copied = [meta({ id: 'child', forked_from_id: 'parent' }), tokenCount({ input_tokens: 1000, output_tokens: 50 })];
+  write(child, ...copied);
+  assert.equal(read('codex', child), undefined, 'a fork that only copied its parent');
+  write(child, ...copied, tokenCount({ input_tokens: 1300, output_tokens: 62 }));
+  assert.deepEqual(read('codex', child), { inputTokens: 300, outputTokens: 12, partial: true });
+  // An anchored fork starts from its own new file, which can refer to the parent instead of copying it.
+  const base = meta({ id: 'child', forked_from_id: 'parent', history_base: { thread_id: 'parent', end_byte_offset: readFileSync(file).length } });
+  write(child, base);
+  const before = sessionPrefix(child);
+  write(child, base, tokenCount({ input_tokens: 1300, output_tokens: 62 }));
+  assert.deepEqual(read('codex', child, before), { inputTokens: 300, outputTokens: 12, partial: true });
 });
 
 test('agy: nested step updates preserve whitespace, result is authoritative', () => {
@@ -734,10 +780,11 @@ function setEnv(t: TestContext, key: string, value: string) {
   });
 }
 
-function fixture(t: TestContext, key = 'TRIFOLD_CODEX_BIN', apiUrl = 'http://127.0.0.1:1') {
+function fixture(t: TestContext, key = 'TRIFOLD_CODEX_BIN', apiUrl = 'http://127.0.0.1:1', dataDirFromEnv = false) {
   const dir = mkdtempSync(join(tmpdir(), 'trifold-run-'));
   isolateHome(t, dir);
-  const store = new TrifoldStore(dir);
+  if (dataDirFromEnv) setEnv(t, 'TRIFOLD_DATA_DIR', dir);
+  const store = new TrifoldStore(dataDirFromEnv ? undefined : dir);
   const bus = new TrifoldEventBus();
   const bin = join(dir, 'stub');
   setEnv(t, key, bin);
@@ -868,6 +915,268 @@ console.log(JSON.stringify({type:'turn.completed',usage:{input_tokens:40,output_
   assert.deepEqual(counts, { inputTokens: 40, outputTokens: 3 });
 });
 
+// A stopped or timed-out worker never prints its final usage row, but its native session file already holds the counts.
+for (const [harness, mode, ending] of [
+  ['codex', 'fresh', 'stop'], ['codex', 'resume', 'stop'], ['codex', 'fresh', 'timeout'],
+  ['claude', 'fresh', 'stop'], ['claude', 'resume', 'stop'], ['claude', 'fresh', 'timeout'],
+] as const) {
+  test(`${harness} ${mode} run ended by ${ending} keeps the usage in its native session file`, { timeout: 20000 }, async t => {
+    const { goalId, store, bin, runner, create, completed } = fixture(t, harness === 'codex' ? 'TRIFOLD_CODEX_BIN' : 'TRIFOLD_CLAUDE_BIN');
+    // The Claude Code write limits work only on macOS.
+    store.updateSettings({ permissionMode: 'full-access' });
+    const session = 'partial';
+    const path = harness === 'codex'
+      ? join(store.dataDir, '.codex/sessions/2026/01/01', `rollout-test-${session}.jsonl`)
+      : join(store.dataDir, '.claude/projects/work', session + '.jsonl');
+    // Claude Code writes one row per content block and repeats the message's usage on each: count a message once.
+    const claudeStep = (timestamp: string, id: string, input: number, cached: number, written: number, output: number) =>
+      ['thinking', 'text'].map(type => JSON.stringify({ type: 'assistant', uuid: id + type, timestamp, sessionId: session, message: {
+        id, role: 'assistant', content: [{ type, [type]: 'Working' }],
+        usage: { input_tokens: input, cache_read_input_tokens: cached, cache_creation_input_tokens: written, output_tokens: output },
+      } })).join('\n') + '\n';
+    const codexStep = (input_tokens: number, cached_input_tokens: number, cache_write_tokens: number, output_tokens: number) =>
+      tokenCount({ input_tokens, cached_input_tokens, cache_write_tokens, output_tokens }) + '\n';
+    const earlier = mode === 'fresh' ? '' : harness === 'codex' ? codexStep(1000, 800, 30, 50) : claudeStep('2026-01-01T00:00:00.000Z', 'm0', 170, 800, 30, 50);
+    // Codex counts are cumulative over the session, Claude counts are per message. Both add up to the same run.
+    const base = mode === 'fresh' ? [0, 0, 0, 0] : [1000, 800, 30, 50];
+    const total = (...counts: [number, number, number, number]) =>
+      codexStep(...counts.map((n, i) => n + base[i]) as [number, number, number, number]);
+    const written = harness === 'codex'
+      ? total(100, 0, 90, 5) + total(300, 90, 180, 12)
+      : claudeStep('2099-01-01T00:00:00.000Z', 'm1', 10, 0, 90, 5) + claudeStep('2099-01-01T00:00:01.000Z', 'm2', 20, 90, 90, 7);
+    mkdirSync(dirname(path), { recursive: true });
+    if (earlier) writeFileSync(path, earlier);
+    writePortableNodeStub(bin, `
+// Trifold also probes the CLI for its version and features. Only the worker opens a session and hangs.
+if (!process.argv.includes('${harness === 'codex' ? 'exec' : '--include-partial-messages'}')) process.exit(0);
+require('node:fs').appendFileSync(${JSON.stringify(path)}, ${JSON.stringify(written)});
+console.log(${JSON.stringify(JSON.stringify(harness === 'codex'
+    ? { type: 'thread.started', thread_id: session } : { type: 'system', subtype: 'init', session_id: session }))});
+setInterval(() => {}, 1000);
+`);
+    const pointId = create('Long task');
+    store.updatePoint(pointId, { harness });
+    if (mode === 'resume') store.updatePointRuntime(pointId, { nativeSessionId: session });
+    if (ending === 'timeout') {
+      // Only unattended Goals have a time limit. Long enough for the stub to start on a busy machine.
+      store.updateGoal(goalId, { autoAdvance: true });
+      setEnv(t, 'TRIFOLD_RUN_TIMEOUT_MS', '3000');
+    }
+    const { run } = await runner.startPointRun({ pointId, mode });
+    if (ending === 'stop') {
+      const deadline = Date.now() + 10000;
+      const ready = () => store.getRun(run.id)?.nativeSessionId === session && existsSync(path)
+        && readFileSync(path, 'utf8') === earlier + written;
+      while (!ready() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 25));
+      assert.ok(ready(), 'worker did not open its session');
+      await runner.stopPointRun(pointId);
+    } else {
+      await completed;
+      await runner.shutdown(); // Drop the automatic resume.
+    }
+
+    const saved = store.getRun(run.id)!;
+    assert.deepEqual([saved.status, saved.error, saved.nativeSessionPath],
+      ending === 'stop' ? ['stopped', null, path] : ['failed', 'Run timed out', path]);
+    assert.equal(readFileSync(path, 'utf8'), earlier + written);
+    const { inputTokens, cachedInputTokens, cacheWriteTokens, outputTokens, partial } = saved.usage ?? {};
+    assert.deepEqual({ inputTokens, cachedInputTokens, cacheWriteTokens, outputTokens, partial },
+      { inputTokens: 300, cachedInputTokens: 90, cacheWriteTokens: 180, outputTokens: 12, partial: true });
+  });
+}
+
+// A finished run keeps the CLI counts, less the earlier session total. A stopped run counts only what its own
+// session rows prove: a counter the session never reported is unknown, a reported 0 is a real 0.
+const codexMeta = (payload: object = {}) => JSON.stringify({ type: 'session_meta', payload: { id: 'counters', ...payload } });
+const codexAborted = JSON.stringify({ type: 'event_msg', payload: { type: 'turn_aborted', reason: 'interrupted' } });
+const codexNoUsage = JSON.stringify({ type: 'event_msg', payload: { type: 'token_count', info: null } });
+const whole = { input_tokens: 1300, cached_input_tokens: 890, cache_write_tokens: 0, output_tokens: 62 };
+const wholeRun = { inputTokens: 1300, cachedInputTokens: 890, cacheWriteTokens: 0, outputTokens: 62 };
+for (const { name, before, after, finished, stopped, printed = after } of [
+  { name: 'aborted before the first usage', before: [codexMeta(), codexAborted], after: whole, finished: wholeRun, stopped: wholeRun },
+  { name: 'aborted after an empty usage record', before: [codexMeta(), codexNoUsage, codexAborted], after: whole,
+    finished: wholeRun, stopped: wholeRun },
+  { name: 'fork without usage', before: [codexMeta({ forked_from_id: 'parent' }), codexMeta({ id: 'parent' }), codexAborted], after: whole,
+    finished: wholeRun, stopped: {} },
+  { name: 'unresolved history base', before: [codexMeta({ history_base: { thread_id: 'gone', end_byte_offset: 9 } }), codexAborted],
+    after: whole, finished: wholeRun, stopped: {} },
+  { name: 'damaged earlier record', before: [codexMeta(), '{"type":"event_'], after: whole, finished: wholeRun, stopped: {} },
+  { name: 'baseline without cache reads', before: [tokenCount({ input_tokens: 1000, output_tokens: 50 })],
+    after: { input_tokens: 1300, cached_input_tokens: 890, output_tokens: 62 },
+    finished: { inputTokens: 300, cachedInputTokens: 890, outputTokens: 12 }, stopped: { inputTokens: 300, outputTokens: 12 } },
+  { name: 'fresh run with a reported zero', before: null, after: { input_tokens: 300, cached_input_tokens: 0, output_tokens: 12 },
+    finished: { inputTokens: 300, cachedInputTokens: 0, outputTokens: 12 }, stopped: { inputTokens: 300, cachedInputTokens: 0, outputTokens: 12 } },
+  { name: 'fresh run without input', before: null, after: { cached_input_tokens: 0, output_tokens: 12 },
+    finished: { cachedInputTokens: 0, outputTokens: 12 }, stopped: { cachedInputTokens: 0, outputTokens: 12 } },
+  { name: 'CLI total without input', before: [tokenCount({ input_tokens: 1000, output_tokens: 50 })],
+    after: { input_tokens: 1300, output_tokens: 62 }, printed: { cached_input_tokens: 890, output_tokens: 62 },
+    finished: { cachedInputTokens: 890, outputTokens: 62 }, stopped: { inputTokens: 300, outputTokens: 12 } },
+  { name: 'turn-local CLI counts', before: [tokenCount({ input_tokens: 1000, output_tokens: 50 })],
+    after: { input_tokens: 1300, output_tokens: 62 }, printed: { input_tokens: 300, output_tokens: 12 },
+    finished: { inputTokens: 300, outputTokens: 12 }, stopped: { inputTokens: 300, outputTokens: 12 } },
+  { name: 'empty baseline', before: [tokenCount({})], after: { input_tokens: 1300, output_tokens: 62 },
+    finished: { inputTokens: 1300, outputTokens: 62 }, stopped: {} },
+  { name: 'sparse record after a complete one', before: [tokenCount({ input_tokens: 900, output_tokens: 42 }), tokenCount({ output_tokens: 50 })],
+    after: { input_tokens: 1300, output_tokens: 62 }, finished: { inputTokens: 400, outputTokens: 20 }, stopped: { outputTokens: 12 } },
+  { name: 'no new record', before: [tokenCount({ input_tokens: 1000, output_tokens: 50 })], after: null, finished: {}, stopped: {} },
+  { name: 'unchanged totals', before: [tokenCount({ input_tokens: 1000, output_tokens: 50 })], after: { input_tokens: 1000, output_tokens: 50 },
+    finished: { inputTokens: 0, outputTokens: 0 }, stopped: { inputTokens: 0, outputTokens: 0 } },
+  { name: 'new total without input', before: [tokenCount({ input_tokens: 1000, output_tokens: 50 })], after: { output_tokens: 62 },
+    finished: { outputTokens: 62 }, stopped: { outputTokens: 12 } },
+  { name: 'counter that went backwards', before: [tokenCount({ input_tokens: 1000, cache_write_tokens: 30 })],
+    after: { input_tokens: 1100, cache_write_tokens: 20 }, finished: { inputTokens: 100, cacheWriteTokens: 0 }, stopped: { inputTokens: 100 } },
+]) {
+  for (const ending of ['finished', 'stopped'] as const) {
+    test(`Codex usage of a ${ending} run: ${name}`, { timeout: 20000 }, async t => {
+      const { store, bin, runner, create, completed } = fixture(t);
+      const session = 'counters';
+      const path = join(store.dataDir, '.codex/sessions/2026/01/01', `rollout-test-${session}.jsonl`);
+      const ready = join(store.dataDir, 'ready');
+      mkdirSync(dirname(path), { recursive: true });
+      if (before) writeFileSync(path, before.join('\n') + '\n');
+      writePortableNodeStub(bin, `
+if (!process.argv.includes('exec')) process.exit(0);
+require('node:fs').appendFileSync(${JSON.stringify(path)}, ${JSON.stringify(after ? tokenCount(after) + '\n' : '')});
+console.log(${JSON.stringify(JSON.stringify({ type: 'thread.started', thread_id: session }))});
+${ending === 'stopped' && printed === after ? '' : `
+console.log(${JSON.stringify(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'Done' } }))});
+console.log(${JSON.stringify(JSON.stringify({ type: 'turn.completed', usage: printed }))});`}
+${ending === 'stopped' ? `
+setTimeout(() => require('node:fs').writeFileSync(${JSON.stringify(ready)}, ''), 200); // Let the server read the rows first.
+setInterval(() => {}, 1000);` : ''}
+`);
+      const pointId = create('Counters');
+      if (before) store.updatePointRuntime(pointId, { nativeSessionId: session });
+      const { run } = await runner.startPointRun({ pointId, mode: before ? 'resume' : 'fresh' });
+      if (ending === 'stopped') {
+        const deadline = Date.now() + 10000;
+        while (!existsSync(ready)) {
+          assert.ok(Date.now() < deadline, 'worker did not start');
+          await new Promise(resolve => setTimeout(resolve, 25));
+        }
+        await runner.stopPointRun(pointId);
+      } else await completed;
+      const { contextTokens, durationMs, ttftMs, partial, ...counts } = store.getRun(run.id)!.usage ?? {};
+      assert.deepEqual(counts, ending === 'stopped' ? stopped : finished);
+      assert.equal(partial, ending === 'stopped' && Object.keys(stopped).length ? true : undefined);
+    });
+  }
+}
+
+for (const { name, harness, file, before, after, rows, expected } of [
+  { name: 'Claude keeps the larger reported counts and drops the incomplete cost', harness: 'claude',
+    file: '.claude/projects/work/lower-bound.jsonl', before: '',
+    after: { type: 'assistant', timestamp: '2099-01-01T00:00:00.000Z', message: { id: 'm1', role: 'assistant', content: [],
+      usage: { input_tokens: 170, output_tokens: 12 } } },
+    rows: [{ type: 'system', subtype: 'init', session_id: 'lower-bound' },
+      { type: 'result', subtype: 'success', result: 'Done', total_cost_usd: 1, usage: { input_tokens: 150, output_tokens: 30 } }],
+    expected: { inputTokens: 170, outputTokens: 30, partial: true } },
+  ...([
+    ['missing cache', { input_tokens: 20 }, { inputTokens: 20 }],
+    ['zero cache', { input_tokens: 20, cache_read_input_tokens: 0, output_tokens: 3 },
+      { inputTokens: 20, cachedInputTokens: 0, outputTokens: 3 }],
+    ['missing input', { cache_read_input_tokens: 0, output_tokens: 12 }, { cachedInputTokens: 0, outputTokens: 12 }],
+    ['zero input', { input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 3 },
+      { inputTokens: 0, cachedInputTokens: 0, outputTokens: 3 }],
+    ['only zero cache', { cache_read_input_tokens: 0 }, { cachedInputTokens: 0 }],
+    ['only zero output', { output_tokens: 0 }, { outputTokens: 0 }],
+    ['all zero', { input_tokens: 0, output_tokens: 0 }, { inputTokens: 0, outputTokens: 0 }],
+  ] as const).flatMap(([name, usage, counts]) => [
+    { name: 'AGY ' + name, harness: 'agy' as const,
+      file: '.gemini/antigravity-cli/brain/lower-bound/.system_generated/logs/transcript.jsonl',
+      before: JSON.stringify({ type: 'PLANNER_RESPONSE', input_tokens: 100, cache_read_tokens: 50, output_tokens: 5 }) + '\n',
+      after: { type: 'PLANNER_RESPONSE', ...usage },
+      rows: [{ event: 'init', conversation_id: 'lower-bound', init: { model: 'test-model' } }],
+      expected: { ...counts, partial: true } },
+    { name: 'Claude ' + name, harness: 'claude' as const,
+      file: '.claude/projects/work/lower-bound.jsonl', before: '',
+      after: { type: 'assistant', timestamp: '2099-01-01T00:00:00.000Z',
+        message: { id: 'm1', role: 'assistant', content: [], usage } },
+      rows: [{ type: 'system', subtype: 'init', session_id: 'lower-bound' }],
+      expected: { ...counts, partial: true } },
+  ]),
+  { name: 'AGY never fills missing step fields with earlier CLI totals', harness: 'agy',
+    file: '.gemini/antigravity-cli/brain/lower-bound/.system_generated/logs/transcript.jsonl',
+    before: JSON.stringify({ type: 'PLANNER_RESPONSE', input_tokens: 100 }) + '\n',
+    after: { type: 'PLANNER_RESPONSE', output_tokens: 3 },
+    rows: [{ event: 'init', conversation_id: 'lower-bound', init: { model: 'test-model' } },
+      { event: 'result', result: { status: 'SUCCESS', response: 'Done', usage: { input_tokens: 100, output_tokens: 53 } } }],
+    expected: { outputTokens: 3, partial: true } },
+  { name: 'Claude does not count its own all-zero error message', harness: 'claude',
+    file: '.claude/projects/work/lower-bound.jsonl', before: '',
+    after: { type: 'assistant', timestamp: '2099-01-01T00:00:00.000Z', message: { id: 'm1', model: '<synthetic>', role: 'assistant', content: [],
+      usage: { input_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 0 } } },
+    rows: [{ type: 'system', subtype: 'init', session_id: 'lower-bound' }],
+    expected: {} },
+] as const) {
+  test(`usage of a stopped run is a lower bound: ${name}`, { timeout: 20000 }, async t => {
+    const { store, bin, runner, create } = fixture(t, harness === 'agy' ? 'TRIFOLD_AGY_BIN' : 'TRIFOLD_CLAUDE_BIN');
+    store.updateSettings({ permissionMode: 'full-access' });
+    const path = join(store.dataDir, file);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, before);
+    const ready = join(store.dataDir, 'ready');
+    writePortableNodeStub(bin, `
+if (!process.env.TRIFOLD_RUN_ID) process.exit(0);
+const fs = require('node:fs');
+fs.appendFileSync(${JSON.stringify(path)}, ${JSON.stringify(JSON.stringify(after) + '\n')});
+fs.writeSync(1, ${JSON.stringify(rows.map(row => JSON.stringify(row) + '\n').join(''))});
+setTimeout(() => fs.writeFileSync(${JSON.stringify(ready)}, ''), 200); // Let the server read the rows first.
+setInterval(() => {}, 1000);
+`);
+    const pointId = create('Lower bound');
+    store.updatePoint(pointId, { harness });
+    if (before) store.updatePointRuntime(pointId, { nativeSessionId: 'lower-bound' });
+    const { run } = await runner.startPointRun({ pointId, mode: before ? 'resume' : 'fresh' });
+    const deadline = Date.now() + 10000;
+    while (!existsSync(ready)) {
+      assert.ok(Date.now() < deadline, 'worker did not start');
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    await runner.stopPointRun(pointId);
+    const { contextTokens, contextWindow, durationMs, ttftMs, ...counts } = store.getRun(run.id)!.usage ?? {};
+    assert.deepEqual(counts, expected);
+  });
+}
+
+for (const { name, harness, file, before, after, usage, expected } of [
+  { name: 'AGY resume', harness: 'agy', file: '.gemini/antigravity-cli/brain/whole/.system_generated/logs/transcript.jsonl',
+    before: { type: 'PLANNER_RESPONSE', input_tokens: 100, cache_read_tokens: 50, output_tokens: 5 },
+    after: { type: 'PLANNER_RESPONSE', input_tokens: 20, output_tokens: 3 },
+    usage: { input_tokens: 120, cache_read_tokens: 50, output_tokens: 8 },
+    expected: { inputTokens: 20, cachedInputTokens: 0, outputTokens: 3 } },
+  { name: 'AGY resume after steps without usage', harness: 'agy', file: '.gemini/antigravity-cli/brain/whole/.system_generated/logs/transcript.jsonl',
+    before: { type: 'USER_INPUT' }, after: { type: 'PLANNER_RESPONSE', input_tokens: 20, output_tokens: 3 },
+    usage: { input_tokens: 20, output_tokens: 3 }, expected: { inputTokens: 20, outputTokens: 3 } },
+  { name: 'Claude resume', harness: 'claude', file: '.claude/projects/work/whole.jsonl',
+    before: { type: 'assistant', timestamp: '2026-01-01T00:00:00.000Z', message: { id: 'm0', role: 'assistant', content: [], usage: { input_tokens: 9 } } },
+    after: { type: 'assistant', timestamp: '2099-01-01T00:00:00.000Z', message: { id: 'm1', role: 'assistant', content: [], usage: { input_tokens: 500 } } },
+    usage: { input_tokens: 20, output_tokens: 3 }, expected: { inputTokens: 20, outputTokens: 3 } },
+] as const) {
+  test(`usage of a finished run comes from the CLI: ${name}`, { timeout: 20000 }, async t => {
+    const { store, bin, runner, create, completed } = fixture(t, harness === 'agy' ? 'TRIFOLD_AGY_BIN' : 'TRIFOLD_CLAUDE_BIN');
+    store.updateSettings({ permissionMode: 'full-access' });
+    const path = join(store.dataDir, file);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, JSON.stringify(before) + '\n');
+    const rows = harness === 'agy'
+      ? [{ event: 'init', conversation_id: 'whole', init: { model: 'test-model' } }, { event: 'result', result: { status: 'SUCCESS', response: 'Done', usage } }]
+      : [{ type: 'system', subtype: 'init', session_id: 'whole' }, { type: 'result', subtype: 'success', result: 'Done', usage }];
+    writePortableNodeStub(bin, `
+if (!process.env.TRIFOLD_RUN_ID) process.exit(0);
+require('node:fs').appendFileSync(${JSON.stringify(path)}, ${JSON.stringify(JSON.stringify(after) + '\n')});
+console.log(${JSON.stringify(rows.map(row => JSON.stringify(row)).join('\n'))});
+`);
+    const pointId = create('Whole');
+    store.updatePoint(pointId, { harness });
+    store.updatePointRuntime(pointId, { nativeSessionId: 'whole' });
+    const { run } = await runner.startPointRun({ pointId, mode: 'resume' });
+    await completed;
+    const { contextTokens, contextWindow, durationMs, ttftMs, ...counts } = store.getRun(run.id)!.usage ?? {};
+    assert.deepEqual(counts, expected);
+  });
+}
+
 test('KV benchmark runs matching strategies through an isolated server and preserves missing telemetry', async t => {
   const { bin, store } = fixture(t);
   writeFileSync(bin, `#!/usr/bin/env node
@@ -896,7 +1205,9 @@ const append = agy ? agyConv === 'seed' : claude ? args.includes('--resume') && 
 const inherited = fork || append;
 const prompt = agy ? args.at(-1) : fs.readFileSync(0, 'utf8');
 const send = row => console.log(JSON.stringify(row));
-if (!process.env.TRIFOLD_API_URL.endsWith(':' + process.env.TRIFOLD_PORT)) process.exit(2);
+// The URL must reach the server that started this worker: only that one knows the Goal.
+require('node:child_process').execFileSync(process.execPath, ['-e',
+  "fetch(process.env.TRIFOLD_API_URL + '/api/goals/' + process.env.TRIFOLD_GOAL_ID + '/status').then(r => process.exit(r.ok ? 0 : 2))"]);
 const seed = prompt.includes('Seed the lookup table');
 if (seed) fs.writeFileSync('table', prompt);
 const source_id = agy ? agyConv : claude ? args[args.indexOf('--resume') + 1] : args.at(-2);
@@ -1123,6 +1434,56 @@ if (args[0] === 'models') console.log('alpha-high Alpha (High)');
   const afterSlowSettled = await read();
   assert.equal(afterSlowSettled.available, true);
   assert.equal(afterSlowSettled.version, '1.6.3');
+});
+
+test('worker isolation: a parent configured by environment passes only client settings to the worker', async t => {
+  setEnv(t, 'TRIFOLD_HOST', '127.0.0.1');
+  setEnv(t, 'TRIFOLD_PORT', '0');
+  const apiUrl = 'http://127.0.0.1:1';
+  const { store, runner, bin, create, completed } = fixture(t, 'TRIFOLD_CODEX_BIN', apiUrl, true);
+  assert.equal(store.dataDir, process.env.TRIFOLD_DATA_DIR);
+  writePortableNodeStub(bin, `
+    const { TRIFOLD_API_URL, TRIFOLD_RUN_ID, TRIFOLD_DATA_DIR, TRIFOLD_PORT, TRIFOLD_HOST } = process.env;
+    require('node:fs').writeFileSync('worker.json', JSON.stringify({
+      TRIFOLD_API_URL, TRIFOLD_RUN_ID, TRIFOLD_DATA_DIR, TRIFOLD_PORT, TRIFOLD_HOST
+    }));
+    console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'OK'}}));
+  `);
+  const { run } = await runner.startPointRun({ pointId: create('Inspect environment'), harness: 'codex' });
+  await completed;
+  assert.deepEqual(JSON.parse(readFileSync(join(store.dataDir, 'worker.json'), 'utf8')), {
+    TRIFOLD_API_URL: apiUrl, TRIFOLD_RUN_ID: run.id,
+  });
+});
+
+// Windows ignores the letter case of variable names but keeps it when listing them.
+test('worker isolation: server settings are dropped whatever their letter case', async t => {
+  setEnv(t, 'Trifold_Data_Dir', 'parent-data');
+  setEnv(t, 'trifold_port', '4319');
+  setEnv(t, 'Trifold_Host', '127.0.0.1');
+  const { store, runner, bin, create, completed } = fixture(t);
+  writePortableNodeStub(bin, `
+    require('node:fs').writeFileSync('worker.json', JSON.stringify(
+      Object.keys(process.env).filter(key => /^trifold_(data_dir|port|host)$/i.test(key))));
+    console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'OK'}}));
+  `);
+  await runner.startPointRun({ pointId: create('Inspect environment'), harness: 'codex' });
+  await completed;
+  assert.deepEqual(JSON.parse(readFileSync(join(store.dataDir, 'worker.json'), 'utf8')), []);
+});
+
+test('worker isolation: losing the Run before recording its PID does not crash finalization', async t => {
+  const { store, runner, bin, create, goalId } = fixture(t);
+  writePortableNodeStub(bin, '');
+  const update = store.updateRun.bind(store);
+  store.updateRun = (id, patch) => {
+    if (patch.pid) store.deleteGoal(goalId);
+    return update(id, patch);
+  };
+  await runner.startPointRun({ pointId: create('Lost run'), harness: 'codex' });
+  await runner.shutdown();
+  assert.equal(store.getGoal(goalId), null);
+  assert.deepEqual(runner.getLiveRunIds(), []);
 });
 
 function stubSuccessfulWorker(bin: string) {
@@ -2155,6 +2516,75 @@ function writePortableNodeStub(bin: string, script: string) {
   writeFileSync(bin, '#!/usr/bin/env node\n' + script, { mode: 0o755 });
 }
 
+for (const separator of ['\u2028', '\u2029']) {
+  const label = 'U+' + separator.charCodeAt(0).toString(16);
+  test(`JSONL framing: Codex keeps ${label} in a final answer without a trailing LF`, async t => {
+    const { store, bin, runner, create } = fixture(t);
+    const text = `before${separator}after`;
+    const answer = { type: 'item.completed', item: { type: 'agent_message', phase: 'final_answer', text } };
+    writePortableNodeStub(bin, `
+console.log(JSON.stringify({ type: 'thread.started', thread_id: 'sample' }));
+process.stdout.write(JSON.stringify(${JSON.stringify(answer)}));
+`);
+    const pointId = create('Answer');
+    const { run } = await runner.startPointRun({ pointId });
+    await runner.waitForRunExit(pointId, run.id);
+    assert.equal(store.getPoint(pointId)?.conclusion?.summary, text);
+  });
+}
+
+test('JSONL framing: AGY fork accepts Unicode separators in RPC metadata', async t => {
+  const { goalId, taskId, store, bin, runner } = fixture(t, 'TRIFOLD_AGY_BIN');
+  writePortableNodeStub(bin, `
+if (process.argv[2] === 'acp') {
+  const input = require('node:readline').createInterface({ input: process.stdin });
+  input.on('line', line => {
+    const { id, method } = JSON.parse(line);
+    if (method === 'initialize') {
+      console.log(JSON.stringify({ id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { fork: {} } } } }));
+    } else if (method === 'session/fork') {
+      console.log(JSON.stringify({ id, result: { sessionId: 'branch', title: 'a\\u2028b\\u2029c' } }));
+      process.stdin.destroy();
+    }
+  });
+  return;
+}
+console.log(JSON.stringify({ event: 'init', conversation_id: 'branch', init: {} }));
+console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: 'OK' } }));
+`);
+  const root = store.createPoint({ goalId, taskId, title: 'Root', prompt: 'Seed', harness: 'agy' }).point;
+  store.updatePointRuntime(root.id, { status: 'done', nativeSessionId: 'source' });
+  const { point } = store.createPoint({ goalId, taskId, title: 'Child', prompt: 'Fork', harness: 'agy', dependsOn: [root.id] });
+  const { run } = await runner.startPointRun({ pointId: point.id, inheritStrategy: 'fork' });
+  await runner.waitForRunExit(point.id, run.id);
+  const saved = store.getRun(run.id)!;
+  assert.equal(saved.status, 'done', saved.error ?? '');
+  assert.equal(saved.sessionStrategy, 'fork_upstream');
+  assert.equal(saved.nativeSessionId, 'branch');
+});
+
+test('JSONL framing: MCP accepts a bare CR as JSON whitespace', () => {
+  const reply = spawnSync(process.execPath, [join(import.meta.dirname, '../bin/trifold.mjs'), 'mcp'], {
+    input: '{"jsonrpc":"2.0",\r"id":1,"method":"ping"}\n', encoding: 'utf8',
+  });
+  assert.equal(reply.status, 0, reply.stderr);
+  assert.deepEqual(reply.stdout.trimEnd().split('\n').map(line => JSON.parse(line)), [{ jsonrpc: '2.0', id: 1, result: {} }]);
+});
+
+test('JSONL framing: MCP preserves split UTF-8, Unicode separators and the last request at EOF', async () => {
+  const ping = (id: string) => JSON.stringify({ jsonrpc: '2.0', method: 'ping', id });
+  const id = '猫\u2028line\u2029end';
+  const bytes = Buffer.from(ping('first') + '\r\n' + ping(id));
+  const split = bytes.indexOf('猫') + 1;
+  const result = promisify(execFile)(process.execPath, [join(import.meta.dirname, '../bin/trifold.mjs'), 'mcp'], { timeout: 10000 });
+  // Wait for the first reply so the two writes cannot coalesce into one read.
+  result.child.stdout!.once('data', () => result.child.stdin!.end(bytes.subarray(split)));
+  result.child.stdin!.write(bytes.subarray(0, split));
+  const { stdout } = await result;
+  assert.deepEqual(stdout.trimEnd().split('\n').map(line => JSON.parse(line)),
+    ['first', id].map(id => ({ jsonrpc: '2.0', id, result: {} })));
+});
+
 test('runner deduplicates multi-step concatenated AGY result without dropping distinct answers', async t => {
   const { goalId, taskId, store, bus, bin, runner } = fixture(t, 'TRIFOLD_AGY_BIN');
   isolateHome(t, store.dataDir);
@@ -3034,6 +3464,87 @@ send({type:'turn.completed', usage});
   assert.equal(store.getPoint(a)?.nativeAnchorId, 'A');
 });
 
+/** Clauses that state cache reuse or a hit as fact. An attempt, a measured rate or a pointer to run metrics is fine. */
+function cacheClaims(text: string): string[] {
+  return text.split(/[。；，：（）;,:()]|\.\s/).filter(clause => /缓存|cache/i.test(clause)
+    && /复用|命中(?!率)|reus|\bhits?\b(?! rate)/i.test(clause)
+    && !/尝试|\btry\b|\battempt|\bcheck\b/i.test(clause));
+}
+
+/** A Codex source with two later inputs: `tail` can continue or fork the whole session, `anchored` only its first turn. */
+async function codexInheritance(t: TestContext) {
+  const setup = fixture(t);
+  const { store, goalId, taskId, runner, create } = setup;
+  const item = writeNative(store.dataDir, 'chain', store.dataDir);
+  writeFileSync(item.path, codexTurn('one') + codexTurn('two'));
+  const { points } = await runner.importNativeSession({ ...item, goalId, taskId });
+  const [first, last] = points;
+  const tail = create('tail', last.id), anchored = create('anchored', first.id);
+  const plan = (pointId: string, options: Partial<Parameters<typeof planPointContext>[0]> = {}) => planPointContext({
+    goal: store.getGoal(goalId)!, task: store.getTask(taskId)!, point: store.getPoint(pointId)!,
+    allPoints: store.listPoints(goalId), edges: store.listEdges(goalId), previousRuns: [], apiUrl: '', cliPath: '',
+    codexAnchorForkSupported: true, ...options,
+  });
+  const plans = {
+    fork: plan(tail, { inheritStrategy: 'fork' }), anchorFork: plan(anchored),
+    append: plan(tail, { inheritStrategy: 'append' }), resume: plan(last.id, { mode: 'resume' }),
+  };
+  assert.deepEqual(Object.values(plans).map(p => [p.sessionStrategy, p.inheritNativeAnchorId]), [
+    ['fork_upstream', null], ['fork_upstream', 'one'], ['append_upstream', null], ['resume_self', null],
+  ]);
+  return { ...setup, tail, last, plans };
+}
+
+test('cache wording: a context plan records the attempt to inherit and never reports reuse', async t => {
+  const { plans } = await codexInheritance(t);
+  for (const [name, plan] of Object.entries(plans)) {
+    assert.equal(plan.kvCacheAttempted, true, name);
+    // Read as API JSON: the field may be false or gone, but a plan has no measurement to back `true`.
+    assert.notEqual(JSON.parse(JSON.stringify(plan)).kvCacheReuse, true, name + ' claims cache reuse before any run');
+  }
+});
+
+for (const inheritStrategy of ['fork', 'append'] as const) {
+  test(`cache wording: the Codex ${inheritStrategy} launch event does not claim reuse without usage data`, async t => {
+    const { store, bus, bin, runner, tail, last } = await codexInheritance(t);
+    writePortableNodeStub(bin, 'process.exit(1);'); // Ends before any usage arrives.
+    const { run } = await runner.startPointRun({ pointId: tail, inheritStrategy });
+    await runner.waitForRunExit(tail, run.id);
+    const saved = store.getRun(run.id)!;
+    assert.equal(saved.sessionStrategy, inheritStrategy + '_upstream');
+    assert.equal(saved.usage?.cachedInputTokens, undefined);
+    const launch = bus.readSessionEvents(saved.eventsPath).find(e => e.targetPointId === last.id);
+    assert.ok(launch, 'the launch event names its source');
+    assert.deepEqual(cacheClaims(launch.title + '。' + launch.text), []);
+  });
+}
+
+test('cache wording: the drawer describes inheritance as an attempt in both languages', async t => {
+  assert.equal(cacheClaims('Fork 继承上游会话（复用 KV Cache）').length, 1);
+  assert.equal(cacheClaims('Reuses the KV cache.').length, 1);
+  const { plans } = await codexInheritance(t);
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: new EventTarget() });
+  t.after(() => {
+    setLanguage('zh-CN');
+    if (previous) Object.defineProperty(globalThis, 'window', previous);
+    else Reflect.deleteProperty(globalThis, 'window');
+  });
+  for (const lang of ['zh-CN', 'en']) {
+    setLanguage(lang);
+    for (const [name, plan] of Object.entries(plans)) {
+      for (const text of [plan.strategySummary, ...plan.upstreams.map(u => u.reason)].map(diagnostic)) {
+        assert.deepEqual(cacheClaims(text), [], `${lang} ${name}`);
+        if (lang === 'en') assert.doesNotMatch(text, /\p{Script=Han}/u, name + ' has no English wording');
+      }
+    }
+  }
+  // Labels the drawer renders itself, such as the anchor fork note.
+  for (const pair of Object.entries(english).filter(([key]) => /KV Cache/i.test(key))) {
+    assert.deepEqual(pair.flatMap(cacheClaims), []);
+  }
+});
+
 test('turn import: an unanswered middle query stays read-only without breaking normal inheritance from the tail', async t => {
   const { store, goalId, taskId, runner, create } = fixture(t);
   const item = writeNative(store.dataDir, 'mixed', store.dataDir);
@@ -3096,6 +3607,226 @@ test('anchor fork: a later open turn or compaction invalidates a native tip even
   assert.equal(plan(true).freshReason, 'compaction_unverifiable');
 });
 
+// Codex compresses idle rollouts to .jsonl.zst and restores .jsonl when a session continues.
+function codexRow(type: string, payload: object = {}) {
+  return JSON.stringify({ type, payload }) + '\n';
+}
+
+function writeCodexRollout(home: string, id: string, body: string, suffix: '.jsonl' | '.jsonl.zst') {
+  const base = join(home, '.codex/sessions/2026/12/14/rollout-2026-12-14T00-00-00-' + id);
+  mkdirSync(dirname(base), { recursive: true });
+  for (const ext of ['.jsonl', '.jsonl.zst']) rmSync(base + ext, { force: true });
+  const text = codexRow('session_meta', { id, cwd: home }) + body;
+  writeFileSync(base + suffix, suffix === '.jsonl' ? text : zstdCompressSync(Buffer.from(text)));
+  return base + suffix;
+}
+
+const rolloutRenames = [['.jsonl', '.jsonl.zst'], ['.jsonl.zst', '.jsonl']] as const;
+
+for (const [stored, onDisk] of rolloutRenames) {
+  test(`renamed Codex rollout: a child forks from an anchored Point stored as ${stored} with only ${onDisk} left`, async t => {
+    const { store, goalId, taskId, create } = fixture(t);
+    const missing = writeCodexRollout(store.dataDir, 'renamed', codexTurn('one'), stored);
+    const parent = create('Parent');
+    store.updatePointRuntime(parent, {
+      status: 'done', nativeSessionId: 'renamed', nativeSessionPath: missing, nativeAnchorId: 'one',
+    });
+    const child = store.getPoint(create('Child', parent))!;
+    writeCodexRollout(store.dataDir, 'renamed', codexTurn('one'), onDisk);
+    assert.equal(existsSync(missing), false);
+    const plan = planPointContext({
+      goal: store.getGoal(goalId)!, task: store.getTask(taskId)!, point: child,
+      allPoints: store.listPoints(goalId), edges: store.listEdges(goalId), previousRuns: [], apiUrl: '', cliPath: '',
+      inheritStrategy: 'fork', codexAnchorForkSupported: true,
+    });
+    assert.deepEqual([plan.sessionStrategy, plan.freshReason ?? null], ['fork_upstream', null]);
+  });
+
+  test(`renamed Codex rollout: an anchored Point stored as ${stored} resumes from ${onDisk} without a 409`, async t => {
+    const { store, bin, apiUrl, create, runner } = await httpFixture(t);
+    const missing = writeCodexRollout(store.dataDir, 'renamed', codexTurn('one'), stored);
+    const parent = create('Parent');
+    store.updatePointRuntime(parent, {
+      status: 'done', nativeSessionId: 'renamed', nativeSessionPath: missing, nativeAnchorId: 'one',
+    });
+    writeCodexRollout(store.dataDir, 'renamed', codexTurn('one'), onDisk);
+    assert.equal(existsSync(missing), false);
+
+    // Like Codex, restore the plain file before appending the resumed turn.
+    const plain = missing.replace(/\.zst$/, '');
+    writePortableNodeStub(bin, `
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+if (args[0] !== 'exec') process.exit(0);
+if (args[1] !== 'resume' || args.at(-2) !== 'renamed') process.exit(2);
+fs.writeFileSync(${JSON.stringify(plain)}, ${JSON.stringify(
+      codexRow('session_meta', { id: 'renamed', cwd: store.dataDir }) + codexTurn('one') + codexTurn('two'))});
+fs.rmSync(${JSON.stringify(plain + '.zst')}, { force: true });
+console.log(JSON.stringify({type:'thread.started',thread_id:'renamed'}));
+console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'OK'}}));
+`);
+    const response = await fetch(apiUrl + '/api/points/' + parent + '/run', {
+      method: 'POST', body: JSON.stringify({ mode: 'resume' }),
+    });
+    const body = await response.json() as { run: { id: string }; error?: string };
+    assert.equal(response.status, 200, body.error);
+    await runner.waitForRunExit(parent, body.run.id);
+    const saved = store.getRun(body.run.id)!;
+    assert.deepEqual([saved.status, saved.sessionStrategy, saved.nativeAnchorId, saved.nativeSessionPath],
+      ['done', 'resume_self', 'two', plain], saved.error ?? '');
+  });
+
+  test(`renamed Codex rollout: compaction stored as ${stored} is still found in ${onDisk} without an anchor`, async t => {
+    const { store, goalId, taskId, create } = fixture(t);
+    const compacted = codexTurn('one') + codexRow('compacted') + codexTurn('two');
+    const missing = writeCodexRollout(store.dataDir, 'squeezed', compacted, stored);
+    const parent = create('Parent');
+    store.updatePointRuntime(parent, { status: 'done', nativeSessionId: 'squeezed', nativeSessionPath: missing });
+    const child = store.getPoint(create('Child', parent))!;
+    const plan = () => planPointContext({
+      goal: store.getGoal(goalId)!, task: store.getTask(taskId)!, point: child,
+      allPoints: store.listPoints(goalId), edges: store.listEdges(goalId), previousRuns: [], apiUrl: '', cliPath: '',
+    });
+    assert.equal(plan().freshReason, 'compaction_fallback');
+    writeCodexRollout(store.dataDir, 'squeezed', compacted, onDisk);
+    assert.equal(existsSync(missing), false);
+    assert.equal(plan().freshReason, 'compaction_fallback');
+    // A clean session must not be mistaken for a compacted or unreadable one.
+    writeCodexRollout(store.dataDir, 'squeezed', codexTurn('one'), onDisk);
+    assert.equal(plan().sessionStrategy, 'append_upstream');
+  });
+}
+
+test('renamed Codex rollout: a missing path is found by session ID, not by swapping its extension', t => {
+  const { store } = fixture(t);
+  const missing = writeCodexRollout(store.dataDir, 'moved', codexTurn('one') + codexRow('compacted'), '.jsonl');
+  const archived = join(store.dataDir, '.codex/archived_sessions', basename(missing) + '.zst');
+  mkdirSync(dirname(archived), { recursive: true });
+  writeFileSync(archived, zstdCompressSync(readFileSync(missing)));
+  rmSync(missing);
+  assert.equal(nativeSessionCompacted({ harness: 'codex', nativeSessionPath: missing }), true);
+});
+
+for (const strategy of ['resume', 'fork'] as const) {
+  test(`compressed Codex rollout: ${strategy} charges only the new turn`, async t => {
+    const { store, bin, runner, completed, create } = fixture(t);
+    const path = writeCodexRollout(store.dataDir, 'parent', '', '.jsonl.zst');
+    const plain = path.slice(0, -'.zst'.length);
+    const before = codexRow('session_meta', { id: 'parent', cwd: store.dataDir })
+      + tokenCount({ input_tokens: 40000, cached_input_tokens: 30000, output_tokens: 200 }) + '\n'
+      + tokenCount({ input_tokens: 100000, cached_input_tokens: 90000, output_tokens: 500 }) + '\n';
+    // The last count sits in a second Zstd frame.
+    const cut = before.indexOf('\n', before.indexOf('token_count')) + 1;
+    writeFileSync(path, Buffer.concat([before.slice(0, cut), before.slice(cut)].map(s => zstdCompressSync(Buffer.from(s)))));
+    const total = { input_tokens: 114632, cached_input_tokens: 104592, output_tokens: 525 };
+    const parent = create('Parent');
+    store.updatePointRuntime(parent, { status: 'done', nativeSessionId: 'parent', nativeSessionPath: path });
+    const target = strategy === 'resume' ? parent : create('Child', parent);
+    writePortableNodeStub(bin, `
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+if (args[0] !== 'exec') process.exit(0);
+if (args[1] !== '${strategy}' || args.at(-2) !== 'parent') process.exit(2);
+if (args[1] === 'resume') {
+  fs.writeFileSync(${JSON.stringify(plain)}, ${JSON.stringify(before + tokenCount(total) + '\n')});
+  fs.rmSync(${JSON.stringify(path)});
+}
+const send = row => console.log(JSON.stringify(row));
+send({type:'thread.started',thread_id:args[1] === 'fork' ? 'child' : 'parent'});
+send({type:'item.completed',item:{type:'agent_message',text:'OK'}});
+send({type:'turn.completed',usage:${JSON.stringify(total)}});
+`);
+    const { run } = await runner.startPointRun({
+      pointId: target, ...(strategy === 'resume' ? { mode: 'resume' } : { inheritStrategy: 'fork' }),
+    });
+    await completed;
+    const saved = store.getRun(run.id)!;
+    assert.equal(saved.status, 'done', saved.error ?? '');
+    assert.equal(saved.sessionStrategy, strategy === 'resume' ? 'resume_self' : 'fork_upstream');
+    assert.deepEqual([saved.usage?.inputTokens, saved.usage?.cachedInputTokens, saved.usage?.outputTokens], [14632, 14592, 25]);
+  });
+}
+
+test('compressed Codex rollout: an unreadable or oversized baseline warns once and never blocks a start', async t => {
+  const warn = t.mock.method(console, 'warn', () => {});
+  const valid = zstdCompressSync(Buffer.from(tokenCount({ input_tokens: 100 }) + '\n'));
+  // Valid usage plus one byte over 128 MiB once decompressed.
+  const oversized = Buffer.concat([zstdCompressSync(Buffer.alloc(128 * 1024 * 1024 + 1 - tokenCount({ input_tokens: 100 }).length - 1, '\n')), valid]);
+  for (const [name, bytes] of [['corrupt', Buffer.from('not zstd')], ['oversized', oversized]] as const) {
+    await t.test(name, async t => {
+      const { store, bin, runner, completed, create } = fixture(t);
+      const path = writeCodexRollout(store.dataDir, 'broken', '', '.jsonl.zst');
+      writeFileSync(path, bytes);
+      warn.mock.resetCalls();
+      assert.equal(readCodexCumulativeUsage(path), null);
+      assert.equal(warn.mock.callCount(), 1, 'the unreadable baseline is reported');
+
+      const id = create('Resume');
+      store.updatePointRuntime(id, { status: 'done', nativeSessionId: 'broken', nativeSessionPath: path });
+      stubSuccessfulWorker(bin);
+      const { run } = await runner.startPointRun({ pointId: id, mode: 'resume' });
+      await completed;
+      const saved = store.getRun(run.id)!;
+      assert.deepEqual([saved.status, saved.sessionStrategy], ['done', 'resume_self'], saved.error ?? '');
+    });
+  }
+});
+
+test('large Codex rollout: resume and compaction checks reach past 128 MiB, and report corrupt data', async t => {
+  const { store, bin, apiUrl, create, runner } = await httpFixture(t);
+  const plain = writeCodexRollout(store.dataDir, 'large', '', '.jsonl');
+  const header = zstdCompressSync(readFileSync(plain));
+  rmSync(plain);
+  const block = zstdCompressSync(codexRow('response_item', { text: 'x'.repeat(4096) }).repeat(256));
+  const path = plain + '.zst';
+  writeFileSync(path, Buffer.concat([header, ...Array(128).fill(block), zstdCompressSync(codexTurn('one'))]));
+  const parent = create('Parent');
+  store.updatePointRuntime(parent, {
+    status: 'done', nativeSessionId: 'large', nativeSessionPath: plain, nativeAnchorId: 'one',
+  });
+  const child = create('Child', parent);
+  const preview = async () => (await fetch(apiUrl + '/api/points/' + child + '/context')).json();
+  const resume = () => fetch(apiUrl + '/api/points/' + parent + '/run', {
+    method: 'POST', body: JSON.stringify({ mode: 'resume' }),
+  });
+  const plan = await preview();
+  const warn = t.mock.method(console, 'warn', () => {});
+  writePortableNodeStub(bin, `
+if (process.argv[2] !== 'exec') process.exit(0);
+require('node:fs').writeFileSync(${JSON.stringify(plain)}, ${JSON.stringify(codexTurn('two'))});
+console.log(JSON.stringify({type:'thread.started',thread_id:'large'}));
+console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'OK'}}));
+`);
+  const response = await resume();
+  const body = await response.json();
+  assert.deepEqual([plan.sessionStrategy, response.status], ['append_upstream', 200], body.error ?? plan.fallbackReason);
+  await runner.waitForRunExit(parent, body.run.id);
+  const saved = store.getRun(body.run.id)!;
+  assert.deepEqual([saved.status, saved.sessionStrategy], ['done', 'resume_self'], saved.error ?? '');
+  assert.ok(warn.mock.calls.some(call => String(call.arguments[0]).includes('compressed Codex rollout')));
+
+  rmSync(plain);
+  fs.appendFileSync(path, zstdCompressSync(codexRow('compacted')));
+  assert.equal(nativeSessionCompacted(store.getPoint(parent)!), true);
+  writeFileSync(path, 'not zstd');
+  const rejected = await resume();
+  assert.equal(rejected.status, 409);
+  assert.match((await rejected.json()).error, /zstd/i);
+});
+
+test('duplicate Codex rollout: prefer plain history and usage even with a saved compressed path', t => {
+  const { store } = fixture(t);
+  const path = writeCodexRollout(store.dataDir, 'duplicate',
+    codexRow('compacted') + tokenCount({ input_tokens: 100 }), '.jsonl.zst');
+  const plain = path.slice(0, -4);
+  writeFileSync(plain, codexRow('session_meta', { id: 'duplicate' }) + codexTurn('one')
+    + tokenCount({ input_tokens: 500 }));
+  const selected = findCodexSessionFile('duplicate')!;
+  assert.equal(readCodexCumulativeUsage(selected)?.inputTokens, 500);
+  assert.equal(selected, plain);
+  assert.equal(nativeSessionCompacted({ harness: 'codex', nativeSessionPath: path }, 'one'), false);
+});
+
 test('AGY two-step fork calls ACP session/fork, then runs print mode on the isolated forked conversation', async t => {
   const { goalId, taskId, store, bus, bin, runner } = fixture(t, 'TRIFOLD_AGY_BIN');
   const log = bin + '.log';
@@ -3151,7 +3882,8 @@ console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', respo
   const printRun = entries.filter(e => Array.isArray(e.args) && e.args[0] !== 'acp').at(-1);
   assert.ok(printRun?.args.includes('--conversation'));
   assert.equal(printRun.args[printRun.args.indexOf('--conversation') + 1], 'forked-agy-1');
-  assert.equal(bus.readSessionEvents(saved2.eventsPath)[0].title, 'Fork 继承上游会话（复用 KV Cache）');
+  const launch = bus.readSessionEvents(saved2.eventsPath)[0];
+  assert.deepEqual([launch.kind, launch.targetPointId], ['system', root.id]);
 });
 
 test('AGY two-step fork fails closed when ACP lacks fork capability or returns the source session ID', async t => {
@@ -4018,6 +4750,106 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
   const { createdPointIds: [id] } = applyGraphPatch(store, goalId, [add('stored', { effort: 'high', ...why })]);
   assert.equal(store.getPoint(id)!.effort, 'high');
   assert.ok(!JSON.stringify(store.getPoint(id)).includes(why.effortReason));
+});
+
+test('Codex persistent effort is discovered, passed at launch, bounded out of planners, and parses sleep items', async t => {
+  const { goalId, taskId, store, bin, runner, completed } = fixture(t);
+  isolateHome(t, store.dataDir);
+  const home = join(store.dataDir, '.codex');
+  mkdirSync(home, { recursive: true });
+  const levels = (...efforts: string[]) => efforts.map(effort => ({ effort }));
+  writeFileSync(join(home, 'config.toml'), 'model = "model-long"\nmodel_reasoning_effort = "persistent"\n');
+  writeFileSync(join(home, 'models_cache.json'), JSON.stringify({ models: [
+    { slug: 'model-long', priority: 1, supported_reasoning_levels: levels('low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent') },
+    { slug: 'model-std', priority: 2, supported_reasoning_levels: levels('low', 'medium', 'high', 'max') },
+  ] }));
+
+  const discovered = discoverCodexModels(home);
+  assert.equal(discovered.currentModel, 'model-long');
+  assert.equal(discovered.currentEffort, 'persistent');
+  assert.deepEqual(discovered.efforts['model-long'], ['low', 'medium', 'high', 'xhigh', 'max', 'persistent']);
+  assert.deepEqual(discovered.efforts['model-std'], ['low', 'medium', 'high', 'max']);
+
+  const seenArgs = join(store.dataDir, 'args.txt');
+  const seenPrompt = join(store.dataDir, 'prompt.txt');
+  const reply = join(store.dataDir, 'reply.json');
+  writeFileSync(bin, `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+if (args[0] === '--version') { console.log('codex-cli 1.0.0'); process.exit(0); }
+fs.writeFileSync(${JSON.stringify(seenArgs)}, args.join(' '));
+fs.writeFileSync(${JSON.stringify(seenPrompt)}, fs.readFileSync(0, 'utf8'));
+const text = fs.existsSync(${JSON.stringify(reply)}) ? fs.readFileSync(${JSON.stringify(reply)}, 'utf8') : args.join(' ');
+console.log(JSON.stringify({ type: 'item.started', item: { type: 'sleep', duration_ms: 15000 } }));
+console.log(JSON.stringify({ type: 'item.completed', item: { type: 'sleep', durationMs: 15000 } }));
+console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text } }));
+`, { mode: 0o755 });
+
+  // Worker launches with model_reasoning_effort="persistent" when the model supports it, and records it on the Run.
+  const p = store.createPoint({ goalId, taskId, title: 'Long run', prompt: 'Work persistently', harness: 'codex' }).point;
+  await runner.startPointRun({ pointId: p.id });
+  await completed;
+  assert.match(store.getPoint(p.id)!.conclusion!.summary, /model_reasoning_effort="persistent"/);
+  assert.equal(store.listRunsForPoint(p.id)[0]!.effort, 'persistent');
+
+  // Sleep items from Codex stream JSONL are recorded as tool_call / tool_result events.
+  const startedSleep = parseCodexStreamLine(JSON.stringify({ type: 'item.started', item: { type: 'sleep', duration_ms: 15000 } }));
+  const completedSleep = parseCodexStreamLine(JSON.stringify({ type: 'item.completed', item: { type: 'sleep', durationMs: 500 } }));
+  assert.equal(startedSleep.events[0]?.kind, 'tool_call');
+  assert.equal(startedSleep.events[0]?.toolName, 'sleep');
+  assert.equal(startedSleep.events[0]?.title, 'sleep: 15s');
+  assert.equal(completedSleep.events[0]?.kind, 'tool_result');
+  assert.equal(completedSleep.events[0]?.toolName, 'sleep');
+  assert.equal(completedSleep.events[0]?.text, 'Sleeping for 500ms');
+
+  // Switching to a model without persistent downgrades cleanly to max.
+  await runner.startPointRun({ pointId: p.id, mode: 'fresh', model: 'model-std', effort: 'persistent' });
+  while (runner.getLiveRunIds().length) await new Promise(resolve => setTimeout(resolve, 20));
+  assert.match(store.getPoint(p.id)!.conclusion!.summary, /model_reasoning_effort="max"/);
+  assert.equal(store.listRunsForPoint(p.id)[0]!.effort, 'max');
+
+  // Planner calls never run in persistent mode even when Codex default is persistent, and never advertise persistent.
+  const pLong = store.createPoint({ goalId, taskId, title: 'Long eligible', prompt: 'Work', harness: 'codex', model: 'model-long' }).point;
+  const pPersisted = store.createPoint({
+    goalId, taskId, title: 'Human persistent', prompt: 'Keep', harness: 'codex', model: 'model-long', effort: 'persistent',
+  }).point;
+  const add = (title: string, more: object = {}) => ({ op: 'create_point' as const, taskId, title, prompt: title, ...more });
+  const why = { effortReason: 'Very long task' };
+  writeFileSync(reply, JSON.stringify({
+    summary: 'ok',
+    ops: [
+      add('ai-persistent', { effort: 'persistent', ...why }),
+      { op: 'update_point', pointId: pLong.id, effort: 'persistent' },
+      { op: 'update_point', pointId: pPersisted.id, prompt: 'Keep updated', effort: 'persistent' },
+    ],
+  }));
+  const planned = await runner.planGraph({ goalId, instruction: 'plan', harness: 'codex' });
+  assert.match(readFileSync(seenArgs, 'utf8'), /model_reasoning_effort="max"/, 'planner itself never runs in persistent mode');
+  assert.match(readFileSync(seenPrompt, 'utf8'), /"codex":\{"model":"model-long","effort":"persistent","efforts":\["low","medium","high","xhigh","max"\]\}/);
+  assert.deepEqual(planned.ops, [
+    add('ai-persistent'),
+    { op: 'update_point', pointId: pLong.id, effort: 'max' },
+    { op: 'update_point', pointId: pPersisted.id, prompt: 'Keep updated', effort: 'persistent' },
+  ]);
+
+  // Under a lower default, AI-suggested persistent is capped to max, while a human-edited persistent in previous is preserved.
+  store.updateSettings({ defaultEfforts: { codex: 'high' } });
+  const humanPrevious = [add('human-kept', { tempId: 'hp', effort: 'persistent' })];
+  writeFileSync(reply, JSON.stringify({
+    summary: 'ok',
+    ops: [
+      add('human-kept', { tempId: 'hp' }),
+      add('ai-capped', { effort: 'persistent', ...why }),
+    ],
+  }));
+  const revised = await runner.planGraph({
+    goalId, instruction: 'revise', harness: 'codex',
+    previous: { instructions: ['first'], summary: 'ok', ops: humanPrevious },
+  });
+  assert.deepEqual(revised.ops, [
+    add('human-kept', { tempId: 'hp', effort: 'persistent' }),
+    add('ai-capped', { effort: 'max', ...why }),
+  ]);
 });
 
 test('a batch that waited for a tool starts only the Points it was asked for', async t => {
@@ -7196,4 +8028,62 @@ test('Codex reference-backed history_base rollouts verify baselines, chained for
     payload: { id: 'codex-cycle', history_base: { thread_id: 'codex-cycle', end_ordinal_exclusive: 1, end_byte_offset: 10 } },
   }) + '\n');
   assert.throws(() => readCodexForkBaseline(cycPath, 'codex-cycle', 'turn-1', findCodexSessionFile), /Cycle in Codex history_base/);
+});
+
+test('claudeWriteGrants blocks outside-workspace and wildcard rules across Edit, Write, MultiEdit, and NotebookEdit', async () => {
+  for (const unsafe of [
+    'Write(/outside/**)',
+    'Edit(/etc/passwd)',
+    'MultiEdit(../outside/**)',
+    'NotebookEdit(~/outside/**)',
+    'Edit(*)',
+    'Write(**)',
+    'Write(**/*)',
+    '  Write( /outside/** )  ',
+    'Write(C:\\outside\\**)',
+    'MultiEdit(a/../../outside.ts)',
+  ]) {
+    assert.ok(unsafeClaudeWriteAllowRule(unsafe), `${unsafe} must be treated as unsafe`);
+  }
+  for (const safe of [
+    'Edit',
+    'Write',
+    'MultiEdit',
+    'NotebookEdit',
+    'Edit(src/**)',
+    'Write(src/index.ts)',
+    'MultiEdit(src/foo..bar.ts)',
+    'NotebookEdit(notebooks/demo.ipynb)',
+    'Read(/etc/passwd)',
+  ]) {
+    assert.equal(unsafeClaudeWriteAllowRule(safe), null, `${safe} must be allowed`);
+  }
+
+  for (const [allow, expected] of [
+    [['Write(/outside/**)'], ['permissions.allow: Write(...)']],
+    [['MultiEdit(../outside/**)'], ['permissions.allow: MultiEdit(...)']],
+    [['NotebookEdit(~/outside/**)'], ['permissions.allow: NotebookEdit(...)']],
+    [['Edit(*)'], ['permissions.allow: Edit(...)']],
+    [[123, null, 'Write(**)', 'Write(/etc/hosts)'], ['permissions.allow: Write(...)']],
+    [['Edit', 'Write(src/**)', 'MultiEdit(src/foo..bar.ts)', 'NotebookEdit(nb.ipynb)'], []],
+  ] as const) {
+    const grants = claudeWriteGrantsFromEffective({
+      sandbox: { filesystem: {}, excludedCommands: [], allowAppleEvents: false },
+      permissions: { allow: [...allow] },
+    });
+    assert.deepEqual(grants, expected, `unexpected grants for ${JSON.stringify(allow)}`);
+  }
+});
+
+test('HarnessRunner rejects tainted leading-dash or newline model IDs from SQLite before spawning CLI', async t => {
+  const { store, runner, bin, create } = fixture(t);
+  const spawned = join(store.dataDir, 'should-not-spawn');
+  writeFileSync(bin, `#!/usr/bin/env node\nrequire('node:fs').writeFileSync(${JSON.stringify(spawned)}, '1');\n`, { mode: 0o755 });
+  const pointId = create('Tainted Model');
+  // Persist a tainted model directly in the store bypassing API validation.
+  store.updatePoint(pointId, { model: '--marker-flag' });
+  const { run } = await runner.startPointRun({ pointId });
+  await t.waitFor(() => assert.equal(store.getRun(run.id)?.status, 'failed'), { timeout: 5000 });
+  assert.match(store.getRun(run.id)?.error ?? '', /Invalid model identifier/);
+  assert.equal(existsSync(spawned), false, 'CLI must not be spawned with an invalid model ID');
 });

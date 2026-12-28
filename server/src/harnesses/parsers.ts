@@ -1,8 +1,11 @@
-import { closeSync, constants, fstatSync, openSync, readFileSync, readSync, realpathSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { once } from 'node:events';
+import { closeSync, constants, createReadStream, fstatSync, openSync, readFileSync, readSync, realpathSync } from 'node:fs';
 import { StringDecoder } from 'node:string_decoder';
-import { zstdDecompressSync } from 'node:zlib';
+import { Worker, workerData } from 'node:worker_threads';
+import { createZstdDecompress, zstdDecompressSync } from 'node:zlib';
 import { HARNESS_NAMES } from '../../../shared/types.ts';
-import type { HarnessKind, RunUsage, SessionEvent } from '../../../shared/types.ts';
+import type { HarnessKind, Run, RunUsage, SessionEvent } from '../../../shared/types.ts';
 
 type Event = Omit<SessionEvent, 'index'>;
 type Row = Record<string, unknown>;
@@ -14,6 +17,8 @@ interface Frame {
   anchorId?: string | null;
   model?: string;
   finalMessage?: string;
+  /** Codex may send a phase-less message before the actual end of the turn. */
+  turnComplete?: boolean;
   usage?: RunUsage;
   contextTokens?: number;
   contextWindows?: Record<string, number>;
@@ -363,15 +368,26 @@ function codexUsageSnapshot(info: Row): RolloutUsageSnapshot | null {
 }
 
 export function readCodexRolloutUsage(filePath: string): RolloutUsageSnapshot | null {
-  if (filePath.endsWith('.zst')) return null;
+  function snapshot(line: string) {
+    if (!line.includes('total_token_usage')) return null;
+    const row = decode(line);
+    const payload = object(row.payload);
+    return row.type === 'event_msg' && payload.type === 'token_count' ? codexUsageSnapshot(object(payload.info)) : null;
+  }
+  if (filePath.endsWith('.zst')) {
+    let last: RolloutUsageSnapshot | null = null;
+    try {
+      for (const line of zstdLines(filePath, undefined, CODEX_TRANSCRIPT_LIMIT)) last = snapshot(line) ?? last;
+      return last;
+    } catch (error) {
+      console.warn('Cannot read compressed Codex rollout', error);
+      return null;
+    }
+  }
   for (const { lines } of codexTailWindows(filePath)) {
     for (let i = lines.length - 1; i >= 0; i--) {
-      if (!lines[i].includes('total_token_usage')) continue;
-      const row = decode(lines[i]);
-      const payload = object(row.payload);
-      if (row.type !== 'event_msg' || payload.type !== 'token_count') continue;
-      const snapshot = codexUsageSnapshot(object(payload.info));
-      if (snapshot) return snapshot;
+      const result = snapshot(lines[i]);
+      if (result) return result;
     }
   }
   return null;
@@ -403,9 +419,7 @@ export function readCodexForkBaseline(
 }
 
 export function readCodexLastCompletedTurnId(filePath: string): string | null {
-  const windows = filePath.endsWith('.zst')
-    ? [{ lines: readTranscriptText(filePath).split('\n'), start: 0 }]
-    : codexTailWindows(filePath);
+  const windows = filePath.endsWith('.zst') ? [{ lines: zstdLines(filePath), start: 0 }] : codexTailWindows(filePath);
   for (const { lines, start } of windows) {
     const records = codexRecords(true);
     let last: string | undefined;
@@ -497,9 +511,9 @@ export function parseCodexStreamLine(line: string, now = new Date().toISOString(
     case 'thread.started':
       return { sessionId: string(row.thread_id), events: [event(now, 'system', 'Codex thread', row.thread_id)] };
     case 'turn.started':
-      return { events: [event(now, 'system', 'Turn started', '', 'running')] };
+      return { turnComplete: false, events: [event(now, 'system', 'Turn started', '', 'running')] };
     case 'turn.completed':
-      return { usage: usage(row), events: [event(now, 'usage', 'Turn completed', row.usage, 'ok')] };
+      return { turnComplete: true, usage: usage(row), events: [event(now, 'usage', 'Turn completed', row.usage, 'ok')] };
     case 'turn.failed':
     case 'error': {
       const failure = text(object(row.error).message ?? row.message ?? row.error) || 'Codex error';
@@ -517,7 +531,8 @@ export function parseCodexStreamLine(line: string, now = new Date().toISOString(
     case 'agent_message':
       if (!started && string(item.text)) {
         // Codex marks progress text itself. Older versions send no phase.
-        return { finalMessage: item.phase === 'commentary' ? undefined : string(item.text), events: [event(now, 'message', 'Codex', item.text)] };
+        return { turnComplete: item.phase === 'final_answer', finalMessage: item.phase === 'commentary' ? undefined : string(item.text),
+          events: [event(now, 'message', 'Codex', item.text)] };
       }
       break;
     case 'reasoning':
@@ -534,6 +549,20 @@ export function parseCodexStreamLine(line: string, now = new Date().toISOString(
       const result = event(now, started ? 'tool_call' : 'tool_result', string(item.command) || (started ? nativeToolTitle(name, body) : name),
         body, started ? 'running' : failed ? 'error' : 'ok');
       return { toolIds: [string(item.id)], events: [{ ...result, toolName: name }] };
+    }
+    case 'sleep': {
+      const durationMs = finiteNumber(item.duration_ms, item.durationMs);
+      const duration = durationMs === undefined ? '' : durationMs >= 1000
+        ? `${Math.round(durationMs / 100) / 10}s`
+        : `${Math.round(durationMs)}ms`;
+      const body = duration ? `Sleeping for ${duration}` : 'Sleeping';
+      return {
+        events: [{
+          ...event(now, started ? 'tool_call' : 'tool_result', started ? (duration ? `sleep: ${duration}` : 'sleep') : 'sleep',
+            body, started ? 'running' : 'ok'),
+          toolName: 'sleep',
+        }],
+      };
     }
     case 'error': {
       const msg = text(item.message ?? item.text);
@@ -597,7 +626,8 @@ export function parseAgyStreamLine(line: string, now = new Date().toISOString())
         return { sessionId, usage: agyUsage(data, row), failure, events: [event(now, 'error', 'Antigravity error', failure, 'error')] };
       }
       const finalMessage = string(data.response);
-      return { sessionId, finalMessage, usage: agyUsage(data, row),
+      const turnComplete = data.status === 'SUCCESS' || (data.status === undefined && typeof data.response === 'string');
+      return { sessionId, finalMessage, turnComplete, usage: agyUsage(data, row),
         events: finalMessage ? [event(now, 'message', 'Antigravity', finalMessage, 'ok')] : [] };
     }
   }
@@ -609,6 +639,113 @@ function claudeMessageContextTokens(raw: unknown): number | undefined {
   if (!step || step.inputTokens === undefined) return undefined;
   const total = step.inputTokens + (step.cachedInputTokens ?? 0) + (step.cacheWriteTokens ?? 0);
   return total > 0 ? total : undefined;
+}
+
+/** Where a session file ended when a run started, to tell the run's own rows from earlier ones. */
+export interface SessionPrefix { path: string; bytes: number; digest: string }
+
+const sha256 = (data: Buffer) => createHash('sha256').update(data).digest('hex');
+function readSession(path: string): Buffer {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try { return readFileSync(fd); } finally { closeSync(fd); }
+}
+
+export function sessionPrefix(path: string): SessionPrefix | undefined {
+  if (!path.endsWith('.jsonl')) return;
+  try {
+    const data = readSession(path);
+    return { path, bytes: data.length, digest: sha256(data) };
+  } catch { /* Unknown: earlier usage must not be counted again. */ }
+}
+
+/** The rows after the prefix. Throws when the file no longer starts with it. */
+function rowsAfter(path: string, prefix?: SessionPrefix): Row[] {
+  const data = readSession(path);
+  if (prefix && sha256(data.subarray(0, prefix.bytes)) !== prefix.digest) throw new Error('Session history changed');
+  return data.subarray(prefix?.bytes ?? 0).toString('utf8').split('\n').map(decode);
+}
+
+const tokenKeys = ['inputTokens', 'cachedInputTokens', 'cacheWriteTokens', 'outputTokens'] as const;
+type TokenCounts = Pick<RunUsage, typeof tokenKeys[number]>;
+
+function codexTotal(row: Row): TokenCounts | undefined {
+  const payload = object(row.payload);
+  const info = object(payload.info);
+  if (row.type === 'event_msg' && payload.type === 'token_count' && 'total_token_usage' in info) {
+    return usage({ usage: info.total_token_usage }) ?? {};
+  }
+}
+
+// Codex records session totals: subtract the total from before the run, counter by counter.
+function codexUsageSince(path: string, before: SessionPrefix | undefined, resolveBase: (id: string) => string | null) {
+  const sameFile = before?.path === path;
+  const total = rowsAfter(path, sameFile ? before : undefined).map(codexTotal).findLast(Boolean);
+  if (!total || !before) return total;
+  let prior: TokenCounts | undefined;
+  let startedEmpty: boolean | undefined;
+  for (const row of checkedRows(codexRolloutLines(before.path, resolveBase, { maxBytes: before.bytes }))) {
+    if (row.type === 'session_meta') startedEmpty = startedEmpty !== false && object(row.payload).forked_from_id == null;
+    prior = codexTotal(row) ?? prior;
+  }
+  // Without any record the total was zero, unless a fork inherited one.
+  if (!prior && !startedEmpty) return;
+  const own: TokenCounts = {};
+  for (const key of tokenKeys) {
+    const value = total[key], earlier = prior ? prior[key] : 0;
+    if (value !== undefined && earlier !== undefined && value >= earlier) own[key] = value - earlier;
+  }
+  // A fork can start with a copy of the parent's last record.
+  return sameFile || tokenKeys.some(key => own[key]) ? own : undefined;
+}
+
+// Claude repeats a message's usage on each content block, and a resumed transcript keeps earlier messages.
+function claudeUsageSince(path: string, since: string) {
+  const messages = new Map<string, Row>();
+  for (const row of rowsAfter(path)) {
+    if (row.type !== 'assistant' || !(Date.parse(string(row.timestamp)) >= Date.parse(since))) continue;
+    const message = claudeMessage(row);
+    if (!message || message.model === '<synthetic>' || row.is_api_error_message || row.parent_tool_use_id) continue;
+    const id = string(message.id);
+    messages.set(id, { ...messages.get(id), ...object(message.usage) });
+  }
+  return stepUsage(messages.values());
+}
+
+// Claude and AGY both report uncached input separately from cache reads and writes.
+function stepUsage(steps: Iterable<Row>) {
+  const acc: AgyUsageAccumulator = {};
+  for (const step of steps) accumulateAgyRow(acc, step);
+  return acc.summed;
+}
+
+/**
+ * Usage of a stopped or timed-out run: its CLI never printed the final counts, but the session file has them up to
+ * the last request. A lower bound. A counter that may include earlier runs stays unknown.
+ */
+export function cutShortUsage(
+  run: Pick<Run, 'harness' | 'mode' | 'startedAt'>, reported: RunUsage | undefined, path: string | null,
+  before: SessionPrefix | undefined, resolveBase: (id: string) => string | null,
+): RunUsage | undefined {
+  const { costUsd, ...counts }: RunUsage = reported ?? {}; // The cost covers only the turns the CLI reported.
+  const cumulative = run.harness === 'codex' || run.harness === 'agy';
+  const inherited = cumulative && run.mode === 'resume';
+  // The CLI can report totals of the whole session here.
+  if (inherited) for (const key of tokenKeys) delete counts[key];
+  let own: TokenCounts | undefined;
+  try {
+    if (path && run.harness === 'claude') own = claudeUsageSince(path, run.startedAt);
+    else if (path && cumulative && (before || !inherited)) {
+      own = run.harness === 'codex' ? codexUsageSince(path, before, resolveBase) : stepUsage(rowsAfter(path, before));
+    }
+  } catch (error) {
+    console.warn('Cannot read native usage of a cut-short run', error);
+  }
+  for (const key of tokenKeys) {
+    // Both are lower bounds: the CLI misses the last turn, the session file misses Claude subagents.
+    if (own?.[key] !== undefined) counts[key] = Math.max(own[key], counts[key] ?? 0);
+  }
+  if (tokenKeys.some(key => counts[key] !== undefined)) counts.partial = true;
+  return Object.keys(counts).length ? counts : undefined;
 }
 
 function claudeContextWindows(row: Row): Record<string, number> | undefined {
@@ -633,7 +770,7 @@ function claudeUsage(row: Row): { usage?: RunUsage; contextWindows?: Record<stri
     for (const key of ['inputTokens', 'cachedInputTokens', 'cacheWriteTokens', 'outputTokens'] as const) delete counts[key];
     const models = Object.values(object(row.model_usage_since_last_result)).map(object);
     for (const model of models) {
-      const { ttftMs, durationMs, contextTokens, contextWindow, ...own } = usage({ usage: model, cost_usd: model.costUSD }) ?? {};
+      const { ttftMs, durationMs, contextTokens, contextWindow, partial, ...own } = usage({ usage: model, cost_usd: model.costUSD }) ?? {};
       for (const key of Object.keys(own) as (keyof typeof own)[]) counts[key] = (counts[key] ?? 0) + own[key]!;
     }
     // A partial cost would look like the full price.
@@ -734,7 +871,8 @@ export function parseClaudeStreamLine(line: string, now = new Date().toISOString
         return { usage: counts, contextWindows, failure, events: [event(now, 'error', 'Claude Code error', failure, 'error')] };
       }
       const finalMessage = string(row.result);
-      return { finalMessage, usage: counts, contextWindows, events: [
+      const turnComplete = row.subtype === 'success' || (row.subtype === undefined && typeof row.result === 'string');
+      return { finalMessage, turnComplete, usage: counts, contextWindows, events: [
         ...(finalMessage ? [event(now, 'message', 'Claude Code', finalMessage, 'ok')] : []),
         event(now, 'usage', 'Turn completed', row.usage, 'ok'),
       ] };
@@ -882,18 +1020,92 @@ export function openSession(path: string): number | null {
   }
 }
 
-export function* jsonlLines(path: string, maxBytes?: number): Generator<string> {
-  if (maxBytes !== undefined) {
-    if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) throw new Error('Invalid JSONL prefix byte limit');
-    if (path.endsWith('.zst')) {
-      const buf = Buffer.from(readTranscriptText(path), 'utf8');
-      if (maxBytes > buf.length) throw new Error('JSONL prefix exceeds file size');
-      if (maxBytes > 0 && maxBytes < buf.length && buf[maxBytes - 1] !== 0x0a) {
-        throw new Error('JSONL prefix does not end at a line boundary');
-      }
-      yield* buf.subarray(0, maxBytes).toString('utf8').split('\n');
-      return;
+const CODEX_TRANSCRIPT_LIMIT = 128 * 1024 * 1024;
+
+// The planner is synchronous. Hand off one decoded chunk at a time with backpressure.
+// The shared length is zero while empty, positive for data, -1 for EOF or lower for an error.
+async function streamZstd(path: string, shared: SharedArrayBuffer) {
+  const length = new Int32Array(shared, 0, 1);
+  const bytes = Buffer.from(shared, 4);
+  function publish(size: number) {
+    Atomics.store(length, 0, size);
+    Atomics.notify(length, 0);
+  }
+  try {
+    const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    try {
+      const size = fstatSync(fd).size;
+      let start = 0;
+      do {
+        const decoder = createZstdDecompress({ chunkSize: bytes.length });
+        const input = createReadStream(path, { fd, autoClose: false, start });
+        input.on('error', error => decoder.destroy(error));
+        decoder.on('data', (chunk: Buffer) => {
+          bytes.set(chunk);
+          publish(chunk.length);
+          Atomics.wait(length, 0, chunk.length);
+        });
+        input.pipe(decoder);
+        await once(decoder, 'end');
+        // Older Node versions can stop at the first frame.
+        if (!decoder.bytesWritten) throw new Error('No Zstd input consumed');
+        start += decoder.bytesWritten;
+      } while (start < size);
+    } finally {
+      closeSync(fd);
     }
+    publish(-1);
+  } catch (error) {
+    publish(-1 - bytes.write(error instanceof Error ? error.message : String(error)));
+  }
+}
+
+if (workerData?.trifoldZstd) void streamZstd(workerData.trifoldZstd, workerData.shared);
+
+function* zstdLines(path: string, prefix?: number, limit = Infinity) {
+  const shared = new SharedArrayBuffer(4 + 64 * 1024);
+  const length = new Int32Array(shared, 0, 1);
+  const bytes = Buffer.from(shared, 4);
+  const worker = new Worker(new URL(import.meta.url), { workerData: { trifoldZstd: path, shared }, execArgv: [] });
+  worker.on('error', error => console.warn('Zstd decoder worker failed', error));
+  const decoder = new TextDecoder();
+  let pending = '';
+  let total = 0;
+  try {
+    for (;;) {
+      if (Atomics.wait(length, 0, 0, 30000) === 'timed-out') throw new Error('Zstd decoder timed out');
+      const size = Atomics.load(length, 0);
+      if (size === -1) break;
+      if (size < 0) throw new Error('Cannot decode Zstd rollout: ' + bytes.toString('utf8', 0, -1 - size));
+      const take = prefix === undefined ? size : Math.min(size, prefix - total);
+      total += take;
+      if (total > limit) throw new Error('Codex rollout exceeds 128 MiB');
+      const atBoundary = total === 0 || bytes[take - 1] === 0x0a;
+      if (take < size && !atBoundary) throw new Error('JSONL prefix does not end at a line boundary');
+      const lines = decoder.decode(bytes.subarray(0, take), { stream: true }).split(/\n+/);
+      lines[0] = pending + lines[0];
+      pending = lines.pop()!;
+      // A missing newline must not turn a streamed scan into a whole-file allocation.
+      if (pending.length > 64 * 1024 * 1024 && limit === Infinity) throw new Error('Codex JSONL record exceeds 64 Mi characters');
+      yield* lines;
+      if (total === prefix && atBoundary) break;
+      Atomics.store(length, 0, 0);
+      Atomics.notify(length, 0);
+    }
+    if (prefix !== undefined && total < prefix) throw new Error('JSONL prefix exceeds file size');
+    yield pending + decoder.decode();
+  } finally {
+    void worker.terminate();
+  }
+}
+
+export function* jsonlLines(path: string, maxBytes?: number): Generator<string> {
+  if (maxBytes !== undefined && (!Number.isSafeInteger(maxBytes) || maxBytes < 0)) {
+    throw new Error('Invalid JSONL prefix byte limit');
+  }
+  if (path.endsWith('.zst')) {
+    yield* zstdLines(path, maxBytes);
+    return;
   }
   const fd = openSession(path);
   if (fd === null) {
@@ -952,11 +1164,10 @@ export function* codexRolloutLines(
   try { canonical = realpathSync(path); } catch { /* Missing file is handled below. */ }
   if (seen.has(canonical)) throw new Error('Cycle in Codex history_base');
   seen.add(canonical);
+  const iter = path.endsWith('.zst') && opts.strictBase === false
+    ? zstdLines(path, opts.maxBytes, CODEX_TRANSCRIPT_LIMIT)
+    : jsonlLines(path, opts.maxBytes);
   try {
-    const source: Iterable<string> = path.endsWith('.zst') && opts.maxBytes === undefined
-      ? readTranscriptText(path).split('\n')
-      : jsonlLines(path, opts.maxBytes);
-    const iter = source[Symbol.iterator]();
     let firstLine: string | undefined;
     for (;;) {
       const step = iter.next();
@@ -1008,12 +1219,9 @@ export function* codexRolloutLines(
     } else {
       yield firstLine;
     }
-    for (;;) {
-      const step = iter.next();
-      if (step.done) break;
-      yield step.value;
-    }
+    yield* iter;
   } finally {
+    iter.return(undefined);
     seen.delete(canonical);
   }
 }
@@ -1024,7 +1232,7 @@ function readTranscriptText(filePath: string): string {
     const raw = readFileSync(fd);
     if (filePath.endsWith('.zstd')) return decodeZstdTranscript(raw, 64 * 1024 * 1024);
     return filePath.endsWith('.zst')
-      ? decodeZstdTranscript(raw, 128 * 1024 * 1024)
+      ? decodeZstdTranscript(raw, CODEX_TRANSCRIPT_LIMIT)
       : raw.toString('utf8');
   } finally {
     closeSync(fd);

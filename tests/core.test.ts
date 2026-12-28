@@ -4,7 +4,7 @@ import { execFile, execFileSync } from 'node:child_process';
 import { EventEmitter, once } from 'node:events';
 import fs, { appendFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer, ServerResponse, IncomingMessage } from 'node:http';
-import { Socket } from 'node:net';
+import { createConnection, Socket } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -40,7 +40,7 @@ import { computeGraphLayout, projectTasks } from '../web/src/lib/layout.ts';
 import { dropItem, keptOps, restoreItem, withTempIds } from '../web/src/lib/plan-preview.ts';
 import {
   isRecentDone, RECENT_DONE_PREVIEW_LIMIT, RECENT_DONE_WINDOW_MS, selectGlobalInboxPoints, sortGlobalInboxSections,
-} from '../web/src/lib/global-inbox.ts';
+} from '../shared/global-inbox.ts';
 
 const conclusion: PointConclusion = {
   summary: 'Validated the data', artifacts: ['report.csv'], highlights: ['OK'],
@@ -173,7 +173,11 @@ test('CRUD round-trips structured data, hydrates snapshots and cascades deletion
   assert.deepEqual(snapshot.goal, goal);
   assert.deepEqual(snapshot.tasks, [updated]);
   assert.equal(snapshot.points.length, 2);
-  assert.deepEqual(snapshot.runsByPoint[a.id], [r2, finished]);
+  assert.deepEqual(
+    snapshot.runsByPoint[a.id],
+    [r2, finished].map(({ compiledPrompt: _, ...summary }) => summary),
+  );
+  assert.equal('compiledPrompt' in snapshot.runsByPoint[a.id][0], false);
   assert.deepEqual(snapshot.liveRunIds, [r2.id]);
   assert.deepEqual(store.listRunsForPoint(a.id), [r2, finished]);
   assert.deepEqual(snapshot.crossReads, [{ ...read, targetTitle: 'Renamed' }]);
@@ -528,6 +532,38 @@ test('resume keeps dependency snapshots but sends only new instructions for unch
   for (const token of [goal.description, b.prompt, a.id, conclusion.summary, 'SYNC DELTA', 'TRIFOLD_CLI']) {
     assert.ok(!plan.compiledPrompt.includes(token), token);
   }
+});
+
+test('resume omits Recovery when a successful run follows a failure', t => {
+  const { goal, task, point, store, run } = fixture(t);
+  const p = point('Analyze');
+  const current = store.updatePointRuntime(p.id, { nativeSessionId: 'self', sessionVersion: p.version })!;
+  const plan = planPointContext({
+    goal, task, point: current, mode: 'resume', allPoints: [current], edges: [], apiUrl: '', cliPath: '',
+    previousRuns: [
+      { ...run(p), status: 'failed', nativeSessionId: 'self', startedAt: '2026-01-01', error: 'CSV missing' },
+      { ...run(p), status: 'done', nativeSessionId: 'self', startedAt: '2026-01-02' },
+    ],
+  });
+  assert.equal(plan.sessionStrategy, 'resume_self');
+  assert.doesNotMatch(plan.compiledPrompt, /^Recovery:/m);
+});
+
+test('resume reports the latest interrupted run in Recovery instead of an older failure', t => {
+  const { goal, task, point, store, run } = fixture(t);
+  const p = point('Analyze');
+  const current = store.updatePointRuntime(p.id, { nativeSessionId: 'self', sessionVersion: p.version })!;
+  const interrupted = run(p);
+  const plan = planPointContext({
+    goal, task, point: current, mode: 'resume', allPoints: [current], edges: [], apiUrl: '', cliPath: '',
+    previousRuns: [
+      { ...run(p), status: 'failed', nativeSessionId: 'self', startedAt: '2026-01-01', error: 'CSV missing' },
+      { ...interrupted, status: 'interrupted', nativeSessionId: 'self', startedAt: '2026-01-02', error: 'Server restart' },
+    ],
+  });
+  assert.equal(plan.sessionStrategy, 'resume_self');
+  assert.ok(plan.compiledPrompt.includes(`Recovery: run ${interrupted.id} interrupted (Server restart)`));
+  assert.doesNotMatch(plan.compiledPrompt, /CSV missing/);
 });
 
 test('resume compares direct inputs to the latest run of this session and replays all without a match', t => {
@@ -2035,7 +2071,7 @@ test('cross-goal move keeps Point identity and Run history, removes incident lin
   assert.deepEqual(store.listRunsForGoal(goalId), []);
   const history = before.runsByPoint[moving.id];
   assert.deepEqual(target.runsByPoint[moving.id], history.map(r => ({ ...r, goalId: targetGoalId })));
-  assert.throws(() => store.createRun({ ...history[0], goalId }), /foreign key/i);
+  assert.throws(() => store.createRun({ ...history[0], compiledPrompt: 'p', goalId }), /foreign key/i);
   assert.deepEqual(source.edges, before.edges.filter(e => e.toPointId !== moving.id && e.fromPointId !== moving.id));
   assert.deepEqual(source.crossReads, before.crossReads.filter(r => r.callerPointId === end.id));
   assert.deepEqual(target.edges, []);
@@ -3367,6 +3403,27 @@ test('a past run does not open a manual gate or let a PATCH claim a worker quest
   assert.equal((await request('POST', path + '/answer', { answer: 'Yes' })).point.status, 'done');
 });
 
+for (const order of [['commit', 'ask-human'], ['ask-human', 'commit']] as const) {
+  test(`same active Run explains conflict and preserves first action: ${order.join(' then ')}`, async t => {
+    const { store, point, run, request } = apiFixture(t);
+    const worker = point('Worker');
+    const { id: runId } = run(worker);
+    store.updatePointRuntime(worker.id, { status: 'running', activeRunId: runId });
+    const post = (action: typeof order[number], status: number) =>
+      request('POST', `points/${worker.id}/agent/${action}`,
+        action === 'commit' ? { runId, summary: 'Ready' } : { runId, question: 'Ship?' }, status);
+    await post(order[0], 200);
+    const saved = store.getPoint(worker.id)!;
+    assert.equal(saved.activeRunId, runId);
+    assert.equal(store.getRun(runId)?.status, 'running');
+    const { error } = await post(order[1], 409);
+    assert.equal(error, order[1] === 'ask-human'
+      ? 'The question was not saved: this Run already committed a conclusion. A Run can use commit or ask-human, once. Write the question in your final reply and end your turn.'
+      : 'The conclusion was not saved: this Run already asked a question. A Run can use commit or ask-human, once. End your turn.');
+    assert.deepEqual(store.getPoint(worker.id), saved);
+  });
+}
+
 test('an unanswered worker question survives the last input completing after restart', async t => {
   const { store, point, run, request } = apiFixture(t);
   const input = point('Input'), gate = point('Worker', input);
@@ -3511,7 +3568,7 @@ test('planPointContext distinguishes KV-cache fork/append, inline human decision
   });
   assert.equal(autoPlan.sessionStrategy, 'fork_upstream');
   assert.equal(autoPlan.inheritFromPointId, uCodex.id);
-  assert.equal(autoPlan.kvCacheReuse, true);
+  assert.equal(autoPlan.kvCacheAttempted, true);
   assert.equal(autoPlan.upstreams.find(u => u.pointId === uCodex.id)?.delivery, 'inherited_prefix');
   assert.equal(autoPlan.upstreams.find(u => u.pointId === uGate.id)?.delivery, 'inline_text');
   assert.equal(autoPlan.upstreams.find(u => u.pointId === uAgy.id)?.delivery, 'card_and_read');
@@ -3526,7 +3583,7 @@ test('planPointContext distinguishes KV-cache fork/append, inline human decision
     previousRuns: [], apiUrl: 'http://127.0.0.1:4319', cliPath: '/bin/trifold.mjs', mode: 'fresh',
   });
   assert.equal(freshPlan.sessionStrategy, 'fresh');
-  assert.equal(freshPlan.kvCacheReuse, false);
+  assert.equal(freshPlan.kvCacheAttempted, false);
   assert.equal(freshPlan.upstreams.find(u => u.pointId === uCodex.id)?.delivery, 'card_and_read');
 
   // AGY already feeds the synthesis point; only an explicit append can reuse this branch.
@@ -3539,7 +3596,6 @@ test('planPointContext distinguishes KV-cache fork/append, inline human decision
     previousRuns: [], apiUrl: 'http://localhost', cliPath: 'trifold', mode: 'auto',
   });
   assert.equal(agySamePlan.sessionStrategy, 'append_upstream');
-  assert.equal(agySamePlan.kvCacheReuse, true);
   assert.equal(agySamePlan.kvCacheAttempted, true);
   assert.equal(agySamePlan.upstreams[0].hasSyncDelta, true, 'unknown session version requires synchronization');
   assert.match(agySamePlan.compiledPrompt, /\[SYNC DELTA[^]*Validated the data/);
@@ -4255,7 +4311,7 @@ test('the model and effort of a run come from the run, the Point, the settings, 
   const none = { defaultModels: {}, defaultEfforts: {} };
   const codex = status('codex', {
     currentModel: 'big', currentEffort: 'medium',
-    modelEfforts: { big: ['low', 'medium', 'high'], small: ['high', 'max'], plain: [] },
+    modelEfforts: { big: ['low', 'medium', 'high'], small: ['high', 'max'], long: ['low', 'medium', 'high', 'max', 'persistent'], plain: [] },
   });
   const pick = (...args: Parameters<typeof resolveModelChoice>) => {
     const { model, effort } = resolveModelChoice(...args);
@@ -4272,6 +4328,11 @@ test('the model and effort of a run come from the run, the Point, the settings, 
   assert.deepEqual(pick('codex', codex, settings, { ...point, model: 'default' }), ['big', 'low'], 'an older default is the CLI choice');
   assert.deepEqual(resolveModelChoice('codex', codex, none, null, { model: 'plain' }), { model: 'plain', effort: null, efforts: [] });
   assert.deepEqual(resolveModelChoice('codex', codex, none, null, { model: 'unlisted' }), { model: 'unlisted', effort: 'medium', efforts: null });
+  assert.deepEqual(pick('codex', codex, { defaultModels: { codex: 'long' }, defaultEfforts: { codex: 'persistent' } }), ['long', 'persistent']);
+  assert.deepEqual(pick('codex', codex, { defaultModels: { codex: 'small' }, defaultEfforts: { codex: 'persistent' } }), ['small', 'max'], 'persistent downgrades on models without it');
+  assert.deepEqual(pick('codex', codex, { defaultModels: { codex: 'unlisted' }, defaultEfforts: { codex: 'persistent' } }), ['unlisted', 'xhigh'], 'persistent only where it is known');
+  assert.deepEqual(pick('claude', undefined, { defaultModels: {}, defaultEfforts: { claude: 'persistent' } }), [null, 'max'], 'unknown harness models never receive persistent');
+  assert.deepEqual(pick('codex', { ...codex, currentModel: 'long', currentEffort: 'persistent' }, none), ['long', 'persistent'], 'follows Codex CLI persistent config');
   assert.deepEqual(resolveModelChoice('claude', undefined, none), { model: null, effort: 'high', efforts: null });
 
   const cursor = status('cursor', {
@@ -4296,6 +4357,7 @@ test('the model and effort of a run come from the run, the Point, the settings, 
   assert.deepEqual(effortForAll('xhigh', [codex, cursor, agy, status('dsh', {
     currentModel: 'deep', modelEfforts: { deep: ['off', 'low', 'high', 'max'] },
   })], none), { agy: 'xhigh', claude: 'xhigh', codex: 'high', dsh: 'high' });
+  assert.equal(effortForAll('max', [codex], { defaultModels: { codex: 'long' } }).codex, 'max', 'bulk max never jumps to persistent');
 });
 
 test('effort settings are kept per harness and set all at once', async t => {
@@ -4313,8 +4375,11 @@ test('effort settings are kept per harness and set all at once', async t => {
     { claude: 'medium', codex: 'max', cursor: 'medium', dsh: 'medium' }, 'a cleared harness does not fall back to the last level for all');
   assert.deepEqual((await patch({ defaultEffort: 'xhigh', defaultEfforts: { dsh: 'off' } })).defaultEfforts,
     { agy: 'xhigh', claude: 'xhigh', codex: 'xhigh', cursor: 'xhigh', dsh: 'off' }, 'one named in the same request wins');
+  assert.deepEqual((await patch({ defaultEfforts: { codex: 'persistent' } })).defaultEfforts,
+    { agy: 'xhigh', claude: 'xhigh', codex: 'persistent', cursor: 'xhigh', dsh: 'off' });
   const before = store.getSettings();
   await patch({ defaultEffort: 'off' }, 400);
+  await patch({ defaultEffort: 'persistent' }, 400);
   for (const defaultEfforts of [[], 'low', { codex: 'huge' }, { unknown: 'low' }]) await patch({ defaultHarness: 'agy', defaultEfforts }, 400);
   assert.throws(() => store.updateSettings({ defaultHarness: 'agy', defaultEfforts: { codex: 'huge' as 'low' } }));
   assert.deepEqual(store.getSettings(), before);
@@ -5130,6 +5195,178 @@ test('selectGlobalInboxPoints keeps recent unarchived completion frontiers and o
   assert.equal(isRecentDone(iso(120 + 1), now, RECENT_DONE_WINDOW_MS), false);
 });
 
+test('malformed request URL returns HTTP 400 on raw socket without crashing the server', async t => {
+  const { handle } = apiFixture(t);
+  const server = createServer(handle).listen(0, '127.0.0.1');
+  t.after(() => server.close());
+  await once(server, 'listening');
+  const port = (server.address() as { port: number }).port;
+
+  const rawResponse = await new Promise<string>((resolve, reject) => {
+    let data = '';
+    const socket = createConnection({ host: '127.0.0.1', port }, () => {
+      socket.write(`GET //[::1 HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n`);
+    });
+    socket.setEncoding('utf8');
+    socket.on('data', chunk => { data += chunk; });
+    socket.on('end', () => resolve(data));
+    socket.on('error', reject);
+  });
+  assert.match(rawResponse, /^HTTP\/1\.1 400 /);
+  assert.match(rawResponse, /Invalid request URL/);
+
+  const health = await fetch(`http://127.0.0.1:${port}/api/health`);
+  assert.equal(health.status, 200);
+  assert.equal((await health.json() as { ok: boolean }).ok, true);
+});
+
+test('centralized model ID validation rejects invalid models across all 6 API endpoints while allowing valid IDs', async t => {
+  const { store, goalId, task, request } = apiFixture(t);
+  const point = store.createPoint({ goalId, taskId: task.id, title: 'Base', prompt: 'Do work' }).point;
+  const badModels = ['--marker-flag', '-m', '   ', '', 'gpt\0-5', 'gpt\n5', 'gpt\r5'];
+
+  for (const bad of badModels) {
+    await request('PATCH', 'settings', { defaultModels: { codex: bad } }, 400);
+    await request('POST', `goals/${goalId}/points`, { taskId: task.id, title: 'P', prompt: 'x', model: bad }, 400);
+    await request('PATCH', `points/${point.id}`, { model: bad }, 400);
+    await request('POST', `points/${point.id}/fork`, { model: bad }, 400);
+    await request('POST', `goals/${goalId}/preview-patch`, {
+      ops: [{ type: 'add_point', taskId: task.id, title: 'Patch', prompt: 'x', model: bad }],
+    }, 400);
+    await request('POST', `goals/${goalId}/apply-patch`, {
+      ops: [{ type: 'add_point', taskId: task.id, title: 'Patch', prompt: 'x', model: bad }],
+    }, 400);
+    await request('POST', `points/${point.id}/run`, { model: bad }, 400);
+  }
+
+  // Valid hyphenated model IDs are trimmed and accepted, and null clears Point.model.
+  await request('PATCH', 'settings', { defaultModels: { codex: '  gpt-5  ', claude: 'claude-sonnet-4-5' } }, 200);
+  const created = await request('POST', `goals/${goalId}/points`, {
+    taskId: task.id, title: 'Valid Model', prompt: 'x', model: '  claude-sonnet-4-5  ',
+  }, 201) as { point: Point };
+  assert.equal(created.point.model, 'claude-sonnet-4-5');
+  const cleared = await request('PATCH', `points/${created.point.id}`, { model: null }, 200) as { point: Point };
+  assert.equal(cleared.point.model, null);
+});
+
+test('GET /api/goals/:id/graph omits compiledPrompt and GET /api/runs/:runId returns full run detail', async t => {
+  const { store, goalId, point, request } = apiFixture(t);
+  const p = point('Prompt check');
+  const fullPrompt = 'FULL COMPILED PROMPT BODY ' + 'x'.repeat(2048);
+  const created = store.createRun({
+    goalId, pointId: p.id, harness: 'codex', model: 'default', mode: 'fresh',
+    sessionStrategy: 'fresh', eventsPath: join(store.runsDir, 'r1.jsonl'), compiledPrompt: fullPrompt,
+  });
+
+  const graph = await request('GET', `goals/${goalId}/graph`);
+  const summary = graph.runsByPoint[p.id]?.[0];
+  assert.ok(summary);
+  assert.equal(summary.id, created.id);
+  assert.equal('compiledPrompt' in summary, false);
+
+  const detail = await request('GET', `runs/${created.id}`);
+  assert.equal(detail.run.id, created.id);
+  assert.equal(detail.run.compiledPrompt, fullPrompt);
+
+  await request('GET', 'runs/r_missing', {}, 404);
+});
+
+test('GET /api/inbox summarizes actionable and recent frontier items across unarchived goals in one read', async t => {
+  const { store, goalId, task, point, request } = apiFixture(t);
+  const now = Date.now();
+  const iso = (minutesAgo: number) => new Date(now - minutesAgo * 60_000).toISOString();
+
+  // Goal 1 (unarchived): active gate with upstream + downstream, future gate, failed point, superseded done, recent frontier done.
+  const upstream = point('Upstream done');
+  store.updatePoint(upstream.id, {
+    status: 'done',
+    conclusion: { summary: 'Done upstream', artifacts: [], highlights: [], updatedAt: iso(20), source: 'agent_commit' },
+  });
+  const dueGate = store.createPoint({
+    goalId, taskId: task.id, title: 'Due gate', prompt: 'Decide', harness: 'codex', dependsOn: [upstream.id],
+  }).point;
+  store.updatePoint(dueGate.id, {
+    status: 'needs_human',
+    pendingQuestion: { question: 'Approve?', options: ['Yes', 'No'], askedAt: iso(10) },
+  });
+  const downstream = store.createPoint({
+    goalId, taskId: task.id, title: 'After gate', prompt: 'Ship', harness: 'codex', dependsOn: [dueGate.id],
+  }).point;
+  const futureGate = store.createPoint({
+    goalId, taskId: task.id, title: 'Future gate', prompt: 'Later', harness: 'codex', dependsOn: [downstream.id],
+  }).point;
+  store.updatePoint(futureGate.id, {
+    status: 'needs_human',
+    pendingQuestion: { question: 'Later?', options: ['Ok'], askedAt: iso(9) },
+  });
+
+  const failedPoint = point('Failed task');
+  const failedRun = store.createRun({
+    goalId, pointId: failedPoint.id, harness: 'codex', model: 'default', mode: 'fresh',
+    eventsPath: join(store.runsDir, 'failed.jsonl'), compiledPrompt: 'HUGE PROMPT '.repeat(200),
+  });
+  store.updateRun(failedRun.id, { status: 'failed', error: 'Boom line 1\nline 2', endedAt: iso(5) });
+  store.updatePointRuntime(failedPoint.id, { status: 'failed', lastRunId: failedRun.id });
+
+  const frontierDone = point('Recent frontier');
+  store.updatePoint(frontierDone.id, {
+    status: 'done',
+    conclusion: { summary: 'Fresh summary', artifacts: [], highlights: [], updatedAt: iso(4), source: 'agent_commit' },
+  });
+
+  const oldDone = point('Old done');
+  store.updatePoint(oldDone.id, {
+    status: 'done',
+    conclusion: { summary: 'Old summary', artifacts: [], highlights: [], updatedAt: iso(180), source: 'agent_commit' },
+  });
+
+  // Goal 2 (archived): must be excluded from GET /api/inbox.
+  const archivedGoal = store.createGoal({ title: 'Archived goal', cwd: store.dataDir });
+  const archivedTask = store.createTask({ goalId: archivedGoal.id, title: 'Main' });
+  const archivedFailed = store.createPoint({
+    goalId: archivedGoal.id, taskId: archivedTask.id, title: 'Archived failed', prompt: 'p', harness: 'codex',
+  }).point;
+  store.updatePoint(archivedFailed.id, { status: 'failed' });
+  store.updateGoal(archivedGoal.id, { archived: true });
+
+  // Goal 3 (unarchived): single recent done point.
+  const secondGoal = store.createGoal({ title: 'Second active goal', cwd: store.dataDir });
+  const secondTask = store.createTask({ goalId: secondGoal.id, title: 'Main' });
+  const secondDone = store.createPoint({
+    goalId: secondGoal.id, taskId: secondTask.id, title: 'Second done', prompt: 'p', harness: 'codex',
+  }).point;
+  store.updatePoint(secondDone.id, {
+    status: 'done',
+    conclusion: { summary: 'Done in goal 2', artifacts: [], highlights: [], updatedAt: iso(2), source: 'agent_commit' },
+  });
+
+  const inbox = await request('GET', 'inbox');
+  const goalIds = inbox.goals.map((g: { goal: { id: string } }) => g.goal.id);
+  assert.equal(goalIds.includes(archivedGoal.id), false);
+  assert.equal(goalIds.includes(goalId), true);
+  assert.equal(goalIds.includes(secondGoal.id), true);
+
+  const g1 = inbox.goals.find((g: { goal: { id: string } }) => g.goal.id === goalId);
+  assert.deepEqual(
+    g1.items.map((item: { point: { status: string; title: string } }) => `${item.point.status}:${item.point.title}`),
+    ['needs_human:Due gate', 'failed:Failed task', 'done:Recent frontier'],
+  );
+  const gateItem = g1.items[0];
+  assert.ok(gateItem.point.questionId);
+  assert.deepEqual(gateItem.inputs.map((p: { id: string }) => p.id), [upstream.id]);
+  assert.equal(gateItem.downstreamCount, 2); // downstream + futureGate
+
+  const failedItem = g1.items[1];
+  assert.equal(failedItem.latestRun?.error, 'Boom line 1\nline 2');
+  assert.equal('compiledPrompt' in failedItem.latestRun, false);
+
+  const g2 = inbox.goals.find((g: { goal: { id: string } }) => g.goal.id === secondGoal.id);
+  assert.deepEqual(
+    g2.items.map((item: { point: { status: string; title: string } }) => `${item.point.status}:${item.point.title}`),
+    ['done:Second done'],
+  );
+});
+
 test('GET /api/native-sessions matches nativeSessionPoints across points, historical runs, path-derived cursor/dsh IDs, deduplication, and archived goals', async t => {
   const { store, goal: activeGoal, task: activeTask, request, runner } = apiFixture(t);
 
@@ -5274,4 +5511,3 @@ test('GET /api/native-sessions matches nativeSessionPoints across points, histor
   assert.deepEqual(byKey.get('codex:never-imported')!.importedGoalIds, []);
   assert.deepEqual(byKey.get('codex:never-imported')!.importedGoalTitles, []);
 });
-

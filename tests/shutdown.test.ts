@@ -19,6 +19,7 @@ const root = join(import.meta.dirname, '..');
 //   stubborn     leader and child ignore SIGTERM and keep the stdout pipe open
 //   orphan-child leader exits on SIGTERM; the child ignores it and holds no pipe
 //   own-group    like the real CLIs: the child has its own process group and the leader stops it on SIGTERM
+//   escaped      like stubborn, but the child has its own session, so killing the leader's group leaves it with the pipe
 //   finishes     leader completes normally right away; the child ignores SIGTERM and holds no pipe
 //   probe-hangs  the startup `--version` probe never answers and leaves an empty file named probe.<pid>
 // Each worker writes its own <pointId>.leader.pid / .child.pid.
@@ -34,8 +35,8 @@ if (process.argv[2] !== 'exec') process.exit(0);
 const childIgnores = mode !== 'graceful';
 const child = spawn(process.execPath, ['-e',
   'process.on("SIGTERM", () => { if (!' + childIgnores + ') process.exit(0); }); setInterval(() => {}, 1000);'],
-  { detached: mode === 'own-group', stdio: mode === 'stubborn' ? ['ignore', 'inherit', 'ignore'] : 'ignore' });
-if (mode === 'stubborn') process.on('SIGTERM', () => {});
+  { detached: mode === 'own-group' || mode === 'escaped', stdio: mode === 'stubborn' || mode === 'escaped' ? ['ignore', 'inherit', 'ignore'] : 'ignore' });
+if (mode === 'stubborn' || mode === 'escaped') process.on('SIGTERM', () => {});
 if (mode === 'own-group') process.on('SIGTERM', () => setTimeout(() => { process.kill(child.pid, 'SIGKILL'); process.exit(0); }, 300));
 const tag = dir + '/' + process.env.TRIFOLD_POINT_ID;
 fs.writeFileSync(tag + '.child.pid', String(child.pid));
@@ -163,6 +164,22 @@ test('SIGINT kills workers that ignore SIGTERM after the grace period, including
   await gone(leader);
   await gone(child);
   assert.equal(s.inspect(s.pointIds[0]).runs[0].status, 'stopped');
+});
+
+test('a process in its own session that holds stdout does not push the shutdown to its forced exit', { timeout: 30000 }, async t => {
+  const s = await realServer(t, 'escaped', ['server/src/index.ts']);
+  await s.run(s.pointIds[0]);
+  await until(() => s.started(s.pointIds[0]), 'stub worker');
+  const [leader] = s.pids(s.pointIds[0]);
+  // The slowest case: the leader ignores SIGTERM, so the wait for the pipes starts only after its SIGKILL.
+  s.server.kill('SIGTERM');
+  // Code 1 is the forced exit after ten seconds, which leaves the run unfinished.
+  assert.deepEqual(await s.exited, { code: 0, signal: null }, s.log());
+  await gone(leader);
+  const { point, runs } = s.inspect(s.pointIds[0]);
+  assert.equal(runs[0].status, 'stopped');
+  assert.equal(point.status, 'pending');
+  assert.equal(point.activeRunId, null);
 });
 
 test('a tool child that ignores SIGTERM and holds no pipe does not survive its leader', { timeout: 30000 }, async t => {
