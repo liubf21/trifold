@@ -149,6 +149,17 @@ export function hasNativeCompactionBefore(
   return inspectNativeAnchor(harness, lines, anchorId, false).compacted;
 }
 
+/** AGY CLI rejects `session/fork` for conversations that have invoked subagents (resume still works). */
+export function hasAgySubagentInvocation(lines: Iterable<string>): boolean {
+  for (const line of lines) {
+    if (!line.includes('invoke_subagent')) continue;
+    const row = decode(line);
+    if (!Array.isArray(row.tool_calls)) continue;
+    if (row.tool_calls.some(tc => string(object(tc).name) === 'invoke_subagent')) return true;
+  }
+  return false;
+}
+
 // Tolerant decoding is useful for displaying damaged transcripts, but cannot
 // establish that an inherited prefix contains no compaction or later query.
 function* checkedRows(lines: Iterable<string>) {

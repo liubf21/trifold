@@ -59,6 +59,7 @@ const explanations = new Map([
   ['目标远端 SSH 配置已变更', 'SSH workspace changed'],
   ['任务描述已变更', 'Task description changed'],
   ['无法验证 DSH 原生会话的压缩状态', 'Could not verify DSH session compaction'],
+  ['AGY 原生会话曾调用过子 Agent，不支持分叉继承', 'This AGY session invoked subagents and does not support forks'],
   ['尝试从上游历史锚点分叉（隔离后续回合）', 'Try to fork from an earlier upstream turn, excluding later turns.'],
   ['本节点的历史锚点不是可验证的会话末端，无法原地续跑', 'This point’s anchor is not a verified session tail, so it cannot resume in place'],
   ['尝试通过分叉继承上下文（不改变上游会话）', 'Try to inherit context in a fork without changing the upstream session.'],

@@ -20,7 +20,7 @@ import type {
 import { standingDecisions } from '../../../shared/human-gate.ts';
 import { formatSshExample } from '../harnesses/ssh.ts';
 import { dshSessionCompacted } from '../harnesses/native-sessions.ts';
-import { inspectNativeAnchor } from '../harnesses/parsers.ts';
+import { hasAgySubagentInvocation, inspectNativeAnchor } from '../harnesses/parsers.ts';
 import { nativeSessionCompacted, nativeSessionLines } from './events.ts';
 import { GOAL_CWD_CHANGED, GOAL_DESCRIPTION_CHANGED, GOAL_REMOTE_CHANGED, TASK_DESCRIPTION_CHANGED } from './graph.ts';
 
@@ -120,6 +120,15 @@ function autoInheritanceBlock(source: Point): InheritanceBlock | null {
     return compactionBlock(source, compacted);
   } catch (error) {
     return compactionBlock(source, null, error instanceof Error ? error.message : String(error));
+  }
+}
+
+function agySessionHasSubagents(source: Point): boolean {
+  if (source.harness !== 'agy') return false;
+  try {
+    return hasAgySubagentInvocation(nativeSessionLines(source));
+  } catch {
+    return false;
   }
 }
 
@@ -450,6 +459,10 @@ export function planPointContext(args: {
       } else if (!inheritNativeAnchorId && (inheritStrategy === 'append' || (inheritStrategy === 'auto' && singleLine))) {
         sessionStrategy = 'append_upstream';
         inheritBase = chosen;
+      } else if (harness === 'agy' && agySessionHasSubagents(chosen)) {
+        inheritNativeAnchorId = null;
+        fallbackReason = 'AGY 原生会话曾调用过子 Agent，不支持分叉继承';
+        freshReason = 'fork_unsupported';
       } else if (
         harness === 'codex' || harness === 'claude' ||
         (harness === 'agy' && (Boolean(inheritNativeAnchorId) || inheritStrategy === 'fork' || args.agyForkSupported !== false))
@@ -457,6 +470,7 @@ export function planPointContext(args: {
         sessionStrategy = 'fork_upstream';
         inheritBase = chosen;
       } else {
+        inheritNativeAnchorId = null;
         fallbackReason = `${harness.toUpperCase()} 不支持分叉继承`;
         freshReason = 'fork_unsupported';
       }

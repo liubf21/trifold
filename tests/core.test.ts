@@ -24,7 +24,7 @@ import { ensureStarterGoal } from '../server/src/api/seed.ts';
 import { HarnessRunner, nativeSessionKey, nativeSessionPoints } from '../server/src/harnesses/runner.ts';
 import { extractNativeSessionDigest, readDshSession } from '../server/src/harnesses/native-sessions.ts';
 import {
-  hasClaudeMainThreadMessage, hasNativeCompactionBefore, parseClaudeStreamLine, parseNativeSessionTurns,
+  hasAgySubagentInvocation, hasClaudeMainThreadMessage, hasNativeCompactionBefore, parseClaudeStreamLine, parseNativeSessionTurns,
   parseNativeTranscript, readCodexLastCompletedTurnId, splitNativeTranscriptIntoTurns,
 } from '../server/src/harnesses/parsers.ts';
 import { listSshHosts } from '../server/src/harnesses/ssh.ts';
@@ -5542,4 +5542,87 @@ test('GET /api/native-sessions matches nativeSessionPoints across points, histor
   assert.equal(byKey.get('codex:never-imported')!.alreadyImported, false);
   assert.deepEqual(byKey.get('codex:never-imported')!.importedGoalIds, []);
   assert.deepEqual(byKey.get('codex:never-imported')!.importedGoalTitles, []);
+});
+
+test('AGY sessions that invoked subagents keep append/resume but degrade forks cleanly to fresh', t => {
+  const { store, goal, task } = fixture(t);
+  const subagentTranscript = join(store.dataDir, 'agy-subagent.jsonl');
+  const proseTranscript = join(store.dataDir, 'agy-prose.jsonl');
+  const lines = [
+    JSON.stringify({ step_index: 0, type: 'USER_INPUT', status: 'DONE', content: 'Investigate' }),
+    JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'invoke_subagent', args: {} }] }),
+    JSON.stringify({ step_index: 2, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Turn 1 complete' }),
+    JSON.stringify({ step_index: 3, type: 'USER_INPUT', status: 'DONE', content: 'Follow up' }),
+    JSON.stringify({ step_index: 4, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Turn 2 complete' }),
+  ];
+  writeFileSync(subagentTranscript, lines.join('\n') + '\n');
+  writeFileSync(proseTranscript, [
+    JSON.stringify({ step_index: 0, type: 'USER_INPUT', status: 'DONE', content: 'Explain invoke_subagent behavior' }),
+    JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'invoke_subagent spawns a child agent' }),
+  ].join('\n') + '\n');
+
+  assert.equal(hasAgySubagentInvocation(lines), true);
+  assert.equal(hasAgySubagentInvocation(fs.readFileSync(proseTranscript, 'utf8').split('\n')), false);
+
+  const pA = store.createPoint({ goalId: goal.id, taskId: task.id, harness: 'agy', title: 'A', prompt: 'Investigate' }).point;
+  store.updatePointRuntime(pA.id, {
+    status: 'done', nativeSessionId: 'agy-sub-1', nativeAnchorId: 'step-2', nativeSessionPath: subagentTranscript, sessionVersion: 1,
+  });
+  const pB = store.createPoint({
+    goalId: goal.id, taskId: task.id, harness: 'agy', title: 'B', prompt: 'Follow up', dependsOn: [pA.id],
+  }).point;
+  store.updatePointRuntime(pB.id, {
+    status: 'done', nativeSessionId: 'agy-sub-1', nativeAnchorId: 'step-4', nativeSessionPath: subagentTranscript, sessionVersion: 1,
+  });
+  const pC = store.createPoint({
+    goalId: goal.id, taskId: task.id, harness: 'agy', title: 'C', prompt: 'Single downstream', dependsOn: [pB.id],
+  }).point;
+
+  const planFor = (point: Point, mode: 'auto' | 'resume' = 'auto') => planPointContext({
+    goal, task, point, allPoints: store.listPoints(goal.id), edges: store.listEdges(goal.id),
+    previousRuns: [], apiUrl: 'http://127.0.0.1:4319', cliPath: 'trifold',
+    mode, agyForkSupported: true, agyAnchorForkSupported: true,
+  });
+
+  // Single-line downstream at tail still uses append_upstream (session/resume works even with subagents).
+  const appendPlan = planFor(store.getPoint(pC.id)!);
+  assert.equal(appendPlan.sessionStrategy, 'append_upstream');
+  assert.equal(appendPlan.inheritFromPointId, pB.id);
+
+  // Self-resume at tail still works.
+  const resumePlan = planFor(store.getPoint(pB.id)!, 'resume');
+  assert.equal(resumePlan.sessionStrategy, 'resume_self');
+
+  // Fan-out from pB (tip fork) degrades cleanly to fresh instead of crashing AGY session/fork.
+  const pD = store.createPoint({
+    goalId: goal.id, taskId: task.id, harness: 'agy', title: 'D', prompt: 'Parallel branch', dependsOn: [pB.id],
+  }).point;
+  const fanoutPlan = planFor(store.getPoint(pD.id)!);
+  assert.equal(fanoutPlan.sessionStrategy, 'fresh');
+  assert.equal(fanoutPlan.freshReason, 'fork_unsupported');
+  assert.equal(fanoutPlan.inheritNativeAnchorId, null);
+  assert.match(fanoutPlan.fallbackReason ?? '', /子 Agent/);
+
+  // Mid-session anchor fork from pA (non-tail) also degrades cleanly with inheritNativeAnchorId cleared.
+  const pE = store.createPoint({
+    goalId: goal.id, taskId: task.id, harness: 'agy', title: 'E', prompt: 'Branch from A', dependsOn: [pA.id],
+  }).point;
+  const anchorPlan = planFor(store.getPoint(pE.id)!);
+  assert.equal(anchorPlan.sessionStrategy, 'fresh');
+  assert.equal(anchorPlan.freshReason, 'fork_unsupported');
+  assert.equal(anchorPlan.inheritNativeAnchorId, null);
+  assert.match(anchorPlan.fallbackReason ?? '', /子 Agent/);
+
+  // Prose mentioning "invoke_subagent" without a real tool call still allows fork_upstream.
+  const pProse = store.createPoint({ goalId: goal.id, taskId: task.id, harness: 'agy', title: 'Prose', prompt: 'Explain' }).point;
+  store.updatePointRuntime(pProse.id, {
+    status: 'done', nativeSessionId: 'agy-prose-1', nativeAnchorId: 'step-1', nativeSessionPath: proseTranscript, sessionVersion: 1,
+  });
+  store.createPoint({ goalId: goal.id, taskId: task.id, harness: 'agy', title: 'P1', prompt: 'Branch 1', dependsOn: [pProse.id] });
+  const pProse2 = store.createPoint({
+    goalId: goal.id, taskId: task.id, harness: 'agy', title: 'P2', prompt: 'Branch 2', dependsOn: [pProse.id],
+  }).point;
+  const proseForkPlan = planFor(store.getPoint(pProse2.id)!);
+  assert.equal(proseForkPlan.sessionStrategy, 'fork_upstream');
+  assert.equal(proseForkPlan.inheritFromPointId, pProse.id);
 });
