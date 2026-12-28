@@ -1,11 +1,16 @@
 // Which MCP servers and connectors a worker carries, chosen per harness.
 //
 // The contract these tests fix:
-//   settings.mcpSelection     { claude?, codex? }, each 'all', 'none' or a list of service ids. Missing means 'all'.
+//   settings.mcpSelection     { claude?, codex?, dsh? }, each 'all', 'none' or a list of service ids. Missing means 'all'.
 //   run.mcpSelection          what the run was started with. A run that has none recorded counts as 'all'.
-//   GET /api/mcp-servers?harness=<claude|codex>[&refresh=true]
+//   GET /api/mcp-servers?harness=<claude|codex|dsh>[&refresh=true]
 //                             { servers: [{ id, name, type, connected }], checkedAt, error? }
 //                             type: 'server' | 'plugin' | 'connector'. Without refresh it never runs the CLI.
+//                             connected: false means "not connected" for Claude Code, which can still be chosen. For Codex
+//                             and DSH it means turned off in the CLI, which no choice turns on.
+//                             checkedAt without servers or an error means that nothing is configured.
+//   MCP_HARNESSES, isMcpHarness()   in shared/types.ts: who can choose. AGY and Cursor cannot, so they are read-only: they
+//                             start what their own configuration says, and every way to choose for them is refused.
 //   GET /api/points/:id/context
 //                             also mcpSelection (what the run would use) and mcpSelectionChanged (true when a kept
 //                             session makes that differ from the settings)
@@ -15,7 +20,10 @@
 //   A Claude Code launch reads the stored rules and never lists the servers, because listing connects to all of them.
 //   The CLI versions in connections() are the lowest that may launch with a choice. Later ones may too.
 //
-// mcp-stub.cjs stands in for both CLIs and really starts a harmless process per MCP server, so most tests check what
+//   A DSH launch adds `- id: "<row id>"` with `disabled: true` to its one patch file for each service left out. It prints
+//   the profile without and with that same file, and starts only if nothing else changed. It refuses what it cannot tell.
+//
+// mcp-stub.cjs stands in for the CLIs and really starts a harmless process per MCP server, so most tests check what
 // ran, not which arguments were passed.
 import './clean-env.ts';
 import assert from 'node:assert/strict';
@@ -24,13 +32,15 @@ import { once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
 import type { Run } from '../shared/types.ts';
+import * as shared from '../shared/types.ts';
 import { createRequestHandler } from '../server/src/api/router.ts';
 import { TrifoldEventBus } from '../server/src/core/events.ts';
 import { TrifoldStore } from '../server/src/core/store.ts';
+import { killProbesNow } from '../server/src/harnesses/detect.ts';
 import { HarnessRunner } from '../server/src/harnesses/runner.ts';
 
 const cliPath = join(import.meta.dirname, '../bin/trifold.mjs');
@@ -39,7 +49,8 @@ const SECRET = 'SECRET-ADDRESS';
 const ARGUMENT = 'PRIVATE-ARGUMENT';
 const RATE_LIMIT = 'exceeded retry limit, last status: 429 Too Many Requests';
 
-type Harness = 'claude' | 'codex';
+type Harness = 'claude' | 'codex' | 'dsh';
+type AnyHarness = Harness | 'agy' | 'cursor';
 type Service = { id: string; name: string; type: 'server' | 'plugin' | 'connector'; connected: boolean };
 type Catalog = { servers: Service[]; checkedAt: string | null; error?: string };
 type Selection = 'all' | 'none' | string[];
@@ -47,16 +58,55 @@ type Stub = {
   version: string; ignoreFlags?: boolean; listError?: string;
   servers: { name: string; source?: string; url?: string; command?: string[]; plugin?: string; enabled?: boolean; needsAuth?: boolean;
     status?: 'pending' | 'failed' | 'disabled' }[];
-  apps: { id: string; name: string; isAccessible: boolean }[];
+  apps: { id: string; name: string; isAccessible: boolean; isEnabled?: boolean }[];
+  /** Codex answers with its whole app store. See appStore() in the stub. */
+  list?: { apps?: number; bytes?: number; pages?: number; updates?: number; ignoresOptOut?: boolean; problem?: 'endless' | 'broken' | 'exits' };
 };
+/** One entry of a DSH profile. `{ js }` is an expression that only DSH evaluates. */
+type Row = { id?: string; name: string; disabled?: boolean | { js: string }; group?: boolean; config?: unknown };
+type DshStub = {
+  version: string; rows: Row[]; ignoreFlags?: boolean; listError?: string;
+  /** Rows that appear between the two times the profile is printed. */
+  added?: Row[];
+  silentDump?: 'plain' | 'patched';
+};
+type State = Record<'claude' | 'codex', Stub> & { dsh: DshStub } & Record<'agy' | 'cursor', { version: string; servers: { name: string }[] }>;
 const HARNESSES = ['claude', 'codex'] as const;
 const MODES = ['workspace-write', 'full-access'] as const;
 
 const local = (name: string) => ['node', name + '.js', '--profile', ARGUMENT];
 const remote = (name: string) => `https://${name}.example.com/mcp?key=${SECRET}`;
 
+const MCP_CLIENT = '@deepseek-ai/dsh-mcp-client', INCLUDE = '@deepseek-ai/cordis-plugin-include';
+const dshServer = (name: string, more: Partial<Row> = {}): Row => ({
+  id: 'row-' + name, name: MCP_CLIENT, ...more,
+  config: { serverName: 'example-' + name, transport: 'stdio', command: 'node', args: [name + '.js', '--key', SECRET], env: { TOKEN: SECRET } },
+});
+const group = (id: string, config: Row[], more: Partial<Row> = {}): Row => ({ id, name: '@deepseek-ai/cordis-plugin-group', ...more, group: true, config });
+
 /** What the user has connected. The names overlap on purpose. */
-const connections = (): Record<Harness, Stub> => ({
+const connections = (): State => ({
+  dsh: {
+    version: '0.3.0-rc.2',
+    rows: [
+      { id: 'mcp-resources', name: '@deepseek-ai/dsh-mcp-resources' },
+      // Expressions and text of rows that have nothing to do with MCP must not get in the way.
+      { id: 'plugin-manager', name: '@deepseek-ai/dsh-plugin-manager', disabled: { js: '"!ctx.get(\'profileContext\')"' } },
+      { id: 'plan-mode', name: '@deepseek-ai/dsh-plan-mode', config: { section:
+        `Text, not rows:\n\n- id: row-fake\n  name: '${MCP_CLIENT}'\n  config:\n    serverName: example-fake\n- id: row-text\n  name: '${INCLUDE}'` } },
+      { id: 'agent-default-model', name: '@deepseek-ai/dsh-agent-default-model', config: { provider: 'deepseek-x', model: 'model-a' } },
+      dshServer('docs'),
+      dshServer('mail'),
+      // The user turned these off. Trifold never turns them on.
+      dshServer('off', { disabled: true }),
+      group('resting', [dshServer('resting')], { disabled: true }),
+      group('tools', [dshServer('web'), group('inner', [dshServer('notes')])]),
+      { id: 'old-include', name: INCLUDE, disabled: true, config: { path: './old.yml' } },
+      { id: 'headless-runner', name: '@deepseek-ai/dsh-headless', config: { task: { js: 'ctx.headlessStartup.task' } } },
+    ],
+  },
+  agy: { version: '1.6.4', servers: [{ name: 'example-docs' }, { name: 'example-plugin' }] },
+  cursor: { version: '2026.12.14-abcdef0', servers: [{ name: 'example-docs' }, { name: 'example-mail' }] },
   claude: {
     version: '2.1.358 (Claude Code)', apps: [],
     servers: [
@@ -97,6 +147,7 @@ const services: Record<Harness, [Service['type'], string][]> = {
     ['server', 'example-docs'], ['server', 'example-mail'], ['plugin', 'example-plugin'], ['plugin', 'example-other'],
     ['connector', 'app:app_docs'], ['connector', 'app:app_mail'],
   ],
+  dsh: [['server', 'example-docs'], ['server', 'example-mail'], ['server', 'example-web'], ['server', 'example-notes']],
 };
 const everything = (harness: Harness) => services[harness].map(([, name]) => name).sort();
 const PROJECT = 'example-project';
@@ -107,11 +158,11 @@ function setEnv(t: TestContext, values: Record<string, string>) {
   t.after(() => { for (const [key, value] of before) if (value === undefined) delete process.env[key]; else process.env[key] = value; });
 }
 
-async function fixture(t: TestContext, change: (state: Record<Harness, Stub>) => void = () => {}) {
+async function fixture(t: TestContext, change: (state: State) => void = () => {}) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'trifold-mcp-')));
   const home = join(dir, 'home'), work = join(dir, 'work'), data = join(dir, 'data');
   for (const path of [join(home, '.codex'), join(home, '.claude'), work]) mkdirSync(path, { recursive: true });
-  for (const cli of HARNESSES) {
+  for (const cli of shared.HARNESSES) {
     writeFileSync(join(dir, cli), `#!/usr/bin/env node
 require(${JSON.stringify(join(import.meta.dirname, 'mcp-stub.cjs'))})(${JSON.stringify(cli)}, ${JSON.stringify(dir)})
   .catch(error => { console.error(error); process.exit(9); });
@@ -179,7 +230,7 @@ require(${JSON.stringify(join(import.meta.dirname, 'mcp-stub.cjs'))})(${JSON.str
 
   const goalId = store!.createGoal({ title: 'Goal', cwd: work }).id;
   const taskId = store!.createTask({ goalId, title: 'Task' }).id;
-  const create = (harness: Harness, ...dependsOn: string[]) =>
+  const create = (harness: AnyHarness, ...dependsOn: string[]) =>
     store.createPoint({ goalId, taskId, title: 'Point', prompt: 'Work', harness, dependsOn }).point.id;
 
   const http = async (path: string, body?: unknown) => {
@@ -216,7 +267,8 @@ require(${JSON.stringify(join(import.meta.dirname, 'mcp-stub.cjs'))})(${JSON.str
   /** The MCP servers that really started since forget(), also by a list command. A model check is not part of a worker. */
   const started = (...phases: string[]): string[] => [...new Set((rows('started.jsonl') as { name: string; phase: string }[])
     .filter(row => phases.length ? phases.includes(row.phase) : row.phase !== 'detect').map(row => row.name))].sort();
-  const calls = (...phases: string[]) => (rows('calls.jsonl') as { cli: Harness; phase: string; args: string[] }[])
+  type Call = { cli: AnyHarness; phase: string; args: string[]; patchFile?: string; patch?: string; cwd?: string; env?: Record<string, string> };
+  const calls = (...phases: string[]) => (rows('calls.jsonl') as Call[])
     .filter(row => phases.includes(row.phase));
   const forget = () => { for (const file of ['started.jsonl', 'calls.jsonl', 'worked']) rmSync(join(dir, file), { force: true }); };
   const finished = async (pointId: string, runId: string) => {
@@ -250,10 +302,12 @@ require(${JSON.stringify(join(import.meta.dirname, 'mcp-stub.cjs'))})(${JSON.str
   };
 }
 
+// Kept, so that waiting goes on while a test controls the time that Trifold sees.
+const realTimeout = setTimeout;
 const until = async (check: () => boolean, what: string) => {
   for (const deadline = Date.now() + 10_000; !check();) {
     if (Date.now() > deadline) throw new Error('Timed out waiting for ' + what);
-    await new Promise(resolve => setTimeout(resolve, 20));
+    await new Promise(resolve => realTimeout(resolve, 20));
   }
 };
 
@@ -283,7 +337,7 @@ test('MCP setting: a malformed choice is refused with a reason and changes nothi
     null, 'none', [], 1, { claude: 'some' }, { claude: null }, { claude: true }, { claude: {} }, { codex: [1] }, { codex: [''] },
     { codex: ['ok', null] }, { gemini: 'none' },
     // These have no way to choose. Accepting the setting would promise something no launch does.
-    { agy: 'none' }, { dsh: 'none' }, { cursor: 'none' },
+    { agy: 'none' }, { cursor: 'none' },
     // One bad harness refuses the whole change.
     { claude: 'all', codex: 'x' },
   ]) {
@@ -535,7 +589,7 @@ test('MCP launch: two connectors at one address never both reach the worker', as
 });
 
 /** Services of every type that appear after the last refresh. */
-const connectNew = ({ claude, codex }: Record<Harness, Stub>) => {
+const connectNew = ({ claude, codex }: State) => {
   claude.servers.push(
     { name: 'example-new', source: 'user', command: local('new') }, { name: 'example-new-web', source: 'user', url: remote('new-web') },
     { name: 'plugin:example:example-new', source: 'plugin', command: local('plugin-new') },
@@ -1104,4 +1158,598 @@ test('MCP rework: missing Claude init inventory cannot confirm a restricted laun
   const result = await run(create('claude'));
   assert.equal(result.status, 'failed');
   assert.match(result.error!, /MCP.*initialization/i);
+});
+
+// ---- 10. Who can choose, and what the settings panel is told
+
+/** The other CLIs are absent until a test asks for them. */
+function install(t: TestContext, dir: string, ...harnesses: AnyHarness[]) {
+  setEnv(t, Object.fromEntries(harnesses.map(harness => [`TRIFOLD_${harness.toUpperCase()}_BIN`, join(dir, harness)])));
+}
+async function dshFixture(t: TestContext, change?: (state: State) => void) {
+  const f = await fixture(t, change);
+  install(t, f.dir, 'dsh');
+  return f;
+}
+const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+const findRow = (state: State, id: string) => state.dsh.rows.find(row => row.id === id)!;
+
+test('MCP harnesses: Claude Code, Codex and DSH can choose. AGY and Cursor cannot', async t => {
+  const { MCP_HARNESSES, isMcpHarness } = shared as unknown as { MCP_HARNESSES?: readonly string[]; isMcpHarness?: (value: unknown) => boolean };
+  assert.deepEqual([...MCP_HARNESSES ?? []].sort(), ['claude', 'codex', 'dsh']);
+  assert.deepEqual([...shared.HARNESSES, 'x', null].filter(isMcpHarness!).sort(), ['claude', 'codex', 'dsh']);
+  const { http } = await fixture(t);
+  for (const harness of ['agy', 'cursor']) assert.equal((await http('/api/mcp-servers?harness=' + harness)).status, 400, harness);
+  // With isMcpHarness, this is all the panel needs to say that limited AGY workers cannot use MCP.
+  for (const permissionMode of MODES) {
+    await http('/api/settings', { permissionMode });
+    assert.equal((await http('/api/settings')).json.settings.permissionMode, permissionMode);
+  }
+});
+
+test('MCP setting: DSH keeps its own choice, also through the CLI', async t => {
+  const { dir, apiUrl, home, http, set, catalog, restart } = await dshFixture(t);
+  const stored = async () => (await http('/api/settings')).json.settings.mcpSelection;
+  await set({ claude: 'none', dsh: 'none' });
+  await set({ codex: ['some-id'] });
+  await restart();
+  assert.deepEqual(await stored(), { claude: 'none', dsh: 'none', codex: ['some-id'] });
+  await set({ dsh: [] });
+  assert.equal((await stored()).dsh, 'none', 'nothing chosen is none');
+  for (const bad of ['some', null, {}, [1]]) assert.equal((await http('/api/settings', { mcpSelection: { dsh: bad } })).status, 400);
+
+  const cli = (...args: string[]) => new Promise<{ code: number; stdout: string }>(resolve => execFile(process.execPath, [cliPath, ...args], {
+    env: { PATH: process.env.PATH, HOME: home, TRIFOLD_API_URL: apiUrl }, cwd: dir, timeout: 30_000,
+  }, (error, stdout) => resolve({ code: error ? Number(error.code) : 0, stdout })));
+  const [one, two] = (await catalog('dsh', true)).servers;
+  assert.equal((await cli('settings', '--mcp', 'dsh=' + one.id, '--mcp', 'dsh=' + two.id)).code, 0);
+  assert.deepEqual((await stored()).dsh, [one.id, two.id]);
+  const shown = (await cli('settings')).stdout.split('\n').find(line => /^\s*dsh:.*example-/.test(line));
+  assert.ok(shown?.includes(one.name) && shown.includes(two.name), 'the CLI names what DSH carries');
+  for (const harness of ['agy', 'cursor']) assert.equal((await cli('settings', '--mcp', harness + '=none')).code, 2, harness);
+  assert.match((await cli('--help')).stdout, /--mcp <[^>]*\bdsh\b[^>]*>/);
+});
+
+test('MCP inventory: DSH lists the services of its profile, in groups too, and which are off', async t => {
+  const { catalog, http, logged, published, calls, forget } = await dshFixture(t);
+  assert.deepEqual(await catalog('dsh'), { servers: [], checkedAt: null });
+  forget();
+  const { servers, checkedAt, error } = await catalog('dsh', true);
+  assert.equal(error, undefined);
+  assert.ok(Date.parse(checkedAt!) > 0);
+  const expected = [['docs', true], ['mail', true], ['notes', true], ['off', false], ['resting', false], ['web', true]] as const;
+  assert.deepEqual(servers.sort((a, b) => a.name.localeCompare(b.name)), expected.map(([name, connected]) =>
+    ({ id: 'server:example-' + name, name: 'example-' + name, type: 'server', connected })));
+  assert.deepEqual([calls('run'), calls('dump').length], [[], 1]);
+  assert.deepEqual((await catalog('dsh')).servers.length, 6, 'kept for the next time the panel opens');
+  const { text } = await http('/api/mcp-servers?harness=dsh');
+  assert.ok(![text, ...logged, ...published].join('\n').includes(SECRET));
+});
+
+test('MCP inventory: DSH without services is not a failed read', async t => {
+  const { catalog, connect } = await dshFixture(t, state => { state.dsh.rows = state.dsh.rows.filter(row => !row.group && row.name !== MCP_CLIENT); });
+  const none = await catalog('dsh', true);
+  assert.deepEqual([none.servers, none.error], [[], undefined]);
+  assert.ok(none.checkedAt);
+  for (const edit of [{ silentDump: 'plain' }, { silentDump: undefined, listError: 'broken ' + SECRET }] as const) {
+    connect(state => { Object.assign(state.dsh, edit); });
+    const failed = await catalog('dsh', true);
+    assert.ok(failed.error, JSON.stringify(edit));
+    assert.ok(!failed.error.includes(SECRET));
+    assert.equal(failed.checkedAt, none.checkedAt, 'the last good read stays');
+  }
+});
+
+test('MCP inventory: what is off in Codex, and what is not connected in Claude Code', async t => {
+  const { catalog } = await fixture(t, state => {
+    state.codex.apps[1].isEnabled = false;
+    state.claude.servers.find(s => s.name === 'claude.ai Example Mail')!.needsAuth = true;
+  });
+  const off = async (harness: Harness) => (await catalog(harness, true)).servers.filter(s => !s.connected).map(s => s.name).sort();
+  assert.deepEqual(await off('codex'), ['Example Mail', 'example-off']);
+  assert.deepEqual((await off('claude')).map(name => name.replace('claude.ai ', '')), ['Example Mail']);
+});
+
+// ---- 11. The whole app store of Codex
+
+/** About 10 MB, as a real account got it: 5000 apps, of which it can use two. */
+const STORE = { apps: 5000, bytes: 1900 };
+
+const codexNames = ['Example Mail', 'example-docs'];
+const connectors = (list: Catalog) => list.servers.filter(s => s.type === 'connector').map(s => s.name).sort();
+
+for (const [label, list] of [
+  ['a list of 10 MB', STORE],
+  ['a list of 10 MB that also comes as an update nobody asked for', { ...STORE, ignoresOptOut: true }],
+  ['one line of more than 16 MB', { ...STORE, bytes: 3500 }],
+  ['a list of 10 MB in three pages', { ...STORE, pages: 3, ignoresOptOut: true }],
+] as const) test(`MCP app store: Codex reads ${label}`, async t => {
+  const { catalog, connect, dir } = await fixture(t);
+  connect(state => { state.codex.list = list; });
+  const read = await catalog('codex', true);
+  assert.equal(read.error, undefined);
+  assert.deepEqual(connectors(read), codexNames);
+  assert.equal(read.servers.length, 7, 'only what the account can use');
+  await until(() => !alive(Number(readFileSync(join(dir, 'app-server.pid'), 'utf8'))), 'the CLI to end');
+});
+
+test('MCP app store: a slow answer has 180 seconds, the server list 45', async t => {
+  const { catalog, connect, dir } = await fixture(t);
+  await catalog('codex', true);
+  connect(state => { state.codex.list = STORE; });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const begin = async (gate: string, reached: string) => {
+    rmSync(join(dir, reached), { force: true });
+    writeFileSync(join(dir, gate), '');
+    let settled = false;
+    const reading = catalog('codex', true).finally(() => { settled = true; });
+    await until(() => existsSync(join(dir, reached)) || settled, reached);
+    return { reading, settled: () => settled };
+  };
+  const slow = await begin('hold-apps', 'half-sent');
+  t.mock.timers.tick(170_000);
+  await new Promise(resolve => realTimeout(resolve, 200));
+  assert.equal(slow.settled(), false, 'still waiting after 170 seconds');
+  rmSync(join(dir, 'hold-apps'));
+  const read = await slow.reading;
+  assert.deepEqual([read.error, connectors(read)], [undefined, codexNames]);
+
+  const stuck = await begin('hold-apps', 'half-sent');
+  t.mock.timers.tick(181_000);
+  const late = await stuck.reading;
+  assert.match(late.error!, /time(d )?-?out/i);
+  assert.deepEqual([late.servers, late.checkedAt], [read.servers, read.checkedAt]);
+  await until(() => !alive(Number(readFileSync(join(dir, 'app-server.pid'), 'utf8'))), 'the CLI to be stopped');
+  rmSync(join(dir, 'hold-apps'));
+
+  const servers = await begin('hold-list', 'listing');
+  t.mock.timers.tick(46_000);
+  assert.match((await servers.reading).error!, /MCP list.*time(d )?-?out/i);
+  rmSync(join(dir, 'hold-list'));
+});
+
+test('MCP app store: each failure says what went wrong, stops the CLI and keeps the last list', async t => {
+  const { catalog, connect, dir, logged } = await fixture(t);
+  const before = await catalog('codex', true);
+  const reasons: string[] = [];
+  for (const [label, list, reason] of [
+    ['no end of line', { problem: 'endless' }, /too (large|big|long)|size|limit/i],
+    // Lines that are skipped count too.
+    ['more than 64 MB in lines', { ...STORE, updates: 8, ignoresOptOut: true }, /too (large|big|long)|size|limit/i],
+    ['ends early', { ...STORE, problem: 'exits', ignoresOptOut: true }, /incomplete/i],
+    ['not JSON', { problem: 'broken' }, /./],
+  ] as const) {
+    connect(state => { state.codex.list = list; });
+    const begun = Date.now();
+    const failed = await catalog('codex', true);
+    assert.match(failed.error!, reason, label);
+    assert.doesNotMatch(failed.error!, /ERR_|SECRET/, label);
+    if (label !== 'not JSON') assert.doesNotMatch(failed.error!, /invalid response/i, label);
+    // The stub stays for 30 seconds after a broken line unless it is stopped.
+    assert.ok(Date.now() - begun < 15_000, label + ': stopped at once');
+    assert.deepEqual([failed.servers, failed.checkedAt], [before.servers, before.checkedAt], label);
+    await until(() => !alive(Number(readFileSync(join(dir, 'app-server.pid'), 'utf8'))), label + ': the CLI to be stopped');
+    reasons.push(failed.error!);
+  }
+  assert.equal(new Set(reasons.slice(1, 3)).size, 2, 'too large and incomplete are told apart');
+  assert.ok(!logged.join('\n').includes(SECRET));
+});
+
+test('MCP app store: Trifold leaves no CLI behind when it exits during a read', async t => {
+  const { catalog, connect, dir } = await fixture(t);
+  connect(state => { state.codex.list = { ...STORE, bytes: 100 }; });
+  writeFileSync(join(dir, 'hold-apps'), '');
+  const reading = catalog('codex', true);
+  await until(() => existsSync(join(dir, 'half-sent')), 'half of the answer');
+  const pid = Number(readFileSync(join(dir, 'app-server.pid'), 'utf8'));
+  killProbesNow();
+  assert.ok((await reading).error);
+  await until(() => !alive(pid), 'the CLI to be stopped');
+});
+
+// ---- 12. All, for the CLIs added since
+
+const policy = (mode: string) => `- id: session-log-deepseek
+  config:
+    enabled: false
+- id: permission
+  config:
+    defaultPreset: ${mode}
+    presets:
+      ${mode}:
+        sandbox: ${mode}
+        approval: never
+- id: sandbox-policy
+  config:
+    mode: ${mode}
+    workspaceRoot: !!js process.cwd()
+    additionalWritableRoots: []
+- id: agent-default-model
+  config:
+    provider: "deepseek-x"
+    model: "model-a"
+    reasoningEffort: "high"
+`;
+const dshMode = (permissionMode: string) => permissionMode === 'full-access' ? 'danger-full-access' : 'workspace-write';
+const AGY_LIMITS = '{"enableTerminalSandbox":true,"toolPermission":"proceed-in-sandbox","permissions":{"allow":["read_file(*)","read_url(*)",' +
+  ['graph', 'read-session', 'create-task', 'spawn-point', 'link', 'archive-task', 'restore-task', 'ask-human', 'commit']
+    .map(name => `"command(node \\"$TRIFOLD_CLI\\" ${name})"`).join(',') + ']}}';
+
+// Like the test of `all` above, these pass before the feature exists, and must go on passing.
+for (const permissionMode of MODES) test(`MCP launch: all leaves DSH as it is today with ${permissionMode}`, async t => {
+  const { home, http, create, done, calls, forget, runner, goalId } = await dshFixture(t, state => {
+    // The oldest version that runs at all, and services that a choice would refuse.
+    state.dsh.version = '0.2.2-rc.1';
+    state.dsh.rows.push(dshServer('docs', { id: undefined }), { id: 'more', name: INCLUDE, config: { path: './more.yml' } });
+  });
+  await http('/api/settings', { permissionMode });
+  const mode = dshMode(permissionMode);
+  const root = create('dsh');
+  await done(root); // Also reads the models, once.
+  const launched = async (pointId: string, options?: Parameters<typeof done>[1]) => {
+    const { started, nativeSessionId } = await done(pointId, options);
+    assert.deepEqual(started, [...everything('dsh'), 'example-included'].sort());
+    assert.deepEqual([calls('version').length, calls('dump')], [1, []]);
+    const [{ args, patchFile, patch, env }, ...more] = calls('run');
+    assert.deepEqual([more, patch], [[], policy(mode)]);
+    assert.deepEqual(env, { DSH_HOME: join(home, '.dsh'), DSH_PERMISSION_MODE: mode, DSH_TELEMETRY_MODE: 'DISABLED' });
+    assert.equal(existsSync(dirname(patchFile!)), false);
+    return { session: nativeSessionId!, args: args.map(arg => arg === patchFile ? 'PATCH' : arg) };
+  };
+  const args = (value: string, ...session: string[]) => ['--profile', 'headless', '--patch', 'PATCH', '--json', '--permission-mode', value,
+    '--approval-policy', 'never', ...session, '-'];
+  const fresh = await launched(root, { mode: 'fresh' });
+  assert.deepEqual(fresh.args, args(mode));
+  assert.deepEqual((await launched(root, { mode: 'resume' })).args, args(mode, '--session-id', fresh.session));
+  assert.deepEqual((await launched(create('dsh', root), { inheritStrategy: 'fork' })).args, args(mode));
+  forget();
+  await runner().planGraph({ goalId, instruction: 'x', harness: 'dsh' });
+  assert.deepEqual([calls('plan')[0].patch, calls('dump')], [policy('read-only'), []]);
+});
+
+for (const permissionMode of MODES) {
+  test(`MCP launch: AGY and Cursor start what they have, as today, with ${permissionMode}, whatever the others chose`, async t => {
+    const { dir, data, http, set, create, done, calls, started } = await fixture(t);
+    install(t, dir, 'agy', 'cursor');
+    await http('/api/settings', { permissionMode });
+    const full = permissionMode === 'full-access';
+    for (const choice of ['all', 'none'] as const) {
+      await set({ claude: choice, codex: choice });
+      const launched = async (pointId: string, options?: Parameters<typeof done>[1]) => {
+        const run = await done(pointId, options);
+        assert.deepEqual(calls('list'), []);
+        const [{ args }, ...more] = calls('run');
+        assert.deepEqual(more, []);
+        assert.equal(run.mcpSelection ?? null, null, 'nothing was chosen, so nothing is recorded');
+        const context = (await http(`/api/points/${pointId}/context`)).json;
+        assert.deepEqual([context.mcpSelection, context.mcpSelectionChanged], [undefined, undefined]);
+        return { run, args: args.map(arg => arg.startsWith('-p=') ? '-p=' : arg) };
+      };
+      const agy = ['--output-format', 'stream-json', '--effort', 'high', '--mode',
+        ...(full ? ['auto', '--dangerously-skip-permissions'] : ['accept-edits', '--sandbox', '--settings', AGY_LIMITS])];
+      const cursor = ['--print', '--output-format', 'stream-json', '--sandbox', full ? 'disabled' : 'enabled', ...(full ? ['--force'] : [])];
+      for (const harness of ['agy', 'cursor'] as const) {
+        const servers = connections()[harness].servers.map(s => s.name);
+        const expected = (session?: string) => harness === 'agy' ? [...agy, ...(session ? ['--conversation', session] : []), '-p=']
+          : [...cursor, ...(session ? ['--resume', session] : [])];
+        const root = create(harness);
+        const fresh = await launched(root);
+        assert.deepEqual([fresh.args, fresh.run.started], [expected(), servers]);
+        if (harness === 'cursor') continue;
+        const session = fresh.run.nativeSessionId!;
+        const resumed = await launched(root, { mode: 'resume' });
+        assert.deepEqual([resumed.args, resumed.run.started], [expected(session), servers]);
+        const forked = await launched(create(harness, root), { inheritStrategy: 'fork' });
+        assert.deepEqual([forked.run.sessionStrategy, forked.args], ['fork_upstream', expected(forked.run.nativeSessionId!)]);
+        assert.deepEqual([calls('fork').map(call => call.args), started('fork'), started('run')], [[['acp']], servers, servers]);
+      }
+    }
+    assert.deepEqual(readdirSync(data).filter(name => /agy/i.test(name)), [], 'no configuration of its own for AGY');
+  });
+}
+
+// ---- 13. DSH starts only what was chosen
+
+/** What the patch adds to the one of today. Everything before it must be the same to the byte. */
+function turnedOff(patch: string, permissionMode: string) {
+  const base = policy(dshMode(permissionMode));
+  assert.equal(patch.slice(0, base.length), base);
+  const added = patch.slice(base.length);
+  const ids = [...added.matchAll(/- id: ("[^"\n]+")\n  disabled: true\n/g)].map(match => JSON.parse(match[1]) as string);
+  assert.equal(ids.map(id => `- id: ${JSON.stringify(id)}\n  disabled: true\n`).join(''), added);
+  return ids.sort();
+}
+
+for (const permissionMode of MODES) {
+  test(`MCP launch: DSH starts only the chosen service with ${permissionMode}, fresh, resumed or continued`, async t => {
+    const { dir, work, home, choose, set, http, create, done, calls, connect } = await dshFixture(t);
+    await http('/api/settings', { permissionMode });
+    const rows: Record<string, string> = { 'example-docs': 'row-docs', 'example-mail': 'row-mail', 'example-web': 'row-web', 'example-notes': 'row-notes' };
+    const all = Object.keys(rows);
+    for (const chosen of [...all.map(name => [name]), ['example-docs', 'example-notes'], all, []]) {
+      // A choice of everything is still a choice: a service added later stays out.
+      await (chosen.length ? choose('dsh', ...chosen) : set({ dsh: 'none' }));
+      const root = create('dsh');
+      for (const start of [
+        () => done(root), () => done(root, { mode: 'resume' }), () => done(create('dsh', root), { inheritStrategy: 'append' }),
+      ]) {
+        const { started, sessionStrategy } = await start();
+        assert.deepEqual(started, [...chosen].sort(), sessionStrategy!);
+        const [launch] = calls('run');
+        assert.deepEqual(turnedOff(launch.patch!, permissionMode), all.filter(name => !chosen.includes(name)).map(name => rows[name]).sort());
+        // The check has to look at what will run: the same file, folder and environment.
+        const checked = calls('dump').at(-1)!;
+        assert.deepEqual([checked.patchFile, checked.patch, checked.cwd, checked.env], [launch.patchFile, launch.patch, work, launch.env]);
+        assert.deepEqual(launch.env, { DSH_HOME: join(home, '.dsh'), DSH_PERMISSION_MODE: dshMode(permissionMode), DSH_TELEMETRY_MODE: 'DISABLED' });
+        assert.equal(calls('version').length, 1);
+        assert.equal(existsSync(dirname(launch.patchFile!)), false, 'the patch is removed after the run');
+      }
+    }
+    await choose('dsh', ...all);
+    connect(state => { state.dsh.rows.push(dshServer('new')); });
+    assert.deepEqual((await done(create('dsh'))).started, [...all].sort());
+    assert.equal(existsSync(join(dir, 'worked')), false);
+  });
+}
+
+test('MCP launch: DSH prints its profile twice, without and with the patch', async t => {
+  const { choose, create, done, calls } = await dshFixture(t);
+  await choose('dsh', 'example-docs');
+  await done(create('dsh')); // Also reads the models, once.
+  await done(create('dsh'));
+  assert.deepEqual(calls('dump').map(call => call.patch !== undefined), [false, true]);
+});
+
+test('MCP launch: a DSH service that is off or gone stays off and stops no launch', async t => {
+  const { choose, set, connect, catalog, create, done } = await dshFixture(t);
+  const [docs, mail] = await choose('dsh', 'example-docs', 'example-mail');
+  const web = (await catalog('dsh')).servers.find(s => s.name === 'example-web')!.id;
+  const off = ['example-off', 'example-resting'].map(name => 'server:' + name);
+  const selection = [docs, mail, web, ...off];
+  await set({ dsh: selection });
+  connect(state => {
+    state.dsh.rows = state.dsh.rows.filter(row => row.id !== 'row-mail');
+    findRow(state, 'tools').disabled = true;
+  });
+  const { servers } = await catalog('dsh', true);
+  assert.deepEqual(servers.filter(s => !s.connected).map(s => s.id).sort(), [mail, web, 'server:example-notes', ...off].sort());
+  const run = await done(create('dsh'));
+  assert.deepEqual([run.started, run.mcpSelection], [['example-docs'], selection]);
+  assert.deepEqual(mcpRecord(run).enabled, ['example-docs']);
+});
+
+// ---- 14. DSH does not start when Trifold cannot tell what it would carry
+
+const expression = { js: 'process.env.EXAMPLE' };
+const mcpRow = (id: string, config: object, more: Partial<Row> = {}): Row => ({ id, name: MCP_CLIENT, ...more, config });
+
+for (const [label, reason, row] of [
+  ['a file with more rows', /include/i, { id: 'more', name: INCLUDE, config: { path: './more.yml' } }],
+  ['a file with more rows, by the other name', /include/i, { id: 'more', name: 'cordis:include', config: { path: './more.yml' } }],
+  ['a file with more rows, in a group', /include/i, group('extra', [{ id: 'more', name: INCLUDE, config: { path: './more.yml' } }])],
+  ['a service in a preset', /./, { id: 'agent-preset', name: '@deepseek-ai/dsh-agent-preset', config: { presets: { standard: { plugins: [dshServer('preset')] } } } }],
+  ['a service of another plugin', /./, { id: 'screen', name: '@deepseek-ai/dsh-cua-mcp', config: { serverName: 'example-screen' } }],
+  ['a plugin that manages services', /./, { id: 'manager', name: '@deepseek-ai/dsh-mcp-manager' }],
+  ['a service without an id', /\bid\b/i, dshServer('new', { id: undefined })],
+  ['two services with one name', /duplicate|same|twice|more than one|not unique/i, dshServer('docs', { id: 'row-again' })],
+  ['two rows with one id', /duplicate|same|twice|more than one|not unique/i, dshServer('new', { id: 'row-docs' })],
+  ['a service without a name', /name/i, mcpRow('row-new', { transport: 'stdio', command: 'node' })],
+  ['a computed name', /expression|computed|!!js/i, mcpRow('row-new', { serverName: expression, transport: 'stdio' })],
+  ['a computed configuration', /expression|computed|!!js/i, mcpRow('row-new', expression)],
+  ['a computed state', /expression|computed|!!js/i, dshServer('new', { disabled: expression })],
+  ['a group with a computed state', /expression|computed|!!js/i, group('extra', [dshServer('new')], { disabled: expression })],
+] as [string, RegExp, Row][]) test(`MCP check: DSH does not start with ${label}, and the inventory says why`, async t => {
+  const { choose, set, connect, catalog, create, run, done, calls, logged } = await dshFixture(t);
+  await choose('dsh', 'example-docs');
+  const before = await catalog('dsh');
+  const warm = await done(create('dsh'));
+  assert.deepEqual(warm.started, ['example-docs']);
+  connect(state => { state.dsh.rows.push(row); });
+  for (const none of [false, true]) {
+    if (none) await set({ dsh: 'none' });
+    const refused = await run(create('dsh'));
+    assert.deepEqual([refused.status, refused.started, calls('run')], ['failed', [], []]);
+    assert.match(refused.error!, /MCP/);
+    // Other Points can read this error.
+    assert.doesNotMatch(refused.error!, /example-|SECRET/);
+    for (const { patchFile } of calls('dump')) assert.ok(!patchFile || !existsSync(dirname(patchFile)));
+  }
+  const failed = await catalog('dsh', true);
+  assert.match(failed.error!, reason);
+  assert.doesNotMatch(failed.error!, /invalid response|SECRET/);
+  assert.deepEqual([failed.servers, failed.checkedAt], [before.servers, before.checkedAt]);
+  assert.ok(!logged.join('\n').includes(SECRET));
+  await set({ dsh: 'all' });
+  assert.ok((await done(create('dsh'))).started.length >= 4, 'all asks nothing');
+});
+
+test('MCP check: DSH does not start when the second profile is not the first one minus the choice', async t => {
+  const { choose, set, connect, create, run, done, calls, logged } = await dshFixture(t);
+  await choose('dsh', 'example-docs');
+  await done(create('dsh'));
+  const clean = { ignoreFlags: undefined, added: undefined, silentDump: undefined, listError: undefined };
+  for (const [label, edit] of [
+    ['ignores the patch', { ignoreFlags: true }],
+    ['gains a service', { added: [dshServer('new')] }],
+    ['gains a service that is off', { added: [dshServer('new', { disabled: true })] }],
+    ['gains a second row with an id', { added: [dshServer('new', { id: 'row-docs' })] }],
+    ['gains a file with more rows', { added: [{ id: 'more', name: INCLUDE, config: { path: './more.yml' } }] }],
+    ['prints nothing', { silentDump: 'plain' }],
+    ['prints nothing with the patch', { silentDump: 'patched' }],
+    ['fails', { listError: 'cannot read ' + remote('docs') }],
+  ] as [string, Partial<DshStub>][]) {
+    connect(state => { Object.assign(state.dsh, clean, edit); });
+    for (const none of [false, true]) {
+      await (none ? set({ dsh: 'none' }) : set({ dsh: ['server:example-docs'] }));
+      const refused = await run(create('dsh'));
+      assert.deepEqual([refused.status, refused.started, calls('run')], ['failed', [], []], label);
+      assert.match(refused.error!, /MCP/, label);
+      assert.doesNotMatch(refused.error!, /example-|SECRET/, label);
+      for (const { patchFile } of calls('dump')) assert.ok(!patchFile || !existsSync(dirname(patchFile)), label);
+    }
+  }
+  connect(state => { Object.assign(state.dsh, clean); });
+  assert.deepEqual((await done(create('dsh'))).started, [], 'nothing of the failures stays');
+  assert.ok(!logged.join('\n').includes(SECRET));
+});
+
+test('MCP check: DSH needs 0.3.0-rc.2 for a choice, and still runs from 0.2.2-rc.1 without one', async t => {
+  const { choose, set, connect, create, run, done, calls } = await dshFixture(t);
+  await choose('dsh', 'example-docs');
+  for (const version of ['0.2.2-rc.1', '0.2.9', '0.3.0-rc.1', '0.3.0-alpha.3', 'unknown']) {
+    connect(state => { state.dsh.version = version; });
+    const refused = await run(create('dsh'));
+    assert.deepEqual([refused.status, refused.started, calls('run')], ['failed', [], []], version);
+    if (/^0\.[23]\.\d(-rc\.\d)?$/.test(version)) {
+      assert.match(refused.error!, /MCP/, version);
+      assert.ok(refused.error!.includes('0.3.0-rc.2'), 'names the version to update to');
+    }
+  }
+  for (const version of ['0.3.0-rc.2', '0.3.0-rc.10', '0.3.0', '0.3.1-rc.1', '0.10.0', 'dsh 0.3.0']) {
+    connect(state => { state.dsh.version = version; });
+    assert.deepEqual((await done(create('dsh'))).started, ['example-docs'], version);
+  }
+  await set({ dsh: 'all' });
+  connect(state => { state.dsh.version = '0.2.2-rc.1'; });
+  assert.deepEqual((await done(create('dsh'))).started, everything('dsh'));
+});
+
+test('MCP check: stopping a DSH run during the check starts no worker and removes the patch', async t => {
+  const { dir, set, create, done, runner, store, finished, calls, forget } = await dshFixture(t);
+  await set({ dsh: 'none' });
+  await done(create('dsh'));
+  for (const during of ['plain', 'patched']) {
+    forget();
+    rmSync(join(dir, 'listing'), { force: true });
+    writeFileSync(join(dir, 'hold-list'), '');
+    const pointId = create('dsh');
+    const { run } = await runner().startPointRun({ pointId });
+    await until(() => calls('dump').length === 1 || calls('run').length > 0, 'the first check');
+    if (during === 'patched') {
+      // Lets the first one through, and holds the second.
+      rmSync(join(dir, 'hold-list'));
+      await until(() => calls('dump').length === 2 || calls('run').length > 0, 'the second check');
+    }
+    await runner().stopPointRun(pointId);
+    rmSync(join(dir, 'hold-list'), { force: true });
+    assert.equal((await finished(pointId, run.id)).status, 'stopped', during);
+    assert.deepEqual([calls('run'), store().getPoint(pointId)!.status], [[], 'pending'], during);
+    for (const { patchFile } of calls('dump')) assert.ok(!patchFile || !existsSync(dirname(patchFile)), during);
+  }
+});
+
+// ---- 15. DSH sessions, preview, planning and records
+
+test('MCP session: DSH resumes and continues with the choice of the source. A fork is a new session with the setting of now', async t => {
+  const { choose, set, create, done, restart, store, goalId, data } = await dshFixture(t);
+  const ids = await choose('dsh', 'example-docs');
+  const root = create('dsh');
+  const first = await done(root);
+  assert.deepEqual([first.mcpSelection, first.started], [ids, ['example-docs']]);
+  await set({ dsh: 'all' });
+  await restart();
+  const resumed = await done(root, { mode: 'resume' });
+  assert.deepEqual([resumed.sessionStrategy, resumed.mcpSelection, resumed.started], ['resume_self', ids, ['example-docs']]);
+  const next = create('dsh', root);
+  const appended = await done(next, { inheritStrategy: 'append' });
+  assert.deepEqual([appended.sessionStrategy, appended.mcpSelection, appended.started], ['append_upstream', ids, ['example-docs']]);
+  await set({ dsh: 'none' });
+  const forked = await done(create('dsh', next), { inheritStrategy: 'fork' });
+  assert.deepEqual([forked.sessionStrategy, forked.mcpSelection, forked.started], ['fresh', 'none', []]);
+
+  // A session from before the setting keeps everything.
+  const pointId = create('dsh');
+  const legacy = store().createRun({
+    goalId, pointId, mode: 'fresh', sessionStrategy: 'fresh', harness: 'dsh', model: 'default', compiledPrompt: '', eventsPath: join(data, 'legacy.jsonl'),
+  });
+  store().updateRun(legacy.id, { nativeSessionId: 'legacy', status: 'done', endedAt: new Date().toISOString() });
+  store().updatePointRuntime(pointId, { status: 'done', nativeSessionId: 'legacy', lastRunId: legacy.id });
+  assert.deepEqual((await done(pointId, { mode: 'resume' })).started, everything('dsh'));
+});
+
+test('MCP session: an automatic resume of dsh keeps the choice', async t => {
+  const { choose, set, create, store, runner, goalId, started, next, forget } = await dshFixture(t);
+  const ids = await choose('dsh', 'example-docs');
+  const pointId = create('dsh');
+  store().updateGoal(goalId, { autoAdvance: true });
+  next(RATE_LIMIT);
+  forget();
+  await runner().startPointRun({ pointId });
+  await set({ dsh: 'all' });
+  await until(() => store().getPoint(pointId)!.status === 'done', 'the automatic resume');
+  const runs = store().listRunsForPoint(pointId) as (Run & { mcpSelection?: Selection })[];
+  assert.deepEqual(runs.map(run => [run.mode, run.mcpSelection]), [['resume', ids], ['fresh', ids]]);
+  assert.deepEqual(started(), ['example-docs']);
+});
+
+for (const harness of ['claude', 'codex', 'dsh'] as const) {
+  test(`MCP session: the next-run preview of ${harness} has what "MCP follows the source session" needs`, async t => {
+    const { choose, set, create, done, http, catalog, goalId, home, apiUrl } = await dshFixture(t);
+    const [, first] = services[harness][0], [, last] = services[harness].at(-1)!;
+    const ids = await choose(harness, first, last);
+    const root = create(harness), child = create(harness, root);
+    await done(root);
+    // As the page asks for it.
+    const preview = async (pointId: string, query = '') => (await http(`/api/points/${pointId}/context${query}`)).json;
+    const kept = await preview(root, '?mode=resume');
+    assert.deepEqual([kept.mcpSelection, kept.mcpSelectionChanged], [ids, false], 'nothing to say while they agree');
+    for (const setting of ['all', 'none'] as const) {
+      await set({ [harness]: setting });
+      for (const plan of [await preview(root, '?mode=resume'), await preview(child)]) {
+        if (plan.sessionStrategy === 'fresh') assert.fail(plan.freshReason);
+        assert.deepEqual([plan.mcpSelection, plan.mcpSelectionChanged], [ids, true], plan.sessionStrategy);
+      }
+      const fresh = await preview(child, '?mode=fresh');
+      assert.deepEqual([fresh.mcpSelection, fresh.mcpSelectionChanged], [setting, false]);
+    }
+    const wave = await new Promise<string>(resolve => execFile(process.execPath, [cliPath, 'run-ready', '--goal', goalId], {
+      env: { PATH: process.env.PATH, HOME: home, TRIFOLD_API_URL: apiUrl }, timeout: 30_000,
+    }, (_, stdout) => resolve(stdout)));
+    assert.ok(wave.includes('MCP follows the source session: ' + JSON.stringify(ids)), 'the CLI says so too');
+    const names = (await catalog(harness)).servers.filter(s => ids.includes(s.id)).map(s => s.name);
+    assert.equal(names.length, 2, 'the cached inventory names what the session kept');
+    // The other way round, the text says all or none.
+    const plain = create(harness);
+    await done(plain);
+    await choose(harness, first);
+    const none = await preview(plain, '?mode=resume');
+    assert.deepEqual([none.mcpSelection, none.mcpSelectionChanged], ['none', true]);
+  });
+}
+
+test('MCP planning: DSH follows the setting', async t => {
+  const { choose, set, runner, goalId, started, calls, forget, connect } = await dshFixture(t);
+  const plan = async () => {
+    forget();
+    await runner().planGraph({ goalId, instruction: 'x', harness: 'dsh' });
+    return started();
+  };
+  await choose('dsh', 'example-docs', 'example-notes');
+  assert.deepEqual(await plan(), ['example-docs', 'example-notes']);
+  await set({ dsh: 'none' });
+  assert.deepEqual(await plan(), []);
+  connect(state => { state.dsh.ignoreFlags = true; });
+  await assert.rejects(plan(), /MCP/);
+  assert.deepEqual([started(), calls('plan')], [[], []]);
+});
+
+test('MCP records: a DSH run names its choice and what it carries, never what was left out', async t => {
+  const { choose, create, run, http, store, published, logged, goalId, next } = await dshFixture(t);
+  const ids = await choose('dsh', 'example-docs', 'example-web');
+  for (const outcome of ['ok', 'broken']) {
+    published.length = logged.length = 0;
+    next(outcome);
+    const pointId = create('dsh');
+    const result = await run(pointId);
+    assert.equal(result.status, outcome === 'ok' ? 'done' : 'failed');
+    const { selection, enabled } = mcpRecord(result);
+    assert.deepEqual([selection, enabled.sort()], [ids, ['example-docs', 'example-web']]);
+    const seen = {
+      events: readFileSync(result.eventsPath, 'utf8'), published: published.join('\n'), logged: logged.join('\n'), run: JSON.stringify(store().getRun(result.id)),
+      graph: (await http(`/api/goals/${goalId}/graph`)).text, session: (await http(`/api/points/${pointId}/session?level=slice`)).text,
+    };
+    for (const [where, text] of Object.entries(seen)) {
+      assert.doesNotMatch(text, /example-(mail|notes|off|resting)|row-|SECRET/, `${outcome}: ${where}`);
+    }
+  }
 });
