@@ -76,6 +76,9 @@ test('chained import and anchor fork labels exist in English dictionary', () => 
     '确认创建 {0} 个 Goal（{1} 条会话）',
     '确认追加（{0} 条会话）',
     '锚点热分叉',
+    '下次重跑预编译',
+    '本次运行实际输入',
+    '本节点上次已写入该会话，按自动模式重跑将从上游历史锚点切出干净分支。',
     '原会话后续回合可能已改动工作区文件，运行时将自动注入工作区核对提示（[BRANCH NOTICE]）。',
   ]) {
     assert.ok(dict[key], `missing English translation for ${key}`);

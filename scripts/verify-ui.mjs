@@ -2003,7 +2003,9 @@ function createPageChecks(fixture, width, height) {
     try {
       await drawer(fixture.session);
       await click(actions, '重跑');
-      await audit('live rerun', () => !!find(actions + ':enabled', '停止'));
+      await audit('live rerun', () => !!find(actions + ':enabled', '停止') &&
+        !!find('.tf-context-head', '本次运行实际输入') &&
+        !find('.tf-context-head', '下次重跑预编译') && !find('.tf-context-head', '下次运行预编译'));
       phase = 'committed';
       await refresh();
       await audit('committed before exit', () => !!find('.tf-node-card[data-status="done"]', fixture.session.title));
@@ -5412,10 +5414,20 @@ function createPageChecks(fixture, width, height) {
         after.goal.description === before.goal.description && after.goal.cwd === before.goal.cwd,
         'unexpected recovered session, duplicate edge, follow-up, task or goal metadata');
       await click('.tf-node-card', 'Refine alpha design');
-      await audit('anchor fork preview', () => !!find('.tf-context-head', 'Anchor fork') &&
-        !!find('.tf-context-anchor', 'design-start') && !!find('.tf-context-anchor', '[BRANCH NOTICE]'));
+      await audit('anchor fork preview', () => {
+        const heads = all('.tf-context-head').map(el => el.textContent ?? '');
+        return heads.length >= 2 && heads[0].includes('Last run input') &&
+          heads[1].includes('Next rerun preview') && heads[1].includes('Anchor fork') &&
+          !!find('.tf-context-anchor', 'design-start') &&
+          !!find('.tf-context-anchor', 'already wrote to that session') &&
+          !!find('.tf-context-anchor', '[BRANCH NOTICE]');
+      });
       choose('.tf-language', 'zh-CN');
-      await audit('锚点热分叉', () => !!find('.tf-context-head', '锚点热分叉'));
+      await audit('锚点热分叉', () => {
+        const heads = all('.tf-context-head').map(el => el.textContent ?? '');
+        return heads.length >= 2 && heads[0].includes('上次运行实际输入') &&
+          heads[1].includes('下次重跑预编译') && heads[1].includes('锚点热分叉');
+      });
       await closeDrawer();
     } finally {
       window.fetch = original;

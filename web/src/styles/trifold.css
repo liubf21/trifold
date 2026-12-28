@@ -3521,7 +3521,7 @@ button.tf-decisions-row:hover,
   font-weight: 600;
 }
 
-/* What the next run will receive, then what the last one did receive. */
+/* Context cards: actual run input first when present, followed by next-run / rerun preview. */
 .tf-context {
   display: flex;
   flex-direction: column;
