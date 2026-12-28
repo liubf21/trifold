@@ -33,9 +33,9 @@ import {
   sweepCursorConfigs, withHarnessPath,
 } from '../server/src/harnesses/detect.ts';
 import {
-  decodeZstdTranscript, extractJsonFromText, extractUsageFromEvents, parseAgyNativeTranscript, parseAgyStreamLine, parseClaudeNativeTranscript,
+  cutShortUsage, decodeZstdTranscript, extractJsonFromText, extractUsageFromEvents, parseAgyNativeTranscript, parseAgyStreamLine, parseClaudeNativeTranscript,
   parseClaudeStreamLine, parseCodexNativeRollout, parseCodexStreamLine, parseNativeSessionTurns, parseNativeTranscript, readAgyTranscriptUsage,
-  readCodexCumulativeUsage, readCodexForkBaseline, readCodexRolloutUsage,
+  readCodexCumulativeUsage, readCodexForkBaseline, readCodexRolloutUsage, sessionPrefix,
 } from '../server/src/harnesses/parsers.ts';
 
 const now = '2026-12-14T00:00:00Z';
@@ -81,6 +81,49 @@ test('Codex baseline uses the last complete cumulative record, not the last turn
   ].join('\n'));
   assert.deepEqual(readCodexCumulativeUsage(file),
     { inputTokens: 500, cachedInputTokens: 320, cacheWriteTokens: 0, outputTokens: 50 });
+});
+
+test('A cut-short run counts only rows it can prove are its own', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'trifold-usage-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'session.jsonl'), child = join(dir, 'child.jsonl');
+  const read = (harness: HarnessKind, path = file, before = sessionPrefix(file)) =>
+    cutShortUsage({ harness, mode: 'resume', startedAt: now }, undefined, path, before, id => id === 'parent' ? file : null);
+  const write = (path: string, ...rows: string[]) => writeFileSync(path, rows.join('\n') + '\n');
+
+  const step = '{"input_tokens":100}', added = ['{"output_tokens":3}', '{"cache_read_tokens":0}'];
+  write(file, step);
+  const agy = sessionPrefix(file);
+  assert.equal(read('agy', file, agy), undefined);
+  write(file, step, ...added);
+  assert.deepEqual(read('agy', file, agy), { outputTokens: 3, cachedInputTokens: 0, partial: true });
+  write(file, step.replace('100', '200'), ...added);
+  assert.equal(read('agy', file, agy), undefined, 'rewritten history');
+  assert.equal(cutShortUsage({ harness: 'agy', mode: 'resume', startedAt: now }, { inputTokens: 9 }, file, undefined, () => null), undefined);
+
+  const block = (timestamp: string, id: string, usage: object) =>
+    JSON.stringify({ type: 'assistant', timestamp, message: { id, usage } });
+  write(file,
+    block('unknown', 'a', { input_tokens: 500 }),
+    block('2026-12-14T01:00:00+02:00', 'b', { output_tokens: 100 }),
+    block(now, 'c', { input_tokens: 5, cache_read_input_tokens: 0 }),
+    block(now, 'c', { input_tokens: 5, output_tokens: 4 }),
+    block(now, 'd', { output_tokens: 3 }));
+  assert.deepEqual(read('claude'), { inputTokens: 5, cachedInputTokens: 0, outputTokens: 7, partial: true });
+
+  const meta = (payload: object) => JSON.stringify({ type: 'session_meta', payload });
+  write(file, meta({ id: 'parent' }), tokenCount({ input_tokens: 1000, output_tokens: 50 }));
+  const copied = [meta({ id: 'child', forked_from_id: 'parent' }), tokenCount({ input_tokens: 1000, output_tokens: 50 })];
+  write(child, ...copied);
+  assert.equal(read('codex', child), undefined, 'a fork that only copied its parent');
+  write(child, ...copied, tokenCount({ input_tokens: 1300, output_tokens: 62 }));
+  assert.deepEqual(read('codex', child), { inputTokens: 300, outputTokens: 12, partial: true });
+  // An anchored fork starts from its own new file, which can refer to the parent instead of copying it.
+  const base = meta({ id: 'child', forked_from_id: 'parent', history_base: { thread_id: 'parent', end_byte_offset: readFileSync(file).length } });
+  write(child, base);
+  const before = sessionPrefix(child);
+  write(child, base, tokenCount({ input_tokens: 1300, output_tokens: 62 }));
+  assert.deepEqual(read('codex', child, before), { inputTokens: 300, outputTokens: 12, partial: true });
 });
 
 test('agy: nested step updates preserve whitespace, result is authoritative', () => {
@@ -868,6 +911,268 @@ console.log(JSON.stringify({type:'turn.completed',usage:{input_tokens:40,output_
   const { ttftMs, durationMs, ...counts } = store.getRun(run.id)!.usage!;
   assert.deepEqual(counts, { inputTokens: 40, outputTokens: 3 });
 });
+
+// A stopped or timed-out worker never prints its final usage row, but its native session file already holds the counts.
+for (const [harness, mode, ending] of [
+  ['codex', 'fresh', 'stop'], ['codex', 'resume', 'stop'], ['codex', 'fresh', 'timeout'],
+  ['claude', 'fresh', 'stop'], ['claude', 'resume', 'stop'], ['claude', 'fresh', 'timeout'],
+] as const) {
+  test(`${harness} ${mode} run ended by ${ending} keeps the usage in its native session file`, { timeout: 20000 }, async t => {
+    const { goalId, store, bin, runner, create, completed } = fixture(t, harness === 'codex' ? 'TRIFOLD_CODEX_BIN' : 'TRIFOLD_CLAUDE_BIN');
+    // The Claude Code write limits work only on macOS.
+    store.updateSettings({ permissionMode: 'full-access' });
+    const session = 'partial';
+    const path = harness === 'codex'
+      ? join(store.dataDir, '.codex/sessions/2026/01/01', `rollout-test-${session}.jsonl`)
+      : join(store.dataDir, '.claude/projects/work', session + '.jsonl');
+    // Claude Code writes one row per content block and repeats the message's usage on each: count a message once.
+    const claudeStep = (timestamp: string, id: string, input: number, cached: number, written: number, output: number) =>
+      ['thinking', 'text'].map(type => JSON.stringify({ type: 'assistant', uuid: id + type, timestamp, sessionId: session, message: {
+        id, role: 'assistant', content: [{ type, [type]: 'Working' }],
+        usage: { input_tokens: input, cache_read_input_tokens: cached, cache_creation_input_tokens: written, output_tokens: output },
+      } })).join('\n') + '\n';
+    const codexStep = (input_tokens: number, cached_input_tokens: number, cache_write_tokens: number, output_tokens: number) =>
+      tokenCount({ input_tokens, cached_input_tokens, cache_write_tokens, output_tokens }) + '\n';
+    const earlier = mode === 'fresh' ? '' : harness === 'codex' ? codexStep(1000, 800, 30, 50) : claudeStep('2026-01-01T00:00:00.000Z', 'm0', 170, 800, 30, 50);
+    // Codex counts are cumulative over the session, Claude counts are per message. Both add up to the same run.
+    const base = mode === 'fresh' ? [0, 0, 0, 0] : [1000, 800, 30, 50];
+    const total = (...counts: [number, number, number, number]) =>
+      codexStep(...counts.map((n, i) => n + base[i]) as [number, number, number, number]);
+    const written = harness === 'codex'
+      ? total(100, 0, 90, 5) + total(300, 90, 180, 12)
+      : claudeStep('2099-01-01T00:00:00.000Z', 'm1', 10, 0, 90, 5) + claudeStep('2099-01-01T00:00:01.000Z', 'm2', 20, 90, 90, 7);
+    mkdirSync(dirname(path), { recursive: true });
+    if (earlier) writeFileSync(path, earlier);
+    writePortableNodeStub(bin, `
+// Trifold also probes the CLI for its version and features. Only the worker opens a session and hangs.
+if (!process.argv.includes('${harness === 'codex' ? 'exec' : '--include-partial-messages'}')) process.exit(0);
+require('node:fs').appendFileSync(${JSON.stringify(path)}, ${JSON.stringify(written)});
+console.log(${JSON.stringify(JSON.stringify(harness === 'codex'
+    ? { type: 'thread.started', thread_id: session } : { type: 'system', subtype: 'init', session_id: session }))});
+setInterval(() => {}, 1000);
+`);
+    const pointId = create('Long task');
+    store.updatePoint(pointId, { harness });
+    if (mode === 'resume') store.updatePointRuntime(pointId, { nativeSessionId: session });
+    if (ending === 'timeout') {
+      // Only unattended Goals have a time limit. Long enough for the stub to start on a busy machine.
+      store.updateGoal(goalId, { autoAdvance: true });
+      setEnv(t, 'TRIFOLD_RUN_TIMEOUT_MS', '3000');
+    }
+    const { run } = await runner.startPointRun({ pointId, mode });
+    if (ending === 'stop') {
+      const deadline = Date.now() + 10000;
+      const ready = () => store.getRun(run.id)?.nativeSessionId === session && existsSync(path)
+        && readFileSync(path, 'utf8') === earlier + written;
+      while (!ready() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 25));
+      assert.ok(ready(), 'worker did not open its session');
+      await runner.stopPointRun(pointId);
+    } else {
+      await completed;
+      await runner.shutdown(); // Drop the automatic resume.
+    }
+
+    const saved = store.getRun(run.id)!;
+    assert.deepEqual([saved.status, saved.error, saved.nativeSessionPath],
+      ending === 'stop' ? ['stopped', null, path] : ['failed', 'Run timed out', path]);
+    assert.equal(readFileSync(path, 'utf8'), earlier + written);
+    const { inputTokens, cachedInputTokens, cacheWriteTokens, outputTokens, partial } = saved.usage ?? {};
+    assert.deepEqual({ inputTokens, cachedInputTokens, cacheWriteTokens, outputTokens, partial },
+      { inputTokens: 300, cachedInputTokens: 90, cacheWriteTokens: 180, outputTokens: 12, partial: true });
+  });
+}
+
+// A finished run keeps the CLI counts, less the earlier session total. A stopped run counts only what its own
+// session rows prove: a counter the session never reported is unknown, a reported 0 is a real 0.
+const codexMeta = (payload: object = {}) => JSON.stringify({ type: 'session_meta', payload: { id: 'counters', ...payload } });
+const codexAborted = JSON.stringify({ type: 'event_msg', payload: { type: 'turn_aborted', reason: 'interrupted' } });
+const codexNoUsage = JSON.stringify({ type: 'event_msg', payload: { type: 'token_count', info: null } });
+const whole = { input_tokens: 1300, cached_input_tokens: 890, cache_write_tokens: 0, output_tokens: 62 };
+const wholeRun = { inputTokens: 1300, cachedInputTokens: 890, cacheWriteTokens: 0, outputTokens: 62 };
+for (const { name, before, after, finished, stopped, printed = after } of [
+  { name: 'aborted before the first usage', before: [codexMeta(), codexAborted], after: whole, finished: wholeRun, stopped: wholeRun },
+  { name: 'aborted after an empty usage record', before: [codexMeta(), codexNoUsage, codexAborted], after: whole,
+    finished: wholeRun, stopped: wholeRun },
+  { name: 'fork without usage', before: [codexMeta({ forked_from_id: 'parent' }), codexMeta({ id: 'parent' }), codexAborted], after: whole,
+    finished: wholeRun, stopped: {} },
+  { name: 'unresolved history base', before: [codexMeta({ history_base: { thread_id: 'gone', end_byte_offset: 9 } }), codexAborted],
+    after: whole, finished: wholeRun, stopped: {} },
+  { name: 'damaged earlier record', before: [codexMeta(), '{"type":"event_'], after: whole, finished: wholeRun, stopped: {} },
+  { name: 'baseline without cache reads', before: [tokenCount({ input_tokens: 1000, output_tokens: 50 })],
+    after: { input_tokens: 1300, cached_input_tokens: 890, output_tokens: 62 },
+    finished: { inputTokens: 300, cachedInputTokens: 890, outputTokens: 12 }, stopped: { inputTokens: 300, outputTokens: 12 } },
+  { name: 'fresh run with a reported zero', before: null, after: { input_tokens: 300, cached_input_tokens: 0, output_tokens: 12 },
+    finished: { inputTokens: 300, cachedInputTokens: 0, outputTokens: 12 }, stopped: { inputTokens: 300, cachedInputTokens: 0, outputTokens: 12 } },
+  { name: 'fresh run without input', before: null, after: { cached_input_tokens: 0, output_tokens: 12 },
+    finished: { cachedInputTokens: 0, outputTokens: 12 }, stopped: { cachedInputTokens: 0, outputTokens: 12 } },
+  { name: 'CLI total without input', before: [tokenCount({ input_tokens: 1000, output_tokens: 50 })],
+    after: { input_tokens: 1300, output_tokens: 62 }, printed: { cached_input_tokens: 890, output_tokens: 62 },
+    finished: { cachedInputTokens: 890, outputTokens: 62 }, stopped: { inputTokens: 300, outputTokens: 12 } },
+  { name: 'turn-local CLI counts', before: [tokenCount({ input_tokens: 1000, output_tokens: 50 })],
+    after: { input_tokens: 1300, output_tokens: 62 }, printed: { input_tokens: 300, output_tokens: 12 },
+    finished: { inputTokens: 300, outputTokens: 12 }, stopped: { inputTokens: 300, outputTokens: 12 } },
+  { name: 'empty baseline', before: [tokenCount({})], after: { input_tokens: 1300, output_tokens: 62 },
+    finished: { inputTokens: 1300, outputTokens: 62 }, stopped: {} },
+  { name: 'sparse record after a complete one', before: [tokenCount({ input_tokens: 900, output_tokens: 42 }), tokenCount({ output_tokens: 50 })],
+    after: { input_tokens: 1300, output_tokens: 62 }, finished: { inputTokens: 400, outputTokens: 20 }, stopped: { outputTokens: 12 } },
+  { name: 'no new record', before: [tokenCount({ input_tokens: 1000, output_tokens: 50 })], after: null, finished: {}, stopped: {} },
+  { name: 'unchanged totals', before: [tokenCount({ input_tokens: 1000, output_tokens: 50 })], after: { input_tokens: 1000, output_tokens: 50 },
+    finished: { inputTokens: 0, outputTokens: 0 }, stopped: { inputTokens: 0, outputTokens: 0 } },
+  { name: 'new total without input', before: [tokenCount({ input_tokens: 1000, output_tokens: 50 })], after: { output_tokens: 62 },
+    finished: { outputTokens: 62 }, stopped: { outputTokens: 12 } },
+  { name: 'counter that went backwards', before: [tokenCount({ input_tokens: 1000, cache_write_tokens: 30 })],
+    after: { input_tokens: 1100, cache_write_tokens: 20 }, finished: { inputTokens: 100, cacheWriteTokens: 0 }, stopped: { inputTokens: 100 } },
+]) {
+  for (const ending of ['finished', 'stopped'] as const) {
+    test(`Codex usage of a ${ending} run: ${name}`, { timeout: 20000 }, async t => {
+      const { store, bin, runner, create, completed } = fixture(t);
+      const session = 'counters';
+      const path = join(store.dataDir, '.codex/sessions/2026/01/01', `rollout-test-${session}.jsonl`);
+      const ready = join(store.dataDir, 'ready');
+      mkdirSync(dirname(path), { recursive: true });
+      if (before) writeFileSync(path, before.join('\n') + '\n');
+      writePortableNodeStub(bin, `
+if (!process.argv.includes('exec')) process.exit(0);
+require('node:fs').appendFileSync(${JSON.stringify(path)}, ${JSON.stringify(after ? tokenCount(after) + '\n' : '')});
+console.log(${JSON.stringify(JSON.stringify({ type: 'thread.started', thread_id: session }))});
+${ending === 'stopped' && printed === after ? '' : `
+console.log(${JSON.stringify(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'Done' } }))});
+console.log(${JSON.stringify(JSON.stringify({ type: 'turn.completed', usage: printed }))});`}
+${ending === 'stopped' ? `
+setTimeout(() => require('node:fs').writeFileSync(${JSON.stringify(ready)}, ''), 200); // Let the server read the rows first.
+setInterval(() => {}, 1000);` : ''}
+`);
+      const pointId = create('Counters');
+      if (before) store.updatePointRuntime(pointId, { nativeSessionId: session });
+      const { run } = await runner.startPointRun({ pointId, mode: before ? 'resume' : 'fresh' });
+      if (ending === 'stopped') {
+        const deadline = Date.now() + 10000;
+        while (!existsSync(ready)) {
+          assert.ok(Date.now() < deadline, 'worker did not start');
+          await new Promise(resolve => setTimeout(resolve, 25));
+        }
+        await runner.stopPointRun(pointId);
+      } else await completed;
+      const { contextTokens, durationMs, ttftMs, partial, ...counts } = store.getRun(run.id)!.usage ?? {};
+      assert.deepEqual(counts, ending === 'stopped' ? stopped : finished);
+      assert.equal(partial, ending === 'stopped' && Object.keys(stopped).length ? true : undefined);
+    });
+  }
+}
+
+for (const { name, harness, file, before, after, rows, expected } of [
+  { name: 'Claude keeps the larger reported counts and drops the incomplete cost', harness: 'claude',
+    file: '.claude/projects/work/lower-bound.jsonl', before: '',
+    after: { type: 'assistant', timestamp: '2099-01-01T00:00:00.000Z', message: { id: 'm1', role: 'assistant', content: [],
+      usage: { input_tokens: 170, output_tokens: 12 } } },
+    rows: [{ type: 'system', subtype: 'init', session_id: 'lower-bound' },
+      { type: 'result', subtype: 'success', result: 'Done', total_cost_usd: 1, usage: { input_tokens: 150, output_tokens: 30 } }],
+    expected: { inputTokens: 170, outputTokens: 30, partial: true } },
+  ...([
+    ['missing cache', { input_tokens: 20 }, { inputTokens: 20 }],
+    ['zero cache', { input_tokens: 20, cache_read_input_tokens: 0, output_tokens: 3 },
+      { inputTokens: 20, cachedInputTokens: 0, outputTokens: 3 }],
+    ['missing input', { cache_read_input_tokens: 0, output_tokens: 12 }, { cachedInputTokens: 0, outputTokens: 12 }],
+    ['zero input', { input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 3 },
+      { inputTokens: 0, cachedInputTokens: 0, outputTokens: 3 }],
+    ['only zero cache', { cache_read_input_tokens: 0 }, { cachedInputTokens: 0 }],
+    ['only zero output', { output_tokens: 0 }, { outputTokens: 0 }],
+    ['all zero', { input_tokens: 0, output_tokens: 0 }, { inputTokens: 0, outputTokens: 0 }],
+  ] as const).flatMap(([name, usage, counts]) => [
+    { name: 'AGY ' + name, harness: 'agy' as const,
+      file: '.gemini/antigravity-cli/brain/lower-bound/.system_generated/logs/transcript.jsonl',
+      before: JSON.stringify({ type: 'PLANNER_RESPONSE', input_tokens: 100, cache_read_tokens: 50, output_tokens: 5 }) + '\n',
+      after: { type: 'PLANNER_RESPONSE', ...usage },
+      rows: [{ event: 'init', conversation_id: 'lower-bound', init: { model: 'test-model' } }],
+      expected: { ...counts, partial: true } },
+    { name: 'Claude ' + name, harness: 'claude' as const,
+      file: '.claude/projects/work/lower-bound.jsonl', before: '',
+      after: { type: 'assistant', timestamp: '2099-01-01T00:00:00.000Z',
+        message: { id: 'm1', role: 'assistant', content: [], usage } },
+      rows: [{ type: 'system', subtype: 'init', session_id: 'lower-bound' }],
+      expected: { ...counts, partial: true } },
+  ]),
+  { name: 'AGY never fills missing step fields with earlier CLI totals', harness: 'agy',
+    file: '.gemini/antigravity-cli/brain/lower-bound/.system_generated/logs/transcript.jsonl',
+    before: JSON.stringify({ type: 'PLANNER_RESPONSE', input_tokens: 100 }) + '\n',
+    after: { type: 'PLANNER_RESPONSE', output_tokens: 3 },
+    rows: [{ event: 'init', conversation_id: 'lower-bound', init: { model: 'test-model' } },
+      { event: 'result', result: { status: 'SUCCESS', response: 'Done', usage: { input_tokens: 100, output_tokens: 53 } } }],
+    expected: { outputTokens: 3, partial: true } },
+  { name: 'Claude does not count its own all-zero error message', harness: 'claude',
+    file: '.claude/projects/work/lower-bound.jsonl', before: '',
+    after: { type: 'assistant', timestamp: '2099-01-01T00:00:00.000Z', message: { id: 'm1', model: '<synthetic>', role: 'assistant', content: [],
+      usage: { input_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 0 } } },
+    rows: [{ type: 'system', subtype: 'init', session_id: 'lower-bound' }],
+    expected: {} },
+] as const) {
+  test(`usage of a stopped run is a lower bound: ${name}`, { timeout: 20000 }, async t => {
+    const { store, bin, runner, create } = fixture(t, harness === 'agy' ? 'TRIFOLD_AGY_BIN' : 'TRIFOLD_CLAUDE_BIN');
+    store.updateSettings({ permissionMode: 'full-access' });
+    const path = join(store.dataDir, file);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, before);
+    const ready = join(store.dataDir, 'ready');
+    writePortableNodeStub(bin, `
+if (!process.env.TRIFOLD_RUN_ID) process.exit(0);
+const fs = require('node:fs');
+fs.appendFileSync(${JSON.stringify(path)}, ${JSON.stringify(JSON.stringify(after) + '\n')});
+fs.writeSync(1, ${JSON.stringify(rows.map(row => JSON.stringify(row) + '\n').join(''))});
+setTimeout(() => fs.writeFileSync(${JSON.stringify(ready)}, ''), 200); // Let the server read the rows first.
+setInterval(() => {}, 1000);
+`);
+    const pointId = create('Lower bound');
+    store.updatePoint(pointId, { harness });
+    if (before) store.updatePointRuntime(pointId, { nativeSessionId: 'lower-bound' });
+    const { run } = await runner.startPointRun({ pointId, mode: before ? 'resume' : 'fresh' });
+    const deadline = Date.now() + 10000;
+    while (!existsSync(ready)) {
+      assert.ok(Date.now() < deadline, 'worker did not start');
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    await runner.stopPointRun(pointId);
+    const { contextTokens, contextWindow, durationMs, ttftMs, ...counts } = store.getRun(run.id)!.usage ?? {};
+    assert.deepEqual(counts, expected);
+  });
+}
+
+for (const { name, harness, file, before, after, usage, expected } of [
+  { name: 'AGY resume', harness: 'agy', file: '.gemini/antigravity-cli/brain/whole/.system_generated/logs/transcript.jsonl',
+    before: { type: 'PLANNER_RESPONSE', input_tokens: 100, cache_read_tokens: 50, output_tokens: 5 },
+    after: { type: 'PLANNER_RESPONSE', input_tokens: 20, output_tokens: 3 },
+    usage: { input_tokens: 120, cache_read_tokens: 50, output_tokens: 8 },
+    expected: { inputTokens: 20, cachedInputTokens: 0, outputTokens: 3 } },
+  { name: 'AGY resume after steps without usage', harness: 'agy', file: '.gemini/antigravity-cli/brain/whole/.system_generated/logs/transcript.jsonl',
+    before: { type: 'USER_INPUT' }, after: { type: 'PLANNER_RESPONSE', input_tokens: 20, output_tokens: 3 },
+    usage: { input_tokens: 20, output_tokens: 3 }, expected: { inputTokens: 20, outputTokens: 3 } },
+  { name: 'Claude resume', harness: 'claude', file: '.claude/projects/work/whole.jsonl',
+    before: { type: 'assistant', timestamp: '2026-01-01T00:00:00.000Z', message: { id: 'm0', role: 'assistant', content: [], usage: { input_tokens: 9 } } },
+    after: { type: 'assistant', timestamp: '2099-01-01T00:00:00.000Z', message: { id: 'm1', role: 'assistant', content: [], usage: { input_tokens: 500 } } },
+    usage: { input_tokens: 20, output_tokens: 3 }, expected: { inputTokens: 20, outputTokens: 3 } },
+] as const) {
+  test(`usage of a finished run comes from the CLI: ${name}`, { timeout: 20000 }, async t => {
+    const { store, bin, runner, create, completed } = fixture(t, harness === 'agy' ? 'TRIFOLD_AGY_BIN' : 'TRIFOLD_CLAUDE_BIN');
+    store.updateSettings({ permissionMode: 'full-access' });
+    const path = join(store.dataDir, file);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, JSON.stringify(before) + '\n');
+    const rows = harness === 'agy'
+      ? [{ event: 'init', conversation_id: 'whole', init: { model: 'test-model' } }, { event: 'result', result: { status: 'SUCCESS', response: 'Done', usage } }]
+      : [{ type: 'system', subtype: 'init', session_id: 'whole' }, { type: 'result', subtype: 'success', result: 'Done', usage }];
+    writePortableNodeStub(bin, `
+if (!process.env.TRIFOLD_RUN_ID) process.exit(0);
+require('node:fs').appendFileSync(${JSON.stringify(path)}, ${JSON.stringify(JSON.stringify(after) + '\n')});
+console.log(${JSON.stringify(rows.map(row => JSON.stringify(row)).join('\n'))});
+`);
+    const pointId = create('Whole');
+    store.updatePoint(pointId, { harness });
+    store.updatePointRuntime(pointId, { nativeSessionId: 'whole' });
+    const { run } = await runner.startPointRun({ pointId, mode: 'resume' });
+    await completed;
+    const { contextTokens, contextWindow, durationMs, ttftMs, ...counts } = store.getRun(run.id)!.usage ?? {};
+    assert.deepEqual(counts, expected);
+  });
+}
 
 test('KV benchmark runs matching strategies through an isolated server and preserves missing telemetry', async t => {
   const { bin, store } = fixture(t);

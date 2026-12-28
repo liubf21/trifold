@@ -144,6 +144,66 @@ test('importing the server entry point does not start a listener', t => {
   assert.equal(result.status, 0, result.stderr);
 });
 
+test('every subcommand answers --help with its usage instead of an error', { timeout: 60000 }, t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'trifold-help-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true, maxRetries: 5 }));
+  // Help must work without a server, so the API address is unusable. HOME keeps install-skill out of the real one.
+  const env = {
+    ...process.env, HOME: cwd, USERPROFILE: cwd, TRIFOLD_API_URL: 'invalid', TRIFOLD_PORT: '0', TRIFOLD_DATA_DIR: join(cwd, 'data'),
+  };
+  const failures = [
+    'serve', 'doctor', 'reload', 'status', 'wait', 'answer', 'run', 'run-ready', 'auto', 'stop', 'create-goal', 'apply', 'edit',
+    'archive-task', 'restore-task', 'unlink', 'move', 'fork', 'delete', 'settings', 'graph', 'read-session', 'create-task',
+    'spawn-point', 'link', 'ask-human', 'commit', 'install-skill',
+  ].flatMap(command => {
+    const { status, stdout, stderr } = spawnSync(process.execPath, [join(import.meta.dirname, '../bin/trifold.mjs'), command, '--help'], {
+      cwd, env, encoding: 'utf8', timeout: 10000,
+    });
+    return status === 0 && !stderr && /usage/i.test(stdout) && stdout.includes(command) ? []
+      : [`${command} --help: exit ${status}, ${(stderr || stdout).split('\n')[0]}`];
+  });
+  assert.deepEqual(failures, []);
+});
+
+test('subcommand help shows only its own entries, also as -h and for a worker', () => {
+  const run = (...args: string[]) => spawnSync(process.execPath, [join(import.meta.dirname, '../bin/trifold.mjs'), ...args], {
+    env: { ...process.env, TRIFOLD_POINT_ID: 'p_worker', TRIFOLD_API_URL: 'invalid' }, encoding: 'utf8', timeout: 10000,
+  });
+  assert.equal(run('commit', '-h').stdout,
+    "Usage: trifold <command>\n  commit --summary '...' [--artifacts 'a,b'] [--highlights 'h1|h2']\n");
+  const edit = run('edit', '--help').stdout;
+  for (const target of ['goalId', 'taskId', 'pointId']) assert.match(edit, new RegExp(`^  edit <${target}>`, 'm'));
+  assert.doesNotMatch(edit, /^  (?!edit )\S/m);
+  assert.match(run('restore-task', '--help').stdout, /restore-task <taskId>/);
+  assert.match(run('mcp', '--help').stdout, /^  mcp$/m);
+  const unknown = run('bogus', '--help');
+  assert.equal(unknown.status, 1);
+  assert.match(unknown.stderr, /Usage: trifold/);
+});
+
+test('--help on a word that is only a parameter or description in the usage is an unknown command', () => {
+  for (const word of ['taskId', 'pointId>', 'Start', '']) {
+    const result = spawnSync(process.execPath, [join(import.meta.dirname, '../bin/trifold.mjs'), word, '--help'], {
+      env: { ...process.env, TRIFOLD_API_URL: 'invalid' }, encoding: 'utf8', timeout: 10000,
+    });
+    assert.equal(result.status, 1, word);
+    assert.equal(result.stdout, '', word);
+    assert.match(result.stderr, /Usage: trifold \[--host/, word);
+  }
+});
+
+test('--help after -- is an ordinary argument', () => {
+  const run = (...args: string[]) => spawnSync(process.execPath, [join(import.meta.dirname, '../bin/trifold.mjs'), ...args], {
+    env: { ...process.env, TRIFOLD_API_URL: 'invalid' }, encoding: 'utf8', timeout: 10000,
+  });
+  for (const flag of ['--help', '-h']) {
+    const result = run('commit', '--', flag);
+    assert.equal(result.status, 1, flag);
+    assert.equal(result.stdout, '', flag);
+  }
+  assert.equal(run('commit', '--help', '--').status, 0);
+});
+
 test('serve --watch drains workers and planners, resumes only deferred Goals and survives bad edits',
   { timeout: 30000 }, async t => {
     const { cwd, env } = fixture(t);
