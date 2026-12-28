@@ -5,6 +5,7 @@ import type { ImportGranularity, MovePointInput, MovePointResult, MoveTaskInput,
 import type {
   CommitOrganizedGoalsResult,
   Edge,
+  GlobalInboxResponse,
   Goal,
   GoalGraphSnapshot,
   GoalUsageLedger,
@@ -198,6 +199,14 @@ export function fetchGoalGraph(goalId: string, signal?: AbortSignal): Promise<Go
   return requestJson<GoalGraphSnapshot>(
     `/api/goals/${encodeURIComponent(goalId)}/graph`, { signal },
   );
+}
+
+export function fetchInbox(signal?: AbortSignal): Promise<GlobalInboxResponse> {
+  return requestJson<GlobalInboxResponse>('/api/inbox', { signal });
+}
+
+export function fetchRun(runId: string, signal?: AbortSignal): Promise<{ run: Run }> {
+  return requestJson<{ run: Run }>(`/api/runs/${encodeURIComponent(runId)}`, { signal });
 }
 
 export function fetchGoalUsage(goalId: string, signal: AbortSignal): Promise<GoalUsageLedger> {

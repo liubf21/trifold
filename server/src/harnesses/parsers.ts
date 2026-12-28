@@ -1,8 +1,9 @@
+import { createHash } from 'node:crypto';
 import { closeSync, constants, fstatSync, openSync, readFileSync, readSync, realpathSync } from 'node:fs';
 import { StringDecoder } from 'node:string_decoder';
 import { zstdDecompressSync } from 'node:zlib';
 import { HARNESS_NAMES } from '../../../shared/types.ts';
-import type { HarnessKind, RunUsage, SessionEvent } from '../../../shared/types.ts';
+import type { HarnessKind, Run, RunUsage, SessionEvent } from '../../../shared/types.ts';
 
 type Event = Omit<SessionEvent, 'index'>;
 type Row = Record<string, unknown>;
@@ -13,6 +14,8 @@ interface Frame {
   anchorId?: string | null;
   model?: string;
   finalMessage?: string;
+  /** Codex may send a phase-less message before the actual end of the turn. */
+  turnComplete?: boolean;
   usage?: RunUsage;
   contextTokens?: number;
   contextWindows?: Record<string, number>;
@@ -496,9 +499,9 @@ export function parseCodexStreamLine(line: string, now = new Date().toISOString(
     case 'thread.started':
       return { sessionId: string(row.thread_id), events: [event(now, 'system', 'Codex thread', row.thread_id)] };
     case 'turn.started':
-      return { events: [event(now, 'system', 'Turn started', '', 'running')] };
+      return { turnComplete: false, events: [event(now, 'system', 'Turn started', '', 'running')] };
     case 'turn.completed':
-      return { usage: usage(row), events: [event(now, 'usage', 'Turn completed', row.usage, 'ok')] };
+      return { turnComplete: true, usage: usage(row), events: [event(now, 'usage', 'Turn completed', row.usage, 'ok')] };
     case 'turn.failed':
     case 'error': {
       const failure = text(object(row.error).message ?? row.message ?? row.error) || 'Codex error';
@@ -516,7 +519,8 @@ export function parseCodexStreamLine(line: string, now = new Date().toISOString(
     case 'agent_message':
       if (!started && string(item.text)) {
         // Codex marks progress text itself. Older versions send no phase.
-        return { finalMessage: item.phase === 'commentary' ? undefined : string(item.text), events: [event(now, 'message', 'Codex', item.text)] };
+        return { turnComplete: item.phase === 'final_answer', finalMessage: item.phase === 'commentary' ? undefined : string(item.text),
+          events: [event(now, 'message', 'Codex', item.text)] };
       }
       break;
     case 'reasoning':
@@ -596,7 +600,8 @@ export function parseAgyStreamLine(line: string, now = new Date().toISOString())
         return { sessionId, usage: agyUsage(data, row), failure, events: [event(now, 'error', 'Antigravity error', failure, 'error')] };
       }
       const finalMessage = string(data.response);
-      return { sessionId, finalMessage, usage: agyUsage(data, row),
+      const turnComplete = data.status === 'SUCCESS' || (data.status === undefined && typeof data.response === 'string');
+      return { sessionId, finalMessage, turnComplete, usage: agyUsage(data, row),
         events: finalMessage ? [event(now, 'message', 'Antigravity', finalMessage, 'ok')] : [] };
     }
   }
@@ -608,6 +613,113 @@ function claudeMessageContextTokens(raw: unknown): number | undefined {
   if (!step || step.inputTokens === undefined) return undefined;
   const total = step.inputTokens + (step.cachedInputTokens ?? 0) + (step.cacheWriteTokens ?? 0);
   return total > 0 ? total : undefined;
+}
+
+/** Where a session file ended when a run started, to tell the run's own rows from earlier ones. */
+export interface SessionPrefix { path: string; bytes: number; digest: string }
+
+const sha256 = (data: Buffer) => createHash('sha256').update(data).digest('hex');
+function readSession(path: string): Buffer {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try { return readFileSync(fd); } finally { closeSync(fd); }
+}
+
+export function sessionPrefix(path: string): SessionPrefix | undefined {
+  if (!path.endsWith('.jsonl')) return;
+  try {
+    const data = readSession(path);
+    return { path, bytes: data.length, digest: sha256(data) };
+  } catch { /* Unknown: earlier usage must not be counted again. */ }
+}
+
+/** The rows after the prefix. Throws when the file no longer starts with it. */
+function rowsAfter(path: string, prefix?: SessionPrefix): Row[] {
+  const data = readSession(path);
+  if (prefix && sha256(data.subarray(0, prefix.bytes)) !== prefix.digest) throw new Error('Session history changed');
+  return data.subarray(prefix?.bytes ?? 0).toString('utf8').split('\n').map(decode);
+}
+
+const tokenKeys = ['inputTokens', 'cachedInputTokens', 'cacheWriteTokens', 'outputTokens'] as const;
+type TokenCounts = Pick<RunUsage, typeof tokenKeys[number]>;
+
+function codexTotal(row: Row): TokenCounts | undefined {
+  const payload = object(row.payload);
+  const info = object(payload.info);
+  if (row.type === 'event_msg' && payload.type === 'token_count' && 'total_token_usage' in info) {
+    return usage({ usage: info.total_token_usage }) ?? {};
+  }
+}
+
+// Codex records session totals: subtract the total from before the run, counter by counter.
+function codexUsageSince(path: string, before: SessionPrefix | undefined, resolveBase: (id: string) => string | null) {
+  const sameFile = before?.path === path;
+  const total = rowsAfter(path, sameFile ? before : undefined).map(codexTotal).findLast(Boolean);
+  if (!total || !before) return total;
+  let prior: TokenCounts | undefined;
+  let startedEmpty: boolean | undefined;
+  for (const row of checkedRows(codexRolloutLines(before.path, resolveBase, { maxBytes: before.bytes }))) {
+    if (row.type === 'session_meta') startedEmpty = startedEmpty !== false && object(row.payload).forked_from_id == null;
+    prior = codexTotal(row) ?? prior;
+  }
+  // Without any record the total was zero, unless a fork inherited one.
+  if (!prior && !startedEmpty) return;
+  const own: TokenCounts = {};
+  for (const key of tokenKeys) {
+    const value = total[key], earlier = prior ? prior[key] : 0;
+    if (value !== undefined && earlier !== undefined && value >= earlier) own[key] = value - earlier;
+  }
+  // A fork can start with a copy of the parent's last record.
+  return sameFile || tokenKeys.some(key => own[key]) ? own : undefined;
+}
+
+// Claude repeats a message's usage on each content block, and a resumed transcript keeps earlier messages.
+function claudeUsageSince(path: string, since: string) {
+  const messages = new Map<string, Row>();
+  for (const row of rowsAfter(path)) {
+    if (row.type !== 'assistant' || !(Date.parse(string(row.timestamp)) >= Date.parse(since))) continue;
+    const message = claudeMessage(row);
+    if (!message || message.model === '<synthetic>' || row.is_api_error_message || row.parent_tool_use_id) continue;
+    const id = string(message.id);
+    messages.set(id, { ...messages.get(id), ...object(message.usage) });
+  }
+  return stepUsage(messages.values());
+}
+
+// Claude and AGY both report uncached input separately from cache reads and writes.
+function stepUsage(steps: Iterable<Row>) {
+  const acc: AgyUsageAccumulator = {};
+  for (const step of steps) accumulateAgyRow(acc, step);
+  return acc.summed;
+}
+
+/**
+ * Usage of a stopped or timed-out run: its CLI never printed the final counts, but the session file has them up to
+ * the last request. A lower bound. A counter that may include earlier runs stays unknown.
+ */
+export function cutShortUsage(
+  run: Pick<Run, 'harness' | 'mode' | 'startedAt'>, reported: RunUsage | undefined, path: string | null,
+  before: SessionPrefix | undefined, resolveBase: (id: string) => string | null,
+): RunUsage | undefined {
+  const { costUsd, ...counts }: RunUsage = reported ?? {}; // The cost covers only the turns the CLI reported.
+  const cumulative = run.harness === 'codex' || run.harness === 'agy';
+  const inherited = cumulative && run.mode === 'resume';
+  // The CLI can report totals of the whole session here.
+  if (inherited) for (const key of tokenKeys) delete counts[key];
+  let own: TokenCounts | undefined;
+  try {
+    if (path && run.harness === 'claude') own = claudeUsageSince(path, run.startedAt);
+    else if (path && cumulative && (before || !inherited)) {
+      own = run.harness === 'codex' ? codexUsageSince(path, before, resolveBase) : stepUsage(rowsAfter(path, before));
+    }
+  } catch (error) {
+    console.warn('Cannot read native usage of a cut-short run', error);
+  }
+  for (const key of tokenKeys) {
+    // Both are lower bounds: the CLI misses the last turn, the session file misses Claude subagents.
+    if (own?.[key] !== undefined) counts[key] = Math.max(own[key], counts[key] ?? 0);
+  }
+  if (tokenKeys.some(key => counts[key] !== undefined)) counts.partial = true;
+  return Object.keys(counts).length ? counts : undefined;
 }
 
 function claudeContextWindows(row: Row): Record<string, number> | undefined {
@@ -632,7 +744,7 @@ function claudeUsage(row: Row): { usage?: RunUsage; contextWindows?: Record<stri
     for (const key of ['inputTokens', 'cachedInputTokens', 'cacheWriteTokens', 'outputTokens'] as const) delete counts[key];
     const models = Object.values(object(row.model_usage_since_last_result)).map(object);
     for (const model of models) {
-      const { ttftMs, durationMs, contextTokens, contextWindow, ...own } = usage({ usage: model, cost_usd: model.costUSD }) ?? {};
+      const { ttftMs, durationMs, contextTokens, contextWindow, partial, ...own } = usage({ usage: model, cost_usd: model.costUSD }) ?? {};
       for (const key of Object.keys(own) as (keyof typeof own)[]) counts[key] = (counts[key] ?? 0) + own[key]!;
     }
     // A partial cost would look like the full price.
@@ -730,7 +842,8 @@ export function parseClaudeStreamLine(line: string, now = new Date().toISOString
         return { usage: counts, contextWindows, failure, events: [event(now, 'error', 'Claude Code error', failure, 'error')] };
       }
       const finalMessage = string(row.result);
-      return { finalMessage, usage: counts, contextWindows, events: [
+      const turnComplete = row.subtype === 'success' || (row.subtype === undefined && typeof row.result === 'string');
+      return { finalMessage, turnComplete, usage: counts, contextWindows, events: [
         ...(finalMessage ? [event(now, 'message', 'Claude Code', finalMessage, 'ok')] : []),
         event(now, 'usage', 'Turn completed', row.usage, 'ok'),
       ] };
