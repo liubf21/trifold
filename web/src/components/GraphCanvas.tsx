@@ -1413,7 +1413,7 @@ export function GraphCanvas({
                   data-visible={continueVisible ? 'true' : 'false'}
                   style={{
                     left: node.x + node.width - 10,
-                    top: node.y + node.height / 2 - 11,
+                    top: node.y + node.height / 2 - 12,
                   }}
                   aria-label={tr('在「{0}」后续接探索点', point.title)}
                   title={tr('在此探索点后续接新探索点')}

@@ -40,7 +40,7 @@ import {
 } from '../core/store.ts';
 import { cachedAgyAcpForkSupport, checkAgyAcpFork } from '../harnesses/detect.ts';
 import {
-  anchorForkSupport, type HarnessRunner, InvalidNativeSessionError, nativeSessionKey, nativeSessionPoints, preparePointAnchorFork,
+  anchorForkSupport, type HarnessRunner, InvalidNativeSessionError, nativeReference, nativeSessionKey, preparePointAnchorFork,
   SessionPlannerError, SshPrecheckError, WorkerConflictError,
 } from '../harnesses/runner.ts';
 import {
@@ -233,7 +233,7 @@ async function defaultRevealFile(resolvedPath: string, info: { isDirectory: bool
 }
 
 interface RouterDeps {
-  store: TransactionalStore & Pick<TrifoldStore, 'getGoalUsage'>;
+  store: TransactionalStore & Pick<TrifoldStore, 'getGoalUsage' | 'listImportedNativeSessionRefs'>;
   eventBus: EventBusLike & {
     subscribe(goalId: string | null, res: http.ServerResponse): () => void;
   };
@@ -396,6 +396,24 @@ function requireRunId(req: http.IncomingMessage, value: unknown): string {
   const runId = readRunId(req, value);
   if (!runId) throw new InvalidRequestError('runId is required');
   return runId;
+}
+
+function requireRunningPoint(store: TransactionalStore, pointId: string, runId: string, action: 'commit' | 'ask-human') {
+  const point = store.getPoint(pointId);
+  const run = store.getRun(runId);
+  if (!point || point.activeRunId !== runId || !run || run.pointId !== pointId || run.status !== 'running') {
+    throw new WorkerConflictError(`Active run is missing or no longer matches ${action}`);
+  }
+  if (point.status !== 'running') {
+    const reason = point.pendingQuestion?.runId === runId ? 'this Run already asked a question'
+      : point.conclusion?.source === 'agent_commit' && point.conclusion.updatedAt >= run.startedAt
+        ? 'this Run already committed a conclusion'
+        : `the Point is now ${point.status}`;
+    const [lost, next] = action === 'commit'
+      ? ['conclusion', 'End your turn.'] : ['question', 'Write the question in your final reply and end your turn.'];
+    throw new WorkerConflictError(`The ${lost} was not saved: ${reason}. A Run can use commit or ask-human, once. ${next}`);
+  }
+  return { point, run };
 }
 
 function graphWorkerRun(store: TransactionalStore, goalId: string, req: http.IncomingMessage, body: GraphCaller): Run | null {
@@ -1002,10 +1020,9 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
         if (!Number.isFinite(limit)) return sendError(res, 400, 'Invalid limit');
         const sessions = await runner.listNativeSessions({ harness, limit });
         const imported = new Map(sessions.map(s => [nativeSessionKey(s), new Map<string, string>()]));
-        for (const goal of store.listGoals()) {
-          for (const id of nativeSessionPoints(store, goal.id).keys()) {
-            imported.get(id)?.set(goal.id, goal.title);
-          }
+        for (const row of store.listImportedNativeSessionRefs()) {
+          const sessionId = nativeReference(row);
+          if (sessionId) imported.get(nativeSessionKey({ harness: row.harness, sessionId }))?.set(row.goalId, row.goalTitle);
         }
         for (const session of sessions) {
           const goals = imported.get(nativeSessionKey(session))!;
@@ -2181,11 +2198,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           const requestedRunId = requireRunId(req, body.runId);
           const now = new Date().toISOString();
           const committed = store.transaction(() => {
-            const point = store.getPoint(pointId);
-            // Only the currently executing run matching requestedRunId may commit; legacy or delayed commits are rejected.
-            if (!point || point.status !== 'running' || point.activeRunId !== requestedRunId) return null;
-            const run = store.getRun(requestedRunId);
-            if (!run || run.pointId !== pointId || run.status !== 'running') return null;
+            const { point, run } = requireRunningPoint(store, pointId, requestedRunId, 'commit');
             const updated = store.updatePointRuntime(pointId, runConclusionPatch(store, point, run, {
               summary,
               artifacts: Array.isArray(body.artifacts) ? body.artifacts.filter(Boolean) : [],
@@ -2198,7 +2211,6 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             );
             return { point: updated, staledPointIds, run };
           });
-          if (!committed) return sendError(res, 409, 'Active run is missing or no longer matches commit');
           const { point: updated, staledPointIds, run } = committed;
           publishGraphOp(run, { title: COMMIT_GRAPH_OP_TITLE, text: summary }, now);
           eventBus.publish({ type: 'graph.changed', goalId: existing.goalId, pointId });
@@ -2213,10 +2225,7 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           const requestedRunId = requireRunId(req, body.runId);
           const now = new Date().toISOString();
           const asked = store.transaction(() => {
-            const point = store.getPoint(pointId);
-            if (!point || point.status !== 'running' || point.activeRunId !== requestedRunId) return null;
-            const run = store.getRun(requestedRunId);
-            if (!run || run.pointId !== pointId || run.status !== 'running') return null;
+            const { run } = requireRunningPoint(store, pointId, requestedRunId, 'ask-human');
             const updated = store.updatePoint(pointId, {
               status: 'needs_human',
               pendingQuestion: {
@@ -2228,7 +2237,6 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
             })!;
             return { point: updated, activeRun: run };
           });
-          if (!asked) return sendError(res, 409, 'Active run no longer matches ask-human');
           const { point: updated, activeRun } = asked;
           runner.scheduleAskHumanStop(pointId, activeRun.id);
           publishGraphOp(activeRun, { title: '发起人类拍板请求 (ask-human)', text: body.question.trim() }, now);
