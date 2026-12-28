@@ -609,6 +609,8 @@ function repeated(messages: string[], recap: string): string {
   return recap.slice(rest.length);
 }
 
+const REDACTED_TRANSIENT = 'Temporary transport failure or rate limit';
+
 function stream(args: Invocation, markFirstEvent: () => void) {
   const pending = new Map<number, { event: Event; messageIndex?: number }>();
   const result: Result = { message: '' };
@@ -704,7 +706,10 @@ function stream(args: Invocation, markFirstEvent: () => void) {
     const mcp = args.mcp;
     if (mcp) {
       // Configuration diagnostics can echo overrides, including disabled names.
-      const diagnostic = (text: string) => /mcp|connector|https?:\/\//i.test(text) ? 'MCP diagnostic withheld' : text;
+      const diagnostic = (text: string) => {
+        if (!/mcp|connector|https?:\/\//i.test(text)) return text;
+        return isTransientFailure(text) ? REDACTED_TRANSIENT : 'MCP diagnostic withheld';
+      };
       if (frame.failure) frame.failure = diagnostic(frame.failure);
       for (const event of frame.events) {
         if (event.kind === 'error' || event.title === 'Codex notice') event.text = diagnostic(event.text);
@@ -1111,7 +1116,7 @@ async function execute(
   }
   // A CLI can print blocked services and their transports even on success.
   if (args.mcp) {
-    stderr = !/mcp|connector/i.test(stderr) && isTransientFailure(stderr) ? 'Temporary transport failure or rate limit' : '';
+    stderr = !/mcp|connector/i.test(stderr) && isTransientFailure(stderr) ? REDACTED_TRANSIENT : '';
   }
   if (plain && output.trim()) {
     result.message = output.trim();

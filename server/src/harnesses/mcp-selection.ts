@@ -1,8 +1,8 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { createInterface } from 'node:readline';
 import type { McpCatalog, McpHarness, McpSelection, McpService } from '../../../shared/types.ts';
+import { onLines } from '../core/lines.ts';
 import { ACP_CLIENT_INFO, codexHome, dshVersionError, resolveHarnessBin, runCli } from './detect.ts';
 
 const listClaude = ['mcp', 'list'];
@@ -98,13 +98,13 @@ async function codexApps(bin: string) {
       jsonrpc: '2.0', id: method === 'initialized' ? undefined : id, method, params,
     }) + '\n');
     let bytes = 0;
-    child.stdout!.on('data', (chunk: Buffer) => {
-      bytes += chunk.length;
+    child.stdout!.on('data', (chunk: string) => {
+      bytes += Buffer.byteLength(chunk);
       if (bytes > 64 * 1024 * 1024) abort(new McpConfigurationError('output too large (64 MB limit)'));
     });
-    const lines = createInterface({ input: child.stdout! });
-    lines.on('error', abort);
-    lines.on('line', line => {
+    child.stdout!.on('error', abort);
+    onLines(child.stdout!, line => {
+      if (child.stdout!.destroyed) return;
       try {
         const msg = JSON.parse(line);
         if (msg.method || complete) return;
@@ -127,7 +127,6 @@ async function codexApps(bin: string) {
         id++;
         send('app/list', { cursor: msg.result.nextCursor ?? null });
       } catch {
-        lines.close();
         abort(new McpConfigurationError('invalid app list response'));
       }
     });
