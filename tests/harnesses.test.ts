@@ -9001,19 +9001,54 @@ if (fs.existsSync(${JSON.stringify(stallFlag)})) {
   const caps = await checkAgyAcpCapabilities();
   assert.equal(caps?.acpNative, true);
 
+  const originalAppend = bus.appendSessionEvent.bind(bus);
+  const warnings: string[] = [];
+  const originalWarn = console.warn;
+  console.warn = (...args: unknown[]) => { warnings.push(args.map(String).join(' ')); };
+  t.after(() => { console.warn = originalWarn; });
+
   let appendAttempts = 0;
   bus.appendSessionEvent = () => {
     appendAttempts++;
     throw new Error('SQLITE_BUSY: database is locked');
   };
 
-  // 1. AGY ACP-native run survives persistent appendSessionEvent failures without crashing the process.
+  // 1. AGY ACP-native run survives persistent appendSessionEvent failures without crashing the process,
+  // and deduplicates repeated warnings to one initial failure plus one end-of-run summary.
   const pAgy = store.createPoint({ goalId, taskId, harness: 'agy', title: 'ACP Persist', prompt: 'Run ACP' }).point;
   const startedAgy = await runner.startPointRun({ pointId: pAgy.id });
   await runner.waitForRunExit(pAgy.id, startedAgy.run.id);
   assert.equal(store.getRun(startedAgy.run.id)?.status, 'done');
   assert.equal(store.getPoint(pAgy.id)?.conclusion?.summary, 'ACP completed safely');
-  assert.ok(appendAttempts >= 3, 'expected multiple AGY ACP event persistence attempts');
+  assert.ok(appendAttempts >= 4, 'expected multiple AGY ACP event persistence attempts');
+  const agyWarnings = warnings.filter(line => line.includes(startedAgy.run.id));
+  assert.equal(agyWarnings.length, 2, 'expected first-failure warning + summary warning only');
+  assert.match(agyWarnings[1], /unpersisted session events/);
+
+  // 1b. Transient persistence failure recovers and stamps a visible "Session log incomplete" error event in index view.
+  let transientFailures = 0;
+  bus.appendSessionEvent = (eventsPath, ev) => {
+    if (transientFailures < 1) {
+      transientFailures++;
+      throw new Error('SQLITE_BUSY: transient lock');
+    }
+    return originalAppend(eventsPath, ev);
+  };
+  const pTransient = store.createPoint({ goalId, taskId, harness: 'codex', title: 'Codex Transient', prompt: 'Recover' }).point;
+  const startedTransient = await runner.startPointRun({ pointId: pTransient.id });
+  await runner.waitForRunExit(pTransient.id, startedTransient.run.id);
+  assert.equal(store.getRun(startedTransient.run.id)?.status, 'done');
+  const transientIndex = bus.buildSessionView({
+    point: store.getPoint(pTransient.id)!, run: store.getRun(startedTransient.run.id)!, crossReads: [], level: 'index',
+  });
+  const incomplete = transientIndex.events.find(e => e.kind === 'error' && e.title === 'Session log incomplete');
+  assert.ok(incomplete, 'expected Session log incomplete notice in index view');
+  assert.match(incomplete.text, /1 session event\(s\) could not be persisted/);
+
+  bus.appendSessionEvent = () => {
+    appendAttempts++;
+    throw new Error('SQLITE_BUSY: database is locked');
+  };
 
   // 2. Codex run survives appendSessionEvent failures (launch + stream + finish) and auto-advances downstream.
   store.updateGoal(goalId, { autoAdvance: true });
