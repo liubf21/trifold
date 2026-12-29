@@ -928,4 +928,5 @@ export const english = {
   '图谱默认折叠': 'Default graph folding',
   '折叠每棵树': 'Fold each tree',
   '打开目标图谱时的默认展开方式，可随时在画布中单独展开或折叠。': 'Initial tree layout when opening a goal. You can still expand or fold any tree on the canvas.',
+  '回复仍在生成中，完成后将显示完整内容。': 'Reply is still streaming; the full response will appear once the run finishes.',
 };

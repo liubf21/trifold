@@ -518,7 +518,7 @@ export function Sidebar({
                   sortedTasks.map((t) => {
                     const taskPoints = points.filter((p) => p.taskId === t.id);
                     const doneCount = taskPoints.filter(
-                      (p) => p.status === 'done',
+                      (p) => p.status === 'done' && !isPointLive(p, liveRunIds),
                     ).length;
                     const focused = focusedTaskId === t.id;
                     const isEditing = editingTaskId === t.id;

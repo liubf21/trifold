@@ -23,6 +23,7 @@ export interface InboxGraphInput {
   points: readonly Point[];
   tasks: readonly Task[];
   edges: readonly Edge[];
+  liveRunIds?: readonly string[];
 }
 
 export interface InboxSelectionInput extends InboxGraphInput {
@@ -37,6 +38,23 @@ const RANK: Record<Point['status'], number> = {
   stale: 4,
   pending: 5,
 };
+
+/** True while a live worker is still executing this Point (including post-commit reply streaming). */
+export function isPointRunningLive(
+  point: Pick<Point, 'status' | 'activeRunId'>,
+  live: ReadonlySet<string> | boolean,
+): boolean {
+  const isLive = typeof live === 'boolean' ? live : Boolean(point.activeRunId && live.has(point.activeRunId));
+  return isLive && point.status !== 'needs_human';
+}
+
+/** User-facing status for inbox classification and display: an early commit stays running until exit. */
+export function inboxEffectiveStatus(
+  point: Pick<Point, 'status' | 'activeRunId'>,
+  live: ReadonlySet<string> | boolean,
+): Point['status'] {
+  return isPointRunningLive(point, live) ? 'running' : point.status;
+}
 
 export function pointDoneAt(point: Point, runs: readonly InboxRunLike[] = []): string | null {
   if (point.status !== 'done') return null;
@@ -63,9 +81,10 @@ function isSupersedingChild(
   byId: ReadonlyMap<string, Point>,
   edges: readonly Edge[],
   archived: ReadonlySet<string>,
+  live: ReadonlySet<string>,
 ): boolean {
   if (!child || archived.has(child.taskId)) return false;
-  return child.status === 'running'
+  return inboxEffectiveStatus(child, live) === 'running'
     || child.status === 'done'
     || child.status === 'failed'
     || isActiveHumanGate(child, byId, edges);
@@ -126,8 +145,9 @@ export function downstreamPointIds(
  * Includes actionable points (`running`, `failed`, active `needs_human`) plus unarchived,
  * non-superseded `done` frontier points whose conclusion is not `native_import`.
  */
-export function selectGlobalInboxCandidates({ points, tasks, edges }: InboxGraphInput): Point[] {
+export function selectGlobalInboxCandidates({ points, tasks, edges, liveRunIds }: InboxGraphInput): Point[] {
   const archived = archivedTaskIds(tasks);
+  const live = new Set(liveRunIds);
   const byId = new Map(points.map(p => [p.id, p]));
   const childrenByFrom = new Map<string, Point[]>();
   for (const edge of edges) {
@@ -140,14 +160,15 @@ export function selectGlobalInboxCandidates({ points, tasks, edges }: InboxGraph
 
   const candidates: Point[] = [];
   for (const point of points) {
-    if (point.status === 'running' || isActiveHumanGate(point, byId, edges) || point.status === 'failed') {
+    const status = inboxEffectiveStatus(point, live);
+    if (status === 'running' || isActiveHumanGate(point, byId, edges) || status === 'failed') {
       candidates.push(point);
       continue;
     }
-    if (point.status !== 'done' || archived.has(point.taskId)) continue;
+    if (status !== 'done' || archived.has(point.taskId)) continue;
     if (point.conclusion?.source === 'native_import') continue;
     const children = childrenByFrom.get(point.id);
-    if (children?.some(child => isSupersedingChild(child, byId, edges, archived))) continue;
+    if (children?.some(child => isSupersedingChild(child, byId, edges, archived, live))) continue;
     candidates.push(point);
   }
   return candidates;
@@ -161,16 +182,17 @@ export function selectGlobalInboxCandidates({ points, tasks, edges }: InboxGraph
  * `RECENT_DONE_PREVIEW_LIMIT` and collapses the rest.
  */
 export function selectGlobalInboxPoints(
-  snapshot: InboxSelectionInput | Pick<GoalGraphSnapshot, 'points' | 'tasks' | 'edges' | 'runsByPoint'>,
+  snapshot: InboxSelectionInput | Pick<GoalGraphSnapshot, 'points' | 'tasks' | 'edges' | 'runsByPoint' | 'liveRunIds'>,
   now = Date.now(),
   windowMs = RECENT_DONE_WINDOW_MS,
 ): GlobalInboxEntry[] {
   const candidates = selectGlobalInboxCandidates(snapshot);
+  const live = new Set(snapshot.liveRunIds);
   const { runsByPoint } = snapshot;
 
   const entries: GlobalInboxEntry[] = [];
   for (const point of candidates) {
-    if (point.status !== 'done') {
+    if (inboxEffectiveStatus(point, live) !== 'done') {
       entries.push({ point, doneAt: null });
       continue;
     }
@@ -182,9 +204,11 @@ export function selectGlobalInboxPoints(
   }
 
   entries.sort((a, b) => {
-    const rankDiff = RANK[a.point.status] - RANK[b.point.status];
+    const statusA = inboxEffectiveStatus(a.point, live);
+    const statusB = inboxEffectiveStatus(b.point, live);
+    const rankDiff = RANK[statusA] - RANK[statusB];
     if (rankDiff !== 0) return rankDiff;
-    if (a.point.status === 'done' && b.point.status === 'done') {
+    if (statusA === 'done' && statusB === 'done') {
       return Date.parse(b.doneAt!) - Date.parse(a.doneAt!);
     }
     return 0;
@@ -198,12 +222,12 @@ export function selectGlobalInboxPoints(
  * and order completion-only Goals by their newest completion first.
  */
 export function sortGlobalInboxSections<
-  T extends { goal: Goal; rows: readonly { point: Point; doneAt: string | null }[] | { error: string } },
+  T extends { goal: Goal; rows: readonly { point: Point; doneAt: string | null; live?: boolean }[] | { error: string } },
 >(sections: readonly T[]): T[] {
   const activeOrError: T[] = [];
   const doneOnly: { section: T; latestMs: number }[] = [];
   for (const section of sections) {
-    if ('error' in section.rows || section.rows.some(r => r.point.status !== 'done')) {
+    if ('error' in section.rows || section.rows.some(r => inboxEffectiveStatus(r.point, Boolean(r.live)) !== 'done')) {
       activeOrError.push(section);
     } else {
       const latestMs = section.rows.reduce((max, r) => Math.max(max, r.doneAt ? Date.parse(r.doneAt) : 0), 0);

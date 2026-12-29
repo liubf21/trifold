@@ -108,9 +108,9 @@ export function isPointLive(point: Point, liveRunIds: readonly string[]): boolea
   return Boolean(point.activeRunId && liveRunIds.includes(point.activeRunId));
 }
 
-// An early commit settles the Point before its process exits.
-export function runningRunId(point: Point, liveRunIds: string[]): string | null {
-  return point.status === 'running' && isPointLive(point, liveRunIds) ? point.activeRunId : null;
+// Keep live execution visible until the worker exits (including post-commit reply streaming).
+export function runningRunId(point: Point, liveRunIds: readonly string[]): string | null {
+  return point.status !== 'needs_human' && isPointLive(point, liveRunIds) ? point.activeRunId : null;
 }
 
 export function directInputs(pointId: string, edges: Edge[], points: ReadonlyMap<string, Point>) {
@@ -129,15 +129,15 @@ export function getStatusPresentation(
   isLive: boolean,
   notDue = false,
 ): StatusPresentation {
+  if (isLive && status !== 'needs_human') {
+    return {
+      label: tr('运行中'),
+      shortLabel: tr('运行中'),
+      dotClass: 'tf-dot-running-live',
+      badgeClass: 'tf-badge-running',
+    };
+  }
   if (status === 'running') {
-    if (isLive) {
-      return {
-        label: tr('运行中'),
-        shortLabel: tr('运行中'),
-        dotClass: 'tf-dot-running-live',
-        badgeClass: 'tf-badge-running',
-      };
-    }
     return {
       label: tr('状态未观测'),
       shortLabel: tr('未观测'),

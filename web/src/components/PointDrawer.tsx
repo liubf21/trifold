@@ -873,7 +873,7 @@ export function PointDrawer({
               <span>{tr('版本 {0}', point.version)}</span>
               </span>
           </div>
-          {point.status === 'stale' && (
+          {point.status === 'stale' && !runningId && (
             <p className="tf-point-reason">
               {point.staleReason ? diagnostic(point.staleReason) : tr('上游探索点已更新，建议重跑以同步最新内容。')}
             </p>
@@ -979,8 +979,8 @@ export function PointDrawer({
             >
               <span className="tf-section-title">
                 {tr('当前结论')}
-                {/* Only a done Point's result is known to be for its current version. */}
-                {point.conclusion && point.status === 'done' && <span className="tf-meta tf-version">v{point.version}</span>}
+                {/* Only a settled done Point's result is known to be for its current version. */}
+                {point.conclusion && point.status === 'done' && !runningId && <span className="tf-meta tf-version">v{point.version}</span>}
               </span>
               {point.conclusion && !editingConclusion && (
                 <span className="tf-mono tf-result-meta">
@@ -1034,6 +1034,11 @@ export function PointDrawer({
             ) : point.conclusion?.summary || point.conclusion?.artifacts.length ? (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                 <ConclusionContent pointId={point.id} conclusion={point.conclusion} />
+                {runningId && point.conclusion?.source === 'agent_commit' && (
+                  <p className="tf-point-reason" style={{ margin: 0 }}>
+                    {tr('回复仍在生成中，完成后将显示完整内容。')}
+                  </p>
+                )}
                 {commitReply && (
                   <div className="tf-commit-reply">
                     <div className="tf-commit-reply-head">
@@ -1442,7 +1447,7 @@ export function PointDrawer({
 
           <button
             type="button"
-            className={point.status === 'done' && !promptDirty ? 'tf-btn tf-btn-primary' : 'tf-btn'}
+            className={point.status === 'done' && !live && !promptDirty ? 'tf-btn tf-btn-primary' : 'tf-btn'}
             disabled={actionBusy !== null}
             onClick={() => onContinuePoint(point)}
             title={tr('在此探索点后续接新探索点，并以当前结论作为输入')}
@@ -1972,7 +1977,7 @@ function SessionPanel({
     >
       <details className="tf-session-card">
         <summary>
-          {tr('L0 · 当前结论')} {point.status === 'done' && <span className="tf-mono">v{point.version}</span>}
+          {tr('L0 · 当前结论')} {point.status === 'done' && !live && <span className="tf-mono">v{point.version}</span>}
           <span className="tf-clamp-1">
             {point.conclusion ? markdownPreview(point.conclusion.summary) : tr('暂无已提交的结论')}
           </span>

@@ -645,11 +645,6 @@ export function App() {
     [points, liveRunIds],
   );
 
-  // An early commit can settle the Point while its process still occupies a slot.
-  const stoppableRunIds = points.flatMap(p =>
-    (p.status === 'running' || p.status === 'needs_human') && p.activeRunId && liveRunIds.includes(p.activeRunId)
-      ? [p.activeRunId] : []);
-
   const [readyPointIds, readyWithStaleCount, refillable] = useMemo(
     () => {
       const active = new Set(activePoints);
@@ -1420,7 +1415,7 @@ export function App() {
         points={activePoints}
         edges={edges}
         pointsById={pointsById}
-        liveRunIds={stoppableRunIds}
+        liveRunIds={liveRunIds}
         selectedPointId={selectedPointId}
         onSelectPoint={(id) => { setSidebarOpen(false); handleSelectPoint(id); }}
         focusedTaskId={focusedTaskId}
@@ -1756,7 +1751,7 @@ export function App() {
                   edges={edges}
                   runsByPoint={runsByPoint}
                   crossReads={crossReads}
-                  liveRunIds={stoppableRunIds}
+                  liveRunIds={liveRunIds}
                   selectedPointId={selectedPointId}
                   focusedTaskId={focusedTaskId}
                   onSelectPoint={(id, tab) => handleSelectPoint(id, tab)}
@@ -1810,7 +1805,7 @@ export function App() {
                       deletingTarget.goalId === selectedPoint.goalId
                     ),
                   )}
-                  canStop={isPointLive(selectedPoint, stoppableRunIds)}
+                  canStop={isPointLive(selectedPoint, liveRunIds)}
                   original={starter ? snapshot?.points.find(p => p.id === selectedPoint.id) : undefined}
                   goals={goals}
                   tasks={tasks}
@@ -1914,7 +1909,7 @@ export function App() {
             goals={goals}
             points={points}
             edges={edges}
-            liveRunIds={stoppableRunIds}
+            liveRunIds={liveRunIds}
             onClose={() => setMovingTaskId(null)}
             onConfirm={handleMoveTask}
           />

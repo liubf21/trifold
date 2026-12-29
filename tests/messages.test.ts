@@ -156,4 +156,5 @@ test('graph tree fold labels exist in English dictionary', () => {
 
 test('post-commit final reply label exists in English dictionary', () => {
   assert.equal(dict['最后一次回复'], 'Final reply');
+  assert.ok(dict['回复仍在生成中，完成后将显示完整内容。']);
 });
