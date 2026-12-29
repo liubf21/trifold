@@ -827,9 +827,17 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
     });
   }
 
+  function appendRunEvent(run: Run, event: Omit<SessionEvent, 'index'>, goalId = run.goalId) {
+    try {
+      const payload = eventBus.appendSessionEvent(run.eventsPath, event);
+      eventBus.publish({ type: 'run.event', goalId, pointId: run.pointId, runId: run.id, payload });
+    } catch (error) {
+      console.warn(`Failed to persist session event (${event.kind}) for run ${run.id}`, error);
+    }
+  }
+
   function publishGraphOp(run: Run, event: Pick<SessionEvent, 'title' | 'text' | 'targetPointId'>, timestamp = new Date().toISOString()) {
-    const payload = eventBus.appendSessionEvent(run.eventsPath, { timestamp, kind: 'graph_op', status: 'ok', ...event });
-    eventBus.publish({ type: 'run.event', goalId: run.goalId, pointId: run.pointId, runId: run.id, payload });
+    appendRunEvent(run, { timestamp, kind: 'graph_op', status: 'ok', ...event });
   }
 
   return async (req, res) => {
@@ -2179,21 +2187,14 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
               const callerRuns = store.listRunsForPoint(callerPointId);
               const activeCallerRun = callerRuns.find((r) => r.id === caller.activeRunId) || callerRuns[0];
               if (activeCallerRun) {
-                const ev = eventBus.appendSessionEvent(activeCallerRun.eventsPath, {
+                appendRunEvent(activeCallerRun, {
                   timestamp: crossRead.createdAt,
                   kind: 'cross_read',
                   title: `读取节点 Session: ${existing.title}`,
                   text: `level=${level}${query ? ` query="${query}"` : ''} (target=${pointId}, harness=${existing.harness})`,
                   targetPointId: pointId,
                   status: 'ok',
-                });
-                eventBus.publish({
-                  type: 'run.event',
-                  goalId: caller.goalId,
-                  pointId: callerPointId,
-                  runId: activeCallerRun.id,
-                  payload: ev,
-                });
+                }, caller.goalId);
               }
               eventBus.publish({
                 type: 'session.cross_read',

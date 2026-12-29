@@ -1222,8 +1222,12 @@ export class HarnessRunner implements HarnessRunnerLike {
 
   private append(run: Run, event: Event) {
     const { eventBus } = this.options;
-    const payload = eventBus.appendSessionEvent(run.eventsPath, event);
-    eventBus.publish({ type: 'run.event', goalId: run.goalId, pointId: run.pointId, runId: run.id, payload });
+    try {
+      const payload = eventBus.appendSessionEvent(run.eventsPath, event);
+      eventBus.publish({ type: 'run.event', goalId: run.goalId, pointId: run.pointId, runId: run.id, payload });
+    } catch (error) {
+      console.warn(`Failed to persist session event (${event.kind}) for run ${run.id}`, error);
+    }
   }
 
   private async preflight(remote: GoalRemoteConfig, candidates: Point[]) {
