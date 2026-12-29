@@ -1170,6 +1170,7 @@ export class HarnessRunner implements HarnessRunnerLike {
   private readonly checking = new Map<string, Point>();
   /** Points waiting for an automatic resume. They stay `failed` meanwhile, so a lost timer only leaves a failed Point. */
   private readonly resumeTimers = new Map<string, ResumeTimer>();
+  private readonly eventDrops = new Map<string, { count: number; lastError: string }>();
   private readonly resumeDelays: number[];
 
   constructor(options: RunnerOptions) {
@@ -1222,8 +1223,40 @@ export class HarnessRunner implements HarnessRunnerLike {
 
   private append(run: Run, event: Event) {
     const { eventBus } = this.options;
-    const payload = eventBus.appendSessionEvent(run.eventsPath, event);
-    eventBus.publish({ type: 'run.event', goalId: run.goalId, pointId: run.pointId, runId: run.id, payload });
+    try {
+      const payload = eventBus.appendSessionEvent(run.eventsPath, event);
+      eventBus.publish({ type: 'run.event', goalId: run.goalId, pointId: run.pointId, runId: run.id, payload });
+    } catch (error) {
+      const lastError = error instanceof Error ? error.message : String(error);
+      const drop = this.eventDrops.get(run.id);
+      if (drop) {
+        drop.count++;
+        drop.lastError = lastError;
+      } else {
+        this.eventDrops.set(run.id, { count: 1, lastError });
+        console.warn(`Failed to persist session event (${event.kind}) for run ${run.id}`, error);
+      }
+    }
+  }
+
+  private flushEventDrops(run: Run, timestamp: string) {
+    const drop = this.eventDrops.get(run.id);
+    if (!drop) return;
+    this.eventDrops.delete(run.id);
+    if (drop.count > 1) {
+      console.warn(`Run ${run.id} finished with ${drop.count} unpersisted session events (last error: ${drop.lastError})`);
+    }
+    try {
+      const { eventBus } = this.options;
+      const payload = eventBus.appendSessionEvent(run.eventsPath, {
+        timestamp,
+        kind: 'error',
+        title: 'Session log incomplete',
+        text: `${drop.count} session event(s) could not be persisted (${drop.lastError}); this session log may be incomplete.`,
+        status: 'error',
+      });
+      eventBus.publish({ type: 'run.event', goalId: run.goalId, pointId: run.pointId, runId: run.id, payload });
+    } catch { /* Persistence still unavailable; warning already logged above. */ }
   }
 
   private async preflight(remote: GoalRemoteConfig, candidates: Point[]) {
@@ -1404,11 +1437,17 @@ export class HarnessRunner implements HarnessRunnerLike {
         text: `Trifold resumed this session after run ${autoResumeOf.id} ended early.`, status: 'ok',
       });
     }
-    if (point.harness !== harness || args.model) store.updatePoint(pointId, { harness, ...(args.model ? { model: args.model } : {}) });
-    const running = this.runtime(pointId, {
-      status: 'running', activeRunId: run.id, nativeSessionId: initialNativeId, nativeSessionPath: run.nativeSessionPath,
-      pendingQuestion: null, staleReason: null, staleCodes: [],
-    });
+    let running: Point;
+    try {
+      if (point.harness !== harness || args.model) store.updatePoint(pointId, { harness, ...(args.model ? { model: args.model } : {}) });
+      running = this.runtime(pointId, {
+        status: 'running', activeRunId: run.id, nativeSessionId: initialNativeId, nativeSessionPath: run.nativeSessionPath,
+        pendingQuestion: null, staleReason: null, staleCodes: [],
+      });
+    } catch (error) {
+      this.eventDrops.delete(run.id);
+      throw error;
+    }
     const ids = { goalId, pointId, runId: run.id };
     let active: Active | undefined;
     let liveText = '', liveTimer: NodeJS.Timeout | undefined;
@@ -1630,7 +1669,9 @@ export class HarnessRunner implements HarnessRunnerLike {
           text: updated.error, status: 'error',
         });
       }
+      this.flushEventDrops(run, endedAt);
     } finally {
+      this.eventDrops.delete(runId);
       eventBus.publish({ type: 'run.completed', ...ids, payload: updated });
       eventBus.publish({ type: 'graph.changed', ...ids });
     }
