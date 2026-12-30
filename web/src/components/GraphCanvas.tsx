@@ -1290,7 +1290,7 @@ export function GraphCanvas({
                 type="button"
                 className="tf-node-card"
                 data-point-id={point.id}
-                data-status={notDue ? 'pending' : point.status}
+                data-status={notDue ? 'pending' : runningId ? 'running' : point.status}
                 data-folded={isFolded ? 'true' : undefined}
                 data-preview={planned ? 'new' : preview?.removed.has(point.id) ? 'removed' : preview?.changed.has(point.id) ? 'changed' : undefined}
                 data-preview-effect={effect}

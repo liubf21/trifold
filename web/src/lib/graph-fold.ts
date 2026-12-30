@@ -312,11 +312,12 @@ export function resolveGraphFold(
 
   const addPoint = (summary: FoldSummary, p: Point) => {
     summary.total++;
-    if (isPointLive(p, liveRunIds)) summary.live++;
+    const live = isPointLive(p, liveRunIds);
+    if (live) summary.live++;
     if (p.status === 'needs_human') {
       if (isActiveHumanGate(p, options.pointsById ?? byId, edges)) summary.needsHuman++;
       else summary.pending++;
-    } else if (p.status !== 'running') summary[p.status]++;
+    } else if (!live && p.status !== 'running') summary[p.status]++;
   };
   const nodeFoldSummaries = new Map<string, FoldSummary>();
   const hiddenByNode = new Map<string, Set<string>>();

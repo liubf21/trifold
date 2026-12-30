@@ -4,7 +4,7 @@ import type { Goal, GoalGraphSnapshot, GoalInboxSummary, Point } from '../../../
 import { fetchInbox, formatRelativeTime, getErrorMessage } from '../lib/api.ts';
 import { failureMessage } from '../lib/diagnostics.ts';
 import {
-  isRecentDone, RECENT_DONE_PREVIEW_LIMIT, selectGlobalInboxPoints, sortGlobalInboxSections,
+  inboxEffectiveStatus, isRecentDone, RECENT_DONE_PREVIEW_LIMIT, selectGlobalInboxPoints, sortGlobalInboxSections,
 } from '../../../shared/global-inbox.ts';
 import { language, tr } from '../lib/i18n.ts';
 import { computeStaleBlastRadius, directInputs, getStatusPresentation, isPointLive } from '../lib/layout.ts';
@@ -27,19 +27,23 @@ function projectInbox({ goal, points, tasks, edges, runsByPoint, liveRunIds }: G
   ]));
   const all = showEnglishStarter(goal) ? points.map(starterPoint) : points;
   const byId = new Map(all.map(p => [p.id, p]));
-  return selectGlobalInboxPoints({ points: all, tasks, edges, runsByPoint })
-    .map(({ point, doneAt }) => ({
-      point, task: titles.get(point.taskId), live: isPointLive(point, liveRunIds), doneAt,
-      detail: point.status === 'failed'
-        ? failureMessage(runsByPoint[point.id]?.[0]).split('\n')[0]
-        : point.status === 'done'
-          ? markdownPreview(point.conclusion?.summary || point.conclusion?.highlights.at(-1) || '') || null
-          : null,
-      decision: point.status === 'needs_human' ? {
-        goal, inputs: directInputs(point.id, edges, byId),
-        downstreamCount: computeStaleBlastRadius(point.id, edges).size,
-      } : null,
-    }));
+  return selectGlobalInboxPoints({ points: all, tasks, edges, runsByPoint, liveRunIds })
+    .map(({ point, doneAt }) => {
+      const live = isPointLive(point, liveRunIds);
+      const status = inboxEffectiveStatus(point, live);
+      return {
+        point, task: titles.get(point.taskId), live, doneAt,
+        detail: status === 'failed'
+          ? failureMessage(runsByPoint[point.id]?.[0]).split('\n')[0]
+          : status === 'done'
+            ? markdownPreview(point.conclusion?.summary || point.conclusion?.highlights.at(-1) || '') || null
+            : null,
+        decision: status === 'needs_human' ? {
+          goal, inputs: directInputs(point.id, edges, byId),
+          downstreamCount: computeStaleBlastRadius(point.id, edges).size,
+        } : null,
+      };
+    });
 }
 
 function projectInboxSummary({ goal, items }: GoalInboxSummary) {
@@ -47,17 +51,18 @@ function projectInboxSummary({ goal, items }: GoalInboxSummary) {
   return items.map(({ point: rawPoint, task: rawTask, live, doneAt, latestRun, inputs, downstreamCount }) => {
     const [task] = displayTasks(goal, [rawTask]);
     const point = english ? starterPoint(rawPoint) : rawPoint;
+    const status = inboxEffectiveStatus(point, live);
     return {
       point,
       task: task ? (task.archived ? task.title + ' · ' + tr('已归档') : task.title) : undefined,
       live,
       doneAt,
-      detail: point.status === 'failed'
+      detail: status === 'failed'
         ? failureMessage(latestRun).split('\n')[0]
-        : point.status === 'done'
+        : status === 'done'
           ? markdownPreview(point.conclusion?.summary || point.conclusion?.highlights.at(-1) || '') || null
           : null,
-      decision: point.status === 'needs_human' ? {
+      decision: status === 'needs_human' ? {
         goal,
         inputs: english ? (inputs ?? []).map(starterPoint) : (inputs ?? []),
         downstreamCount: downstreamCount ?? 0,
@@ -156,7 +161,9 @@ export function GlobalInbox({ goals, current, refreshRef, onOpen, onAnswer }: {
   });
 
   const prune = (rows: Group | null | undefined): Group | null | undefined =>
-    Array.isArray(rows) ? rows.filter(r => r.point.status !== 'done' || isRecentDone(r.doneAt, now)) : rows;
+    Array.isArray(rows)
+      ? rows.filter(r => inboxEffectiveStatus(r.point, r.live) !== 'done' || isRecentDone(r.doneAt, now))
+      : rows;
 
   const sections = active.map(goal => ({
     goal, rows: prune(goal.id === current?.goal.id ? selected : groups.get(goal.id)),
@@ -172,8 +179,8 @@ export function GlobalInbox({ goals, current, refreshRef, onOpen, onAnswer }: {
         <h2>{tr('总览')} · {tr('{0} 个未归档目标', active.length)}</h2>
         {items.length > 0 && <div className="tf-global-counts">
           {(['running', 'needs_human', 'failed', 'done'] as const).map(key => {
-            const count = items.filter(({ point, live }) => point.status === key && (key !== 'running' || live)).length;
-            const status = getStatusPresentation(key, true);
+            const count = items.filter(({ point, live }) => inboxEffectiveStatus(point, live) === key && (key !== 'running' || live)).length;
+            const status = getStatusPresentation(key, key === 'running');
             const label = key === 'done' ? tr('最近完成') : status.label;
             return <span key={key} className={`tf-badge ${status.badgeClass}`}>{label} {count}</span>;
           })}
@@ -182,12 +189,12 @@ export function GlobalInbox({ goals, current, refreshRef, onOpen, onAnswer }: {
         {!loading && !nonempty.length && <p>{tr('没有运行中、待拍板、失败或最近 2 小时完成的探索点。')}</p>}
         {nonempty.map(({ goal, rows }) => {
           const isError = 'error' in rows;
-          const totalDone = isError ? 0 : rows.reduce((n, r) => n + (r.point.status === 'done' ? 1 : 0), 0);
+          const totalDone = isError ? 0 : rows.reduce((n, r) => n + (inboxEffectiveStatus(r.point, r.live) === 'done' ? 1 : 0), 0);
           const expanded = expandedGoals.has(goal.id);
           const overflow = totalDone - RECENT_DONE_PREVIEW_LIMIT;
           let shownDone = 0;
           const visible = isError ? [] : rows.filter(
-            r => r.point.status !== 'done' || expanded || ++shownDone <= RECENT_DONE_PREVIEW_LIMIT,
+            r => inboxEffectiveStatus(r.point, r.live) !== 'done' || expanded || ++shownDone <= RECENT_DONE_PREVIEW_LIMIT,
           );
           return (
             <section key={goal.id} aria-label={goalLabel(goal)}>
@@ -200,6 +207,7 @@ export function GlobalInbox({ goals, current, refreshRef, onOpen, onAnswer }: {
                 </div>
               ) : <>
                 {visible.map(({ point, task, live, doneAt, detail, decision }) => {
+                  const statusKey = inboxEffectiveStatus(point, live);
                   const status = getStatusPresentation(point.status, live);
                   if (decision) return <RemoteFiles.Provider key={point.id} value={!!decision.goal.remote}>
                     <NeedsHumanCard point={point} taskTitle={task}
@@ -208,7 +216,7 @@ export function GlobalInbox({ goals, current, refreshRef, onOpen, onAnswer }: {
                       onAnswer={(id, body) => onAnswer(decision, id, body)} />
                   </RemoteFiles.Provider>;
                   return (
-                    <button className="tf-global-row" data-status={point.status} key={point.id} onClick={() => onOpen(point)}>
+                    <button className="tf-global-row" data-status={statusKey} key={point.id} onClick={() => onOpen(point)}>
                       <span className={`tf-badge ${status.badgeClass}`}>
                         <span className={`tf-dot ${status.dotClass}`} />{status.label}
                       </span>

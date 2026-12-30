@@ -188,6 +188,17 @@ function seed({ store, eventBus }, home) {
       pendingQuestion: { question: 'Proceed?', options: ['Approve'], askedAt: now, runId: prior.id },
     });
   }
+  let earlyCommitPointId = null;
+  let earlyCommitGoalId = null;
+  if (requested.has('early commit stays running')) {
+    const liveGoal = store.createGoal({ title: 'Early commit live', cwd: store.dataDir });
+    const liveStep = store.createPoint({
+      goalId: liveGoal.id, taskId: task(liveGoal, 'Delivery').id,
+      title: 'Early commit live check', prompt: 'EARLY_COMMIT_LIVE_CHECK', harness: 'agy',
+    }).point;
+    earlyCommitGoalId = liveGoal.id;
+    earlyCommitPointId = liveStep.id;
+  }
   let commitFinalPointId = null;
   if (requested.has('commit final reply')) {
     const commitGoal = store.createGoal({ title: 'Commit reply check', cwd });
@@ -328,7 +339,7 @@ function seed({ store, eventBus }, home) {
   });
   return {
     target, archive, destination, rich, spawned, interrupted, failed, stale, blocked, gate, session, research, delivery, outsideArchive,
-    commitFinalPointId,
+    commitFinalPointId, earlyCommitGoalId, earlyCommitPointId,
     // The last three Points of the first Task, for splitting it.
     tail: store.listPoints(main.id).filter(p => p.taskId === research.id).slice(-3),
     questionId: store.getGoalGraphSnapshot(main.id, []).points.find(p => p.id === gate.id).questionId,
@@ -2071,10 +2082,17 @@ function createPageChecks(fixture, width, height) {
         !find('.tf-context-head', '若再次运行') && !find('.tf-context-head', '即将运行上下文'));
       phase = 'committed';
       await refresh();
-      await audit('committed before exit', () => !!find('.tf-node-card[data-status="done"]', fixture.session.title));
-      check(!find(actions, '停止') && !find(actions + ':enabled', '重跑'), 'committed point still offers Stop or rerun');
+      await audit('committed before exit stays running', () => {
+        const card = find('.tf-node-card', fixture.session.title);
+        return card?.dataset.status === 'running'
+          && card.dataset.live === 'true'
+          && !!card.querySelector('.tf-run-progress')
+          && (card.textContent ?? '').includes('运行中')
+          && !(card.textContent ?? '').includes('已完成');
+      });
+      check(!!find(actions + ':enabled', '停止') && !find(actions, '重跑'), 'committed live point must keep Stop and hide rerun');
       await click('.tf-viewbar [role="tab"]', '列表');
-      check(!find('tbody tr', fixture.session.title).textContent.includes('停止'), 'list still offers Stop');
+      check(find('tbody tr', fixture.session.title).textContent.includes('停止'), 'list must keep Stop while live');
       await click('.tf-viewbar [role="tab"]', '图谱');
       phase = 'delay';
       await refresh();
@@ -5586,6 +5604,71 @@ function createPageChecks(fixture, width, height) {
       !!find('.tf-drawer .tf-md', 'Human edited conclusion') && !$('.tf-commit-reply'));
     await closeDrawer();
   });
+  scenarios.set('early commit stays running', async () => {
+    await goal('Early commit live');
+    const res = await fetch(`/api/points/${fixture.earlyCommitPointId}/run`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'fresh' }),
+    });
+    check(res.ok, 'failed to start early commit live run: ' + res.status);
+    // Wait until agent/commit has persisted the conclusion while the worker is still streaming.
+    let committedLive = false;
+    for (let i = 0; i < 120 && !committedLive; i++) {
+      const r = await fetch(`/api/goals/${fixture.earlyCommitGoalId}/graph`);
+      if (r.ok) {
+        const graph = await r.json();
+        const point = graph.points.find(p => p.id === fixture.earlyCommitPointId);
+        if (point?.status === 'done' && point.conclusion?.source === 'agent_commit'
+            && point.activeRunId && graph.liveRunIds.includes(point.activeRunId)) {
+          committedLive = true;
+          break;
+        }
+      }
+      await new Promise(resolve => setTimeout(resolve, 40));
+    }
+    check(committedLive, 'early commit did not persist while still live');
+    await audit('early-committed node stays running on canvas', () => {
+      const card = $(`.tf-node-card[data-point-id="${fixture.earlyCommitPointId}"]`);
+      if (!card) return false;
+      const text = card.textContent ?? '';
+      return card.dataset.status === 'running'
+        && card.dataset.live === 'true'
+        && text.includes('运行中')
+        && !text.includes('已完成')
+        && Boolean(card.querySelector('.tf-run-progress'));
+    });
+    await drawer({ title: 'Early commit live check' });
+    await audit('early-committed drawer stays running with stop and streaming notice', () => {
+      const panel = $('.tf-drawer');
+      if (!panel) return false;
+      const text = panel.textContent ?? '';
+      return text.includes('运行中')
+        && !text.includes('已完成')
+        && text.includes('Early summary committed mid-turn')
+        && text.includes('回复仍在生成中，完成后将显示完整内容。')
+        && Boolean(panel.querySelector('.tf-dot-running-live'))
+        && Boolean(find('.tf-drawer .tf-point-actions button', '停止'));
+    });
+    await audit('post-commit run finishes and loads full final reply', () => {
+      const panel = $('.tf-drawer');
+      const reply = $('.tf-commit-reply');
+      if (!panel || !reply) return false;
+      const text = panel.textContent ?? '';
+      return text.includes('已完成')
+        && !panel.querySelector('.tf-dot-running-live')
+        && (reply.textContent ?? '').includes('POST_COMMIT_FINAL_TAIL_OK');
+    });
+    await closeDrawer();
+    await audit('canvas card transitions to done after exit', () => {
+      const card = $(`.tf-node-card[data-point-id="${fixture.earlyCommitPointId}"]`);
+      if (!card) return false;
+      const text = card.textContent ?? '';
+      return card.dataset.status === 'done'
+        && card.dataset.live === 'false'
+        && text.includes('已完成');
+    });
+  });
   scenarios.set('move task to another goal', async () => {
     const api = async (path, method = 'GET', body) => {
       const res = await fetch('/api/' + path, {
@@ -6756,17 +6839,34 @@ fs.writeFileSync(require('node:path').join(dir, 'ClientRequest.json'), JSON.stri
 }));
 `, { mode: 0o755 });
     for (const kind of HARNESSES) process.env['TRIFOLD_' + kind.toUpperCase() + '_BIN'] = stub;
-    if (requested.has('streamed reply after answer')) {
+    if (requested.has('streamed reply after answer') || requested.has('early commit stays running')) {
       process.env.TRIFOLD_AGY_BIN = join(home, 'streaming-agy');
       writeFileSync(process.env.TRIFOLD_AGY_BIN, `#!/usr/bin/env node
-if (!process.env.TRIFOLD_RUN_ID || !process.argv.at(-1).includes('Approve')) process.exit(1);
+const prompt = process.argv.at(-1) || '';
+if (!process.env.TRIFOLD_RUN_ID) process.exit(1);
 const step = (step_index, step_type, state, text_delta) =>
   console.log(JSON.stringify({ event: 'step_update', step_update: { step_index, step_type, state, text_delta } }));
-step(0, 'user_input', 'DONE', process.argv.at(-1).slice(3));
-step(1, 'agent_response', 'ACTIVE', 'Base case\\n\\n');
-setTimeout(() => step(1, 'agent_response', 'ACTIVE', 'Stress case\\n\\n'.repeat(60)), 200);
-setTimeout(() => step(1, 'agent_response', 'DONE', ''), 900);
-setTimeout(() => process.exit(0), 1600);
+if (prompt.includes('EARLY_COMMIT_LIVE_CHECK')) {
+  step(0, 'user_input', 'DONE', prompt.slice(3));
+  fetch(process.env.TRIFOLD_API_URL + '/api/points/' + process.env.TRIFOLD_POINT_ID + '/agent/commit', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ summary: 'Early summary committed mid-turn', runId: process.env.TRIFOLD_RUN_ID }),
+  }).then(async res => {
+    if (!res.ok) process.exit(2);
+    step(1, 'agent_response', 'ACTIVE', 'POST_COMMIT_STREAMING_CHUNK\\n\\n');
+    setTimeout(() => step(1, 'agent_response', 'ACTIVE', 'POST_COMMIT_FINAL_TAIL_OK'), 1600);
+    setTimeout(() => step(1, 'agent_response', 'DONE', ''), 1900);
+    setTimeout(() => process.exit(0), 2100);
+  }).catch(() => process.exit(3));
+} else {
+  if (!prompt.includes('Approve')) process.exit(1);
+  step(0, 'user_input', 'DONE', prompt.slice(3));
+  step(1, 'agent_response', 'ACTIVE', 'Base case\\n\\n');
+  setTimeout(() => step(1, 'agent_response', 'ACTIVE', 'Stress case\\n\\n'.repeat(60)), 200);
+  setTimeout(() => step(1, 'agent_response', 'DONE', ''), 900);
+  setTimeout(() => process.exit(0), 1600);
+}
 `, { mode: 0o755 });
     }
     browser = spawn(chrome, [

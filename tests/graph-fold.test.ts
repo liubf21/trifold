@@ -6,7 +6,7 @@ import {
   loadGoalFoldState, resolveGraphFold, saveGoalFoldState, setDefaultGraphFold,
   subscribeDefaultGraphFold, toggleNodeFold, toggleTaskFold, type GoalFoldState,
 } from '../web/src/lib/graph-fold.ts';
-import { computeGraphLayout } from '../web/src/lib/layout.ts';
+import { computeGraphLayout, getStatusPresentation, runningRunId } from '../web/src/lib/layout.ts';
 
 const task = (id: string, position = 0) => ({ id, position, createdAt: id }) as Task;
 const point = (id: string, fields: Partial<Point> = {}) =>
@@ -124,11 +124,11 @@ test('fold summaries use observed runs and full direct inputs, including archive
   const edges = [...children.map(p => edge('root', p.id)), edge('archived', 'gate'), edge('blocker', 'future'), edge('bad', 'asked')];
   const project = (fold: GoalFoldState) =>
     resolveGraphFold(tasks, points, edges, ['r', 'exiting'], fold, 'trees', { pointsById });
-  const expected = { total: 9, done: 1, live: 2, needsHuman: 2, failed: 1, stale: 1, pending: 2 };
+  const expected = { total: 9, done: 0, live: 2, needsHuman: 2, failed: 1, stale: 1, pending: 2 };
   const open = project(state());
   assert.deepEqual(open.nodeFoldSummaries.get('root'), expected);
   const lane = project(toggleTaskFold(state(), 't'));
-  assert.deepEqual(lane.taskFoldSummaries.get('t'), { ...expected, total: 10, done: 2 });
+  assert.deepEqual(lane.taskFoldSummaries.get('t'), { ...expected, total: 10, done: 1 });
   assert.deepEqual(lane.visiblePointIds, new Set(['blocker']));
   assert.equal(lane.hiddenByNode.size, 0);
   assert.equal(lane.hiddenRepresentativeByPointId.size, 0);
@@ -289,4 +289,48 @@ test('opening a branch does not pin it open under a future browser preference', 
   assert.deepEqual(tree, state({ expandedPointIds: ['a'] }));
   const fold = resolveGraphFold(tasks, points, edges, [], state(), 'expanded');
   assert.deepEqual(expandNodeForChild(state(), 'b', fold), state());
+});
+
+test('early-committed live runs stay running in status presentation, fold summaries and lane done counts until exit', () => {
+  const earlyDone = point('a', { status: 'done', activeRunId: 'r_live' });
+  const earlyStale = point('b', { status: 'stale', activeRunId: 'r_stale' });
+  const liveGate = point('c', {
+    status: 'needs_human', activeRunId: 'r_gate',
+    pendingQuestion: { runId: 'r_gate', question: 'Continue?', options: [], askedAt: '2026-12-29T00:00:00Z' },
+  });
+  const settledDone = point('d', { status: 'done', activeRunId: null });
+  const liveRunIds = ['r_live', 'r_stale', 'r_gate'];
+
+  assert.equal(runningRunId(earlyDone, liveRunIds), 'r_live');
+  assert.equal(runningRunId(earlyStale, liveRunIds), 'r_stale');
+  assert.equal(runningRunId(liveGate, liveRunIds), null);
+  assert.equal(runningRunId(settledDone, liveRunIds), null);
+
+  assert.equal(getStatusPresentation('done', true).dotClass, 'tf-dot-running-live');
+  assert.equal(getStatusPresentation('done', true).label, '运行中');
+  assert.equal(getStatusPresentation('stale', true).dotClass, 'tf-dot-running-live');
+  assert.equal(getStatusPresentation('needs_human', true).dotClass, 'tf-dot-needs_human');
+  assert.equal(getStatusPresentation('done', false).dotClass, 'tf-dot-done');
+  assert.equal(getStatusPresentation('running', false).dotClass, 'tf-dot-running-unobserved');
+
+  const points = [earlyDone, earlyStale, liveGate, settledDone];
+  const edges = [edge('a', 'b'), edge('a', 'c'), edge('a', 'd')];
+  const whileLive = resolveGraphFold(tasks, points, edges, liveRunIds, state(), 'trees');
+  const laneSummary = whileLive.taskFoldSummaries.get('t')!;
+  assert.equal(laneSummary.total, 4);
+  assert.equal(laneSummary.live, 3);
+  assert.equal(laneSummary.done, 1, 'live early-committed done must not be double-counted as done');
+  assert.equal(laneSummary.stale, 0, 'live early-committed stale must not be double-counted as stale');
+  assert.equal(laneSummary.needsHuman, 1);
+
+  const layoutWhileLive = computeGraphLayout(tasks, points, edges, [], new Map(), whileLive);
+  assert.equal(layoutWhileLive.lanes[0]?.doneCount, 1);
+
+  const afterExit = resolveGraphFold(tasks, points, edges, [], state(), 'trees');
+  const laneAfter = afterExit.taskFoldSummaries.get('t')!;
+  assert.equal(laneAfter.live, 0);
+  assert.equal(laneAfter.done, 2);
+  assert.equal(laneAfter.stale, 1);
+  const layoutAfterExit = computeGraphLayout(tasks, points, edges, [], new Map(), afterExit);
+  assert.equal(layoutAfterExit.lanes[0]?.doneCount, 2);
 });

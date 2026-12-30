@@ -98,7 +98,9 @@ export function ListView({
   }, [crossReads]);
 
   const filterStatus = useCallback((p: Point) =>
-    isFutureHumanGate(p, pointsById, edges) ? 'pending' : p.status, [pointsById, edges]);
+    isFutureHumanGate(p, pointsById, edges) ? 'pending'
+      : runningRunId(p, liveRunIds) ? 'running' : p.status,
+  [pointsById, edges, liveRunIds]);
   const statusCounts = useMemo(() => {
     const counts: Record<string, number> = { all: points.length };
     for (const p of points) {
