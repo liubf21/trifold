@@ -835,9 +835,16 @@ export function PointDrawer({
                       : tr('中断时尚未生成原生会话，可直接重跑。')}
                   </>
                 ) : (
-                  <span className="tf-mono">
-                    {latestRun?.error || tr('上次运行失败，请打开轨迹查看详细错误。')}
-                  </span>
+                  <>
+                    <span className="tf-mono">
+                      {latestRun?.error || tr('上次运行失败，请打开轨迹查看详细错误。')}
+                    </span>
+                    {latestRun?.error === 'Run timed out' && (
+                      <div style={{ marginTop: 4 }}>
+                        {tr('已达到自动推进的单次运行超时上限（默认 2 小时，可通过 TRIFOLD_RUN_TIMEOUT_MS 调整）。')}
+                      </div>
+                    )}
+                  </>
                 )}
               </div>
             </div>

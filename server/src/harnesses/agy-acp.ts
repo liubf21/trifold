@@ -26,6 +26,7 @@ export interface AgyAcpInvocation {
   forkAnchorId?: string;
   planning?: { timeoutMs: number };
   timeoutMs?: number;
+  shouldTimeout?: () => boolean;
   remote?: boolean;
   stopped?: () => boolean;
   onSpawn?: (child: ChildProcess) => void;
@@ -651,6 +652,7 @@ export async function executeAgyAcp(
     let timedOut = false;
     if (limit) {
       cancelTimer = setTimeout(() => {
+        if (!args.planning && args.shouldTimeout && !args.shouldTimeout()) return;
         timedOut = true;
         failure = args.planning ? 'Planner timed out' : RUN_TIMED_OUT;
         if (sessionId) send({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId } });

@@ -534,6 +534,26 @@ test('a run past the time limit is ended with its whole process group, then resu
   assert.deepEqual([runs(watched)[0].status, status(watched)], ['stopped', 'pending']);
 });
 
+test('turning autoAdvance off mid-run suppresses the unattended run timeout', { timeout: 20000 }, async t => {
+  const { store, goalId, create, steps, calls, runs, status, newRunner } = fixture(t, [40]);
+  const limit = 1200;
+  process.env.TRIFOLD_RUN_TIMEOUT_MS = String(limit);
+  const p = create('Toggled');
+  steps(p, 'wait');
+  const runner = newRunner();
+  await runner.startPointRun({ pointId: p });
+  await until(() => calls(p).length === 1, 'run to launch under autoAdvance');
+
+  // Person turns autoAdvance off before the unattended time limit expires.
+  store.updateGoal(goalId, { autoAdvance: false });
+  await sleep(limit + 400);
+  assert.equal(status(p), 'running');
+  assert.equal(runs(p)[0].error, null);
+
+  await runner.stopPointRun(p);
+  assert.deepEqual([runs(p)[0].status, runs(p)[0].error, status(p)], ['stopped', null, 'pending']);
+});
+
 test('a Point a person stopped is not started again by a resume, auto-advance or a restart', { timeout: 20000 }, async t => {
   const { store, goalId, create, steps, calls, runs, status, newRunner } = fixture(t);
   const a = create('A'), other = create('Other');

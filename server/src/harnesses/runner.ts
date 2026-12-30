@@ -115,6 +115,7 @@ type Invocation = {
   agyAcpNative?: boolean;
   onAnchoredFork?: (baseline: CumulativeTokenCounts, path: string) => void;
   env?: NodeJS.ProcessEnv; planning?: { timeoutMs: number }; timeoutMs?: number;
+  shouldTimeout?: () => boolean;
   stopped?: () => boolean;
   onSpawn?: (child: ChildProcess) => void;
   onCancelReady?: (cancel: () => void) => void;
@@ -1010,6 +1011,7 @@ async function execute(
   const limit = planning?.timeoutMs ?? args.timeoutMs;
   let killTimer: NodeJS.Timeout | undefined;
   const timeout = limit ? setTimeout(() => {
+    if (!planning && args.shouldTimeout && !args.shouldTimeout()) return;
     failure = planning ? 'Planner timed out' : RUN_TIMED_OUT;
     if (planning) return terminate(child, 'SIGKILL');
     // A worker gets the same grace as a stop, so it can flush the session a resume continues.
@@ -1463,7 +1465,10 @@ export class HarnessRunner implements HarnessRunnerLike {
       onAnchoredFork: (counts, path) => { baseline = counts; before = sessionPrefix(path); },
       cwd: goal.cwd,
       // Nobody watches an unattended Goal, so a hung worker must not hold it forever. Other Goals keep no limit.
+      // Re-check autoAdvance when the timer fires: turning it off mid-run means a person is watching again
+      // (and a timeout would no longer auto-resume), so do not kill the worker.
       timeoutMs: goal.autoAdvance ? runTimeoutMs() : undefined,
+      shouldTimeout: () => Boolean(store.getGoal(goalId)?.autoAdvance),
       env: {
         TRIFOLD_API_URL: apiUrl, TRIFOLD_POINT_ID: pointId, TRIFOLD_RUN_ID: run.id,
         TRIFOLD_GOAL_ID: goalId, TRIFOLD_CLI: cliPath,
