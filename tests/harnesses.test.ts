@@ -8577,7 +8577,8 @@ test('AGY ACP-native helpers: CLI command validator, permission policy, multimod
     { inputTokens: 1200, cachedInputTokens: 900, outputTokens: 40, partial: true },
   );
 
-  // verifyAgyAcpForkCutoff accepts a pruned single-turn fork and rejects leaked turns or missing files.
+  // verifyAgyAcpForkCutoff accepts both full-prefix and real AGY delta-only single-turn forks,
+  // and rejects leaked turns, unpruned tail offsets, compacted prefixes, or missing files.
   const prunedPath = join(dir, 'pruned.jsonl');
   writeFileSync(prunedPath, [
     JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: 'A' }),
@@ -8586,6 +8587,57 @@ test('AGY ACP-native helpers: CLI command validator, permission policy, multimod
     JSON.stringify({ step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Reply C' }),
   ].join('\n') + '\n');
   verifyAgyAcpForkCutoff(prunedPath, 'step-1');
+
+  // Real AGY ACP delta-only fork transcript (starts at step_index = anchorStep + 1; source holds 0..anchorStep).
+  const sourcePath = join(dir, 'source.jsonl');
+  writeFileSync(sourcePath, [
+    JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: 'A' }),
+    JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Reply A' }),
+    JSON.stringify({ step_index: 2, type: 'USER_INPUT', content: 'B' }),
+    JSON.stringify({ step_index: 3, type: 'CHECKPOINT', source: 'SYSTEM', status: 'DONE', input_tokens: 5000, output_tokens: 500, content: '# Resuming from a compaction\nSummary' }),
+    JSON.stringify({ step_index: 4, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Reply B' }),
+  ].join('\n') + '\n');
+  const deltaOkPath = join(dir, 'delta-ok.jsonl');
+  writeFileSync(deltaOkPath, [
+    JSON.stringify({ step_index: 2, type: 'USER_INPUT', content: 'C' }),
+    JSON.stringify({ step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Reply C' }),
+  ].join('\n') + '\n');
+  // Compaction AFTER step-1 in source must not block verifying a clean fork at step-1.
+  verifyAgyAcpForkCutoff(deltaOkPath, 'step-1', sourcePath);
+  // Missing source file fails closed for delta-only transcripts (cannot verify prefix compaction state).
+  assert.throws(() => verifyAgyAcpForkCutoff(deltaOkPath, 'step-1'), /compaction state/i);
+  // Compaction BEFORE anchor in source fails closed.
+  const deltaAfterCompactPath = join(dir, 'delta-after-compact.jsonl');
+  writeFileSync(deltaAfterCompactPath, [
+    JSON.stringify({ step_index: 5, type: 'USER_INPUT', content: 'D' }),
+    JSON.stringify({ step_index: 6, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Reply D' }),
+  ].join('\n') + '\n');
+  assert.throws(() => verifyAgyAcpForkCutoff(deltaAfterCompactPath, 'step-4', sourcePath), /compaction state/i);
+  // Unpruned delta fork (AGY ignored forkAtMessageId and forked at tail step-4 -> starts at step-5 instead of step-2).
+  assert.throws(() => verifyAgyAcpForkCutoff(deltaAfterCompactPath, 'step-1', sourcePath), /history after anchor/i);
+  // Forked too early (started at step-1 instead of step-2, dropping anchor step-1).
+  const deltaTooEarlyPath = join(dir, 'delta-too-early.jsonl');
+  writeFileSync(deltaTooEarlyPath, [
+    JSON.stringify({ step_index: 1, type: 'USER_INPUT', content: 'C' }),
+    JSON.stringify({ step_index: 2, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Reply C' }),
+  ].join('\n') + '\n');
+  assert.throws(() => verifyAgyAcpForkCutoff(deltaTooEarlyPath, 'step-1', sourcePath), /compaction state/i);
+  // Delta fork with extra leaked turn fails closed.
+  const deltaMultiTurnPath = join(dir, 'delta-multi-turn.jsonl');
+  writeFileSync(deltaMultiTurnPath, [
+    JSON.stringify({ step_index: 2, type: 'USER_INPUT', content: 'B' }),
+    JSON.stringify({ step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Reply B' }),
+    JSON.stringify({ step_index: 4, type: 'USER_INPUT', content: 'C' }),
+    JSON.stringify({ step_index: 5, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Reply C' }),
+  ].join('\n') + '\n');
+  assert.throws(() => verifyAgyAcpForkCutoff(deltaMultiTurnPath, 'step-1', sourcePath), /excluded turns/i);
+  // Delta fork starting with non-USER_INPUT advancing history fails closed.
+  const deltaNoUserFirstPath = join(dir, 'delta-no-user-first.jsonl');
+  writeFileSync(deltaNoUserFirstPath, [
+    JSON.stringify({ step_index: 2, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Leaked reply' }),
+    JSON.stringify({ step_index: 3, type: 'USER_INPUT', content: 'C' }),
+  ].join('\n') + '\n');
+  assert.throws(() => verifyAgyAcpForkCutoff(deltaNoUserFirstPath, 'step-1', sourcePath), /history after anchor/i);
 
   const unprunedPath = join(dir, 'unpruned.jsonl');
   writeFileSync(unprunedPath, [
@@ -8722,11 +8774,16 @@ rl.on('line', line => {
       send({ jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: 'fork point message "invalid-anchor" is not a message of this agent' } });
       return;
     }
-    const forkedId = 'acp-fork-' + (++seq);
+    let forkIdx = ++seq;
+    while (fs.existsSync(path.join(brainRoot, 'acp-fork-' + forkIdx)) || msg.params.sessionId === 'acp-fork-' + forkIdx) forkIdx++;
+    const forkedId = 'acp-fork-' + forkIdx;
     const srcRows = readTranscript(msg.params.sessionId);
     const cut = anchor ? Number(anchor.slice(5)) : Infinity;
-    // Match real agy 1.6.4: hold pruned rows in memory, do NOT materialize transcript.jsonl before session/prompt!
-    sessions.set(forkedId, srcRows.filter(r => r.step_index <= cut));
+    const pruned = srcRows.filter(r => r.step_index <= cut);
+    const nextStep = pruned.length ? Math.max(...pruned.map(r => r.step_index ?? 0)) + 1 : 0;
+    // Match real AGY ACP: do NOT materialize transcript.jsonl before session/prompt,
+    // and only write post-fork delta rows starting at cut + 1 into the forked transcript.jsonl.
+    sessions.set(forkedId, { rows: [], nextStep });
     send({
       jsonrpc: '2.0', id: msg.id, result: {
         sessionId: forkedId,
@@ -8741,7 +8798,9 @@ rl.on('line', line => {
   }
   if (msg.method === 'session/new' || msg.method === 'session/resume') {
     const sid = msg.method === 'session/resume' ? msg.params.sessionId : 'acp-root-' + (++seq);
-    sessions.set(sid, readTranscript(sid));
+    const rows = readTranscript(sid);
+    const nextStep = rows.length ? Math.max(...rows.map(r => r.step_index ?? 0)) + 1 : 0;
+    sessions.set(sid, { rows, nextStep });
     send({
       jsonrpc: '2.0', id: msg.id, result: {
         sessionId: sid,
@@ -8789,8 +8848,12 @@ rl.on('line', line => {
       send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Working...' } } } });
       return;
     }
-    const prior = sessions.get(sid) || readTranscript(sid);
-    const nextStep = prior.length ? Math.max(...prior.map(r => r.step_index ?? 0)) + 1 : 0;
+    const state = sessions.get(sid) || (() => {
+      const rows = readTranscript(sid);
+      return { rows, nextStep: rows.length ? Math.max(...rows.map(r => r.step_index ?? 0)) + 1 : 0 };
+    })();
+    const prior = state.rows;
+    const nextStep = state.nextStep;
 
     // Exercise permission callbacks on fresh root turn: allow Trifold CLI, reject dangerous bypass & ask_question
     const runTurn = (permDecisions) => {
@@ -8808,7 +8871,8 @@ rl.on('line', line => {
         { step_index: fs.existsSync(${JSON.stringify(compactFlag)}) ? nextStep + 2 : replyStep, type: 'PLANNER_RESPONSE', status: 'DONE', content: text, input_tokens: 1500, cache_read_tokens: 10000, output_tokens: 80 },
       ];
       const all = [...prior, ...added];
-      sessions.set(sid, all);
+      const finalStep = Math.max(...all.map(r => r.step_index ?? 0));
+      sessions.set(sid, { rows: all, nextStep: finalStep + 1 });
       writeTranscript(sid, all);
       send({
         jsonrpc: '2.0', id: msg.id, result: {
@@ -8917,16 +8981,39 @@ rl.on('line', line => {
   assert.equal(runC.nativeAnchorId, 'step-3');
   assert.equal(runC.usage?.inputTokens, 11500);
   assert.equal(runC.usage?.contextWindow, 1048576);
+  const forkCTranscript = readFileSync(runC.nativeSessionPath!, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+  assert.equal(forkCTranscript[0].step_index, 2, 'forked AGY transcript stores post-fork delta rows starting at anchor+1');
+
+  // 3b. Chained mid-session anchor fork from a delta-only forked session (C -> append D, then fork E at C's step-3)
+  const pD = store.createPoint({ goalId, taskId, harness: 'agy', title: 'ACP D', prompt: 'Extend fork', dependsOn: [pC.id] }).point;
+  const rD = await runner.startPointRun({ pointId: pD.id });
+  await runner.waitForRunExit(pD.id, rD.run.id);
+  const runD = store.getRun(rD.run.id)!;
+  assert.equal(runD.status, 'done', runD.error ?? '');
+  assert.equal(runD.sessionStrategy, 'append_upstream');
+  assert.equal(runD.nativeSessionId, 'acp-fork-1');
+  assert.equal(runD.nativeAnchorId, 'step-5');
+
+  const pE = store.createPoint({ goalId, taskId, harness: 'agy', title: 'ACP E', prompt: 'Branch from delta fork', dependsOn: [pC.id] }).point;
+  const rE = await runner.startPointRun({ pointId: pE.id });
+  await runner.waitForRunExit(pE.id, rE.run.id);
+  const runE = store.getRun(rE.run.id)!;
+  assert.equal(runE.status, 'done', runE.error ?? '');
+  assert.equal(runE.sessionStrategy, 'fork_upstream');
+  assert.equal(runE.nativeSessionId, 'acp-fork-2');
+  assert.equal(runE.nativeAnchorId, 'step-5');
+  const forkETranscript = readFileSync(runE.nativeSessionPath!, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+  assert.equal(forkETranscript[0].step_index, 4);
 
   // 4. Turn-scoped compaction check: compact during a run stamps compactionEvent once;
   // explicit resume afterward does NOT stamp a duplicate compactionEvent on the next run!
   writeFileSync(compactFlag, '1');
-  const rCompact = await runner.startPointRun({ pointId: pC.id, mode: 'resume' });
-  await runner.waitForRunExit(pC.id, rCompact.run.id);
+  const rCompact = await runner.startPointRun({ pointId: pE.id, mode: 'resume' });
+  await runner.waitForRunExit(pE.id, rCompact.run.id);
   assert.equal(bus.readSessionEvents(rCompact.run.eventsPath).some(e => e.contextCompacted), true);
   rmSync(compactFlag);
-  const rAfterCompact = await runner.startPointRun({ pointId: pC.id, mode: 'resume' });
-  await runner.waitForRunExit(pC.id, rAfterCompact.run.id);
+  const rAfterCompact = await runner.startPointRun({ pointId: pE.id, mode: 'resume' });
+  await runner.waitForRunExit(pE.id, rAfterCompact.run.id);
   assert.equal(bus.readSessionEvents(rAfterCompact.run.eventsPath).some(e => e.contextCompacted), false);
 
   // 5. Graceful cancel sends ACP session/cancel on stopPointRun

@@ -540,17 +540,48 @@ export function readAgyLastCompletedAnchor(filePath: string): string | null {
 /**
  * Verify a lazily materialized AGY ACP anchored fork transcript actually cut off at `anchorId`
  * (no compaction before `anchorId`, and at most the single new turn after `anchorId`).
+ *
+ * Supports both AGY transcript layouts:
+ * - Delta-only (real `agy acp`): forked `transcript.jsonl` omits inherited prefix rows `0..anchorStep`
+ *   and starts at `step_index = anchorStep + 1`; prefix anchor & compaction state are verified on `sourceFilePath`.
+ * - Full-prefix: forked `transcript.jsonl` includes rows up to `anchorId` followed by the new turn.
  */
-export function verifyAgyAcpForkCutoff(filePath: string | null, anchorId: string): void {
+export function verifyAgyAcpForkCutoff(
+  filePath: string | null,
+  anchorId: string,
+  sourceFilePath?: string | null,
+): void {
   if (!filePath || !filePath.endsWith('.jsonl')) {
     throw new Error('Cannot verify AGY ACP fork cutoff: missing fork transcript');
   }
+  const anchorMatch = /^step-(\d+)$/.exec(anchorId);
+  const anchorStep = anchorMatch ? Number(anchorMatch[1]) : NaN;
+  if (!Number.isSafeInteger(anchorStep) || anchorStep < 0) {
+    throw new Error('Cannot verify AGY ACP fork cutoff or compaction state');
+  }
   const detect = nativeCompactionDetector('agy');
+  let mode: 'delta' | 'full' | null = null;
   let found = false;
   let compacted = false;
   let sawFirstTurnAfter = false;
   let userInputsAfter = 0;
   for (const row of checkedRows(jsonlLines(filePath))) {
+    if (mode === null) {
+      const firstStep = typeof row.step_index === 'number' && Number.isSafeInteger(row.step_index)
+        ? row.step_index : null;
+      if (firstStep !== null && firstStep > anchorStep) {
+        if (firstStep !== anchorStep + 1) {
+          throw new Error('Cannot verify AGY ACP fork cutoff: forked transcript contains history after anchor');
+        }
+        mode = 'delta';
+        found = true;
+      } else {
+        mode = 'full';
+      }
+    }
+    if (mode === 'delta' && typeof row.step_index === 'number' && row.step_index <= anchorStep) {
+      throw new Error('Cannot verify AGY ACP fork cutoff or compaction state');
+    }
     if (!found) {
       if (detect(row)) compacted = true;
       if (agyAnchor(row) === anchorId) found = true;
@@ -569,8 +600,22 @@ export function verifyAgyAcpForkCutoff(filePath: string | null, anchorId: string
       throw new Error('Cannot verify AGY ACP fork cutoff: forked transcript contains history after anchor');
     }
   }
-  if (!found || compacted) {
+  if (!found || compacted || (mode === 'delta' && userInputsAfter !== 1)) {
     throw new Error('Cannot verify AGY ACP fork cutoff or compaction state');
+  }
+  if (mode === 'delta') {
+    if (!sourceFilePath || !sourceFilePath.endsWith('.jsonl')) {
+      throw new Error('Cannot verify AGY ACP fork cutoff or compaction state');
+    }
+    let src: { compacted: boolean; atTail: boolean };
+    try {
+      src = inspectNativeAnchor('agy', jsonlLines(sourceFilePath), anchorId, false);
+    } catch {
+      throw new Error('Cannot verify AGY ACP fork cutoff or compaction state');
+    }
+    if (src.compacted) {
+      throw new Error('Cannot verify AGY ACP fork cutoff or compaction state');
+    }
   }
 }
 
