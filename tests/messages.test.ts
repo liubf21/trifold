@@ -176,3 +176,7 @@ test('searchable link picker labels exist in English dictionary', () => {
     assert.ok(dict[key], `missing English translation for ${key}`);
   }
 });
+
+test('run timeout hint label exists in English dictionary', () => {
+  assert.ok(dict['已达到自动推进的单次运行超时上限（默认 2 小时，可通过 TRIFOLD_RUN_TIMEOUT_MS 调整）。']);
+});

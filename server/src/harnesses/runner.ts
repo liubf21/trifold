@@ -115,6 +115,7 @@ type Invocation = {
   agyAcpNative?: boolean;
   onAnchoredFork?: (baseline: CumulativeTokenCounts, path: string) => void;
   env?: NodeJS.ProcessEnv; planning?: { timeoutMs: number }; timeoutMs?: number;
+  shouldTimeout?: () => boolean;
   stopped?: () => boolean;
   onSpawn?: (child: ChildProcess) => void;
   onCancelReady?: (cancel: () => void) => void;
@@ -1009,13 +1010,19 @@ async function execute(
   let stderr = '', output = '', failure = '';
   const limit = planning?.timeoutMs ?? args.timeoutMs;
   let killTimer: NodeJS.Timeout | undefined;
-  const timeout = limit ? setTimeout(() => {
+  let timeout: NodeJS.Timeout | undefined;
+  const onTimeout = () => {
+    if (!planning && args.shouldTimeout && !args.shouldTimeout()) {
+      if (child.exitCode === null && child.signalCode === null) timeout = setTimeout(onTimeout, limit);
+      return;
+    }
     failure = planning ? 'Planner timed out' : RUN_TIMED_OUT;
     if (planning) return terminate(child, 'SIGKILL');
     // A worker gets the same grace as a stop, so it can flush the session a resume continues.
     terminate(child, 'SIGTERM');
     killTimer = setTimeout(() => terminate(child, 'SIGKILL'), 3000);
-  }, limit) : undefined;
+  };
+  if (limit) timeout = setTimeout(onTimeout, limit);
   let pipeTimer: NodeJS.Timeout | undefined;
   let pipesCut = false;
   child.once('exit', () => {
@@ -1463,7 +1470,10 @@ export class HarnessRunner implements HarnessRunnerLike {
       onAnchoredFork: (counts, path) => { baseline = counts; before = sessionPrefix(path); },
       cwd: goal.cwd,
       // Nobody watches an unattended Goal, so a hung worker must not hold it forever. Other Goals keep no limit.
-      timeoutMs: goal.autoAdvance ? runTimeoutMs() : undefined,
+      // Check autoAdvance dynamically when each interval fires so turning it off mid-run spares the worker,
+      // and turning it on later re-enables the unattended limit without extra state.
+      timeoutMs: runTimeoutMs(),
+      shouldTimeout: () => Boolean(store.getGoal(goalId)?.autoAdvance),
       env: {
         TRIFOLD_API_URL: apiUrl, TRIFOLD_POINT_ID: pointId, TRIFOLD_RUN_ID: run.id,
         TRIFOLD_GOAL_ID: goalId, TRIFOLD_CLI: cliPath,
