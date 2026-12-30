@@ -10,7 +10,7 @@ import { decisionKey, DecisionForm, type AnswerPoint } from './DecisionForm.tsx'
 import { Clamped, PointDecisions } from './PointDecisions.tsx';
 import { diagnostic, EVENT_KIND_LABEL, SOURCE_LABEL, terminalResumeCommand } from '../lib/diagnostics.ts';
 import { findCommitRun, loadPostCommitReply, type PostCommitReply } from '../lib/commit-reply.ts';
-import { filterLinkCandidates } from '../lib/point-search.ts';
+import { filterIndexedLinkCandidates, indexLinkCandidates } from '../lib/point-search.ts';
 import { displayTasks, goalLabel } from '../lib/starter.ts';
 import { language, tr, type Message } from '../lib/i18n.ts';
 import { memo, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore } from 'react';
@@ -474,9 +474,13 @@ export function PointDrawer({
   );
   const linkCandidates =
     linkDirection === 'upstream' ? availableUpstreamPoints : availableDownstreamPoints;
+  const indexedLinkCandidates = useMemo(
+    () => (linkDirection ? indexLinkCandidates(linkCandidates, tasksById) : []),
+    [linkDirection, linkCandidates, tasksById],
+  );
   const filteredLinkCandidates = useMemo(
-    () => filterLinkCandidates(linkCandidates, tasksById, linkQuery, { preferredTaskId: point.taskId }),
-    [linkCandidates, tasksById, linkQuery, point.taskId],
+    () => filterIndexedLinkCandidates(indexedLinkCandidates, linkQuery, { preferredTaskId: point.taskId }),
+    [indexedLinkCandidates, linkQuery, point.taskId],
   );
   const effectivePeerId = linkCandidates.some((p) => p.id === selectedPeerId) ? selectedPeerId : '';
   const effectivePeer = effectivePeerId ? pointsById.get(effectivePeerId) ?? null : null;

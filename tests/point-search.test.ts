@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { filterLinkCandidates, type LinkCandidate } from '../web/src/lib/point-search.ts';
+import {
+  filterIndexedLinkCandidates,
+  filterLinkCandidates,
+  indexLinkCandidates,
+  type LinkCandidate,
+} from '../web/src/lib/point-search.ts';
 
 const tasksById = new Map([
   ['t_main', { title: 'Checkout Flow' }],
@@ -69,5 +74,21 @@ test('uses preferredTaskId as a tie-breaker within equal match rank', () => {
   assert.deepEqual(
     filterLinkCandidates(sameRank, tasksById, 'api', { preferredTaskId: 't_auth' }).map((p) => p.id),
     ['p_b', 'p_a'],
+  );
+});
+
+test('pre-indexed haystacks can be reused across multiple queries', () => {
+  const indexed = indexLinkCandidates(points, tasksById);
+  assert.deepEqual(
+    filterIndexedLinkCandidates(indexed, 'retry').map((p) => p.id),
+    ['p_300', 'p_100', 'p_500'],
+  );
+  assert.deepEqual(
+    filterIndexedLinkCandidates(indexed, 'bugfix 搜索').map((p) => p.id),
+    ['p_400'],
+  );
+  assert.deepEqual(
+    filterIndexedLinkCandidates(indexed, '', { preferredTaskId: 't_auth' }).map((p) => p.id),
+    ['p_200', 'p_500', 'p_100', 'p_300', 'p_400'],
   );
 });

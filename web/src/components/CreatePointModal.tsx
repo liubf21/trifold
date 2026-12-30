@@ -11,7 +11,7 @@ import {
 import { confirmAction } from '../lib/confirm.ts';
 import { tr } from '../lib/i18n.ts';
 import { getHarnessDisplayName } from '../lib/layout.ts';
-import { filterLinkCandidates } from '../lib/point-search.ts';
+import { filterIndexedLinkCandidates, indexLinkCandidates } from '../lib/point-search.ts';
 import { usePastedImages } from './PastedImages.tsx';
 import { EffortSelect, ModelSelect } from './ModelEffort.tsx';
 
@@ -259,9 +259,13 @@ export function CreatePointModal({
     setLinkQuery('');
   }, [draft.goalId]);
 
+  const indexedLinkPoints = useMemo(
+    () => indexLinkCandidates(orderedPoints, tasksById),
+    [orderedPoints, tasksById],
+  );
   const filteredLinkPoints = useMemo(
-    () => filterLinkCandidates(orderedPoints, tasksById, linkQuery),
-    [orderedPoints, tasksById, linkQuery],
+    () => filterIndexedLinkCandidates(indexedLinkPoints, linkQuery),
+    [indexedLinkPoints, linkQuery],
   );
 
   const pointsById = useMemo(

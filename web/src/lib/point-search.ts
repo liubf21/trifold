@@ -2,21 +2,45 @@ import type { Point, Task } from '../../../shared/types.ts';
 
 export type LinkCandidate = Pick<Point, 'id' | 'title' | 'prompt' | 'taskId'>;
 
+export interface IndexedLinkCandidate<T extends LinkCandidate = LinkCandidate> {
+  point: T;
+  title: string;
+  taskTitle: string;
+  id: string;
+  prompt: string;
+}
+
 export interface FilterLinkCandidatesOptions {
   /** Task ID whose points should appear ahead of cross-task matches with the same match quality. */
   preferredTaskId?: string | null;
 }
 
 /**
- * Filter and rank candidate Points for upstream/downstream linking.
+ * Precompute lowercased search haystacks once per candidate list / task map change
+ * so per-keystroke filtering avoids re-lowercasing long prompts.
+ */
+export function indexLinkCandidates<T extends LinkCandidate>(
+  points: readonly T[],
+  tasksById: ReadonlyMap<string, Pick<Task, 'title'>>,
+): IndexedLinkCandidate<T>[] {
+  return points.map((point) => ({
+    point,
+    title: point.title.toLowerCase(),
+    taskTitle: (tasksById.get(point.taskId)?.title ?? '').toLowerCase(),
+    id: point.id.toLowerCase(),
+    prompt: point.prompt.toLowerCase(),
+  }));
+}
+
+/**
+ * Filter and rank pre-indexed candidate Points for upstream/downstream linking.
  *
  * Matches space-separated tokens case-insensitively across title, task title,
  * point ID, and prompt. Ranking prefers title matches over task/ID/prompt
  * matches and preserves original relative order within equal ranks.
  */
-export function filterLinkCandidates<T extends LinkCandidate>(
-  points: readonly T[],
-  tasksById: ReadonlyMap<string, Pick<Task, 'title'>>,
+export function filterIndexedLinkCandidates<T extends LinkCandidate>(
+  indexed: readonly IndexedLinkCandidate<T>[],
   query: string,
   options?: FilterLinkCandidatesOptions,
 ): T[] {
@@ -24,12 +48,12 @@ export function filterLinkCandidates<T extends LinkCandidate>(
   const normalized = query.trim().toLowerCase();
 
   if (!normalized) {
-    if (!preferredTaskId) return [...points];
+    if (!preferredTaskId) return indexed.map((entry) => entry.point);
     const sameTask: T[] = [];
     const otherTasks: T[] = [];
-    for (const point of points) {
-      if (point.taskId === preferredTaskId) sameTask.push(point);
-      else otherTasks.push(point);
+    for (const entry of indexed) {
+      if (entry.point.taskId === preferredTaskId) sameTask.push(entry.point);
+      else otherTasks.push(entry.point);
     }
     return [...sameTask, ...otherTasks];
   }
@@ -37,12 +61,8 @@ export function filterLinkCandidates<T extends LinkCandidate>(
   const tokens = normalized.split(/\s+/).filter(Boolean);
   const scored: Array<{ point: T; rank: number; taskPenalty: number; index: number }> = [];
 
-  for (let index = 0; index < points.length; index++) {
-    const point = points[index];
-    const title = point.title.toLowerCase();
-    const taskTitle = (tasksById.get(point.taskId)?.title ?? '').toLowerCase();
-    const id = point.id.toLowerCase();
-    const prompt = point.prompt.toLowerCase();
+  for (let index = 0; index < indexed.length; index++) {
+    const { point, title, taskTitle, id, prompt } = indexed[index];
 
     let allInTitle = true;
     let allInTitleOrTask = true;
@@ -78,4 +98,16 @@ export function filterLinkCandidates<T extends LinkCandidate>(
 
   scored.sort((a, b) => (a.rank - b.rank) || (a.taskPenalty - b.taskPenalty) || (a.index - b.index));
   return scored.map((entry) => entry.point);
+}
+
+/**
+ * Convenience wrapper for one-off filtering without a separate indexing step.
+ */
+export function filterLinkCandidates<T extends LinkCandidate>(
+  points: readonly T[],
+  tasksById: ReadonlyMap<string, Pick<Task, 'title'>>,
+  query: string,
+  options?: FilterLinkCandidatesOptions,
+): T[] {
+  return filterIndexedLinkCandidates(indexLinkCandidates(points, tasksById), query, options);
 }
