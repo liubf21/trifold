@@ -26,6 +26,7 @@ export interface AgyAcpInvocation {
   forkAnchorId?: string;
   planning?: { timeoutMs: number };
   timeoutMs?: number;
+  shouldTimeout?: () => boolean;
   remote?: boolean;
   stopped?: () => boolean;
   onSpawn?: (child: ChildProcess) => void;
@@ -474,51 +475,67 @@ export async function executeAgyAcp(
     }
   };
 
+  let failure = '';
+  let streamFailed = false;
+
   onLines(child.stdout!, line => {
+    if (streamFailed) return;
     const trimmed = line.trim();
     if (!trimmed) return;
     let msg: Row;
     try { msg = object(JSON.parse(trimmed)); } catch { return; }
 
-    // Server -> client request (e.g., session/request_permission)
-    if (typeof msg.method === 'string' && msg.id !== undefined) {
-      if (msg.method === 'session/request_permission') {
-        const decision = decideAgyAcpPermission(msg.params, permMode);
-        const optionId = pickPermissionOptionId(object(msg.params).options, decision);
-        if (optionId) {
-          send({ jsonrpc: '2.0', id: msg.id, result: { outcome: { outcome: 'selected', optionId } } });
+    try {
+      // Server -> client request (e.g., session/request_permission)
+      if (typeof msg.method === 'string' && msg.id !== undefined) {
+        if (msg.method === 'session/request_permission') {
+          const decision = decideAgyAcpPermission(msg.params, permMode);
+          const optionId = pickPermissionOptionId(object(msg.params).options, decision);
+          if (optionId) {
+            send({ jsonrpc: '2.0', id: msg.id, result: { outcome: { outcome: 'selected', optionId } } });
+          } else {
+            send({ jsonrpc: '2.0', id: msg.id, result: { outcome: { outcome: 'cancelled' } } });
+          }
         } else {
-          send({ jsonrpc: '2.0', id: msg.id, result: { outcome: { outcome: 'cancelled' } } });
+          send({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'Method not supported by Trifold ACP client' } });
         }
-      } else {
-        send({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'Method not supported by Trifold ACP client' } });
+        return;
       }
-      return;
-    }
 
-    // Server -> client notification
-    if (typeof msg.method === 'string') {
-      if (msg.method === 'session/update') {
-        const params = object(msg.params);
-        if (!sessionId || !params.sessionId || params.sessionId === sessionId) {
-          handleUpdate(object(params.update));
+      // Server -> client notification
+      if (typeof msg.method === 'string') {
+        if (msg.method === 'session/update') {
+          const params = object(msg.params);
+          if (!sessionId || !params.sessionId || params.sessionId === sessionId) {
+            handleUpdate(object(params.update));
+          }
+        }
+        return;
+      }
+
+      // Response to our RPC request
+      if (typeof msg.id === 'number') {
+        const pending = pendingRpc.get(msg.id);
+        if (!pending) return;
+        pendingRpc.delete(msg.id);
+        clearTimeout(pending.timer);
+        if (msg.error) {
+          const err = object(msg.error);
+          pending.reject(new Error(str(err.message) || JSON.stringify(msg.error)));
+        } else {
+          pending.resolve(object(msg.result));
         }
       }
-      return;
-    }
-
-    // Response to our RPC request
-    if (typeof msg.id === 'number') {
-      const pending = pendingRpc.get(msg.id);
-      if (!pending) return;
-      pendingRpc.delete(msg.id);
-      clearTimeout(pending.timer);
-      if (msg.error) {
-        const err = object(msg.error);
-        pending.reject(new Error(str(err.message) || JSON.stringify(msg.error)));
-      } else {
-        pending.resolve(object(msg.result));
+    } catch (error) {
+      streamFailed = true;
+      const message = error instanceof Error ? error.message : String(error);
+      failure ||= message;
+      for (const [id, pending] of pendingRpc) {
+        clearTimeout(pending.timer);
+        pendingRpc.delete(id);
+        pending.reject(new Error(message));
       }
+      terminateChild(child, 'SIGKILL');
     }
   });
 
@@ -533,7 +550,6 @@ export async function executeAgyAcp(
     }
   });
 
-  let failure = '';
   let promptResult: Row | undefined;
   let cancelTimer: NodeJS.Timeout | undefined;
   let killTimer: NodeJS.Timeout | undefined;
@@ -635,7 +651,11 @@ export async function executeAgyAcp(
     const limit = args.planning?.timeoutMs ?? args.timeoutMs;
     let timedOut = false;
     if (limit) {
-      cancelTimer = setTimeout(() => {
+      const onTimeout = () => {
+        if (!args.planning && args.shouldTimeout && !args.shouldTimeout()) {
+          if (promptRunning) cancelTimer = setTimeout(onTimeout, limit);
+          return;
+        }
         timedOut = true;
         failure = args.planning ? 'Planner timed out' : RUN_TIMED_OUT;
         if (sessionId) send({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId } });
@@ -643,7 +663,8 @@ export async function executeAgyAcp(
           terminateChild(child, 'SIGTERM');
           setTimeout(() => terminateChild(child, 'SIGKILL'), 2000).unref();
         }, args.planning ? 500 : 2000);
-      }, limit);
+      };
+      cancelTimer = setTimeout(onTimeout, limit);
     }
 
     promptResult = await callRpc('session/prompt', { sessionId, prompt: promptBlocks });
@@ -669,8 +690,14 @@ export async function executeAgyAcp(
     }
   } catch (error) {
     promptRunning = false;
-    flushThought();
-    flushMessage();
+    if (!streamFailed) {
+      try {
+        flushThought();
+        flushMessage();
+      } catch (flushError) {
+        console.warn('Failed to flush AGY ACP events on error', flushError);
+      }
+    }
     if (!failure) failure = error instanceof Error ? error.message : String(error);
   } finally {
     clearTimeout(cancelTimer);

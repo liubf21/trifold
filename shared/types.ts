@@ -419,6 +419,9 @@ export type SessionEventKind = (typeof SESSION_EVENT_KINDS)[number];
 /** Canonical graph_op title emitted by POST /api/points/:id/agent/commit. */
 export const COMMIT_GRAPH_OP_TITLE = 'Agent 提交节点结论 (commit)';
 
+/** Canonical Run.error recorded when an unattended run hits TRIFOLD_RUN_TIMEOUT_MS. */
+export const RUN_TIMED_OUT = 'Run timed out';
+
 export interface SessionEvent {
   index: number;
   nativeId?: string;

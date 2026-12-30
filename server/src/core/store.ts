@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { SQLInputValue, SQLOutputValue } from 'node:sqlite';
 import {
-  buildOutgoingAdjacency, directInputPoints, downstreamPointIds, selectGlobalInboxCandidates, selectGlobalInboxPoints,
+  buildOutgoingAdjacency, directInputPoints, downstreamPointIds, inboxEffectiveStatus,
+  selectGlobalInboxCandidates, selectGlobalInboxPoints,
 } from '../../../shared/global-inbox.ts';
 import type {
   CreateGoalInput, CreatePointInput, CreateRunInput, CreateTaskInput, MovePointInput, MovePointResult,
@@ -1238,9 +1239,11 @@ export class TrifoldStore implements StoreLike {
           points: pointsByGoal.get(goal.id)!,
           tasks: tasksByGoal.get(goal.id)!,
           edges: edgesByGoal.get(goal.id)!,
+          liveRunIds,
         });
         for (const point of candidates) {
-          if (point.status === 'failed' || point.status === 'done') {
+          const status = inboxEffectiveStatus(point, live);
+          if (status === 'failed' || status === 'done') {
             runLookupPointIds.push(point.id);
           }
         }
@@ -1275,7 +1278,7 @@ export class TrifoldStore implements StoreLike {
         const tasks = tasksByGoal.get(goal.id)!;
         const points = pointsByGoal.get(goal.id)!;
         const edges = edgesByGoal.get(goal.id)!;
-        const entries = selectGlobalInboxPoints({ points, tasks, edges, runsByPoint }, nowMs);
+        const entries = selectGlobalInboxPoints({ points, tasks, edges, runsByPoint, liveRunIds }, nowMs);
         const tasksById = new Map(tasks.map(t => [t.id, t]));
         const pointsById = new Map(points.map(p => [p.id, p]));
         let adj: Map<string, string[]> | null = null;

@@ -1,6 +1,6 @@
 import './clean-env.ts';
 import assert from 'node:assert/strict';
-import { execFile, spawnSync } from 'node:child_process';
+import { execFile, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import fs, {
@@ -31,7 +31,7 @@ import { setLanguage } from '../web/src/lib/i18n.ts';
 import { english } from '../web/src/lib/messages.ts';
 import { nativeSessionCompacted, TrifoldEventBus } from '../server/src/core/events.ts';
 import {
-  buildAgyAcpPromptBlocks, decideAgyAcpPermission, isAllowedTrifoldCliCommand, parseAgyAcpUsage, pickPermissionOptionId,
+  buildAgyAcpPromptBlocks, decideAgyAcpPermission, executeAgyAcp, isAllowedTrifoldCliCommand, parseAgyAcpUsage, pickPermissionOptionId,
 } from '../server/src/harnesses/agy-acp.ts';
 import {
   checkAgyAcpAnchorForkSupport, checkAgyAcpCapabilities, cursorSandboxError, detectHarnesses, discoverCodexModels, HARNESS_PROBE_TIMEOUT_MS, harnessCommand, harnessPath,
@@ -8940,4 +8940,344 @@ rl.on('line', line => {
   await runner.stopPointRun(pCancel.id);
   assert.equal(existsSync(cancelFlag), true);
   assert.equal(store.getRun(startedCancel.run.id)?.status, 'stopped');
+});
+
+test('event persistence failure does not crash AGY ACP, kill Codex workers, or break auto-advance and shutdown', async t => {
+  const { store, goalId, taskId, bus, bin, runner } = await httpFixture(t);
+  isolateHome(t, store.dataDir);
+  const agyBin = join(store.dataDir, 'fake-agy-persist');
+  setEnv(t, 'TRIFOLD_AGY_BIN', agyBin);
+
+  writePortableNodeStub(agyBin, `
+const rl = require('node:readline').createInterface({ input: process.stdin });
+const send = obj => console.log(JSON.stringify(obj));
+rl.on('line', line => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    send({
+      jsonrpc: '2.0', id: msg.id, result: {
+        protocolVersion: 1,
+        agentCapabilities: {
+          sessionCapabilities: { resume: {}, close: {}, fork: {} },
+          _meta: { antigravity: { turnUsage: true, systemPrompt: { append: true }, autoReview: true } },
+        },
+      },
+    });
+  } else if (msg.method === 'session/new') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'acp-persist-1', modes: { currentModeId: 'accept-edits', availableModes: [{ id: 'accept-edits' }] } } });
+  } else if (msg.method === 'session/prompt') {
+    const sid = msg.params.sessionId;
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Thinking' } } } });
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'tool_call', toolCallId: 'c1', name: 'run_command', status: 'in_progress', rawInput: { CommandLine: 'echo hi' } } } });
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'tool_call_update', toolCallId: 'c1', name: 'run_command', status: 'completed', rawOutput: { output: 'hi', exit_code: 0 } } } });
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ACP completed safely' }, messageId: 'step-1' } } });
+    send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 20 } } });
+  } else if (msg.method === 'session/close') {
+    send({ jsonrpc: '2.0', id: msg.id, result: {} });
+  }
+});
+`);
+
+  const stallFlag = join(store.dataDir, 'codex-stall.flag');
+  const failFlag = join(store.dataDir, 'codex-fail.flag');
+  writePortableNodeStub(bin, `
+const fs = require('node:fs');
+const send = obj => console.log(JSON.stringify(obj));
+send({ type: 'thread.started', thread_id: 'codex-persist-' + process.env.TRIFOLD_POINT_ID });
+if (fs.existsSync(${JSON.stringify(stallFlag)})) {
+  send({ type: 'item.completed', item: { id: 'i1', type: 'reasoning', text: 'Waiting' } });
+  setInterval(() => {}, 1000);
+} else if (fs.existsSync(${JSON.stringify(failFlag)})) {
+  send({ type: 'turn.failed', error: { message: 'stub failure' } });
+  process.exit(1);
+} else {
+  send({ type: 'item.completed', item: { id: 'i1', type: 'reasoning', text: 'Working' } });
+  send({ type: 'item.completed', item: { id: 'i2', type: 'agent_message', text: 'Codex done ' + process.env.TRIFOLD_POINT_ID } });
+  send({ type: 'turn.completed', usage: { input_tokens: 10, cached_input_tokens: 0, output_tokens: 5 } });
+}
+`);
+
+  const caps = await checkAgyAcpCapabilities();
+  assert.equal(caps?.acpNative, true);
+
+  const originalAppend = bus.appendSessionEvent.bind(bus);
+  const warnings: string[] = [];
+  const originalWarn = console.warn;
+  console.warn = (...args: unknown[]) => { warnings.push(args.map(String).join(' ')); };
+  t.after(() => { console.warn = originalWarn; });
+
+  let appendAttempts = 0;
+  bus.appendSessionEvent = () => {
+    appendAttempts++;
+    throw new Error('SQLITE_BUSY: database is locked');
+  };
+
+  // 1. AGY ACP-native run survives persistent appendSessionEvent failures without crashing the process,
+  // and deduplicates repeated warnings to one initial failure plus one end-of-run summary.
+  const pAgy = store.createPoint({ goalId, taskId, harness: 'agy', title: 'ACP Persist', prompt: 'Run ACP' }).point;
+  const startedAgy = await runner.startPointRun({ pointId: pAgy.id });
+  await runner.waitForRunExit(pAgy.id, startedAgy.run.id);
+  assert.equal(store.getRun(startedAgy.run.id)?.status, 'done');
+  assert.equal(store.getPoint(pAgy.id)?.conclusion?.summary, 'ACP completed safely');
+  assert.ok(appendAttempts >= 4, 'expected multiple AGY ACP event persistence attempts');
+  const agyWarnings = warnings.filter(line => line.includes(startedAgy.run.id));
+  assert.equal(agyWarnings.length, 2, 'expected first-failure warning + summary warning only');
+  assert.match(agyWarnings[1], /unpersisted session events/);
+
+  // 1b. Transient persistence failure recovers and stamps a visible "Session log incomplete" error event in index view.
+  let transientFailures = 0;
+  bus.appendSessionEvent = (eventsPath, ev) => {
+    if (transientFailures < 1) {
+      transientFailures++;
+      throw new Error('SQLITE_BUSY: transient lock');
+    }
+    return originalAppend(eventsPath, ev);
+  };
+  const pTransient = store.createPoint({ goalId, taskId, harness: 'codex', title: 'Codex Transient', prompt: 'Recover' }).point;
+  const startedTransient = await runner.startPointRun({ pointId: pTransient.id });
+  await runner.waitForRunExit(pTransient.id, startedTransient.run.id);
+  assert.equal(store.getRun(startedTransient.run.id)?.status, 'done');
+  const transientIndex = bus.buildSessionView({
+    point: store.getPoint(pTransient.id)!, run: store.getRun(startedTransient.run.id)!, crossReads: [], level: 'index',
+  });
+  const incomplete = transientIndex.events.find(e => e.kind === 'error' && e.title === 'Session log incomplete');
+  assert.ok(incomplete, 'expected Session log incomplete notice in index view');
+  assert.match(incomplete.text, /1 session event\(s\) could not be persisted/);
+
+  bus.appendSessionEvent = () => {
+    appendAttempts++;
+    throw new Error('SQLITE_BUSY: database is locked');
+  };
+
+  // 2. Codex run survives appendSessionEvent failures (launch + stream + finish) and auto-advances downstream.
+  store.updateGoal(goalId, { autoAdvance: true });
+  const pB = store.createPoint({ goalId, taskId, harness: 'codex', title: 'Codex B', prompt: 'Step B' }).point;
+  const pC = store.createPoint({ goalId, taskId, harness: 'codex', title: 'Codex C', prompt: 'Step C', dependsOn: [pB.id] }).point;
+  const startedB = await runner.startPointRun({ pointId: pB.id });
+  await runner.waitForRunExit(pB.id, startedB.run.id);
+  assert.equal(store.getRun(startedB.run.id)?.status, 'done');
+  assert.equal(store.getPoint(pB.id)?.status, 'done');
+  for (let i = 0; i < 100 && store.getPoint(pC.id)?.status !== 'done'; i++) {
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  assert.equal(store.getPoint(pC.id)?.status, 'done');
+  assert.equal(store.getPoint(pC.id)?.conclusion?.summary, `Codex done ${pC.id}`);
+
+  // 3. Failed run still finalizes cleanly when error-event persistence fails.
+  writeFileSync(failFlag, '1');
+  const pFail = store.createPoint({ goalId, taskId, harness: 'codex', title: 'Codex Fail', prompt: 'Fail' }).point;
+  const startedFail = await runner.startPointRun({ pointId: pFail.id });
+  await runner.waitForRunExit(pFail.id, startedFail.run.id);
+  assert.equal(store.getRun(startedFail.run.id)?.status, 'failed');
+  assert.match(store.getRun(startedFail.run.id)?.error ?? '', /stub failure/);
+  rmSync(failFlag);
+
+  // 4. Shutdown still stops all active workers when shutting-down event persistence fails.
+  writeFileSync(stallFlag, '1');
+  const pStop = store.createPoint({ goalId, taskId, harness: 'codex', title: 'Codex Stall', prompt: 'Wait' }).point;
+  const startedStop = await runner.startPointRun({ pointId: pStop.id });
+  for (let i = 0; i < 100 && !store.getRun(startedStop.run.id)?.nativeSessionId; i++) {
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  await runner.shutdown();
+  assert.deepEqual(runner.getLiveRunIds(), []);
+  assert.equal(store.getRun(startedStop.run.id)?.status, 'interrupted');
+});
+
+test('executeAgyAcp isolates synchronous onEvent errors in stdout stream without uncaught exceptions', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'trifold-agy-acp-throw-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const script = join(dir, 'stub-acp.cjs');
+  writeFileSync(script, `
+const rl = require('node:readline').createInterface({ input: process.stdin });
+const send = obj => console.log(JSON.stringify(obj));
+rl.on('line', line => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+  } else if (msg.method === 'session/new') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'acp-throw-1', modes: { currentModeId: 'accept-edits', availableModes: [{ id: 'accept-edits' }] } } });
+  } else if (msg.method === 'session/set_mode') {
+    send({ jsonrpc: '2.0', id: msg.id, result: {} });
+  } else if (msg.method === 'session/prompt') {
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: msg.params.sessionId, update: { sessionUpdate: 'tool_call', toolCallId: 't1', name: 'run_command', status: 'in_progress', rawInput: { CommandLine: 'pwd' } } } });
+  }
+});
+`);
+
+  const result = await executeAgyAcp(
+    process.execPath,
+    {
+      model: null, effort: null, cwd: dir, prompt: 'Run', dataDir: dir,
+      settings: {
+        defaultHarness: 'agy', defaultEffort: 'medium', defaultModels: {}, defaultEfforts: {},
+        permissionMode: 'workspace-write', maxAutoSpawns: 10, maxConcurrency: 3,
+      },
+      onEvent: () => { throw new Error('disk full'); },
+    },
+    process.env,
+    (bin, flags, opts) => spawn(bin, [script, ...flags], { ...opts, stdio: ['pipe', 'pipe', 'pipe'] }),
+    (child, signal) => { try { child.kill(signal); } catch { /* exited */ } },
+  );
+  assert.match(result.error ?? '', /disk full/);
+});
+
+test('executeAgyAcp suppresses worker timeout when shouldTimeout turns false mid-run, re-arms when toggled back on, and keeps planner timeout enforced', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'trifold-agy-acp-timeout-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const script = join(dir, 'stub-acp-slow.cjs');
+  writeFileSync(script, `
+const rl = require('node:readline').createInterface({ input: process.stdin });
+const send = obj => console.log(JSON.stringify(obj));
+let promptId = null;
+let timer = null;
+rl.on('line', line => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+  } else if (msg.method === 'session/new') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'acp-timeout-1', modes: { currentModeId: 'auto', availableModes: [{ id: 'auto' }, { id: 'plan' }] } } });
+  } else if (msg.method === 'session/set_mode' || msg.method === 'session/close') {
+    send({ jsonrpc: '2.0', id: msg.id, result: {} });
+  } else if (msg.method === 'session/cancel') {
+    clearTimeout(timer);
+    if (promptId !== null) {
+      send({ jsonrpc: '2.0', id: promptId, result: { stopReason: 'cancelled' } });
+      promptId = null;
+    }
+  } else if (msg.method === 'session/prompt') {
+    promptId = msg.id;
+    const delayMs = Number(process.env.STUB_PROMPT_DELAY_MS || '650');
+    timer = setTimeout(() => {
+      send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: msg.params.sessionId, update: { sessionUpdate: 'agent_message_chunk', messageId: 'step-1', content: { text: 'Completed past limit' } } } });
+      send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+      promptId = null;
+    }, delayMs);
+  }
+});
+`);
+
+  const baseSettings = {
+    defaultHarness: 'agy' as const, defaultEffort: 'medium' as const, defaultModels: {}, defaultEfforts: {},
+    permissionMode: 'full-access' as const, maxAutoSpawns: 10, maxConcurrency: 3,
+  };
+  let allowTimeout = true;
+  setTimeout(() => { allowTimeout = false; }, 120);
+  const workerRes = await executeAgyAcp(
+    process.execPath,
+    {
+      model: null, effort: null, cwd: dir, prompt: 'Run', dataDir: dir,
+      timeoutMs: 300,
+      shouldTimeout: () => allowTimeout,
+      settings: baseSettings,
+    },
+    process.env,
+    (bin, flags, opts) => spawn(bin, [script, ...flags], { ...opts, stdio: ['pipe', 'pipe', 'pipe'] }),
+    (child, signal) => { try { child.kill(signal); } catch { /* exited */ } },
+  );
+  assert.equal(workerRes.error, undefined);
+  assert.equal(workerRes.message, 'Completed past limit');
+
+  // Re-arm check: off across the first interval, then back on before the re-armed interval fires.
+  let rearmTimeout = false;
+  setTimeout(() => { rearmTimeout = true; }, 400);
+  const rearmedRes = await executeAgyAcp(
+    process.execPath,
+    {
+      model: null, effort: null, cwd: dir, prompt: 'Run slow', dataDir: dir,
+      timeoutMs: 300,
+      shouldTimeout: () => rearmTimeout,
+      settings: baseSettings,
+    },
+    { ...process.env, STUB_PROMPT_DELAY_MS: '2000' },
+    (bin, flags, opts) => spawn(bin, [script, ...flags], { ...opts, stdio: ['pipe', 'pipe', 'pipe'] }),
+    (child, signal) => { try { child.kill(signal); } catch { /* exited */ } },
+  );
+  assert.equal(rearmedRes.error, 'Run timed out');
+
+  const plannerRes = await executeAgyAcp(
+    process.execPath,
+    {
+      model: null, effort: null, cwd: dir, prompt: 'Plan', dataDir: dir,
+      planning: { timeoutMs: 250 },
+      shouldTimeout: () => false,
+      settings: baseSettings,
+    },
+    process.env,
+    (bin, flags, opts) => spawn(bin, [script, ...flags], { ...opts, stdio: ['pipe', 'pipe', 'pipe'] }),
+    (child, signal) => { try { child.kill(signal); } catch { /* exited */ } },
+  );
+  assert.equal(plannerRes.error, 'Planner timed out');
+});
+
+test('router graph_op and cross_read endpoints survive event persistence failures after DB commit', async t => {
+  const { store, goalId, taskId, apiUrl, bus } = await httpFixture(t);
+  const target = store.createPoint({ goalId, taskId, title: 'Target', prompt: 'Target' }).point;
+  const caller = store.createPoint({ goalId, taskId, title: 'Caller', prompt: 'Caller' }).point;
+  const run = store.createRun({
+    goalId, pointId: caller.id, harness: 'codex', model: 'test', mode: 'fresh',
+    eventsPath: join(store.runsDir, caller.id, 'events.jsonl'), compiledPrompt: 'Caller',
+  });
+  store.updatePointRuntime(caller.id, { status: 'running', activeRunId: run.id });
+
+  const published: string[] = [];
+  const originalPublish = bus.publish.bind(bus);
+  bus.publish = event => {
+    published.push(event.type);
+    originalPublish(event);
+  };
+  bus.appendSessionEvent = () => { throw new Error('ENOSPC: no space left on device'); };
+
+  const headers = { 'Content-Type': 'application/json', 'x-trifold-run-id': run.id };
+
+  const taskRes = await fetch(`${apiUrl}/api/goals/${goalId}/tasks`, {
+    method: 'POST', headers, body: JSON.stringify({ title: 'Worker lane', runId: run.id }),
+  });
+  assert.equal(taskRes.status, 201);
+  const { task: createdTask } = await taskRes.json() as { task: { id: string } };
+
+  const spawnRes = await fetch(`${apiUrl}/api/goals/${goalId}/points`, {
+    method: 'POST', headers, body: JSON.stringify({ taskId: createdTask.id, title: 'Spawned', prompt: 'Check', runId: run.id }),
+  });
+  assert.equal(spawnRes.status, 201);
+  const { point: spawned } = await spawnRes.json() as { point: { id: string } };
+
+  const edgeRes = await fetch(`${apiUrl}/api/goals/${goalId}/edges`, {
+    method: 'POST', headers, body: JSON.stringify({ fromPointId: target.id, toPointId: spawned.id, runId: run.id }),
+  });
+  assert.equal(edgeRes.status, 201);
+
+  const archiveRes = await fetch(`${apiUrl}/api/tasks/${createdTask.id}`, {
+    method: 'PATCH', headers, body: JSON.stringify({ archived: true, runId: run.id }),
+  });
+  assert.equal(archiveRes.status, 200);
+
+  const sessionRes = await fetch(`${apiUrl}/api/points/${target.id}/session?level=card&callerPointId=${caller.id}`);
+  assert.equal(sessionRes.status, 200);
+  assert.equal(store.listCrossReadsForPoint(caller.id).length, 1);
+  assert.ok(published.includes('session.cross_read'));
+
+  const commitRes = await fetch(`${apiUrl}/api/points/${caller.id}/agent/commit`, {
+    method: 'POST', headers, body: JSON.stringify({ summary: 'Committed cleanly', runId: run.id }),
+  });
+  assert.equal(commitRes.status, 200);
+  assert.equal(store.getPoint(caller.id)?.status, 'done');
+
+  const asker = store.createPoint({ goalId, taskId, title: 'Asker', prompt: 'Ask' }).point;
+  const askRun = store.createRun({
+    goalId, pointId: asker.id, harness: 'codex', model: 'test', mode: 'fresh',
+    eventsPath: join(store.runsDir, asker.id, 'events.jsonl'), compiledPrompt: 'Ask',
+  });
+  store.updatePointRuntime(asker.id, { status: 'running', activeRunId: askRun.id });
+  const askRes = await fetch(`${apiUrl}/api/points/${asker.id}/agent/ask-human`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-trifold-run-id': askRun.id },
+    body: JSON.stringify({ question: 'Proceed?', options: ['Yes', 'No'], runId: askRun.id }),
+  });
+  assert.equal(askRes.status, 200);
+  assert.equal(store.getPoint(asker.id)?.status, 'needs_human');
+  assert.ok(published.filter(type => type === 'graph.changed').length >= 6);
 });

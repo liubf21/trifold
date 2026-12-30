@@ -519,8 +519,8 @@ export function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
       if (document.querySelector(':popover-open')) return;
-      // Escape while rewriting an item or composing a Point must not close the drawer or plan underneath.
-      if (e.target instanceof Element && e.target.closest('.tf-plan-review, .tf-create-dock')) return;
+      // Escape while rewriting an item, composing a Point, or picking a link must not close the drawer or plan underneath.
+      if (e.target instanceof Element && e.target.closest('.tf-plan-review, .tf-create-dock, .tf-link-form')) return;
       if (importMode || goalModal) return; // The native dialog handles Escape and guards in-flight writes.
       if (settingsTab) {
         setSettingsTab(null);
@@ -644,11 +644,6 @@ export function App() {
     () => points.filter((p) => isPointLive(p, liveRunIds)).length,
     [points, liveRunIds],
   );
-
-  // An early commit can settle the Point while its process still occupies a slot.
-  const stoppableRunIds = points.flatMap(p =>
-    (p.status === 'running' || p.status === 'needs_human') && p.activeRunId && liveRunIds.includes(p.activeRunId)
-      ? [p.activeRunId] : []);
 
   const [readyPointIds, readyWithStaleCount, refillable] = useMemo(
     () => {
@@ -1420,7 +1415,7 @@ export function App() {
         points={activePoints}
         edges={edges}
         pointsById={pointsById}
-        liveRunIds={stoppableRunIds}
+        liveRunIds={liveRunIds}
         selectedPointId={selectedPointId}
         onSelectPoint={(id) => { setSidebarOpen(false); handleSelectPoint(id); }}
         focusedTaskId={focusedTaskId}
@@ -1756,7 +1751,7 @@ export function App() {
                   edges={edges}
                   runsByPoint={runsByPoint}
                   crossReads={crossReads}
-                  liveRunIds={stoppableRunIds}
+                  liveRunIds={liveRunIds}
                   selectedPointId={selectedPointId}
                   focusedTaskId={focusedTaskId}
                   onSelectPoint={(id, tab) => handleSelectPoint(id, tab)}
@@ -1810,7 +1805,7 @@ export function App() {
                       deletingTarget.goalId === selectedPoint.goalId
                     ),
                   )}
-                  canStop={isPointLive(selectedPoint, stoppableRunIds)}
+                  canStop={isPointLive(selectedPoint, liveRunIds)}
                   original={starter ? snapshot?.points.find(p => p.id === selectedPoint.id) : undefined}
                   goals={goals}
                   tasks={tasks}
@@ -1914,7 +1909,7 @@ export function App() {
             goals={goals}
             points={points}
             edges={edges}
-            liveRunIds={stoppableRunIds}
+            liveRunIds={liveRunIds}
             onClose={() => setMovingTaskId(null)}
             onConfirm={handleMoveTask}
           />

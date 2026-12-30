@@ -5398,6 +5398,98 @@ test('GET /api/inbox summarizes actionable and recent frontier items across unar
   );
 });
 
+test('global inbox keeps early-committed live runs classified as running until exit', async t => {
+  const { store, goalId, task, point, request, runner } = apiFixture(t);
+  const now = Date.now();
+  const iso = (minutesAgo: number) => new Date(now - minutesAgo * 60_000).toISOString();
+
+  const archivedTask = store.createTask({ goalId, title: 'Archived lane' });
+  store.updateTask(archivedTask.id, { archived: true });
+
+  const earlyCommitted = point('Early commit streaming');
+  const liveRun = store.createRun({
+    goalId, pointId: earlyCommitted.id, harness: 'codex', model: 'default', mode: 'fresh',
+    eventsPath: join(store.runsDir, 'early-live.jsonl'), compiledPrompt: 'prompt',
+  });
+  store.updatePointRuntime(earlyCommitted.id, {
+    status: 'done',
+    activeRunId: liveRun.id,
+    lastRunId: liveRun.id,
+    conclusion: { summary: 'Committed early', artifacts: [], highlights: [], updatedAt: iso(1), source: 'agent_commit' },
+  });
+  // Even with a done child downstream, a still-live parent must remain visible as running.
+  const child = store.createPoint({
+    goalId, taskId: task.id, title: 'Downstream done', prompt: 'Child', harness: 'codex', dependsOn: [earlyCommitted.id],
+  }).point;
+  store.updatePoint(child.id, {
+    status: 'done',
+    conclusion: { summary: 'Child done', artifacts: [], highlights: [], updatedAt: iso(2), source: 'agent_commit' },
+  });
+
+  // Early-committed live run inside an archived task must also remain visible while running.
+  const archivedLive = store.createPoint({
+    goalId, taskId: archivedTask.id, title: 'Archived early commit', prompt: 'Archived', harness: 'codex',
+  }).point;
+  const archivedRun = store.createRun({
+    goalId, pointId: archivedLive.id, harness: 'codex', model: 'default', mode: 'fresh',
+    eventsPath: join(store.runsDir, 'archived-live.jsonl'), compiledPrompt: 'prompt',
+  });
+  store.updatePointRuntime(archivedLive.id, {
+    status: 'done',
+    activeRunId: archivedRun.id,
+    lastRunId: archivedRun.id,
+    conclusion: { summary: 'Archived commit', artifacts: [], highlights: [], updatedAt: iso(1), source: 'agent_commit' },
+  });
+
+  const liveRunIds = [liveRun.id, archivedRun.id];
+  const snapshot = store.getGoalGraphSnapshot(goalId, liveRunIds)!;
+  const selected = selectGlobalInboxPoints(snapshot, now, RECENT_DONE_WINDOW_MS);
+  assert.deepEqual(
+    selected.map(entry => `${entry.point.title}:${entry.doneAt === null ? 'active' : 'done'}`),
+    [
+      'Early commit streaming:active',
+      'Archived early commit:active',
+      'Downstream done:done',
+    ],
+  );
+
+  const gDoneNew = store.createGoal({ title: 'Done newer', description: '', cwd: store.dataDir });
+  const sorted = sortGlobalInboxSections([
+    { goal: gDoneNew, rows: [{ point: store.getPoint(child.id)!, doneAt: iso(0), live: false }] },
+    { goal: store.getGoal(goalId)!, rows: [{ point: store.getPoint(earlyCommitted.id)!, doneAt: null, live: true }] },
+  ]);
+  assert.deepEqual(sorted.map(s => s.goal.id), [goalId, gDoneNew.id]);
+
+  // Verify GET /api/inbox returns live=true and doneAt=null while active, then settles once the run exits.
+  let currentLive = [...liveRunIds];
+  runner.getLiveRunIds = () => currentLive;
+  const liveInbox = await request('GET', 'inbox');
+  const liveGoal = liveInbox.goals.find((g: { goal: { id: string } }) => g.goal.id === goalId);
+  assert.deepEqual(
+    liveGoal.items.map((item: { point: { title: string }; live: boolean; doneAt: string | null }) =>
+      `${item.point.title}:${item.live}:${item.doneAt === null}`),
+    [
+      'Early commit streaming:true:true',
+      'Archived early commit:true:true',
+      'Downstream done:false:false',
+    ],
+  );
+
+  currentLive = [];
+  store.updateRun(liveRun.id, { status: 'done', endedAt: iso(0) });
+  store.updateRun(archivedRun.id, { status: 'done', endedAt: iso(0) });
+  store.updatePointRuntime(earlyCommitted.id, { activeRunId: null });
+  store.updatePointRuntime(archivedLive.id, { activeRunId: null });
+
+  const settledInbox = await request('GET', 'inbox');
+  const settledGoal = settledInbox.goals.find((g: { goal: { id: string } }) => g.goal.id === goalId);
+  assert.deepEqual(
+    settledGoal.items.map((item: { point: { title: string }; live: boolean; doneAt: string | null }) =>
+      `${item.point.title}:${item.live}:${item.doneAt === null}`),
+    ['Downstream done:false:false'],
+  );
+});
+
 test('GET /api/native-sessions matches nativeSessionPoints across points, historical runs, path-derived cursor/dsh IDs, deduplication, and archived goals', async t => {
   const { store, goal: activeGoal, task: activeTask, request, runner } = apiFixture(t);
 

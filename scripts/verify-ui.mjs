@@ -191,6 +191,17 @@ function seed({ store, eventBus }, home) {
       pendingQuestion: { question: 'Proceed?', options: ['Approve'], askedAt: now, runId: prior.id },
     });
   }
+  let earlyCommitPointId = null;
+  let earlyCommitGoalId = null;
+  if (requested.has('early commit stays running')) {
+    const liveGoal = store.createGoal({ title: 'Early commit live', cwd: store.dataDir });
+    const liveStep = store.createPoint({
+      goalId: liveGoal.id, taskId: task(liveGoal, 'Delivery').id,
+      title: 'Early commit live check', prompt: 'EARLY_COMMIT_LIVE_CHECK', harness: 'agy',
+    }).point;
+    earlyCommitGoalId = liveGoal.id;
+    earlyCommitPointId = liveStep.id;
+  }
   let commitFinalPointId = null;
   if (requested.has('commit final reply')) {
     const commitGoal = store.createGoal({ title: 'Commit reply check', cwd });
@@ -331,7 +342,7 @@ function seed({ store, eventBus }, home) {
   });
   return {
     target, archive, destination, rich, spawned, interrupted, failed, stale, blocked, gate, session, research, delivery, outsideArchive,
-    commitFinalPointId,
+    commitFinalPointId, earlyCommitGoalId, earlyCommitPointId,
     // The last three Points of the first Task, for splitting it.
     tail: store.listPoints(main.id).filter(p => p.taskId === research.id).slice(-3),
     questionId: store.getGoalGraphSnapshot(main.id, []).points.find(p => p.id === gate.id).questionId,
@@ -1018,7 +1029,17 @@ function createPageChecks(fixture, width, height) {
     setVal($(cp + ' #cp-prompt'), 'Temporary check\nVerify temporary task lifecycle.');
     check(!$(cp + ' button[type="submit"]')?.disabled, 'prompt-only should enable creating a Point without requiring title');
     await click(cp + ' [role="tab"]', '下游');
-    const downstream = all(cp + ' label').find(el => el.textContent.includes(fixture.spawned.title));
+    const cpLinkSearch = $(cp + ' input[aria-label="搜索下游探索点"]');
+    check(!!cpLinkSearch, 'create point modal should render downstream search input');
+    setVal(cpLinkSearch, 'no-such-point-xyz');
+    await wait(() => !!find(cp + ' .tf-create-dock-links', '没有匹配的探索点'), 'create point modal empty link search');
+    await click(cp + ' button[aria-label="清空搜索"]');
+    await wait(() => all(cp + ' .tf-create-dock-link').length > 1, 'create point modal clear link search');
+    setVal($(cp + ' input[aria-label="搜索下游探索点"]'), fixture.spawned.title);
+    await wait(() => all(cp + ' .tf-create-dock-link').length === 1 &&
+      all(cp + ' .tf-create-dock-link')[0].textContent.includes(fixture.spawned.title),
+      'create point modal filtered downstream list');
+    const downstream = all(cp + ' .tf-create-dock-link').find(el => el.textContent.includes(fixture.spawned.title));
     check(!!downstream, 'create point modal should allow choosing a downstream Point');
     downstream.click();
     await audit('downstream selected in modal', () => !!find(cp + ' [role="tab"]', '下游 (1)'));
@@ -1030,8 +1051,20 @@ function createPageChecks(fixture, width, height) {
       $('.tf-drawer [aria-label="选择模型"]:enabled')?.value === 'sample' && !find('.tf-drawer button', '恢复默认'),
       'an untouched Point should follow the settings, not store them');
     await click('.tf-drawer button[aria-label="添加下游探索点"]');
-    await audit('drawer downstream picker', () => !!$('.tf-drawer select[aria-label="选择下游探索点"]'));
-    choose('.tf-drawer select[aria-label="选择下游探索点"]', fixture.interrupted.id);
+    await audit('drawer downstream picker', () => !!$('.tf-drawer input[aria-label="搜索下游探索点"]') &&
+      !!$('.tf-drawer [role="listbox"][aria-label="选择下游探索点"]'));
+    setVal($('.tf-drawer input[aria-label="搜索下游探索点"]'), 'no-such-point-xyz');
+    await wait(() => !!find('.tf-drawer .tf-link-options', '没有匹配的探索点'), 'drawer empty link search');
+    $('.tf-drawer input[aria-label="搜索下游探索点"]').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    await wait(() => $('.tf-drawer input[aria-label="搜索下游探索点"]')?.value === '' && !!$('.tf-drawer'),
+      'Escape clears drawer link search without closing drawer');
+    setVal($('.tf-drawer input[aria-label="搜索下游探索点"]'), fixture.interrupted.title);
+    await wait(() => all('.tf-drawer [role="listbox"][aria-label="选择下游探索点"] [role="option"]').length === 1 &&
+      !!$(`.tf-drawer [role="option"][data-point-id="${fixture.interrupted.id}"]`),
+      'drawer filtered downstream option');
+    await click(`.tf-drawer [role="option"][data-point-id="${fixture.interrupted.id}"]`);
+    await wait(() => $(`.tf-drawer [role="option"][data-point-id="${fixture.interrupted.id}"]`)?.getAttribute('aria-selected') === 'true',
+      'drawer downstream option selected');
     await click('.tf-drawer form button[type="submit"]', '关联');
     await audit('drawer downstream added', () => !!find('.tf-drawer', fixture.interrupted.title));
     await click('.tf-point-actions button', '续接');
@@ -2074,10 +2107,17 @@ function createPageChecks(fixture, width, height) {
         !find('.tf-context-head', '若再次运行') && !find('.tf-context-head', '即将运行上下文'));
       phase = 'committed';
       await refresh();
-      await audit('committed before exit', () => !!find('.tf-node-card[data-status="done"]', fixture.session.title));
-      check(!find(actions, '停止') && !find(actions + ':enabled', '重跑'), 'committed point still offers Stop or rerun');
+      await audit('committed before exit stays running', () => {
+        const card = find('.tf-node-card', fixture.session.title);
+        return card?.dataset.status === 'running'
+          && card.dataset.live === 'true'
+          && !!card.querySelector('.tf-run-progress')
+          && (card.textContent ?? '').includes('运行中')
+          && !(card.textContent ?? '').includes('已完成');
+      });
+      check(!!find(actions + ':enabled', '停止') && !find(actions, '重跑'), 'committed live point must keep Stop and hide rerun');
       await click('.tf-viewbar [role="tab"]', '列表');
-      check(!find('tbody tr', fixture.session.title).textContent.includes('停止'), 'list still offers Stop');
+      check(find('tbody tr', fixture.session.title).textContent.includes('停止'), 'list must keep Stop while live');
       await click('.tf-viewbar [role="tab"]', '图谱');
       phase = 'delay';
       await refresh();
@@ -3496,14 +3536,14 @@ function createPageChecks(fixture, width, height) {
       await click('button', badge);
       await audit('archived input', () => drawerShows(fixture.gate));
       await click('.tf-drawer button[aria-label="添加上游探索点"]');
-      await wait(() => !!$('.tf-drawer select[aria-label="选择上游探索点"]'), 'drawer upstream picker');
-      const upOpts = all('.tf-drawer select[aria-label="选择上游探索点"] option').map(o => o.textContent);
-      check(upOpts.includes(fixture.rich.title) && !upOpts.includes(fixture.session.title),
+      await wait(() => !!$('.tf-drawer [role="listbox"][aria-label="选择上游探索点"]'), 'drawer upstream picker');
+      const upOpts = all('.tf-drawer [role="listbox"][aria-label="选择上游探索点"] [role="option"]').map(o => o.textContent);
+      check(upOpts.some(t => t.includes(fixture.rich.title)) && !upOpts.some(t => t.includes(fixture.session.title)),
         'drawer upstream picker showed archived point: ' + JSON.stringify(upOpts));
       await click('.tf-drawer button[aria-label="添加下游探索点"]');
-      await wait(() => !!$('.tf-drawer select[aria-label="选择下游探索点"]'), 'drawer downstream picker');
-      const downOpts = all('.tf-drawer select[aria-label="选择下游探索点"] option').map(o => o.textContent);
-      check(downOpts.includes(fixture.rich.title) && !downOpts.includes(fixture.session.title),
+      await wait(() => !!$('.tf-drawer [role="listbox"][aria-label="选择下游探索点"]'), 'drawer downstream picker');
+      const downOpts = all('.tf-drawer [role="listbox"][aria-label="选择下游探索点"] [role="option"]').map(o => o.textContent);
+      check(downOpts.some(t => t.includes(fixture.rich.title)) && !downOpts.some(t => t.includes(fixture.session.title)),
         'drawer downstream picker showed archived point: ' + JSON.stringify(downOpts));
       await click('.tf-point-actions button', '续接');
       const contModal = '[role="dialog"][aria-label="续接探索点"]';
@@ -5621,6 +5661,71 @@ function createPageChecks(fixture, width, height) {
       !!find('.tf-drawer .tf-md', 'Human edited conclusion') && !$('.tf-commit-reply'));
     await closeDrawer();
   });
+  scenarios.set('early commit stays running', async () => {
+    await goal('Early commit live');
+    const res = await fetch(`/api/points/${fixture.earlyCommitPointId}/run`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'fresh' }),
+    });
+    check(res.ok, 'failed to start early commit live run: ' + res.status);
+    // Wait until agent/commit has persisted the conclusion while the worker is still streaming.
+    let committedLive = false;
+    for (let i = 0; i < 120 && !committedLive; i++) {
+      const r = await fetch(`/api/goals/${fixture.earlyCommitGoalId}/graph`);
+      if (r.ok) {
+        const graph = await r.json();
+        const point = graph.points.find(p => p.id === fixture.earlyCommitPointId);
+        if (point?.status === 'done' && point.conclusion?.source === 'agent_commit'
+            && point.activeRunId && graph.liveRunIds.includes(point.activeRunId)) {
+          committedLive = true;
+          break;
+        }
+      }
+      await new Promise(resolve => setTimeout(resolve, 40));
+    }
+    check(committedLive, 'early commit did not persist while still live');
+    await audit('early-committed node stays running on canvas', () => {
+      const card = $(`.tf-node-card[data-point-id="${fixture.earlyCommitPointId}"]`);
+      if (!card) return false;
+      const text = card.textContent ?? '';
+      return card.dataset.status === 'running'
+        && card.dataset.live === 'true'
+        && text.includes('运行中')
+        && !text.includes('已完成')
+        && Boolean(card.querySelector('.tf-run-progress'));
+    });
+    await drawer({ title: 'Early commit live check' });
+    await audit('early-committed drawer stays running with stop and streaming notice', () => {
+      const panel = $('.tf-drawer');
+      if (!panel) return false;
+      const text = panel.textContent ?? '';
+      return text.includes('运行中')
+        && !text.includes('已完成')
+        && text.includes('Early summary committed mid-turn')
+        && text.includes('回复仍在生成中，完成后将显示完整内容。')
+        && Boolean(panel.querySelector('.tf-dot-running-live'))
+        && Boolean(find('.tf-drawer .tf-point-actions button', '停止'));
+    });
+    await audit('post-commit run finishes and loads full final reply', () => {
+      const panel = $('.tf-drawer');
+      const reply = $('.tf-commit-reply');
+      if (!panel || !reply) return false;
+      const text = panel.textContent ?? '';
+      return text.includes('已完成')
+        && !panel.querySelector('.tf-dot-running-live')
+        && (reply.textContent ?? '').includes('POST_COMMIT_FINAL_TAIL_OK');
+    });
+    await closeDrawer();
+    await audit('canvas card transitions to done after exit', () => {
+      const card = $(`.tf-node-card[data-point-id="${fixture.earlyCommitPointId}"]`);
+      if (!card) return false;
+      const text = card.textContent ?? '';
+      return card.dataset.status === 'done'
+        && card.dataset.live === 'false'
+        && text.includes('已完成');
+    });
+  });
   scenarios.set('move task to another goal', async () => {
     const api = async (path, method = 'GET', body) => {
       const res = await fetch('/api/' + path, {
@@ -7278,17 +7383,34 @@ fs.writeFileSync(require('node:path').join(dir, 'ClientRequest.json'), JSON.stri
 }));
 `, { mode: 0o755 });
     for (const kind of HARNESSES) process.env['TRIFOLD_' + kind.toUpperCase() + '_BIN'] = stub;
-    if (requested.has('streamed reply after answer')) {
+    if (requested.has('streamed reply after answer') || requested.has('early commit stays running')) {
       process.env.TRIFOLD_AGY_BIN = join(home, 'streaming-agy');
       writeFileSync(process.env.TRIFOLD_AGY_BIN, `#!/usr/bin/env node
-if (!process.env.TRIFOLD_RUN_ID || !process.argv.at(-1).includes('Approve')) process.exit(1);
+const prompt = process.argv.at(-1) || '';
+if (!process.env.TRIFOLD_RUN_ID) process.exit(1);
 const step = (step_index, step_type, state, text_delta) =>
   console.log(JSON.stringify({ event: 'step_update', step_update: { step_index, step_type, state, text_delta } }));
-step(0, 'user_input', 'DONE', process.argv.at(-1).slice(3));
-step(1, 'agent_response', 'ACTIVE', 'Base case\\n\\n');
-setTimeout(() => step(1, 'agent_response', 'ACTIVE', 'Stress case\\n\\n'.repeat(60)), 200);
-setTimeout(() => step(1, 'agent_response', 'DONE', ''), 900);
-setTimeout(() => process.exit(0), 1600);
+if (prompt.includes('EARLY_COMMIT_LIVE_CHECK')) {
+  step(0, 'user_input', 'DONE', prompt.slice(3));
+  fetch(process.env.TRIFOLD_API_URL + '/api/points/' + process.env.TRIFOLD_POINT_ID + '/agent/commit', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ summary: 'Early summary committed mid-turn', runId: process.env.TRIFOLD_RUN_ID }),
+  }).then(async res => {
+    if (!res.ok) process.exit(2);
+    step(1, 'agent_response', 'ACTIVE', 'POST_COMMIT_STREAMING_CHUNK\\n\\n');
+    setTimeout(() => step(1, 'agent_response', 'ACTIVE', 'POST_COMMIT_FINAL_TAIL_OK'), 1600);
+    setTimeout(() => step(1, 'agent_response', 'DONE', ''), 1900);
+    setTimeout(() => process.exit(0), 2100);
+  }).catch(() => process.exit(3));
+} else {
+  if (!prompt.includes('Approve')) process.exit(1);
+  step(0, 'user_input', 'DONE', prompt.slice(3));
+  step(1, 'agent_response', 'ACTIVE', 'Base case\\n\\n');
+  setTimeout(() => step(1, 'agent_response', 'ACTIVE', 'Stress case\\n\\n'.repeat(60)), 200);
+  setTimeout(() => step(1, 'agent_response', 'DONE', ''), 900);
+  setTimeout(() => process.exit(0), 1600);
+}
 `, { mode: 0o755 });
     }
     browser = spawn(chrome, [
