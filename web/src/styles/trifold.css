@@ -5775,6 +5775,150 @@ button.tf-turn-head:hover strong { color: var(--color-link); }
   margin-left: -10px;
 }
 
+.tf-settings .tf-settings-note {
+  margin-top: 10px;
+}
+
+.tf-settings-row.tf-mcp-row > .tf-select {
+  width: 200px;
+  overflow: hidden;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.tf-mcp-fixed {
+  flex-shrink: 0;
+  width: 200px;
+  padding: 0 12px;
+  color: var(--color-muted);
+  font-size: 0.8125rem;
+}
+
+.tf-mcp-panel {
+  inset: 0;
+  margin: auto;
+  width: 300px;
+  padding: 10px;
+}
+
+:lang(en) .tf-mcp-panel {
+  width: 330px;
+}
+
+@supports (position-area: bottom) {
+  .tf-mcp-panel {
+    inset: auto;
+    margin: 6px 0;
+    position-area: bottom span-left;
+  }
+}
+
+.tf-mcp-panel > .tf-segmented {
+  display: flex;
+}
+
+.tf-mcp-panel .tf-segmented-item {
+  flex: 1;
+  min-width: 0;
+}
+
+.tf-mcp-panel > .tf-input {
+  margin-top: 8px;
+}
+
+.tf-mcp-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 8px;
+  padding-left: 6px;
+}
+
+.tf-mcp-bar small {
+  margin: 0;
+}
+
+.tf-mcp-list {
+  --row-height: 34px;
+  max-height: calc(5 * var(--row-height));
+  margin-top: 8px;
+  overflow-y: auto;
+}
+
+.tf-mcp-list label {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  height: var(--row-height);
+  padding: 0 6px;
+  border-radius: 7px;
+  font-weight: 400;
+  cursor: pointer;
+}
+
+.tf-mcp-list label:hover {
+  background: var(--color-surface-hover);
+}
+
+.tf-mcp-list input {
+  flex-shrink: 0;
+  width: 15px;
+  height: 15px;
+  accent-color: var(--color-accent);
+}
+
+.tf-mcp-list input:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 1px;
+}
+
+.tf-mcp-list span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tf-mcp-list em {
+  flex-shrink: 0;
+  color: var(--color-danger);
+  font-size: var(--text-caption);
+  font-style: normal;
+}
+
+.tf-mcp-list label[data-off],
+.tf-mcp-list label[data-off] em {
+  color: var(--color-muted);
+  cursor: default;
+}
+
+.tf-mcp-list small {
+  flex-shrink: 0;
+  margin: 0 0 0 auto;
+}
+
+.tf-mcp-panel > p {
+  margin: 10px 6px 4px;
+}
+
+.tf-mcp-panel > .tf-mcp-error {
+  overflow-wrap: anywhere;
+  color: var(--color-danger);
+}
+
+.tf-mcp-panel > footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 6px;
+  padding-left: 6px;
+}
+
+.tf-mcp-panel > footer small {
+  margin: 0;
+}
+
 .tf-settings-group > .tf-path {
   margin: 0;
   padding: 12px 16px;
@@ -5869,6 +6013,19 @@ button.tf-turn-head:hover strong { color: var(--color-link); }
 
   .tf-settings-harness > div:not(.tf-segmented) {
     flex-basis: calc(100% - 40px);
+  }
+
+  .tf-settings-row.tf-mcp-row > div {
+    flex-basis: 0;
+  }
+
+  /* Gives the note beside it room, so it does not wrap word by word. */
+  .tf-mcp-row:has(small) > .tf-mcp-fixed {
+    width: auto;
+  }
+
+  .tf-mcp-list {
+    --row-height: 40px;
   }
 
   .tf-settings-row > .tf-segmented {

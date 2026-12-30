@@ -13,6 +13,8 @@ import type {
   GraphPatchOp,
   HarnessKind,
   HarnessStatus,
+  McpCatalog,
+  McpHarness,
   NativeSessionSummary,
   OrganizedGoalDraft,
   OrganizeSessionItem,
@@ -103,6 +105,11 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
 
 export function fetchHealth(opts?: { refresh?: boolean }): Promise<HealthResponse> {
   return requestJson<HealthResponse>(opts?.refresh ? '/api/health?refresh=true' : '/api/health');
+}
+
+/** The last known inventory. A refresh makes the CLI connect to its services, so it can take a while. */
+export function fetchMcpCatalog(harness: McpHarness, refresh: boolean): Promise<McpCatalog> {
+  return requestJson<McpCatalog>('/api/mcp-servers?harness=' + harness + (refresh ? '&refresh=true' : ''));
 }
 
 export type SettingsPatch = UpdateSettingsInput & { maxAutoSpawns?: number; maxConcurrency?: number };

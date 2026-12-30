@@ -180,3 +180,30 @@ test('searchable link picker labels exist in English dictionary', () => {
 test('run timeout hint label exists in English dictionary', () => {
   assert.ok(dict['已达到自动推进的单次运行超时上限（默认 2 小时，可通过 TRIFOLD_RUN_TIMEOUT_MS 调整）。']);
 });
+
+test('MCP settings use the agreed English labels', () => {
+  const labels = {
+    'MCP 与连接器': 'MCP & connectors',
+    '全部启用': 'All', '自定义': 'Custom', '全部停用': 'None',
+    '连接器': 'Connector', 'MCP 服务器': 'MCP server', '插件': 'Plugin', '未连接': 'Not connected',
+    '仅对新会话生效。': 'Applies to new sessions only.',
+  };
+  assert.deepEqual(Object.fromEntries(Object.keys(labels).map(key => [key, dict[key]])), labels);
+});
+
+test('MCP refresh says in English that it connects to the services', () => {
+  assert.equal(dict['重新检测会连接清单中的每个服务。'], 'Rechecking connects to every service in the list.');
+});
+
+test('MCP choices distinguish disabled from disconnected and explain empty selections', () => {
+  assert.equal(dict['已停用'], 'Disabled');
+  assert.equal(dict['全选'], 'Select all');
+  assert.match(dict['取消全选'], /^(deselect|clear|unselect) all$/i);
+  assert.match(dict['至少选一项，否则不保存'], /at least one.*sav/i);
+  assert.match(dict['未配置服务'], /no services configured/i);
+});
+
+test('MCP translations keep the selected count, total and inherited choice', () => {
+  assert.match(dict['已选 {0}/{1} 项'], /\{0\}\/\{1\}/);
+  assert.match(dict['MCP 沿用原会话：{0}'], /MCP.*session.*\{0\}/i);
+});

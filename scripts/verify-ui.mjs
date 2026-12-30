@@ -23,10 +23,13 @@ const { values } = parseArgs({ options: {
 } });
 const desktop = [1440, 900];
 const viewports = values['desktop-only'] ? [desktop] : [desktop, [1080, 760], [390, 844]];
+const mcpCases = mcpScenarios();
+const mcpNames = [...Object.keys(mcpCases), 'MCP keyboard and Escape'];
 const { names } = createPageChecks();
 const navigation = 'URL navigation';
 const folding = 'graph tree and lane folding';
 names.unshift(navigation, folding);
+names.push(...mcpNames);
 if (values['list-scenarios']) {
   console.log(names.join('\n'));
   process.exit(0);
@@ -2968,6 +2971,38 @@ function createPageChecks(fixture, width, height) {
     await fetch('/api/points/' + fixture.gate.id, { method: 'PATCH', body: JSON.stringify({ title: fixture.gate.title }) });
     await wait(() => !!$(decision), 'restore unanswered gate');
     await closeDrawer();
+  });
+
+  scenarios.set('MCP next run preview', async () => {
+    const original = window.fetch;
+    let changed = false;
+    window.fetch = async (input, init) => {
+      const response = await original(input, init);
+      if (new URL(input.url ?? input, location.href).pathname !== '/api/points/' + fixture.session.id + '/context') return response;
+      const plan = await response.json();
+      changed = plan.requestedMode === 'resume';
+      return Response.json({ ...plan, mcpSelectionChanged: changed, mcpSelection: changed ? 'none' : 'all' });
+    };
+    try {
+      await drawer(fixture.session);
+      const preview = () => $('.tf-context-toggle')?.closest('.tf-context')?.innerText ?? '';
+      await wait(() => preview().includes('若再次运行'), 'rerun preview');
+      choose('[aria-label="下次运行模式"]', 'resume');
+      await wait(() => changed && preview().includes('续跑'), 'resume preview');
+      await frame();
+      check(/MCP 沿用原会话：全部停用/.test(preview()), 'missing Chinese inherited MCP choice');
+      choose('.tf-language', 'en');
+      await wait(() => preview().includes('If rerun'), 'English preview');
+      check(/MCP.*session.*None/i.test(preview()), 'missing English inherited MCP choice');
+      choose('[aria-label="Next run mode"]', 'fresh');
+      await wait(() => !changed && preview().includes('Fresh'), 'fresh preview');
+      check(!/MCP.*session/i.test(preview()), 'fresh session has an inheritance warning');
+    } finally {
+      window.fetch = original;
+      choose('.tf-language', 'zh-CN');
+      await frame();
+      await closeDrawer();
+    }
   });
 
   scenarios.set('native resume commands', async () => {
@@ -6005,7 +6040,8 @@ function createPageChecks(fixture, width, height) {
       if (writes !== 3) throw new Error('Unexpected history retries: ' + writes);
     }
   }
-  return { names: [...scenarios.keys()], run, checkNavigation, checkFolding };
+  return { names: [...scenarios.keys()], run, checkNavigation, checkFolding,
+    controls: { wait, frame, openSidebar, click, choose, visible, setVal } };
 }
 
 /** Drive one page across the layout breakpoints: what a fixed-size audit cannot see. Expects the fixture goal at 1440x900. */
@@ -6381,6 +6417,490 @@ async function verifyResize(send, report, { rich, stale }) {
     for (const end = Date.now() + 5000; card(point.id) && Date.now() < end;) await new Promise(r => setTimeout(r, 50));
     return { gone: !card(point.id), drawer: !!document.querySelector('.tf-drawer'), inert: document.querySelector('.tf-canvas').inert };`);
   if (!added.gone || added.drawer || added.inert) report('graph unusable after its selected card was deleted elsewhere: ' + JSON.stringify(added));
+}
+
+// Each case gets a fresh page and real settings writes in the viewport's temporary store.
+function mcpFixture(name) {
+  const original = window.fetch.bind(window);
+  const state = window.mcp = { reads: [], writes: [], hold: Promise.withResolvers(), completed: 0 };
+  window.fetch = async (input, init) => {
+    const url = new URL(input.url ?? input, location.href);
+    if (name === 'MCP offline' && url.pathname === '/api/health') {
+      const health = await (await original(input, init)).json();
+      for (const h of health.harnesses) h.available = !['agy', 'codex'].includes(h.kind);
+      return Response.json(health);
+    }
+    if (url.pathname === '/api/mcp-servers') {
+      const harness = url.searchParams.get('harness');
+      const refresh = url.searchParams.get('refresh') === 'true';
+      state.reads.push({ harness, refresh });
+      if (refresh && state.slow) await state.hold.promise;
+      if (harness === 'dsh') {
+        if (refresh) state.configured = true;
+        const servers = state.configured ? ['example-docs', 'example-mail'].map(name =>
+          ({ name, id: 'server:' + name, type: 'server', connected: true })) : [];
+        return Response.json({ servers, checkedAt: new Date().toISOString() });
+      }
+      const servers = [
+        { id: 'connector:docs', name: 'example-docs', type: 'connector', connected: true },
+        { id: 'server:mail', name: 'example-mail', type: 'server', connected: false },
+        { id: 'plugin:notes', name: 'example-notes', type: 'plugin', connected: true },
+        ...Array.from({ length: harness === 'claude' ? 6 : 5 }, (_, i) => ({
+          id: 'server:item-' + i, name: 'example-item-' + i, type: 'server', connected: true,
+        })),
+      ];
+      if (name === 'MCP display names') {
+        Object.assign(servers[0], { name: 'claude.ai example-docs', id: 'connector:claude.ai%20example-docs' });
+        Object.assign(servers[2], { name: 'plugin:example:example-notes', id: 'plugin:plugin%3Aexample%3Aexample-notes' });
+      }
+      if (refresh && !state.fail) state.refreshed = true;
+      if (state.refreshed) servers[3].name = 'example-updated';
+      return Response.json({ servers, checkedAt: new Date().toISOString(),
+        ...(refresh && state.fail && { error: 'Example inventory timed out' }) });
+    }
+    if (url.pathname === '/api/settings' && init?.method === 'PATCH') {
+      const choice = JSON.parse(init.body).mcpSelection;
+      if (choice) {
+        state.writes.push(choice);
+        const response = state.reject ? Response.json({ error: 'Example save failed' }, { status: 500 }) : await original(input, init);
+        if (state.pause && state.writes.length === 1) await state.hold.promise;
+        state.completed++;
+        return response;
+      }
+    }
+    return original(input, init);
+  };
+}
+
+async function openMcp(en, controls) {
+  const { wait, frame, openSidebar, click, choose, visible, setVal } = controls;
+  const expect = (ok, reason) => { if (!ok) throw new Error(reason); };
+  const all = (selector, root = document) => [...root.querySelectorAll(selector)].filter(visible);
+  await wait(() => /[35]\/5/.test(document.querySelector('.tf-harness-summary')?.textContent), 'ready harness summary');
+  await openSidebar();
+  choose('.tf-language', en ? 'en' : 'zh-CN');
+  await wait(() => document.documentElement.lang === (en ? 'en' : 'zh-CN'), 'language');
+  await click('.tf-harness-summary');
+  const dialog = document.querySelector('dialog[open].tf-modal-backdrop');
+  await wait(() => dialog?.querySelector('.tf-settings-harness'), 'harness tab');
+  const title = en ? 'MCP & connectors' : 'MCP 与连接器';
+  const heading = () => all('h2,h3,h4,h5,legend,[role=heading]', dialog).find(el => el.innerText.trim() === title);
+  expect(heading(), 'missing heading "' + title + '" on harness tab');
+  const group = () => {
+    const node = heading();
+    return all('.tf-settings-group', dialog).find(el => node?.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING);
+  };
+  expect(group(), 'missing MCP settings rows');
+  // Looked up each time: switching pages replaces the rows.
+  const rows = () => { const section = group(); return section ? all('.tf-settings-row', section) : []; };
+  const trigger = (name = 'Claude') => rows().find(row => row.innerText.includes(name))?.querySelector('button[aria-expanded]');
+  const count = (el, n, total) => el.innerText.includes(n + '/' + total) &&
+    (en ? /selected/i.test(el.innerText) : el.innerText.includes('已选 ' + n + '/' + total + ' 项'));
+  await wait(() => trigger() && mcp.reads.some(r => r.harness === 'claude'), 'cached Claude inventory');
+  await frame();
+  for (const row of rows()) {
+    const rect = row.getBoundingClientRect();
+    expect(rect.left >= 0 && rect.right <= innerWidth && row.scrollWidth <= row.clientWidth + 1, 'MCP row overflows settings');
+  }
+  const panel = () => all(':popover-open,dialog:modal').find(el => el !== dialog);
+  const boxes = () => all('input[type=checkbox]', panel());
+  const label = box => box.labels[0];
+  const box = name => boxes().find(b => label(b)?.innerText.includes(name));
+  const search = () => panel().querySelector('input[type=search],input[type=text],input:not([type])');
+  const mode = text => all('button,[role=radio]', panel()).find(el => el.innerText.trim() === text);
+  const press = async el => {
+    expect(el && !el.disabled, 'missing or disabled control');
+    el.scrollIntoView({ block: 'nearest' });
+    await frame();
+    const r = el.getBoundingClientRect();
+    const hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+    expect(el.contains(hit) || el.labels?.[0]?.contains(hit), 'covered control: ' + el.outerHTML.slice(0, 120));
+    el.click();
+    await frame();
+  };
+  const open = async (name = 'Claude') => {
+    await press(trigger(name));
+    await wait(() => panel() && trigger(name).getAttribute('aria-expanded') === 'true', 'top-layer MCP panel');
+    if (name === 'Claude') await wait(() => box('docs'), 'cached Claude catalog');
+  };
+  const close = async (name = 'Claude') => {
+    await press(trigger(name));
+    await wait(() => !panel() && dialog.open, 'panel closed without closing settings');
+  };
+  /** Show another settings page and come back, which unmounts the pickers. */
+  const switchPages = async () => {
+    const tab = text => all('[role=tab]', dialog).find(el => el.innerText.includes(text));
+    await press(tab(en ? 'Appearance' : '界面'));
+    await wait(() => !dialog.querySelector('.tf-mcp-row'), 'pickers unmounted');
+    await press(tab(en ? 'Harness and model' : '执行器与模型'));
+    await wait(() => trigger(), 'pickers mounted again');
+  };
+  Object.assign(window.mcp, { en, count, switchPages, wait, frame, expect, visible, setVal, dialog, group, rows, trigger, panel, boxes,
+    label, box, search, mode, press, open, close });
+}
+
+function mcpScenarios() {
+  const bilingual = {
+    'MCP ready order': async ({ rows, dialog, expect }) => {
+      const model = [...dialog.querySelectorAll('.tf-settings-harness strong')].map(el =>
+        el.firstChild.textContent.trim().replace('DeepSeek Harness', 'DSH'));
+      const names = rows().map(row => row.querySelector('strong').innerText.trim());
+      expect(model.length === 5 && names.join() === model.join(), 'MCP rows should follow the five models, got ' + names);
+    },
+    'MCP offline': async ({ rows, expect, dialog }) => {
+      expect(dialog.querySelectorAll('.tf-settings-harness .tf-ready').length === 2, 'expected two offline models');
+      expect(rows().map(row => row.querySelector('strong').innerText.trim()).join() === 'Claude,Cursor,DSH',
+        'offline AGY and Codex must be omitted');
+    },
+    'MCP read only': async ({ rows, expect, en }) => {
+      for (const name of ['Cursor', 'AGY']) {
+        const row = rows().find(el => el.innerText.includes(name));
+        expect(row && !row.querySelector('button:not(:disabled),input:not(:disabled),select:not(:disabled)') && (en
+          ? /config|settings/i.test(row.innerText) : row.innerText.includes('沿用 ' + name + ' 配置')), 'expected read-only ' + name);
+      }
+      expect(!mcp.reads.some(r => ['cursor', 'agy'].includes(r.harness)), 'read-only inventory requested');
+    },
+    'MCP permission': async ({ rows, expect, en, limited }) => {
+      const agy = rows().find(row => row.innerText.includes('AGY'));
+      expect(agy, 'AGY missing');
+      const note = en ? /MCP.*(unavailable|disabled|cannot|not available|can.t).*limit|limit.*MCP/i : /受限权限下无法使用 MCP/;
+      expect(agy.innerText.includes(en ? 'Uses AGY config' : '沿用 AGY 配置'), 'missing AGY config label');
+      expect(!note.test(agy.innerText), 'unexpected AGY MCP warning with ' + (limited ? 'limited' : 'full') + ' permissions');
+    },
+    'MCP DSH inventory': async ({ en, trigger, open, mode, press, wait, panel, boxes, close, expect }) => {
+      expect(trigger('DSH')?.innerText.trim().match(en ? /no services configured/i : /^未配置服务$/), 'missing DSH empty summary');
+      await open('DSH');
+      expect(panel().innerText.includes(en ? 'No MCP servers or connectors found.' : '没有找到 MCP 服务器或连接器。') &&
+        !mode(en ? 'Custom' : '自定义'), 'expected DSH empty state without modes');
+      await press(mode(en ? 'Recheck' : '重新检测'));
+      await wait(() => ['All', 'Custom', 'None'].every((word, i) => mode(en ? word : ['全部启用', '自定义', '全部停用'][i])), 'DSH modes');
+      await press(mode(en ? 'Custom' : '自定义'));
+      expect(boxes().length === 2 && boxes().every(b => b.checked), 'DSH should start with both services selected');
+      await press(boxes()[0]);
+      await close('DSH');
+      await wait(() => mcp.completed, 'DSH saved');
+      expect(mcp.writes.length === 1 && mcp.writes[0].dsh?.join() === 'server:example-mail', 'wrong DSH selection');
+    },
+    'MCP all to custom': async ({ en, open, press, mode, boxes, close, trigger, expect }) => {
+      await open('Codex');
+      await press(mode(en ? 'Custom' : '自定义'));
+      expect(boxes().length === 8 && boxes().filter(b => b.checked).length === 7, 'custom should start with all seven enabled items');
+      await close('Codex');
+      expect(!mcp.writes.length && trigger('Codex').innerText.trim() === (en ? 'All' : '全部启用'), 'unchanged all was overwritten');
+    },
+    'MCP enabled choices': async ({ en, open, press, mode, boxes, box, label, expect, count, panel }) => {
+      await open('Codex');
+      await press(mode(en ? 'Custom' : '自定义'));
+      const off = box('mail');
+      expect(off?.disabled && !off.checked && label(off).innerText.includes(en ? 'Disabled' : '已停用'), 'disabled Codex item remains selectable');
+      const muted = b => [label(b), label(b).querySelector('span')].filter(Boolean).map(el => {
+        const style = getComputedStyle(el);
+        return [style.opacity, style.color].join();
+      }).join();
+      expect(muted(off) !== muted(box('docs')), 'disabled service is not visually muted');
+      expect(boxes().filter(b => b.checked).length === 7 && count(panel(), 7, 7), 'disabled item counted in total');
+      await press(mode(en ? 'Deselect all' : '取消全选'));
+      await press(mode(en ? 'Select all' : '全选'));
+      expect(!box('mail').checked && count(panel(), 7, 7), 'bulk selection enabled a disabled item');
+    },
+    'MCP empty draft': async ({ en, open, press, mode, boxes, close, trigger, expect, panel, count }) => {
+      await open();
+      for (const b of boxes().filter(b => b.checked)) await press(b);
+      expect(!boxes().some(b => b.checked), 'failed to clear selection');
+      const hint = panel().innerText;
+      await close();
+      expect(!mcp.writes.length, 'empty draft saved instead of discarded');
+      expect(count(trigger(), 3, 9), 'empty draft changed saved summary');
+      expect(en ? /at least one.*sav/i.test(hint) : hint.includes('至少选一项，否则不保存'), 'missing empty draft warning');
+      await open();
+      expect(boxes().filter(b => b.checked).length === 3 && mode(en ? 'Select all' : '全选'), 'saved choices not restored');
+    },
+    'MCP bulk selection': async ({ en, open, press, mode, boxes, close, trigger, expect, panel, count, wait }) => {
+      await open();
+      expect(mode(en ? 'Select all' : '全选'), 'missing select all');
+      await press(mode(en ? 'Select all' : '全选'));
+      expect(count(panel(), 9, 9) && boxes().every(b => b.checked), 'select all excluded disconnected Claude service');
+      await press(mode(en ? 'Deselect all' : '取消全选'));
+      expect(boxes().every(b => !b.checked) && !mcp.writes.length, 'clear all did not stay local');
+      await press(mode(en ? 'Select all' : '全选'));
+      await close();
+      await wait(() => mcp.completed, 'all saved');
+      expect(mcp.writes.length === 1 && mcp.writes[0].claude === 'all' && trigger().innerText.trim() === (en ? 'All' : '全部启用'),
+        'full selection must persist as all');
+    },
+    'MCP stable order': async ({ open, press, box, boxes, label, close, trigger, expect, count, wait }) => {
+      await open();
+      const order = () => boxes().map(b => label(b).innerText).join();
+      const before = order();
+      await press(box('docs'));
+      await press(box('item-4'));
+      expect(order() === before, 'list reordered during editing');
+      await close();
+      await wait(() => mcp.completed, 'custom saved');
+      await open();
+      expect(boxes().every((b, i) => b.checked === (i < 3)), 'selected services not first on reopen');
+      expect(count(trigger(), 3, 9), 'missing multi-selection summary');
+    },
+    'MCP display names': async ({ en, open, press, box, label, close, trigger, expect, wait }) => {
+      await open();
+      const text = ['docs', 'notes'].map(name => label(box(name)).innerText).join();
+      expect(!box('mail').disabled && label(box('mail')).innerText.includes(en ? 'Not connected' : '未连接'), 'Claude disconnected state');
+      await press(box('mail'));
+      await press(box('notes'));
+      await close();
+      await wait(() => mcp.completed, 'single choice saved');
+      expect(mcp.writes[0].claude?.join() === 'connector:claude.ai%20example-docs', 'connector ID changed');
+      expect(trigger().innerText.trim() === 'example-docs' && !/claude\.ai |plugin:example:/.test(text), 'prefix leaked into displayed name');
+      await open();
+      await press(box('notes'));
+      await press(box('docs'));
+      await close();
+      await wait(() => mcp.completed === 2, 'plugin saved');
+      expect(trigger().innerText.trim() === 'example-notes' && mcp.writes[1].claude?.join() === 'plugin:plugin%3Aexample%3Aexample-notes', 'plugin name or ID changed');
+    },
+    'MCP checking': async ({ en, open, press, mode, panel, box, expect, wait, checking }) => {
+      await open(checking);
+      if (checking === 'Codex') await press(mode(en ? 'Custom' : '自定义'));
+      mcp.fail = mcp.slow = true;
+      await press(mode(en ? 'Recheck' : '重新检测'));
+      await wait(() => mcp.reads.some(r => r.refresh && r.harness === checking.toLowerCase()), 'refresh request');
+      const pending = panel().innerText;
+      mcp.hold.resolve();
+      await wait(() => panel().innerText.includes('Example inventory timed out'), 'failure reason');
+      expect(box('item-0') && !mcp.writes.length, 'failed refresh discarded cached inventory');
+      expect(en ? /checking/i.test(pending) : pending.includes('正在检测'), 'missing in-progress text');
+      expect((en ? /(?:1|one|a) minute/i : /约需 1 分钟/).test(pending) === (checking === 'Codex'), 'wrong Codex time estimate');
+    },
+  };
+  bilingual['MCP full permission'] = bilingual['MCP permission'];
+  bilingual['MCP Codex checking'] = bilingual['MCP checking'];
+  return {
+    ...bilingual,
+    ...Object.fromEntries(Object.entries(bilingual).map(([key, test]) => [key + ' EN', test])),
+    'MCP rows and modes': async ({ expect, dialog, rows, trigger, open, mode, press, boxes, visible, search, wait }) => {
+      expect(rows().length === 5 && trigger() && trigger('Codex'), 'expected five ready harnesses');
+      expect(dialog.innerText.includes('仅对新会话生效。'), 'missing new-session note');
+      expect(trigger().innerText.trim() === '已选 3/9 项' && trigger('Codex').innerText.trim() === '全部启用',
+        'expected custom and all summaries');
+      const height = dialog.querySelector('.tf-settings-main').scrollHeight;
+      await open('Codex');
+      expect(['全部启用', '自定义', '全部停用'].every(mode), 'missing mode');
+      await press(mode('自定义'));
+      await wait(() => boxes().length === 8, 'eight Codex items');
+      expect(!visible(search()), 'eight items should not show search');
+      expect(boxes().filter(b => b.checked).length === 7, 'custom starts with all enabled items');
+      await press(mode('取消全选'));
+      await press(boxes()[0]);
+      await press(trigger('Codex'));
+      await wait(() => trigger('Codex').innerText.trim() === 'example-docs', 'single selection summary');
+      await open('Codex');
+      expect(dialog.querySelector('.tf-settings-main').scrollHeight === height, 'list expanded settings');
+      await press(mode('全部停用'));
+      await press(trigger('Codex'));
+      await wait(() => trigger('Codex').innerText.trim() === '全部停用', 'none summary');
+    },
+    'MCP top layer and search': async ({ open, panel, boxes, label, expect, search, setVal, frame, visible }) => {
+      await open();
+      const r = panel().getBoundingClientRect();
+      expect(r.left >= 0 && r.right <= innerWidth && r.top >= 0 && r.bottom <= innerHeight &&
+        panel().scrollWidth <= panel().clientWidth + 1, 'panel overflows viewport');
+      for (const x of [r.left + 12, r.right - 12]) for (const y of [r.top + 12, r.bottom - 12]) {
+        expect(panel().contains(document.elementFromPoint(x, y)), 'panel clipped or covered');
+      }
+      expect(boxes().length === 9 && visible(search()), 'nine items require search');
+      let list = label(boxes()[0]).parentElement;
+      while (list !== panel() && !/^(auto|scroll)$/.test(getComputedStyle(list).overflowY)) list = list.parentElement;
+      const step = label(boxes()[1]).getBoundingClientRect().top - label(boxes()[0]).getBoundingClientRect().top;
+      expect(list !== panel() && list.scrollHeight > list.clientHeight && Math.abs(list.clientHeight - 5 * step) <= 2,
+        'expected a scrollable five-row list');
+      list.scrollTop = list.scrollHeight;
+      await frame();
+      const last = label(boxes().at(-1)).getBoundingClientRect();
+      expect(list.scrollTop > 0 && list.contains(document.elementFromPoint(last.x + 12, last.y + last.height / 2)), 'last row unreachable');
+      setVal(search(), 'ITEM-5');
+      await frame();
+      expect(boxes().length === 1 && label(boxes()[0]).innerText.includes('example-item-5'), 'search did not filter');
+      setVal(search(), '');
+      await frame();
+      expect(boxes().length === 9, 'clearing search did not restore list');
+    },
+    'MCP disconnected and types': async ({ open, box, label, expect, close }) => {
+      await open();
+      for (const [name, type] of [['docs', '连接器'], ['mail', 'MCP 服务器'], ['notes', '插件']]) {
+        expect(label(box(name)).innerText.includes(type), 'wrong type for ' + name);
+      }
+      expect(box('mail').checked && label(box('mail')).innerText.includes('未连接'), 'lost disconnected selection');
+      await close();
+      await open();
+      expect(box('mail').checked && !mcp.writes.length, 'reopening changed the saved selection');
+    },
+    'MCP inventory refresh': async ({ open, panel, press, expect, wait, box }) => {
+      await open();
+      expect(box('item-0') && mcp.reads.some(r => r.harness === 'claude') && !mcp.reads.some(r => r.refresh),
+        'show cached catalog before explicit refresh');
+      const refresh = () => [...document.querySelectorAll('.tf-settings button, :popover-open button, dialog[open] button')]
+        .find(b => /重新检测|刷新/.test(b.innerText + b.title + b.ariaLabel) && !/执行器/.test(b.ariaLabel));
+      await press(refresh());
+      await wait(() => box('updated') && !refresh()?.disabled, 'new catalog name');
+      mcp.fail = true;
+      await press(refresh());
+      await wait(() => document.body.innerText.includes('Example inventory timed out'), 'visible reason for failed refresh');
+      expect(panel() && box('updated') && box('mail').checked && !mcp.writes.length, 'failed refresh discarded cache or choice');
+      expect(mcp.reads.filter(r => r.refresh && r.harness === 'claude').length === 2, 'expected two Claude refreshes');
+    },
+    'MCP refresh hint': async ({ open, panel, expect }) => {
+      await open();
+      const refresh = [...panel().querySelectorAll('button')].find(b => b.innerText.trim() === '重新检测');
+      expect(refresh?.title === '重新检测会连接清单中的每个服务。', 'refresh button does not say it connects to the services');
+    },
+    'MCP save on close': async ({ open, close, press, box, expect, wait, trigger }) => {
+      mcp.pause = true;
+      await open();
+      await press(box('docs'));
+      await press(box('notes'));
+      expect(!mcp.writes.length, 'checkbox edits sent a PATCH before closing');
+      await close();
+      await wait(() => mcp.writes.length, 'first save');
+      expect(mcp.writes.length === 1 && mcp.writes[0].claude?.length === 1 && mcp.writes[0].claude[0] === 'server:mail', 'first close should save both edits once');
+      await open();
+      await press(box('item-0'));
+      expect(box('item-0').checked && !box('docs').checked && !mcp.completed, 'click lost while saving');
+      await close();
+      mcp.hold.resolve();
+      await wait(() => mcp.completed === 2, 'two saves');
+      await mcp.frame();
+      expect(trigger().innerText.includes('已选 2/9 项'), 'wrong summary after two saves');
+      expect(mcp.writes.length === 2, 'duplicate save');
+      await open();
+      expect(box('mail').checked && box('item-0').checked && !box('docs').checked && !box('notes').checked, 'stale save won');
+    },
+    'MCP removal survives page switch while saving': async ({ open, close, press, box, expect, wait, trigger, switchPages }) => {
+      mcp.pause = true;
+      await open();
+      await press(box('docs'));
+      await close();
+      await wait(() => mcp.writes.length === 1, 'first save');
+      await switchPages();
+      await open();
+      expect(!mcp.completed && !box('docs').checked, 'removed service came back after switching pages while saving');
+      await press(box('item-0'));
+      await close();
+      mcp.hold.resolve();
+      await wait(() => mcp.completed === 2, 'two saves');
+      await mcp.frame();
+      expect(trigger().innerText.includes('已选 3/9 项'), 'wrong summary after two saves');
+    },
+    'MCP addition survives page switch while saving': async ({ open, close, press, box, expect, wait, trigger, switchPages }) => {
+      mcp.pause = true;
+      await open();
+      await press(box('item-0'));
+      await close();
+      await wait(() => mcp.writes.length === 1, 'first save');
+      await switchPages();
+      await open();
+      expect(!mcp.completed && box('item-0').checked, 'added service was lost after switching pages while saving');
+      await press(box('docs'));
+      await close();
+      mcp.hold.resolve();
+      await wait(() => mcp.completed === 2, 'two saves');
+      await mcp.frame();
+      expect(trigger().innerText.includes('已选 3/9 项'), 'wrong summary after two saves');
+    },
+    'MCP failed save after page switch': async ({ open, close, press, box, expect, wait, switchPages }) => {
+      mcp.pause = mcp.reject = true;
+      await open();
+      await press(box('docs'));
+      await close();
+      await wait(() => mcp.writes.length === 1, 'first save');
+      await switchPages();
+      await open();
+      expect(!box('docs').checked, 'pending choice was lost after switching pages');
+      mcp.hold.resolve();
+      await wait(() => mcp.completed === 1 && box('docs').checked, 'failed save falls back to the stored choice');
+    },
+    'MCP English': async ({ open, dialog, trigger, mode, box, label, expect, press, close }) => {
+      expect(dialog.innerText.includes('Applies to new sessions only.') && mcp.count(trigger(), 3, 9) &&
+        trigger('Codex').innerText.trim() === 'All', 'English summaries or note');
+      await open();
+      expect(['All', 'Custom', 'None'].every(mode), 'English modes');
+      for (const [name, text] of [['docs', 'Connector'], ['mail', 'MCP server'], ['mail', 'Not connected'], ['notes', 'Plugin']]) {
+        expect(label(box(name)).innerText.includes(text), 'missing ' + text);
+      }
+      await close();
+      await open('Codex');
+      await press(mode('Custom'));
+      expect(mcp.boxes().filter(b => b.checked).length === 7, 'English custom starts fully selected');
+      await press(mode('None'));
+      await close('Codex');
+      expect(trigger('Codex').innerText.trim() === 'None', 'English none summary');
+    },
+  };
+}
+
+async function verifyMcp(send, navigate, store, report) {
+  const evaluate = async expression => {
+    const { result, exceptionDetails } = await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
+    if (exceptionDetails) throw new Error(exceptionDetails.exception?.description.split('\n')[0] ?? exceptionDetails.text);
+    return result.value;
+  };
+  const key = async (key, code, text) => {
+    for (const type of ['keyDown', 'keyUp']) {
+      await send('Input.dispatchKeyEvent', { type, key, code: key === ' ' ? 'Space' : key, windowsVirtualKeyCode: code,
+        ...(type === 'keyDown' && text && { text }) });
+    }
+    await evaluate('mcp.frame()');
+  };
+  const tabTo = async condition => {
+    for (let i = 0; i < 40; i++) {
+      if (await evaluate(condition)) return;
+      await key('Tab', 9);
+    }
+    throw new Error('Tab could not reach ' + condition);
+  };
+  for (const name of mcpNames.filter(n => requested.has(n))) {
+    const scenario = name.replace(/ EN$/, '');
+    const limited = scenario !== 'MCP full permission';
+    const checking = scenario === 'MCP Codex checking' ? 'Codex' : 'Claude';
+    const { identifier } = await send('Page.addScriptToEvaluateOnNewDocument', { source: '(' + mcpFixture + ')(' + JSON.stringify(scenario) + ')' });
+    try {
+      // Reload in place so cached documents cannot exhaust Chrome's SSE connections.
+      await evaluate("history.replaceState(null, '', '/')");
+      const claude = scenario === 'MCP display names'
+        ? ['connector:claude.ai%20example-docs', 'server:mail', 'plugin:plugin%3Aexample%3Aexample-notes']
+        : ['connector:docs', 'server:mail', 'plugin:notes'];
+      store.updateSettings({ permissionMode: limited ? 'workspace-write' : 'full-access', mcpSelection: { claude, codex: 'all', dsh: 'all' } });
+      await navigate();
+      await evaluate(`(${openMcp})(${name === 'MCP English' || name.endsWith(' EN')}, (${createPageChecks})(undefined, innerWidth, innerHeight).controls)`);
+      if (name === 'MCP keyboard and Escape') {
+        await tabTo('document.activeElement === mcp.trigger()');
+        await key('Enter', 13, '\r');
+        await evaluate("mcp.wait(() => mcp.panel(), 'Enter opens panel')");
+        await tabTo("document.activeElement === mcp.box('docs')");
+        await key(' ', 32, ' ');
+        assert(await evaluate("!mcp.box('docs').checked"), 'Space did not toggle checkbox');
+        await key('Escape', 27);
+        assert(await evaluate('!mcp.panel() && mcp.dialog.open && document.activeElement === mcp.trigger()'),
+          'first Escape must close only the picker and restore focus');
+        await key('Escape', 27);
+        assert(await evaluate('!mcp.dialog.open'), 'second Escape should close settings');
+      } else {
+        await evaluate(`(${mcpCases[name]})({ ...window.mcp, limited: ${limited}, checking: '${checking}' })`);
+        if (name === 'MCP save on close') {
+          const saved = store.getSettings().mcpSelection;
+          assert.deepEqual(saved.claude.toSorted(), ['server:item-0', 'server:mail']);
+          assert.equal(saved.codex, 'all');
+        }
+        if (/ survives page switch /.test(name)) {
+          assert.deepEqual(store.getSettings().mcpSelection.claude.toSorted(), ['plugin:notes', 'server:item-0', 'server:mail']);
+        }
+      }
+    } catch (error) {
+      report(name + ': ' + error.message);
+    } finally {
+      await send('Page.removeScriptToEvaluateOnNewDocument', { identifier });
+      await evaluate('window.mcp?.hold.resolve()');
+    }
+  }
 }
 
 async function verifySettingsResilience(send, navigate, url, store, report) {
@@ -6767,7 +7287,7 @@ fi
       await navigate(url);
     }
     const { result, exceptionDetails } = await send('Runtime.evaluate', {
-      expression: `(${createPageChecks})(${JSON.stringify(fixture)}, ${width}, ${height}).run(${JSON.stringify(selected.filter(name => name !== navigation && name !== folding))})`,
+      expression: `(${createPageChecks})(${JSON.stringify(fixture)}, ${width}, ${height}).run(${JSON.stringify(selected.filter(name => name !== navigation && name !== folding && !mcpNames.includes(name)))})`,
       awaitPromise: true, returnByValue: true,
     });
     if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
@@ -6819,6 +7339,8 @@ fi
         }
       }
     }
+    refreshed = true;
+    await verifyMcp(send, navigate, store, report);
     console.log(`${width}x${height}: audited ${states.length} states`);
     await navigate('about:blank');
   } finally {

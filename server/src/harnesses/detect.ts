@@ -380,8 +380,7 @@ export function claudeSandboxError(output?: string): string | undefined {
 }
 
 // Earlier headless builds lack explicit sandbox and approval switches.
-export function dshVersionError(version: string): string | undefined {
-  const minimumRelease = '0.2.2', minimumRc = 1;
+export function dshVersionError(version: string, minimumRelease = '0.2.2', minimumRc = 1): string | undefined {
   const [, release, rc] = /^(?:dsh )?(\d+\.\d+\.\d+)(?:-rc\.(\d+))?$/.exec(version) ?? [];
   const order = release?.localeCompare(minimumRelease, 'en', { numeric: true });
   if (order === undefined || order < 0 || (order === 0 && rc !== undefined && Number(rc) < minimumRc)) {
@@ -755,20 +754,19 @@ export function runCli(
   bin: string,
   args: string[],
   timeout: number,
-  { input, stdoutOnly, anyExit, probeHome, maxBuffer = 16 * 1024 * 1024 }: {
-    input?: string; stdoutOnly?: boolean; anyExit?: boolean; probeHome?: string; maxBuffer?: number;
+  { cwd = process.cwd(), input, stdoutOnly, anyExit, probeHome, maxBuffer = 16 * 1024 * 1024 }: {
+    cwd?: string; input?: string | ((child: ChildProcess, abort: (error: Error) => void) => void); stdoutOnly?: boolean; anyExit?: boolean; probeHome?: string; maxBuffer?: number;
   } = {},
 ): Promise<string> {
   return new Promise((res, rej) => {
     let launch;
     try {
-      launch = harnessCommand(bin, args, process.cwd());
+      launch = harnessCommand(bin, args, cwd);
     } catch (error) {
       rej(error);
       return;
     }
     let settled = false;
-    let timedOut = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let forceTimer: ReturnType<typeof setTimeout> | undefined;
     const settle = (fn: () => void) => {
@@ -784,36 +782,45 @@ export function runCli(
     if (probeHome) Object.assign(env, {
       HOME: probeHome, USERPROFILE: probeHome, CODEX_HOME: probeHome, CLAUDE_CONFIG_DIR: probeHome,
     });
-    const child = execFile(launch.file, launch.args, {
-      env,
-      windowsVerbatimArguments: launch.windowsVerbatimArguments,
-      maxBuffer,
-    }, (err, stdout, stderr) => {
-      settle(() => {
-        if (err && !(anyExit && !timedOut && (stdout || (!stdoutOnly && stderr)))) rej(timedOut ? new Error('CLI probe timed out') : err);
-        else res(stdoutOnly ? stdout.trim() : stdout.trim() || stderr.trim());
+    const options = { cwd, env, windowsVerbatimArguments: launch.windowsVerbatimArguments };
+    let child: ChildProcess;
+    let failure: Error | undefined;
+    if (typeof input === 'function') {
+      child = spawn(launch.file, launch.args, { ...options, stdio: ['pipe', 'pipe', 'ignore'] });
+      child.once('error', error => settle(() => rej(error)));
+      child.once('close', code => settle(() => {
+        if (failure) rej(failure);
+        else if (code !== 0) rej(new Error('CLI probe failed'));
+        else res('');
+      }));
+    } else {
+      child = execFile(launch.file, launch.args, { ...options, maxBuffer }, (err, stdout, stderr) => {
+        settle(() => {
+          if (err && !(anyExit && !failure && (stdout || (!stdoutOnly && stderr)))) rej(failure ?? err);
+          else res(stdoutOnly ? stdout.trim() : stdout.trim() || stderr.trim());
+        });
       });
-    });
+    }
     probes.add(child);
     child.once('close', () => probes.delete(child));
-    if (timeout > 0) {
-      timer = setTimeout(() => {
-        timedOut = true;
-        child.stdin?.destroy();
-        child.stdout?.destroy();
-        child.stderr?.destroy();
-        terminateProcess(child, 'SIGKILL');
-        // Bound rejection even if process-tree termination fails or a process lingers.
-        forceTimer = setTimeout(() => {
-          child.kill('SIGKILL');
-          child.unref();
-          settle(() => rej(new Error('CLI probe timed out')));
-        }, 1000);
-        forceTimer.unref();
-      }, timeout);
-    }
+    const abort = (error: Error) => {
+      if (failure || settled) return;
+      failure = error;
+      child.stdin?.destroy();
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      terminateProcess(child, 'SIGKILL');
+      // Bound rejection even if process-tree termination fails or a process lingers.
+      forceTimer = setTimeout(() => {
+        child.kill('SIGKILL');
+        child.unref();
+        settle(() => rej(error));
+      }, 1000);
+      forceTimer.unref();
+    };
+    if (timeout > 0) timer = setTimeout(() => abort(new Error('CLI probe timed out')), timeout);
     child.stdin?.on('error', () => { /* The CLI exited before it read its input. */ });
-    if (input === undefined) child.stdin?.end();
+    if (typeof input === 'function') input(child, abort);
     else child.stdin?.end(input);
   });
 }

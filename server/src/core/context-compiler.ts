@@ -1,4 +1,4 @@
-import { ATTACHMENT_URL } from '../../../shared/types.ts';
+import { ATTACHMENT_URL, isMcpHarness, validMcpSelection, type TrifoldSettings } from '../../../shared/types.ts';
 import { statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -332,6 +332,8 @@ export function autoResumeCount(runs: Run[]): number {
 }
 
 export function planPointContext(args: {
+  mcpSettings?: TrifoldSettings['mcpSelection'];
+  runsForPoint?: (pointId: string) => Run[];
   goal: Goal;
   task: Task;
   point: Point;
@@ -484,6 +486,17 @@ export function planPointContext(args: {
   const isInherited = sessionStrategy === 'fork_upstream' || sessionStrategy === 'append_upstream';
   const isResumeSelf = sessionStrategy === 'resume_self';
   const hasPriorPrefix = isInherited || isResumeSelf;
+  const configured = isMcpHarness(harness) ? args.mcpSettings?.[harness] ?? 'all' : 'all';
+  const source = isResumeSelf ? point : inheritBase;
+  const runs = inheritBase && isMcpHarness(harness)
+    ? args.runsForPoint?.(inheritBase.id) : previousRuns;
+  const mcpSelection = source
+    ? (runs?.find(run => run.harness === harness && run.nativeSessionId === source.nativeSessionId)?.mcpSelection ?? 'all')
+    : configured;
+  if (!validMcpSelection(mcpSelection)) throw new Error('Invalid session mcpSelection');
+  const mcpSelectionChanged = Array.isArray(mcpSelection) && Array.isArray(configured)
+    ? mcpSelection.length !== configured.length || mcpSelection.some(id => !configured.includes(id))
+    : mcpSelection !== configured;
   const isImportedPrefix =
     (isInherited && (inheritBase?.sessionVersion === 0 || inheritBase?.conclusion?.source === 'native_import')) ||
     (isResumeSelf && (point.sessionVersion === 0 || point.conclusion?.source === 'native_import'));
@@ -646,6 +659,7 @@ export function planPointContext(args: {
     pointId: point.id,
     harness,
     requestedMode,
+    ...(isMcpHarness(harness) ? { mcpSelection, mcpSelectionChanged } : {}),
     sessionStrategy,
     freshReason,
     fallbackReason,

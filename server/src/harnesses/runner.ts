@@ -6,10 +6,10 @@ import { tmpdir, uptime } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { EventBusLike, HarnessRunnerLike, ImportGranularity, UpdatePointRuntimeInput } from '../../../shared/interfaces.ts';
-import { agyModelEffort, archivedTaskIds, EFFORT_LEVELS, fitEffort, HARNESSES, HARNESS_NAMES, isHarness, isReasoningEffort, isValidModelId, resolveModelChoice } from '../../../shared/types.ts';
+import { agyModelEffort, archivedTaskIds, EFFORT_LEVELS, fitEffort, HARNESSES, HARNESS_NAMES, isHarness, isMcpHarness, isReasoningEffort, isValidModelId, resolveModelChoice } from '../../../shared/types.ts';
 import type {
   CommitOrganizedGoalsResult, Edge, Goal, GoalRemoteConfig, GraphPatchOp, HarnessKind, NativeSessionSummary, OrganizeSessionItem,
-  Point, PointConclusion, PointQuestion, ReasoningEffort, Run, RunUsage, SessionEvent, TrifoldSettings,
+  McpCatalog, Point, PointConclusion, PointQuestion, ReasoningEffort, Run, RunUsage, SessionEvent, TrifoldSettings,
 } from '../../../shared/types.ts';
 import { autoResumeCount, expandAttachments, planPointContext, sliceSuffix } from '../core/context-compiler.ts';
 import { hasCompactionEvent, newEventsPath, removeRunEvents } from '../core/events.ts';
@@ -19,7 +19,7 @@ import {
 } from '../core/graph.ts';
 import { onLines } from '../core/lines.ts';
 import { buildDeterministicOrganizePlan, buildOrganizePrompt, validateOrganizePlan } from '../core/session-organizer.ts';
-import { ensureActiveTask, TargetGoalNotFoundError } from '../core/store.ts';
+import { ensureActiveTask, TargetGoalNotFoundError, type TrifoldStore } from '../core/store.ts';
 import { executeAgyAcp } from './agy-acp.ts';
 import {
   ACP_CLIENT_INFO, cachedAgyAcpAnchorForkSupport, cachedAgyAcpCapabilities, cachedAgyAcpForkSupport, cachedAgyAcpNativeSupport,
@@ -43,6 +43,7 @@ import {
   type ParsedNativeTurn, type CumulativeTokenCounts, type SessionPrefix,
 } from './parsers.ts';
 import { readRemoteSession, RemoteSessionChangedError } from './remote-sessions.ts';
+import { prepareMcp, type McpLaunch } from './mcp-selection.ts';
 import { sameGoalRemote, testSshWorkspace } from './ssh.ts';
 
 // Probes must finish before claiming a Point, never during a transaction. An
@@ -74,7 +75,7 @@ export class WorkerConflictError extends Error {}
 
 type Event = Omit<SessionEvent, 'index'>;
 type RunnerOptions = {
-  store: TransactionalStore;
+  store: TransactionalStore & Pick<TrifoldStore, 'getClaudeMcpRules'>;
   eventBus: EventBusLike;
   apiUrl: string;
   cliPath: string;
@@ -124,6 +125,10 @@ type Invocation = {
   onEvent?: (event: Event) => void;
   onDelta?: (text: string) => void;
   settings: TrifoldSettings;
+  mcpSelection?: Run['mcpSelection'];
+  mcp?: McpLaunch;
+  claudeRules?: TrifoldStore['getClaudeMcpRules'];
+  codexCatalog?: () => McpCatalog;
   dataDir: string;
 };
 
@@ -139,11 +144,12 @@ const CLAUDE_SANDBOX = {
   permissions: { blockWritesOutsideWorkingDirectories: true },
 };
 
-function claudeSettings(planning: boolean, { permissionMode }: TrifoldSettings): string[] {
+function claudeSettings(planning: boolean, { permissionMode }: TrifoldSettings, mcp?: McpLaunch): string[] {
   const settings = {
     // A plan is only a preview, so project hooks must not act on the workspace.
     ...(planning && { disableAllHooks: true }),
     ...(!planning && permissionMode !== 'full-access' && CLAUDE_SANDBOX),
+    ...mcp?.claudeSettings,
   };
   return Object.keys(settings).length ? ['--settings', JSON.stringify(settings)] : [];
 }
@@ -179,8 +185,15 @@ async function cliProbe(
     child.once('error', () => resolve(null));
   });
   // Stopping the run must also stop this check.
-  args.onSpawn?.(child);
-  child.stdin.end(input);
+  try {
+    args.onSpawn?.(child);
+    child.stdin.end(input);
+  } catch (error) {
+    terminate(child, 'SIGKILL');
+    await closed;
+    clearTimeout(timer);
+    throw error;
+  }
   const code = await closed;
   clearTimeout(timer);
   if (args.stopped?.()) throw new Error('Stopped before launch');
@@ -189,7 +202,7 @@ async function cliProbe(
 
 function forkCodexSessionAt(bin: string, args: Invocation, env: NodeJS.ProcessEnv, threadId: string, lastTurnId: string) {
   return forkSession(bin, args, env, threadId, {
-    flags: ['app-server', '--stdio'], name: 'Codex app-server', method: 'thread/fork',
+    flags: ['app-server', '--stdio', ...(args.mcp?.flags ?? [])], name: 'Codex app-server', method: 'thread/fork',
     initialize: { clientInfo: ACP_CLIENT_INFO, capabilities: {} },
     params: { threadId, lastTurnId, excludeTurns: true },
     requireCleanExit: true,
@@ -359,13 +372,15 @@ export function claudeWriteGrantsFromEffective(effective: {
 }
 
 async function claudeWriteGrants(bin: string, args: Invocation, env: NodeJS.ProcessEnv): Promise<string[]> {
-  const error = claudeSandboxError(await cliProbe(bin, args, env, ['--version']));
+  // Restricted launches already checked a higher minimum version.
+  const error = !args.mcp && claudeSandboxError(await cliProbe(bin, args, env, ['--version']));
   if (error) throw new Error(error + ' Update Claude Code before running this Point.');
   // --settings cannot remove grants merged from other settings files.
   const output = await cliProbe(bin, args, env, [
     '-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose',
     '--no-session-persistence', '--permission-mode', 'bypassPermissions',
-    '--settings', JSON.stringify({ ...CLAUDE_SANDBOX, disableAllHooks: true }),
+    ...(args.mcp?.flags ?? []),
+    '--settings', JSON.stringify({ ...CLAUDE_SANDBOX, disableAllHooks: true, ...args.mcp?.claudeSettings }),
   ], '{"type":"control_request","request_id":"settings","request":{"subtype":"get_settings"}}\n');
   let effective;
   try {
@@ -508,9 +523,7 @@ function sessionDigests(sessions: OrganizeSessionItem[]): NativeSessionSummary[]
   return [...digests.values()];
 }
 
-function spawnDsh(bin: string, args: Invocation, env: NodeJS.ProcessEnv) {
-  const mode = args.planning ? 'read-only' : args.settings.permissionMode === 'full-access'
-    ? 'danger-full-access' : 'workspace-write';
+function writeDshPatch(args: Invocation, mode: string, patch: string, disabled: string[]) {
   // Override the profile's presets, not just their names. Session-log upload
   // and feedback telemetry are separate from the model's normal request.
   if (args.model != null && args.model !== '' && !isValidModelId(args.model)) {
@@ -522,10 +535,7 @@ function spawnDsh(bin: string, args: Invocation, env: NodeJS.ProcessEnv) {
     throw new Error('Invalid model identifier');
   }
   if (model && !provider) throw new Error('DSH did not report its model provider, so this run was not started. Check `dsh headless --dump-config`.');
-  const dir = mkdtempSync(join(tmpdir(), 'trifold-dsh-'));
-  const patch = join(dir, 'policy.yml');
-  try {
-    writeFileSync(patch, `- id: session-log-deepseek
+  writeFileSync(patch, `- id: session-log-deepseek
   config:
     enabled: false
 - id: permission
@@ -544,21 +554,8 @@ ${model ? `- id: agent-default-model
   config:
     provider: ${JSON.stringify(provider)}
     model: ${JSON.stringify(model)}
-${args.effort ? `    reasoningEffort: ${JSON.stringify(args.effort)}\n` : ''}` : ''}`, { mode: 0o600 });
-    const child = spawnHarness(bin, ['--profile', 'headless', '--patch', patch, '--json',
-      '--permission-mode', mode, '--approval-policy', 'never',
-      ...(args.resumeId ? ['--session-id', args.resumeId] : []), '-'], {
-      cwd: args.cwd, env: { ...env, DSH_PERMISSION_MODE: mode, DSH_TELEMETRY_MODE: 'DISABLED' },
-    });
-    child.once('close', () => {
-      try { rmSync(dir, { recursive: true, force: true }); }
-      catch (error) { console.warn('Cannot remove DSH policy directory', error); }
-    });
-    return child;
-  } catch (error) {
-    rmSync(dir, { recursive: true, force: true });
-    throw error;
-  }
+${args.effort ? `    reasoningEffort: ${JSON.stringify(args.effort)}\n` : ''}` : ''}${disabled.map(id => `- id: ${JSON.stringify(id)}\n  disabled: true\n`).join('')}`, { mode: 0o600 });
+  return patch;
 }
 
 function command(args: Invocation, plain: boolean, noEphemeral = false) {
@@ -593,7 +590,7 @@ function command(args: Invocation, plain: boolean, noEphemeral = false) {
     return ['-p', '--output-format', 'stream-json', '--verbose', ...(model ? ['--model', model] : []), ...(effort ? ['--effort', effort] : []),
       ...(planning ? ['--tools', '', '--strict-mcp-config', '--disable-slash-commands', '--no-session-persistence']
         : ['--include-partial-messages', '--permission-mode', 'bypassPermissions']),
-      ...claudeSettings(Boolean(planning), settings),
+      ...(args.mcp?.flags ?? []), ...claudeSettings(Boolean(planning), settings, args.mcp),
       ...(sessionId ? ['--resume', sessionId] : []), ...(forkId ? ['--fork-session'] : []),
       ...(forkId && args.forkAnchorId ? ['--resume-session-at', args.forkAnchorId] : [])];
   }
@@ -609,6 +606,7 @@ function command(args: Invocation, plain: boolean, noEphemeral = false) {
       '-c', 'sandbox_workspace_write.writable_roots=[]',
       ...effortArgs,
     ];
+  if (args.mcp) approval.push(...args.mcp.flags);
   if (forkId) return ['exec', 'fork', ...modelArgs, ...approval, '--skip-git-repo-check', ...(plain ? [] : ['--json']), forkId, '-'];
   if (resumeId) return ['exec', 'resume', ...modelArgs, ...approval, '--skip-git-repo-check', ...(plain ? [] : ['--json']), resumeId, '-'];
   return ['exec', ...modelArgs, ...approval,
@@ -632,6 +630,8 @@ function repeated(messages: string[], recap: string): string {
   return recap.slice(rest.length);
 }
 
+const REDACTED_TRANSIENT = 'Temporary transport failure or rate limit';
+
 function stream(args: Invocation, markFirstEvent: () => void) {
   const pending = new Map<number, { event: Event; messageIndex?: number }>();
   const result: Result = { message: '' };
@@ -653,6 +653,7 @@ function stream(args: Invocation, markFirstEvent: () => void) {
   let lastContextWindow: number | undefined;
   let lastError = '';
   let seen = false;
+  let checkedMcp = false;
   let unpriced = false;
   const requiresFinal = args.harness === 'dsh' || args.harness === 'cursor';
   let finalMessage: string | undefined;
@@ -723,6 +724,34 @@ function stream(args: Invocation, markFirstEvent: () => void) {
 
   function line(value: string) {
     const frame = streamParsers[args.harness](value);
+    const mcp = args.mcp;
+    if (mcp) {
+      // Configuration diagnostics can echo overrides, including disabled names.
+      const diagnostic = (text: string) => {
+        if (!/mcp|connector|https?:\/\//i.test(text)) return text;
+        return isTransientFailure(text) ? REDACTED_TRANSIENT : 'MCP diagnostic withheld';
+      };
+      if (frame.failure) frame.failure = diagnostic(frame.failure);
+      for (const event of frame.events) {
+        if (event.kind === 'error' || event.title === 'Codex notice') event.text = diagnostic(event.text);
+      }
+    }
+    if (args.harness === 'claude' && mcp && !checkedMcp && frame.sessionId && !frame.mcpServers) {
+      throw new Error('Claude did not report MCP services during initialization.');
+    }
+    if (mcp && frame.mcpServers) {
+      const reported = new Set(frame.mcpServers.map(s => s.name));
+      if (reported.size !== frame.mcpServers.length || frame.mcpServers.some(s => !mcp.names.includes(s.name))) {
+        throw new Error('Claude reported an unexpected MCP service. Refresh the service list to check for accounts sharing an address before retrying.');
+      }
+      checkedMcp = true;
+      const enabled = frame.mcpServers.filter(s => s.status === 'connected').map(s => s.name);
+      recordMcp(args, enabled);
+      // The CLI list may have lost command argument boundaries. Let Claude finish its reply.
+      if (mcp.claudeSelected?.some(s => s.ambiguousCommand && !reported.has(s.name))) {
+        result.error ||= 'Claude did not report a selected MCP service. Check its command and arguments for spaces and refresh the service list.';
+      }
+    }
     // A previous turn's result cannot confirm a later, unfinished reply.
     if (frame.turnComplete !== undefined) turnComplete = frame.turnComplete;
     else if (frame.finalMessage !== undefined) turnComplete = !!frame.finalMessage.trim();
@@ -845,6 +874,9 @@ function stream(args: Invocation, markFirstEvent: () => void) {
         emit({ kind: 'usage', title: 'DSH', timestamp: now(), text: JSON.stringify(result.usage) });
       }
     }
+    if (args.harness === 'claude' && args.mcp && !checkedMcp && result.message) {
+      result.error ||= 'Claude did not report MCP services during initialization.';
+    }
     return { result, lastError, seen, missingFinal, sessionId, turnComplete };
   } };
 }
@@ -899,6 +931,12 @@ export function workerExited(run: Pick<Run, 'pid' | 'startedAt'>): boolean {
   }
 }
 
+function recordMcp(args: Invocation, enabled: string[]) {
+  const notEnabledAtInit = args.mcp?.claudeSelected?.filter(s => !enabled.includes(s.name)).map(s => s.name);
+  args.onEvent?.({ timestamp: now(), kind: 'system', title: 'MCP & connectors',
+    text: JSON.stringify({ selection: args.mcpSelection, enabled, ...(notEnabledAtInit?.length && { notEnabledAtInit }) }) });
+}
+
 async function execute(
   args: Invocation,
   retry: { start?: number; plain?: boolean; noEphemeral?: boolean } = {},
@@ -936,9 +974,15 @@ async function execute(
     const error = cursorCliError(await cliProbe(bin, args, env, ['--help']));
     if (error) throw new Error(error);
   }
-  if (harness === 'dsh') {
-    const error = dshVersionError(await cliProbe(bin, args, env, ['--version']));
-    if (error) throw new Error(error);
+  const selection = args.mcpSelection;
+  const restricted = selection && selection !== 'all';
+  if (restricted && harness !== 'dsh') {
+    if (!isMcpHarness(harness)) throw new Error('Unsupported MCP harness');
+    const probeEnv = { ...env };
+    for (const key of Object.keys(probeEnv)) if (key.startsWith('TRIFOLD_')) delete probeEnv[key];
+    const mcp = await prepareMcp(harness, selection, cwd, flags => cliProbe(bin, args, probeEnv, flags), env, args);
+    args = { ...args, mcp };
+    if (harness === 'codex') recordMcp(args, mcp.names);
   }
   if (limitClaude) {
     const grants = await claudeWriteGrants(bin, args, env);
@@ -955,7 +999,10 @@ async function execute(
   }
   let launchArgs = args;
   if (args.forkId && args.forkAnchorId && harness === 'codex') {
-    const forkedId = await forkCodexSessionAt(bin, args, env, args.forkId, args.forkAnchorId);
+    const forkedId = await forkCodexSessionAt(bin, args, env, args.forkId, args.forkAnchorId).catch(error => {
+      if (args.mcp) throw new Error('Codex anchor fork failed with MCP selection');
+      throw error;
+    });
     const path = findCodexSessionFile(forkedId);
     if (!path || codexRolloutId(path) !== forkedId) throw new Error('Missing or mismatched Codex fork rollout');
     const baseline = readCodexForkBaseline(path, forkedId, args.forkAnchorId, findCodexSessionFile);
@@ -993,13 +1040,43 @@ async function execute(
       throw new Error(error);
     }
   }
-  // Start TTFT/duration at worker spawn, excluding any pre-turn fork.
-  const start = retry.start ?? performance.now();
+  let start: number;
   let child: ReturnType<typeof spawnHarness>;
+  let dshDir: string | undefined;
+  const removeDshPatch = () => {
+    if (!dshDir) return;
+    try { rmSync(dshDir, { recursive: true, force: true }); }
+    catch (error) { console.warn('Cannot remove DSH policy directory', error); }
+  };
   try {
-    child = harness === 'dsh' ? spawnDsh(bin, launchArgs, env)
-      : spawnHarness(bin, command(launchArgs, plain, noEphemeral), { cwd, env });
+    let flags: string[];
+    if (harness === 'dsh') {
+      const mode = planning ? 'read-only' : args.settings.permissionMode === 'full-access' ? 'danger-full-access' : 'workspace-write';
+      const writePatch = (disabled: string[]) => {
+        dshDir = mkdtempSync(join(tmpdir(), 'trifold-dsh-'));
+        return writeDshPatch(args, mode, join(dshDir, 'policy.yml'), disabled);
+      };
+      if (!restricted) {
+        const error = dshVersionError(await cliProbe(bin, args, env, ['--version']));
+        if (error) throw new Error(error);
+      }
+      Object.assign(env, { DSH_PERMISSION_MODE: mode, DSH_TELEMETRY_MODE: 'DISABLED' });
+      if (restricted) {
+        const mcp = await prepareMcp(harness, selection, cwd, flags => cliProbe(bin, args, env, flags), env, { writePatch });
+        args = { ...args, mcp };
+        launchArgs = args;
+        recordMcp(args, mcp.names);
+        flags = mcp.flags;
+      } else flags = ['--profile', 'headless', '--patch', writePatch([])];
+      flags.push('--json', '--permission-mode', mode, '--approval-policy', 'never',
+        ...(args.resumeId ? ['--session-id', args.resumeId] : []), '-');
+    } else flags = command(launchArgs, plain, noEphemeral);
+    // Start TTFT/duration at worker spawn, excluding any pre-turn fork or check.
+    start = retry.start ?? performance.now();
+    child = spawnHarness(bin, flags, { cwd, env });
+    if (dshDir) child.once('close', removeDshPatch);
   } catch (error) {
+    removeDshPatch();
     removeCursorConfig();
     throw error;
   }
@@ -1076,6 +1153,10 @@ async function execute(
   if (code && harness === 'codex' && args.planning && !noEphemeral && !failure && !seen &&
       /(?:unexpected|unknown|unrecognized|unsupported)[^\n]*--ephemeral\b|--ephemeral\b[^\n]*not supported/i.test(stderr)) {
     return execute(args, { start, plain, noEphemeral: true });
+  }
+  // A CLI can print blocked services and their transports even on success.
+  if (args.mcp) {
+    stderr = !/mcp|connector/i.test(stderr) && isTransientFailure(stderr) ? REDACTED_TRANSIENT : '';
   }
   if (plain && output.trim()) {
     result.message = output.trim();
@@ -1361,6 +1442,7 @@ export class HarnessRunner implements HarnessRunnerLike {
     const settings = store.getSettings();
     const compilePlan = (target: Point) => planPointContext({
       goal, task, point: target, allPoints: store.listPoints(goalId), edges: store.listEdges(goalId),
+      mcpSettings: settings.mcpSelection, runsForPoint: id => store.listRunsForPoint(id),
       previousRuns: store.listRunsForPoint(pointId), apiUrl, cliPath, harness, mode, inheritFromPointId, inheritStrategy, extraInstruction,
       ...anchorForkSupport(harness),
       agyForkSupported: harness === 'agy' ? (agyForkSupported ?? cachedAgyAcpForkSupport()) : null,
@@ -1415,7 +1497,7 @@ export class HarnessRunner implements HarnessRunnerLike {
     this.resumeTimers.delete(pointId);
     let run = store.createRun({
       goalId, pointId, mode: persistedMode, sessionStrategy, freshReason: plan.freshReason, harness, model: model ?? 'default', effort, compiledPrompt, eventsPath: newEventsPath(store.runsDir),
-      answer: decision?.answer,
+      mcpSelection: plan.mcpSelection, answer: decision?.answer,
       pointVersion: point.version,
       upstreamVersions: Object.fromEntries(plan.upstreams.map(u => [u.pointId, u.version])),
       nativeSessionId: initialNativeId, nativeSessionPath: initialNativeId ? point.nativeSessionPath : null,
@@ -1460,7 +1542,9 @@ export class HarnessRunner implements HarnessRunnerLike {
     let liveText = '', liveTimer: NodeJS.Timeout | undefined;
     const clearLive = () => { clearTimeout(liveTimer); liveTimer = undefined; liveText = ''; };
     const execution = execute({
-      harness, model, effort, settings, dataDir: store.dataDir,
+      harness, model, effort, settings, mcpSelection: plan.mcpSelection, dataDir: store.dataDir,
+      claudeRules: () => store.getClaudeMcpRules(),
+      codexCatalog: () => store.getMcpCatalog('codex'),
       prompt: expandAttachments(compiledPrompt, join(store.dataDir, 'attachments'), !!goal.remote),
       rawPrompt: compiledPrompt,
       remote: Boolean(goal.remote),
@@ -2126,6 +2210,8 @@ export class HarnessRunner implements HarnessRunnerLike {
           child.once('close', () => { this.plannerProcesses.delete(child); signal?.removeEventListener('abort', cancel); });
           if (this.shutdownPromise || signal?.aborted) terminate(child, 'SIGKILL');
         },
+        mcpSelection: isMcpHarness(harness) && harness !== 'claude' ? settings.mcpSelection?.[harness] : undefined,
+        codexCatalog: () => this.options.store.getMcpCatalog('codex'),
         model: choice.model, effort: capPlannerEffort(choice), settings, dataDir: this.options.store.dataDir,
       });
       if (signal?.aborted) throw new Error('Planner cancelled');

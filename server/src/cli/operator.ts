@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 import {
-  archivedTaskIds, AUTO_SPAWNS, CONCURRENCY, EFFORT_LEVELS, HARNESSES, parseAutoSpawnLimit, parseConcurrencyLimit, REASONING_EFFORTS, resolveModelChoice,
+  isMcpHarness, MCP_HARNESSES, validMcpSelection, type McpCatalog, archivedTaskIds, AUTO_SPAWNS, CONCURRENCY, EFFORT_LEVELS, HARNESSES, parseAutoSpawnLimit, parseConcurrencyLimit, REASONING_EFFORTS, resolveModelChoice,
 } from '../../../shared/types.ts';
 import type {
   Edge, Goal, GoalGraphSnapshot, GraphPatchOp, GoalUsageSummary, HarnessKind, HarnessStatus, ModelChoice, Point, PointContextPlan,
@@ -234,16 +234,25 @@ const describe = ({ model, effort, efforts }: Pick<ModelChoice, 'model' | 'effor
   (effort ? `, effort ${effort}` : efforts && !efforts.length ? ', no effort setting' : '');
 
 /** What the server will use for this launch. See launchPointRun. */
-async function launchPlan({ remote }: Goal, points: Point[], override: { harness?: HarnessKind; model?: string; effort?: ReasoningEffort } = {}) {
+async function launchPlan(
+  { goal: { remote }, edges, runsByPoint }: GoalGraphSnapshot, points: Point[],
+  override?: { harness?: HarnessKind; model?: string; effort?: ReasoningEffort },
+) {
   const { settings, harnesses } = await readChoices();
   return {
     permissionMode: settings.permissionMode,
     ...(remote && { remote }),
-    points: points.map(point => {
-      const harness = override.harness ?? point.harness;
+    points: await Promise.all(points.map(async point => {
+      const harness = override?.harness ?? point.harness;
+      // Single runs already preview the requested mode. A wave can inherit only along an incoming edge.
+      const mayDiffer = !override && isMcpHarness(harness) && edges.some(e =>
+        e.toPointId === point.id && runsByPoint[e.fromPointId]?.some(run => run.nativeSessionId && run.harness === harness &&
+          (run.mcpSelection ?? 'all') !== (settings.mcpSelection?.[harness] ?? 'all')));
+      const context = mayDiffer ? await request<PointContextPlan>('points/' + id(point.id) + '/context') : null;
       return { id: point.id, title: point.title, harness,
+        ...(context?.mcpSelectionChanged && { mcpSelectionChanged: true, mcpSelection: context.mcpSelection }),
         ...resolveModelChoice(harness, harnesses.find(h => h.kind === harness), settings, point, override) };
-    }),
+    })),
   };
 }
 
@@ -261,7 +270,8 @@ const workspace = ({ remote }: Plan, { goal }: GoalGraphSnapshot) => remote
   ? `remote workspace ${remote.remoteCwd} on ${remote.sshTarget} over SSH (local folder ${goal.cwd})` : `workspace ${goal.cwd}`;
 
 const launchLines = (plan: Plan, graph: GoalGraphSnapshot) => [
-  ...plan.points.map(p => `  ${p.id} ${p.title} [${p.harness}, ${describe(p)}]`),
+  ...plan.points.map(p => `  ${p.id} ${p.title} [${p.harness}, ${describe(p)}]` +
+    (p.mcpSelectionChanged ? ' MCP follows the source session: ' + JSON.stringify(p.mcpSelection) : '')),
   `Permission ${plan.permissionMode}, ${workspace(plan, graph)}`,
   'This uses model quota.',
 ];
@@ -291,11 +301,11 @@ async function run(argv: string[]) {
   }
   if (point.activeRunId || point.status === 'running') throw new CliError('This Point is already running.', EXIT.conflict);
   const query = new URLSearchParams({ mode, ...(harness && { harness }) });
-  const { sessionStrategy } = await request<PointContextPlan>(`points/${id(pointId)}/context?${query}`);
+  const { sessionStrategy, mcpSelection, mcpSelectionChanged } = await request<PointContextPlan>(`points/${id(pointId)}/context?${query}`);
   if (mode === 'resume' && sessionStrategy !== 'resume_self') {
     throw new CliError('There is no session to resume with this harness. Use --mode auto or fresh.', EXIT.usage);
   }
-  const plan = await launchPlan(graph.goal, [point], { harness, model, effort });
+  const plan = await launchPlan(graph, [point], { harness, model, effort });
   if (values.yes) {
     const { run } = await request<{ run: Run }>(
       `points/${id(pointId)}/run`, { mode, harness, model, effort, extraInstruction }, undefined, LAUNCH,
@@ -305,8 +315,9 @@ async function run(argv: string[]) {
   const statusOf = new Map(graph.points.map(p => [p.id, p]));
   const unfinished = graph.edges.filter(e => e.toPointId === pointId).map(e => statusOf.get(e.fromPointId)!)
     .filter(p => p.status !== 'done').map(({ id, title, status }) => ({ id, title, status }));
-  showPreview(values.json, { ...plan, sessionStrategy, unfinishedInputs: unfinished }, [
+  showPreview(values.json, { ...plan, sessionStrategy, mcpSelection, mcpSelectionChanged, unfinishedInputs: unfinished }, [
     'Would start:', ...launchLines(plan, graph), `Session: ${sessionStrategy}`,
+    ...(mcpSelectionChanged ? ['MCP follows the source session: ' + JSON.stringify(mcpSelection)] : []),
     ...(unfinished.length ? ['Warning: these inputs are not done, so the result will end up stale:',
       ...unfinished.map(p => `  ${p.id} ${p.title} [${p.status}]`)] : []),
   ]);
@@ -346,7 +357,7 @@ async function runReady(argv: string[]) {
     process.exitCode = EXIT.preview;
     return values.json ? printJson({ preview: true, points: [] }) : console.log('No Point is ready, or all slots are in use.');
   }
-  const plan = await launchPlan(graph.goal, wave);
+  const plan = await launchPlan(graph, wave);
   showPreview(values.json, plan, ['Would start:', ...launchLines(plan, graph)]);
 }
 
@@ -363,7 +374,7 @@ async function auto(argv: string[]) {
     if (graph.goal.archived) throw new CliError('This Goal is archived. Restore it first.', EXIT.error);
     const view = assessGoal(graph);
     const blocked = view.failed.length > 0 || view.resuming.length > 0;
-    const plan = await launchPlan(graph.goal, blocked ? [] : nextWave(graph, false, graph.goal.maxConcurrency, true));
+    const plan = await launchPlan(graph, blocked ? [] : nextWave(graph, false, graph.goal.maxConcurrency, true));
     return showPreview(values.json, { ...plan, blocked }, [
       blocked ? 'A failure pauses new waves, but an eligible worker can resume automatically.'
         : plan.points.length ? 'Would start now:' : 'Nothing is ready to start now.',
@@ -701,7 +712,8 @@ async function remove(argv: string[]) {
 }
 
 async function settings(argv: string[]) {
-  const { values } = parseArgs({ args: argv, options: { model: { type: 'string', multiple: true }, effort: { type: 'string', multiple: true },
+  const { values } = parseArgs({ args: argv, options: { mcp: { type: 'string', multiple: true },
+    model: { type: 'string', multiple: true }, effort: { type: 'string', multiple: true },
     'max-auto-spawns': string, 'max-concurrency': string, 'default-harness': string, json: boolean } });
   const maxAutoSpawns = spawnLimit(values['max-auto-spawns']);
   const maxConcurrency = concurrencyLimit('max-concurrency', values['max-concurrency']);
@@ -717,18 +729,38 @@ async function settings(argv: string[]) {
     if (!model) throw new CliError('Use --model <harness>=<model>, or <harness>=default to use what its CLI is set to.', EXIT.usage);
     return [oneOf('model', harness, HARNESSES)!, model === 'default' ? null : model];
   }));
-  const write = values.effort || defaultModels || defaultHarness || maxAutoSpawns !== undefined || maxConcurrency !== undefined;
+  const mcpSelection: TrifoldSettings['mcpSelection'] = {};
+  for (const pair of values.mcp ?? []) {
+    const [, harness, value] = /^([^=]+)=(.+)$/.exec(pair) ?? [];
+    if (!isMcpHarness(harness) || !validMcpSelection([value])) {
+      throw new CliError('Use --mcp <claude|codex|dsh>=<all|none|service-id>.', EXIT.usage);
+    }
+    const previous = mcpSelection[harness];
+    const mode = value === 'all' || value === 'none';
+    if (previous && (mode || !Array.isArray(previous))) {
+      throw new CliError('Use one MCP mode or repeat --mcp for each service ID.', EXIT.usage);
+    }
+    mcpSelection[harness] = mode ? value : [...(previous ?? []), value];
+  }
+  const write = values.mcp || values.effort || defaultModels || defaultHarness || maxAutoSpawns !== undefined || maxConcurrency !== undefined;
   const { settings, harnesses } = write ? await request<Choices>('settings',
-    { defaultEffort, ...(values.effort && { defaultEfforts }), defaultModels, defaultHarness, maxAutoSpawns, maxConcurrency }, undefined,
+    { ...(values.mcp && { mcpSelection }), defaultEffort, ...(values.effort && { defaultEfforts }), defaultModels, defaultHarness, maxAutoSpawns, maxConcurrency }, undefined,
     // The server checks every harness again after a change.
     { ...PATCH, timeoutMs: 60000 }) : await readChoices();
   const choices = HARNESSES.map(harness => ({
     harness, ...resolveModelChoice(harness, harnesses.find(h => h.kind === harness), settings),
   }));
   if (values.json) return printJson({ settings, harnesses: choices });
+  const mcp = await Promise.all(MCP_HARNESSES.map(async harness => {
+    const choice = settings.mcpSelection?.[harness] ?? 'all';
+    if (!Array.isArray(choice)) return '  ' + harness + ': ' + choice;
+    const { servers } = await request<McpCatalog>('mcp-servers?harness=' + harness);
+    return '  ' + harness + ': ' + choice.map(id => servers.find(s => s.id === id)?.name ?? id).join(', ');
+  }));
   console.log([
     `Default harness: ${settings.defaultHarness}, new Goal spawn limit: ${settings.maxAutoSpawns}, run limit: ${settings.maxConcurrency}`,
     `Permission: ${settings.permissionMode} (change it in the web UI)`,
+    'MCP & connectors (new sessions):', ...mcp,
     'A Point that names no model or effort uses:',
     ...choices.map(choice => `  ${choice.harness}: ${describe(choice)}` +
       (choice.efforts?.length ? ` (${choice.efforts.join(', ')})` : '')),
