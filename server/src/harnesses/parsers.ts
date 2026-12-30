@@ -5,8 +5,10 @@ import { basename, dirname, join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { Worker, workerData } from 'node:worker_threads';
 import { createZstdDecompress, zstdDecompressSync } from 'node:zlib';
-import { HARNESS_NAMES } from '../../../shared/types.ts';
+import { HARNESS_NAMES, RUN_TIMED_OUT } from '../../../shared/types.ts';
 import type { HarnessKind, Run, RunUsage, SessionEvent } from '../../../shared/types.ts';
+
+export { RUN_TIMED_OUT };
 
 type Event = Omit<SessionEvent, 'index'>;
 type Row = Record<string, unknown>;
@@ -1913,8 +1915,6 @@ export function extractJsonFromText(input: string): unknown {
   }
   throw new Error('No valid JSON object in planner response');
 }
-
-export const RUN_TIMED_OUT = 'Run timed out';
 
 // Limits that reset in hours, and failures the same request would hit again. Checked first: a quota message can carry a 429.
 const PERMANENT_FAILURE = new RegExp([

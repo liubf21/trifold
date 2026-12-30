@@ -9124,7 +9124,7 @@ rl.on('line', line => {
   assert.match(result.error ?? '', /disk full/);
 });
 
-test('executeAgyAcp suppresses worker timeout when shouldTimeout turns false mid-run, while keeping planner timeout enforced', async t => {
+test('executeAgyAcp suppresses worker timeout when shouldTimeout turns false mid-run, re-arms when toggled back on, and keeps planner timeout enforced', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'trifold-agy-acp-timeout-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const script = join(dir, 'stub-acp-slow.cjs');
@@ -9150,11 +9150,12 @@ rl.on('line', line => {
     }
   } else if (msg.method === 'session/prompt') {
     promptId = msg.id;
+    const delayMs = Number(process.env.STUB_PROMPT_DELAY_MS || '650');
     timer = setTimeout(() => {
       send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: msg.params.sessionId, update: { sessionUpdate: 'agent_message_chunk', messageId: 'step-1', content: { text: 'Completed past limit' } } } });
       send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
       promptId = null;
-    }, 650);
+    }, delayMs);
   }
 });
 `);
@@ -9179,6 +9180,23 @@ rl.on('line', line => {
   );
   assert.equal(workerRes.error, undefined);
   assert.equal(workerRes.message, 'Completed past limit');
+
+  // Re-arm check: off across the first interval, then back on before the re-armed interval fires.
+  let rearmTimeout = false;
+  setTimeout(() => { rearmTimeout = true; }, 400);
+  const rearmedRes = await executeAgyAcp(
+    process.execPath,
+    {
+      model: null, effort: null, cwd: dir, prompt: 'Run slow', dataDir: dir,
+      timeoutMs: 300,
+      shouldTimeout: () => rearmTimeout,
+      settings: baseSettings,
+    },
+    { ...process.env, STUB_PROMPT_DELAY_MS: '2000' },
+    (bin, flags, opts) => spawn(bin, [script, ...flags], { ...opts, stdio: ['pipe', 'pipe', 'pipe'] }),
+    (child, signal) => { try { child.kill(signal); } catch { /* exited */ } },
+  );
+  assert.equal(rearmedRes.error, 'Run timed out');
 
   const plannerRes = await executeAgyAcp(
     process.execPath,

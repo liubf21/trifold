@@ -651,8 +651,11 @@ export async function executeAgyAcp(
     const limit = args.planning?.timeoutMs ?? args.timeoutMs;
     let timedOut = false;
     if (limit) {
-      cancelTimer = setTimeout(() => {
-        if (!args.planning && args.shouldTimeout && !args.shouldTimeout()) return;
+      const onTimeout = () => {
+        if (!args.planning && args.shouldTimeout && !args.shouldTimeout()) {
+          if (promptRunning) cancelTimer = setTimeout(onTimeout, limit);
+          return;
+        }
         timedOut = true;
         failure = args.planning ? 'Planner timed out' : RUN_TIMED_OUT;
         if (sessionId) send({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId } });
@@ -660,7 +663,8 @@ export async function executeAgyAcp(
           terminateChild(child, 'SIGTERM');
           setTimeout(() => terminateChild(child, 'SIGKILL'), 2000).unref();
         }, args.planning ? 500 : 2000);
-      }, limit);
+      };
+      cancelTimer = setTimeout(onTimeout, limit);
     }
 
     promptResult = await callRpc('session/prompt', { sessionId, prompt: promptBlocks });

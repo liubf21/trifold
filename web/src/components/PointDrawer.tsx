@@ -1,4 +1,4 @@
-import { ATTACHMENT_URL } from '../../../shared/types.ts';
+import { ATTACHMENT_URL, RUN_TIMED_OUT } from '../../../shared/types.ts';
 import { PointFile } from './PointFile.tsx';
 import { usePastedImages } from './PastedImages.tsx';
 import { hideImageLinks } from '../lib/attachments.ts';
@@ -839,7 +839,7 @@ export function PointDrawer({
                     <span className="tf-mono">
                       {latestRun?.error || tr('上次运行失败，请打开轨迹查看详细错误。')}
                     </span>
-                    {latestRun?.error === 'Run timed out' && (
+                    {latestRun?.error === RUN_TIMED_OUT && (
                       <div style={{ marginTop: 4 }}>
                         {tr('已达到自动推进的单次运行超时上限（默认 2 小时，可通过 TRIFOLD_RUN_TIMEOUT_MS 调整）。')}
                       </div>
