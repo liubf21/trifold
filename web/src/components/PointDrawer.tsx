@@ -10,6 +10,7 @@ import { decisionKey, DecisionForm, type AnswerPoint } from './DecisionForm.tsx'
 import { Clamped, PointDecisions } from './PointDecisions.tsx';
 import { diagnostic, EVENT_KIND_LABEL, SOURCE_LABEL, terminalResumeCommand } from '../lib/diagnostics.ts';
 import { findCommitRun, loadPostCommitReply, type PostCommitReply } from '../lib/commit-reply.ts';
+import { filterIndexedLinkCandidates, indexLinkCandidates } from '../lib/point-search.ts';
 import { displayTasks, goalLabel } from '../lib/starter.ts';
 import { language, tr, type Message } from '../lib/i18n.ts';
 import { memo, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore } from 'react';
@@ -405,10 +406,14 @@ export function PointDrawer({
   // Upstream / downstream link picker
   const [linkDirection, setLinkDirection] = useState<'upstream' | 'downstream' | null>(null);
   const [selectedPeerId, setSelectedPeerId] = useState('');
+  const [linkQuery, setLinkQuery] = useState('');
   const [addingEdge, setAddingEdge] = useState(false);
+  const linkSearchRef = useRef<HTMLInputElement>(null);
+  const linkOptionsRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     setLinkDirection(null);
     setSelectedPeerId('');
+    setLinkQuery('');
   }, [point.id]);
 
   // Header action states
@@ -463,9 +468,22 @@ export function PointDrawer({
       ),
     };
   }, [allPoints, tasks, edges, upstreamEdges, downstreamEdges, point.id]);
+  const tasksById = useMemo(
+    () => new Map(tasks.map((t) => [t.id, t])),
+    [tasks],
+  );
   const linkCandidates =
     linkDirection === 'upstream' ? availableUpstreamPoints : availableDownstreamPoints;
+  const indexedLinkCandidates = useMemo(
+    () => (linkDirection ? indexLinkCandidates(linkCandidates, tasksById) : []),
+    [linkDirection, linkCandidates, tasksById],
+  );
+  const filteredLinkCandidates = useMemo(
+    () => filterIndexedLinkCandidates(indexedLinkCandidates, linkQuery, { preferredTaskId: point.taskId }),
+    [indexedLinkCandidates, linkQuery, point.taskId],
+  );
   const effectivePeerId = linkCandidates.some((p) => p.id === selectedPeerId) ? selectedPeerId : '';
+  const effectivePeer = effectivePeerId ? pointsById.get(effectivePeerId) ?? null : null;
 
   const modelProps = {
     harness: point.harness, info: harnesses.find((h) => h.kind === point.harness), settings, value: point, disabled: live,
@@ -516,21 +534,31 @@ export function PointDrawer({
     if (saved && !saved.typed) setEditingConclusion(false);
   };
 
-  const handleAddEdge = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!effectivePeerId || addingEdge) return;
+  const closeLinkForm = () => {
+    setLinkDirection(null);
+    setSelectedPeerId('');
+    setLinkQuery('');
+  };
+
+  const submitAddEdge = async (peerId: string) => {
+    if (!peerId || addingEdge || !linkDirection) return;
+    if (!linkCandidates.some((p) => p.id === peerId)) return;
     setAddingEdge(true);
     try {
       await onCreateEdge(
         linkDirection === 'upstream'
-          ? { fromPointId: effectivePeerId, toPointId: point.id }
-          : { fromPointId: point.id, toPointId: effectivePeerId },
+          ? { fromPointId: peerId, toPointId: point.id }
+          : { fromPointId: point.id, toPointId: peerId },
       );
-      setSelectedPeerId('');
-      setLinkDirection(null);
+      closeLinkForm();
     } finally {
       setAddingEdge(false);
     }
+  };
+
+  const handleAddEdge = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await submitAddEdge(effectivePeerId);
   };
 
   const [selectedRunId, setSelectedRunId] = useState('');
@@ -1303,7 +1331,7 @@ export function PointDrawer({
                     {candidates.length > 0 && !adding && (
                       <button type="button" className="tf-btn tf-btn-sm tf-btn-ghost"
                         aria-label={up ? tr('添加上游探索点') : tr('添加下游探索点')}
-                        onClick={() => { setLinkDirection(direction); setSelectedPeerId(''); }}>
+                        onClick={() => { setLinkDirection(direction); setSelectedPeerId(''); setLinkQuery(''); }}>
                         <Plus size={14} />
                         <span>{tr('添加')}</span>
                       </button>
@@ -1331,22 +1359,148 @@ export function PointDrawer({
                     );
                   })}
                   {adding && (
-                    <form className="tf-link-form" onSubmit={handleAddEdge}>
-                      <select
-                        className="tf-select"
-                        autoFocus
-                        value={effectivePeerId}
-                        title={pointsById.get(effectivePeerId)?.title}
-                        onChange={(e) => setSelectedPeerId(e.target.value)}
+                    <form
+                      key={direction}
+                      className="tf-link-form"
+                      onSubmit={handleAddEdge}
+                      onKeyDown={(e) => {
+                        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                        if (e.key === 'Escape') {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          if (linkQuery) {
+                            setLinkQuery('');
+                            linkSearchRef.current?.focus();
+                          } else {
+                            closeLinkForm();
+                          }
+                        }
+                      }}
+                    >
+                      <div className="tf-link-search">
+                        <Search size={14} aria-hidden="true" />
+                        <input
+                          ref={linkSearchRef}
+                          type="text"
+                          className="tf-input"
+                          autoFocus
+                          role="combobox"
+                          aria-expanded="true"
+                          aria-autocomplete="list"
+                          aria-controls={`tf-link-listbox-${direction}`}
+                          aria-activedescendant={effectivePeerId && filteredLinkCandidates.some((p) => p.id === effectivePeerId)
+                            ? `tf-link-opt-${direction}-${effectivePeerId}`
+                            : undefined}
+                          aria-label={up ? tr('搜索上游探索点') : tr('搜索下游探索点')}
+                          placeholder={up ? tr('搜索上游探索点…') : tr('搜索下游探索点…')}
+                          value={linkQuery}
+                          onChange={(e) => setLinkQuery(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                            if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                              if (filteredLinkCandidates.length === 0) return;
+                              e.preventDefault();
+                              const curIndex = filteredLinkCandidates.findIndex((p) => p.id === effectivePeerId);
+                              const nextIndex = e.key === 'ArrowDown'
+                                ? (curIndex < 0 ? 0 : (curIndex + 1) % filteredLinkCandidates.length)
+                                : (curIndex <= 0 ? filteredLinkCandidates.length - 1 : curIndex - 1);
+                              const nextId = filteredLinkCandidates[nextIndex].id;
+                              setSelectedPeerId(nextId);
+                              linkOptionsRef.current
+                                ?.querySelector<HTMLElement>(`[data-point-id="${CSS.escape(nextId)}"]`)
+                                ?.scrollIntoView({ block: 'nearest' });
+                              return;
+                            }
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              const selectedVisible = Boolean(effectivePeerId)
+                                && filteredLinkCandidates.some((p) => p.id === effectivePeerId);
+                              if (selectedVisible || (effectivePeerId && !linkQuery.trim())) {
+                                void submitAddEdge(effectivePeerId);
+                              } else if (filteredLinkCandidates.length > 0) {
+                                const topId = filteredLinkCandidates[0].id;
+                                setSelectedPeerId(topId);
+                                linkOptionsRef.current
+                                  ?.querySelector<HTMLElement>(`[data-point-id="${CSS.escape(topId)}"]`)
+                                  ?.scrollIntoView({ block: 'nearest' });
+                              }
+                            }
+                          }}
+                        />
+                        {linkQuery && (
+                          <button
+                            type="button"
+                            className="tf-icon-btn tf-link-search-clear"
+                            aria-label={tr('清空搜索')}
+                            onClick={() => {
+                              setLinkQuery('');
+                              linkSearchRef.current?.focus();
+                            }}
+                          >
+                            <X size={13} />
+                          </button>
+                        )}
+                      </div>
+                      <div
+                        ref={linkOptionsRef}
+                        id={`tf-link-listbox-${direction}`}
+                        className="tf-link-options"
+                        role="listbox"
                         aria-label={up ? tr('选择上游探索点') : tr('选择下游探索点')}
                       >
-                        <option value="">{up ? tr('选择上游探索点…') : tr('选择下游探索点…')}</option>
-                        {candidates.map((p) => <option key={p.id} value={p.id}>{p.title}</option>)}
-                      </select>
-                      <button type="button" className="tf-btn tf-btn-ghost" onClick={() => setLinkDirection(null)}>{tr('取消')}</button>
-                      <button type="submit" className="tf-btn" disabled={!effectivePeerId || addingEdge}>
-                        {addingEdge ? tr('关联…') : tr('关联')}
-                      </button>
+                        {filteredLinkCandidates.length === 0 ? (
+                          <div className="tf-link-empty">{tr('没有匹配的探索点')}</div>
+                        ) : (
+                          filteredLinkCandidates.map((p) => {
+                            const selected = p.id === effectivePeerId;
+                            const taskTitle = tasksById.get(p.taskId)?.title ?? '';
+                            return (
+                              <button
+                                key={p.id}
+                                id={`tf-link-opt-${direction}-${p.id}`}
+                                type="button"
+                                role="option"
+                                aria-selected={selected}
+                                data-point-id={p.id}
+                                data-selected={selected ? 'true' : undefined}
+                                className="tf-link-option"
+                                title={taskTitle ? `${p.title} · ${taskTitle}` : p.title}
+                                onClick={() => setSelectedPeerId(p.id)}
+                                onDoubleClick={() => void submitAddEdge(p.id)}
+                              >
+                                <span className="tf-link-option-check" aria-hidden="true">
+                                  {selected ? <Check size={13} /> : null}
+                                </span>
+                                <span className="tf-link-option-title tf-clamp-1">{p.title}</span>
+                                {taskTitle ? (
+                                  <span className="tf-link-option-task tf-clamp-1">{taskTitle}</span>
+                                ) : null}
+                              </button>
+                            );
+                          })
+                        )}
+                      </div>
+                      <div className="tf-link-form-footer">
+                        {effectivePeer ? (
+                          <span className="tf-link-selected tf-clamp-1" title={effectivePeer.title}>
+                            {tr('已选：{0}', effectivePeer.title)}
+                          </span>
+                        ) : (
+                          <span className="tf-link-count tf-tabular">
+                            {linkQuery.trim()
+                              ? tr('匹配 {0} / {1}', filteredLinkCandidates.length, candidates.length)
+                              : tr('共 {0} 个可选', candidates.length)}
+                          </span>
+                        )}
+                        <div className="tf-link-form-actions">
+                          <button type="button" className="tf-btn tf-btn-sm tf-btn-ghost" onClick={closeLinkForm}>
+                            {tr('取消')}
+                          </button>
+                          <button type="submit" className="tf-btn tf-btn-sm tf-btn-primary" disabled={!effectivePeerId || addingEdge}>
+                            {addingEdge ? tr('关联…') : tr('关联')}
+                          </button>
+                        </div>
+                      </div>
                     </form>
                   )}
                 </div>
