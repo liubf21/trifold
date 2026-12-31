@@ -6,7 +6,7 @@ import { pointPreview } from './MarkdownView.tsx';
 import { RunProgress } from './RunProgress.tsx';
 import { language, tr, type Message } from '../lib/i18n.ts';
 import { useCallback, useMemo, useRef, useState } from 'react';
-import { BookOpen, FolderClosed, LockKeyhole, Play, Search, Square } from 'lucide-react';
+import { BookOpen, FolderClosed, LockKeyhole, Pin, Play, Search, Square } from 'lucide-react';
 import type {
   CrossReadRecord,
   Edge,
@@ -377,6 +377,9 @@ export function ListView({
 
                           <td>
                             <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                              {point.pinned && (
+                                <span className="tf-node-pin" title={tr('已持续关注：固定显示在总览中')}><Pin size={14} role="img" aria-label={tr('已持续关注')} /></span>
+                              )}
                               {point.lockedByHuman && (
                                 <span className="tf-node-lock" title={tr('人工已锁定：AI 规划不会改写标题和意图与要求，不影响运行')}><LockKeyhole size={14} role="img" aria-label={tr('人工已锁定')} /></span>
                               )}
@@ -389,7 +392,7 @@ export function ListView({
                                   {xCount}
                                 </span>
                               )}
-                              {!point.lockedByHuman && xCount === 0 && (
+                              {!point.pinned && !point.lockedByHuman && xCount === 0 && (
                                 <span style={{ color: 'var(--color-faint)' }}>—</span>
                               )}
                             </div>

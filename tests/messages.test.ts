@@ -207,3 +207,34 @@ test('MCP translations keep the selected count, total and inherited choice', () 
   assert.match(dict['已选 {0}/{1} 项'], /\{0\}\/\{1\}/);
   assert.match(dict['MCP 沿用原会话：{0}'], /MCP.*session.*\{0\}/i);
 });
+
+test('overview follow/pin and recent window labels exist in English dictionary', () => {
+  for (const key of [
+    '最近完成',
+    '近期窗口',
+    '近期完成窗口',
+    '总览近期窗口',
+    '未标记持续关注的已完成探索点在总览中的保留时长',
+    '1 小时',
+    '2 小时',
+    '6 小时',
+    '24 小时',
+    '3 天',
+    '7 天',
+    '持续关注',
+    '取消关注',
+    '已持续关注',
+    '持续关注「{0}」',
+    '取消持续关注「{0}」',
+    '持续关注：固定在总览中，超过 {0} 也不会自动隐藏',
+    '取消持续关注：恢复由总览按最近 {0} 窗口自动管理',
+    '已持续关注：固定显示在总览中',
+    '已加入持续关注',
+    '已取消持续关注',
+    '更新关注状态失败：{0}',
+    '没有运行中、待拍板、失败、持续关注或最近 {0} 完成的探索点。',
+    '所有目标中运行中、待拍板、失败、持续关注及最近 {0} 完成的探索点',
+  ]) {
+    assert.ok(dict[key], `missing English translation for ${key}`);
+  }
+});

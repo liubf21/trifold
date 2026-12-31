@@ -4164,6 +4164,49 @@ function createPageChecks(fixture, width, height) {
         !find('.tf-global-row[data-status="done"]', 'Recent frontier trimmed')
         && !!find('button.tf-global-more', '展开其余 1 条'),
       'collapsing recent completions hides overflow again');
+      // Widening the configurable recent window reveals the 125m-old frontier immediately, and resets cleanly back to 2h.
+      choose('select[aria-label="近期完成窗口"]', '6');
+      await wait(() =>
+        !!find('.tf-global-counts', '最近完成 6')
+        && !!find('button.tf-global-more', '展开其余 2 条'),
+      'widening recent window to 6h includes 125m-old completion');
+      await click('button.tf-global-more', '展开其余 2 条');
+      await wait(() => !!find('.tf-global-row[data-status="done"]', 'Expired frontier hidden'),
+        'expanding under 6h window reveals 125m-old frontier');
+      choose('select[aria-label="近期完成窗口"]', '2');
+      await wait(() =>
+        !find('.tf-global-row[data-status="done"]', 'Expired frontier hidden')
+        && !!find('.tf-global-counts', '最近完成 5'),
+      'returning recent window to 2h hides 125m-old frontier again');
+      await click('button.tf-global-more', '收起');
+      await wait(() => !!find('button.tf-global-more', '展开其余 1 条'), 're-collapsed after window test');
+      // Pinning a completed line in Overview keeps it under Following, and pinning an >2h frontier surfaces it past the 2h cutoff.
+      await click('button[aria-label="持续关注「Recent frontier kept」"]');
+      await wait(() =>
+        !!find('.tf-global-counts', '持续关注 1')
+        && !!find('.tf-global-counts', '最近完成 4')
+        && !!find('button[aria-label="取消持续关注「Recent frontier kept」"]'),
+      'pinning a recent completion moves it to Following without changing total visibility');
+      const expiredId = extraIds[2];
+      await fetch(`/api/points/${expiredId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pinned: true }),
+      });
+      await wait(() =>
+        !!find('.tf-global-counts', '持续关注 2')
+        && !!find('.tf-global-row[data-status="done"][data-pinned="true"]', 'Expired frontier hidden'),
+      'pinning an older (>2h) completion surfaces it in Overview without collapsing');
+      await click('button[aria-label="取消持续关注「Expired frontier hidden」"]');
+      await wait(() =>
+        !find('.tf-global-row[data-status="done"]', 'Expired frontier hidden')
+        && !!find('.tf-global-counts', '持续关注 1'),
+      'unpinning an older (>2h) completion lets it drop back out of the 2h window');
+      await click('button[aria-label="取消持续关注「Recent frontier kept」"]');
+      await wait(() =>
+        !find('.tf-global-counts', '持续关注')
+        && !!find('.tf-global-counts', '最近完成 5'),
+      'unpinning the last followed point restores default recent-only counts');
       const goalHeaders = all('.tf-global-inbox section > h3').map(el => el.textContent?.trim());
       check(
         goalHeaders.indexOf('Portfolio risk review') < goalHeaders.indexOf(fixture.target.title),
@@ -4172,6 +4215,17 @@ function createPageChecks(fixture, width, height) {
       await click('.tf-global-row[data-status="done"]', 'Publish simulation verdict');
       await wait(() => !!find('.tf-drawer', 'Simulation verdict published cleanly.'), 'clicking done row opens its drawer');
       await checkJumpedCardVisible('Publish simulation verdict');
+      // PointDrawer also lets the user follow/unfollow and reflects the pin marker on the graph card.
+      await click('.tf-point-status button', '持续关注');
+      await wait(() =>
+        !!find('.tf-point-status button', '取消关注')
+        && !!find('.tf-node-card', 'Publish simulation verdict')?.querySelector('.tf-node-pin'),
+      'drawer follow toggles to Unfollow and shows pin indicator on graph card');
+      await click('.tf-point-status button', '取消关注');
+      await wait(() =>
+        !!find('.tf-point-status button', '持续关注')
+        && !find('.tf-node-card', 'Publish simulation verdict')?.querySelector('.tf-node-pin'),
+      'drawer unfollow toggles back to Follow and removes pin indicator on graph card');
       await closeDrawer();
 
       // Cross-Goal jump from global inbox must also land cleanly inside the unobstructed canvas.

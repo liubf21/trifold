@@ -40,7 +40,9 @@ import { buildDeterministicOrganizePlan, validateOrganizePlan } from '../server/
 import { computeGraphLayout, projectTasks } from '../web/src/lib/layout.ts';
 import { dropItem, keptOps, restoreItem, withTempIds } from '../web/src/lib/plan-preview.ts';
 import {
-  isRecentDone, RECENT_DONE_PREVIEW_LIMIT, RECENT_DONE_WINDOW_MS, selectGlobalInboxPoints, sortGlobalInboxSections,
+  DEFAULT_RECENT_DONE_HOURS, isDoneFrontierPoint, isRecentDone, parseRecentDoneHours,
+  RECENT_DONE_PREVIEW_LIMIT, RECENT_DONE_WINDOW_HOURS_OPTIONS, RECENT_DONE_WINDOW_MS,
+  selectGlobalInboxPoints, sortGlobalInboxSections,
 } from '../shared/global-inbox.ts';
 
 const conclusion: PointConclusion = {
@@ -5183,6 +5185,17 @@ test('selectGlobalInboxPoints keeps recent unarchived completion frontiers and o
   store.updatePoint(rerunImport.id, { status: 'done', conclusion: doneConclusion(3, 'agent_commit') });
   const oldDone = add('Old done');
   store.updatePoint(oldDone.id, { status: 'done', conclusion: doneConclusion(120 + 5) });
+  // Explicitly pinned old completion stays visible past the 2h window; pinned superseded or archived points stay hidden.
+  const oldPinnedDone = add('Pinned old line');
+  store.updatePoint(oldPinnedDone.id, { status: 'done', pinned: true, conclusion: doneConclusion(3 * 24 * 60) });
+  const pinnedSuperseded = add('Pinned superseded');
+  const afterPinnedSuperseded = add('After pinned superseded', [pinnedSuperseded.id]);
+  store.updatePoint(pinnedSuperseded.id, { status: 'done', pinned: true, conclusion: doneConclusion(4 * 24 * 60) });
+  store.updatePoint(afterPinnedSuperseded.id, { status: 'done', conclusion: doneConclusion(3 * 24 * 60) });
+  const pinnedArchived = add('Pinned archived', [], archivedTask.id);
+  store.updatePoint(pinnedArchived.id, { status: 'done', pinned: true, conclusion: doneConclusion(10) });
+  const pinnedPending = add('Pinned pending line');
+  store.updatePoint(pinnedPending.id, { pinned: true });
 
   // Active done point whose only child is in an archived task stays visible.
   const activeBeforeArchived = add('Active before archived');
@@ -5195,11 +5208,13 @@ test('selectGlobalInboxPoints keeps recent unarchived completion frontiers and o
   assert.equal(RECENT_DONE_PREVIEW_LIMIT, 3);
   const selected = selectGlobalInboxPoints(snapshot, now, RECENT_DONE_WINDOW_MS);
   assert.deepEqual(
-    selected.map(entry => `${entry.point.status}:${entry.point.title}`),
+    selected.map(entry => `${entry.pinnedFollow ? 'pinned:' : ''}${entry.point.status}:${entry.point.title}`),
     [
       'needs_human:Due gate',
       'failed:Failed child',
       'running:Running child',
+      'pinned:pending:Pinned pending line',
+      'pinned:done:Pinned old line',
       'done:Before future gate',
       'done:Rerun native import',
       'done:Rerun source',
@@ -5209,21 +5224,89 @@ test('selectGlobalInboxPoints keeps recent unarchived completion frontiers and o
     ],
   );
 
+  const byId = new Map(snapshot.points.map(p => [p.id, p]));
+  assert.equal(isDoneFrontierPoint(byId.get(oldPinnedDone.id)!, snapshot), true);
+  assert.equal(isDoneFrontierPoint(byId.get(pinnedSuperseded.id)!, snapshot), false);
+  assert.equal(isDoneFrontierPoint(byId.get(pinnedArchived.id)!, snapshot), false);
+
   const gDoneOld = store.createGoal({ title: 'Done older', description: '', cwd: goal.cwd });
   const gActive = store.createGoal({ title: 'Active goal', description: '', cwd: goal.cwd });
+  const gPinned = store.createGoal({ title: 'Pinned goal', description: '', cwd: goal.cwd });
   const gDoneNew = store.createGoal({ title: 'Done newer', description: '', cwd: goal.cwd });
   const gError = store.createGoal({ title: 'Error goal', description: '', cwd: goal.cwd });
-  const byId = new Map(snapshot.points.map(p => [p.id, p]));
   const sorted = sortGlobalInboxSections([
-    { goal: gDoneOld, rows: [{ point: byId.get(siblingDone.id)!, doneAt: iso(15) }] },
-    { goal: gActive, rows: [{ point: byId.get(runningChild.id)!, doneAt: null }] },
-    { goal: gDoneNew, rows: [{ point: byId.get(beforeFutureGate.id)!, doneAt: iso(2) }] },
+    { goal: gDoneOld, rows: [{ point: byId.get(siblingDone.id)!, doneAt: iso(15), pinnedFollow: false }] },
+    { goal: gActive, rows: [{ point: byId.get(runningChild.id)!, doneAt: null, pinnedFollow: false }] },
+    { goal: gDoneNew, rows: [{ point: byId.get(beforeFutureGate.id)!, doneAt: iso(2), pinnedFollow: false }] },
+    { goal: gPinned, rows: [{ point: byId.get(oldPinnedDone.id)!, doneAt: iso(3 * 24 * 60), pinnedFollow: true }] },
     { goal: gError, rows: { error: 'Network error' } },
   ]);
-  assert.deepEqual(sorted.map(s => s.goal.title), ['Active goal', 'Error goal', 'Done newer', 'Done older']);
+  assert.deepEqual(sorted.map(s => s.goal.title), ['Active goal', 'Error goal', 'Pinned goal', 'Done newer', 'Done older']);
   assert.equal(isRecentDone(iso(120 - 1), now, RECENT_DONE_WINDOW_MS), true);
   assert.equal(isRecentDone(iso(120), now, RECENT_DONE_WINDOW_MS), true);
   assert.equal(isRecentDone(iso(120 + 1), now, RECENT_DONE_WINDOW_MS), false);
+
+  assert.deepEqual([...RECENT_DONE_WINDOW_HOURS_OPTIONS], [1, 2, 6, 24, 72, 168]);
+  assert.equal(DEFAULT_RECENT_DONE_HOURS, 2);
+  assert.equal(parseRecentDoneHours('6'), 6);
+  assert.equal(parseRecentDoneHours(24), 24);
+  assert.equal(parseRecentDoneHours('999'), 2);
+  assert.equal(parseRecentDoneHours(null), 2);
+  const selected6h = selectGlobalInboxPoints(snapshot, now, 6 * 60 * 60 * 1000);
+  assert.ok(selected6h.some(entry => entry.point.id === oldDone.id), '6h window should include 125m-old done frontier');
+});
+
+test('PATCH /api/points/:id persists pinned follow flag and GET /api/inbox honors pinned points and recentHours', async t => {
+  const { store, goalId, point, request } = apiFixture(t);
+  const finished = point('Finished frontier');
+  const downstream = point('Downstream pending', finished);
+  const oldIso = new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString();
+  store.updatePoint(finished.id, { status: 'done', conclusion: { ...conclusion, updatedAt: oldIso } });
+  const before = store.getPoint(finished.id)!;
+  assert.equal(before.pinned, false);
+
+  // Malformed pinned value or recentHours returns 400.
+  await request('PATCH', `points/${finished.id}`, { pinned: 'yes' }, 400);
+  await request('GET', 'inbox?recentHours=999', undefined, 400);
+
+  type InboxRes = { goals: { goal: { id: string }; items: { point: Point; pinnedFollow?: boolean }[] }[] };
+  // At default 2h window, the 3h-old unpinned frontier is hidden; at 6h window it appears.
+  const inbox2h = await request('GET', 'inbox', undefined, 200) as InboxRes;
+  assert.equal(inbox2h.goals.find(g => g.goal.id === goalId)?.items.length ?? 0, 0);
+  const inbox6h = await request('GET', 'inbox?recentHours=6', undefined, 200) as InboxRes;
+  assert.deepEqual(
+    inbox6h.goals.find(g => g.goal.id === goalId)?.items.map(i => `${i.point.id}:${Boolean(i.pinnedFollow)}`),
+    [`${finished.id}:false`],
+  );
+
+  // Pinning keeps the 3h-old frontier visible even under the default 2h window without bumping version or staling downstream.
+  const pinnedBody = await request('PATCH', `points/${finished.id}`, { pinned: true }, 200) as {
+    point: Point; staledPointIds: string[];
+  };
+  assert.equal(pinnedBody.point.pinned, true);
+  assert.equal(pinnedBody.point.version, before.version);
+  assert.equal(pinnedBody.point.lockedByHuman, before.lockedByHuman);
+  assert.deepEqual(pinnedBody.staledPointIds, []);
+
+  const inboxPinned = await request('GET', 'inbox', undefined, 200) as InboxRes;
+  assert.deepEqual(
+    inboxPinned.goals.find(g => g.goal.id === goalId)?.items.map(i => `${i.point.id}:${Boolean(i.pinnedFollow)}`),
+    [`${finished.id}:true`],
+  );
+
+  // Pending points can also be pinned; rerunning preserves human-set pinned flag.
+  const pinnedPendingBody = await request('PATCH', `points/${downstream.id}`, { pinned: true }, 200) as {
+    point: Point;
+  };
+  assert.equal(pinnedPendingBody.point.pinned, true);
+  const rerun = store.updatePointRuntime(finished.id, { status: 'running', activeRunId: 'r_keep_pin' })!;
+  assert.equal(rerun.pinned, true);
+
+  // Unpinning restores pinned=false cleanly.
+  const unpinnedBody = await request('PATCH', `points/${finished.id}`, { pinned: false }, 200) as {
+    point: Point;
+  };
+  assert.equal(unpinnedBody.point.pinned, false);
 });
 
 test('malformed request URL returns HTTP 400 on raw socket without crashing the server', async t => {

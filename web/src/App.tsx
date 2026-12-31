@@ -962,6 +962,7 @@ export function App() {
       prompt?: string;
       images?: File[];
       lockedByHuman?: boolean;
+      pinned?: boolean;
       harness?: HarnessKind;
       model?: string | null;
       effort?: ReasoningEffort | null;
@@ -978,6 +979,8 @@ export function App() {
           tr('已保存，{0} 个下游探索点需要重跑', res.staledPointIds.length),
           'warning',
         );
+      } else if (body.pinned !== undefined) {
+        pushToast(body.pinned ? tr('已加入持续关注') : tr('已取消持续关注'));
       }
       // The saved Point itself: an overlapping refresh can leave the graph showing an older one.
       return res.point;
@@ -1590,6 +1593,12 @@ export function App() {
             <GlobalInbox goals={goals} current={snapshot?.goal.id === selectedGoalId ? snapshot : null}
               refreshRef={refreshInbox}
               onAnswer={(scope, id, body) => handleAnswerPoint(id, body, scope)}
+              onPointUpdated={point => {
+                setSnapshot(prev => prev && prev.goal.id === point.goalId
+                  ? { ...prev, points: prev.points.map(p => p.id === point.id ? point : p) }
+                  : prev);
+              }}
+              onError={message => pushToast(message, 'error')}
               onOpen={point => {
                 // Re-fit onto the jumped node instead of restoring a stale cached viewport.
                 viewports.current.delete(point.goalId);

@@ -242,6 +242,8 @@ export interface Point {
   title: string;
   prompt: string;
   lockedByHuman: boolean;
+  /** Explicitly pinned by a person for ongoing follow-up in Overview past the recent window. */
+  pinned?: boolean;
   harness: HarnessKind;
   model: string | null;
   effort: ReasoningEffort | null;
@@ -387,6 +389,7 @@ export interface InboxItemSummary {
   task: Task;
   live: boolean;
   doneAt: string | null;
+  pinnedFollow?: boolean;
   latestRun: InboxRunSummary | null;
   inputs?: Point[];
   downstreamCount?: number;

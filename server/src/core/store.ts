@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import type { SQLInputValue, SQLOutputValue } from 'node:sqlite';
 import {
   buildOutgoingAdjacency, directInputPoints, downstreamPointIds, inboxEffectiveStatus,
-  selectGlobalInboxCandidates, selectGlobalInboxPoints,
+  RECENT_DONE_WINDOW_MS, selectGlobalInboxCandidates, selectGlobalInboxPoints,
 } from '../../../shared/global-inbox.ts';
 import type {
   CreateGoalInput, CreatePointInput, CreateRunInput, CreateTaskInput, MovePointInput, MovePointResult,
@@ -234,7 +234,7 @@ export class TrifoldStore implements StoreLike {
         title TEXT NOT NULL, prompt TEXT NOT NULL, harness TEXT NOT NULL ${harnessCheck},
         model TEXT, status TEXT NOT NULL DEFAULT 'pending'
           CHECK(status IN ('pending','running','needs_human','done','stale','failed')),
-        locked_by_human INTEGER NOT NULL DEFAULT 0, conclusion TEXT, pendingQuestion TEXT, staleReason TEXT,
+        locked_by_human INTEGER NOT NULL DEFAULT 0, pinned INTEGER NOT NULL DEFAULT 0, conclusion TEXT, pendingQuestion TEXT, staleReason TEXT,
         staleCodes TEXT NOT NULL DEFAULT '[]', decisions TEXT NOT NULL DEFAULT '[]',
         version INTEGER NOT NULL DEFAULT 1, activeRunId TEXT, lastRunId TEXT, spawnedByRunId TEXT,
         nativeSessionId TEXT, nativeSessionPath TEXT, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL,
@@ -327,6 +327,9 @@ export class TrifoldStore implements StoreLike {
     if (!pointColumns.has('spawnedByRunId')) this.db.exec('ALTER TABLE points ADD COLUMN spawnedByRunId TEXT');
     if (!pointColumns.has('locked_by_human')) {
       this.db.exec('ALTER TABLE points ADD COLUMN locked_by_human INTEGER NOT NULL DEFAULT 0');
+    }
+    if (!pointColumns.has('pinned')) {
+      this.db.exec('ALTER TABLE points ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0');
     }
     if (!pointColumns.has('sessionVersion')) {
       this.db.exec('ALTER TABLE points ADD COLUMN sessionVersion INTEGER');
@@ -946,7 +949,7 @@ export class TrifoldStore implements StoreLike {
       ? { ...normalized, model: normalized.model.trim() || null }
       : normalized;
     const fields: (keyof Point)[] = [
-      'title', 'prompt', 'harness', 'model', 'effort', 'lockedByHuman', 'taskId',
+      'title', 'prompt', 'harness', 'model', 'effort', 'lockedByHuman', 'pinned', 'taskId',
       'status', 'conclusion', 'pendingQuestion', 'decisions', 'staleReason', 'staleCodes',
     ];
     return this.transaction(() => {
@@ -1199,7 +1202,7 @@ export class TrifoldStore implements StoreLike {
     }, 'read');
   }
 
-  getInboxSummary(liveRunIds: string[], nowMs = Date.now()): GlobalInboxResponse {
+  getInboxSummary(liveRunIds: string[], nowMs = Date.now(), windowMs = RECENT_DONE_WINDOW_MS): GlobalInboxResponse {
     return this.transaction(() => {
       const goals = this.all<Goal>(
         'SELECT * FROM goals WHERE archived = 0 ORDER BY (pinned > 0) DESC, pinned ASC, updatedAt DESC, rowid DESC',
@@ -1278,19 +1281,19 @@ export class TrifoldStore implements StoreLike {
         const tasks = tasksByGoal.get(goal.id)!;
         const points = pointsByGoal.get(goal.id)!;
         const edges = edgesByGoal.get(goal.id)!;
-        const entries = selectGlobalInboxPoints({ points, tasks, edges, runsByPoint, liveRunIds }, nowMs);
+        const entries = selectGlobalInboxPoints({ points, tasks, edges, runsByPoint, liveRunIds }, nowMs, windowMs);
         const tasksById = new Map(tasks.map(t => [t.id, t]));
         const pointsById = new Map(points.map(p => [p.id, p]));
         let adj: Map<string, string[]> | null = null;
 
         const items: InboxItemSummary[] = [];
-        for (const { point, doneAt } of entries) {
+        for (const { point, doneAt, pinnedFollow } of entries) {
           const task = tasksById.get(point.taskId);
           if (!task) continue;
 
           let inputs: Point[] | undefined;
           let downstreamCount: number | undefined;
-          if (point.status === 'needs_human') {
+          if (point.status === 'needs_human' && !pinnedFollow) {
             point.questionId = questionId(point, goal, task.description, edges, pointsById);
             inputs = directInputPoints(point.id, edges, pointsById);
             adj ??= buildOutgoingAdjacency(edges);
@@ -1311,6 +1314,7 @@ export class TrifoldStore implements StoreLike {
             task,
             live: Boolean(point.activeRunId && live.has(point.activeRunId)),
             doneAt,
+            pinnedFollow,
             latestRun,
             ...(inputs !== undefined && { inputs }),
             ...(downstreamCount !== undefined && { downstreamCount }),

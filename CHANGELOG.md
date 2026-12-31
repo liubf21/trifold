@@ -7,6 +7,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
+- Follow (pin) any Point from Overview or the Point drawer (`Point.pinned` / `PATCH /api/points/:pointId`) to keep an unclosed line visible in Overview past the recent-completions window until unpinned, archived, or superseded by downstream progress; pinned Points also show a pin marker on graph cards and in list view.
+- Overview's recent-completions window is now configurable (`1h`, `2h` default, `6h`, `24h`, `3d`, `7d`) directly in Overview and in **Settings → Interface**, backed by `GET /api/inbox?recentHours=` and persisted locally in the browser.
 - Branch from an earlier Codex or Claude Code Point when its completed turn and the installed CLI support it. The new session excludes later turns, but the workspace is not rolled back.
 - Fold all trees on the graph or fold one branch by hovering over a Point or focusing it with the keyboard. Click **+N** to expand the branch or the card to open details. Fold a Task with its arrow to keep progress and alerts in one row. **Settings → Appearance → Default graph folding** sets the browser default; choices saved for a Goal take precedence. Opening a hidden Point or previewing a plan reveals the affected paths.
 - In **Settings**, choose which MCP servers and connectors workers load for each harness. Claude Code, Codex and DSH offer **All** (the default), **Custom** and **None**. AGY and Cursor use their own configurations. Changes apply only to new sessions. Existing sessions keep their original selection.

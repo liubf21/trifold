@@ -2,6 +2,8 @@ import { HarnessIcon } from './HarnessIcon.tsx';
 import { McpPicker } from './McpPicker.tsx';
 import { EffortSelect, ModelSelect, type ModelOverride } from './ModelEffort.tsx';
 import { PathField } from './PathField.tsx';
+import { RECENT_DONE_WINDOW_HOURS_OPTIONS } from '../../../shared/global-inbox.ts';
+import { recentDoneWindowHours, recentWindowLabel, setRecentDoneWindowHours, subscribeRecentDoneWindow } from '../lib/overview-window.ts';
 import { languagePreference, setLanguage, tr, type Message } from '../lib/i18n.ts';
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ChangeEvent, type KeyboardEvent, type ReactNode } from 'react';
 import { Database, Palette, Play, RefreshCw, Terminal, X } from 'lucide-react';
@@ -460,6 +462,7 @@ export function SettingsModal({
                   <option value="zh-CN" lang="zh-CN">简体中文</option>
                 </select>
               </Row>
+              <OverviewWindowSettingRow />
               <Row
                 title={tr('图谱默认折叠')}
                 hint={tr('打开目标图谱时的默认展开方式，可随时在画布中单独展开或折叠。')}
@@ -501,5 +504,28 @@ export function SettingsModal({
         </div>
       </div>
     </dialog>
+  );
+}
+
+function OverviewWindowSettingRow() {
+  const windowHours = useSyncExternalStore(subscribeRecentDoneWindow, recentDoneWindowHours);
+  return (
+    <Row
+      title={tr('总览近期窗口')}
+      hint={tr('未标记持续关注的已完成探索点在总览中的保留时长')}
+      labelFor="tf-overview-recent-window"
+    >
+      <select
+        id="tf-overview-recent-window"
+        className="tf-select"
+        aria-label={tr('近期完成窗口')}
+        value={windowHours}
+        onChange={e => setRecentDoneWindowHours(Number(e.target.value))}
+      >
+        {RECENT_DONE_WINDOW_HOURS_OPTIONS.map(hours => (
+          <option key={hours} value={hours}>{recentWindowLabel(hours)}</option>
+        ))}
+      </select>
+    </Row>
   );
 }
