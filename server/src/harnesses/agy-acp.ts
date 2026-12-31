@@ -686,7 +686,7 @@ export async function executeAgyAcp(
     } catch { /* Best-effort flush; exiting stdin below also closes cleanly. */ }
 
     if (args.forkId && args.forkAnchorId && !failure && !verifiedForkPrePrompt) {
-      verifyAgyAcpForkCutoff(findAgySessionFile(sessionId), args.forkAnchorId);
+      verifyAgyAcpForkCutoff(findAgySessionFile(sessionId), args.forkAnchorId, findAgySessionFile(args.forkId));
     }
   } catch (error) {
     promptRunning = false;
