@@ -128,6 +128,8 @@ const MIN_SCALE = 0.35;
 const MAX_SCALE = 1.8;
 const READABLE_MIN_SCALE = 0.85;
 const OPEN_WHOLE_SCALE = 0.6;
+/** Brief grace window so crossing narrow gaps between zoomed-out cards does not flash the whole canvas un-dimmed. */
+const HOVER_LEAVE_DELAY_MS = 60;
 const splitView = matchMedia('(width >= 780px)');
 
 interface CrossTaskReturnItem {
@@ -298,6 +300,29 @@ export function GraphCanvas({
     dragged: boolean;
   } | null>(null);
   const [hoveredPointId, setHoveredPointId] = useState<string | null>(null);
+  const hoverLeaveTimerRef = useRef<number | null>(null);
+  const cancelHoverLeave = useCallback(() => {
+    if (hoverLeaveTimerRef.current !== null) {
+      window.clearTimeout(hoverLeaveTimerRef.current);
+      hoverLeaveTimerRef.current = null;
+    }
+  }, []);
+  const enterHover = useCallback((pointId: string) => {
+    cancelHoverLeave();
+    setHoveredPointId(pointId);
+  }, [cancelHoverLeave]);
+  const leaveHover = useCallback((pointId: string) => {
+    cancelHoverLeave();
+    hoverLeaveTimerRef.current = window.setTimeout(() => {
+      hoverLeaveTimerRef.current = null;
+      setHoveredPointId((cur) => (cur === pointId ? null : cur));
+    }, HOVER_LEAVE_DELAY_MS);
+  }, [cancelHoverLeave]);
+  const clearHover = useCallback((pointId?: string) => {
+    cancelHoverLeave();
+    setHoveredPointId((cur) => (pointId === undefined || cur === pointId ? null : cur));
+  }, [cancelHoverLeave]);
+  useEffect(() => cancelHoverLeave, [cancelHoverLeave]);
   const foldAnchorRef = useRef<
     | { kind: 'point'; id: string }
     | { kind: 'lane'; id: string }
@@ -337,21 +362,22 @@ export function GraphCanvas({
 
   const handleToggleNodeFold = useCallback((pointId: string) => {
     foldAnchorRef.current = { kind: 'point', id: pointId };
-    setHoveredPointId((cur) => (cur === pointId ? null : cur));
+    clearHover(pointId);
     onUpdateFoldState((prev) => toggleNodeFold(prev, pointId, foldProjection));
-  }, [foldProjection, onUpdateFoldState]);
+  }, [clearHover, foldProjection, onUpdateFoldState]);
 
   const handleToggleTaskFold = useCallback((taskId: string) => {
     foldAnchorRef.current = { kind: 'lane', id: taskId };
+    cancelHoverLeave();
     setHoveredPointId((cur) => (cur && pointsById.get(cur)?.taskId === taskId ? null : cur));
     onUpdateFoldState((prev) => toggleTaskFold(prev, taskId));
-  }, [onUpdateFoldState, pointsById]);
+  }, [cancelHoverLeave, onUpdateFoldState, pointsById]);
 
   const handleBulkFold = useCallback((expand: boolean) => {
     foldAnchorRef.current = { kind: 'bulk' };
-    setHoveredPointId(null);
+    clearHover();
     onUpdateFoldState((prev) => (expand ? expandAll() : foldAllTrees(prev)));
-  }, [onUpdateFoldState]);
+  }, [clearHover, onUpdateFoldState]);
 
   const layout = useMemo(
     () => computeGraphLayout(tasks, points, edges, crossReads, archivedInputs, foldProjection),
@@ -506,10 +532,16 @@ export function GraphCanvas({
     const world = worldRef.current;
     if (world) {
       world.style.transform = toCss(next);
-      const far = String(next.scale < 0.8);
-      if (world.dataset.far !== far) world.dataset.far = far;
+      const far = next.scale < 0.8;
+      const farAttr = String(far);
+      if (world.dataset.far !== farAttr) world.dataset.far = farAttr;
       const tiny = String(next.scale < 0.5);
       if (world.dataset.tiny !== tiny) world.dataset.tiny = tiny;
+      // Keep `will-change: transform` only at readable zoom. When zoomed out, browsers pin a
+      // promoted layer's tile raster scale near 1:1, which exhausts GPU tile budgets and causes
+      // checkerboard flashing across large graphs when hover repaints cards and edges.
+      const willChange = far ? '' : 'transform';
+      if (world.style.willChange !== willChange) world.style.willChange = willChange;
     }
     const dotsEl = dotsRef.current;
     if (dotsEl) {
@@ -826,6 +858,7 @@ export function GraphCanvas({
     (target.closest('.tf-lane-header') ?? e.currentTarget).setPointerCapture(e.pointerId);
     paneRectRef.current = e.currentTarget.getBoundingClientRect();
     cancelAnimations();
+    clearHover();
     panStartRef.current = {
       pointerId: e.pointerId,
       clientX: e.clientX,
@@ -932,7 +965,6 @@ export function GraphCanvas({
           width: layout.width,
           height: layout.height,
           transformOrigin: '0 0',
-          willChange: 'transform',
         }}
       >
         {/* 0. Arrowheads */}
@@ -1167,7 +1199,6 @@ export function GraphCanvas({
                   {...(proxyFor && !preview?.added.has(edge.id) && !removed && { strokeDasharray: '4 4' })}
                   {...(preview?.added.has(edge.id) && { strokeDasharray: '6 4', strokeWidth: 2 })}
                   {...(removed && { strokeDasharray: '2 5', stroke: 'var(--color-danger)', markerEnd: undefined })}
-                  style={{ transition: 'opacity 160ms ease' }}
                 />
               );
             });
@@ -1193,7 +1224,6 @@ export function GraphCanvas({
                   strokeDasharray="4 3"
                   markerEnd="url(#tf-arrow-xread)"
                   opacity={0.85}
-                  style={{ transition: 'opacity 140ms ease' }}
                 />
               ))}
         </svg>
@@ -1312,15 +1342,11 @@ export function GraphCanvas({
                   e.currentTarget.focus({ preventScroll: true });
                   onSelectPoint(point.id);
                 }}
-                onMouseEnter={() => setHoveredPointId(point.id)}
-                onMouseLeave={() =>
-                  setHoveredPointId((cur) => (cur === point.id ? null : cur))
-                }
+                onMouseEnter={() => enterHover(point.id)}
+                onMouseLeave={() => leaveHover(point.id)}
                 // Focus handed back after a mouse click must not leave the graph dimmed.
-                onFocus={(e) => e.currentTarget.matches(':focus-visible') && setHoveredPointId(point.id)}
-                onBlur={() =>
-                  setHoveredPointId((cur) => (cur === point.id ? null : cur))
-                }
+                onFocus={(e) => e.currentTarget.matches(':focus-visible') && enterHover(point.id)}
+                onBlur={() => clearHover(point.id)}
               >
                 <span className="tf-node-top">
                   <StatusLabel meta={statusMeta} />
@@ -1361,7 +1387,7 @@ export function GraphCanvas({
                 const inDimmed = isHoverFocus && focusLineage !== null && !inActive && !isActive;
                 const outDimmed = isHoverFocus && focusLineage !== null && !outActive && !isActive;
                 const onHoverCard = (hovering: boolean) =>
-                  setHoveredPointId((cur) => (hovering ? point.id : cur === point.id ? null : cur));
+                  (hovering ? enterHover(point.id) : leaveHover(point.id));
                 return (
                   <div
                     className="tf-card-badge-row"
@@ -1421,14 +1447,10 @@ export function GraphCanvas({
                     e.stopPropagation();
                     onContinuePoint(point);
                   }}
-                  onMouseEnter={() => setHoveredPointId(point.id)}
-                  onMouseLeave={() =>
-                    setHoveredPointId((cur) => (cur === point.id ? null : cur))
-                  }
-                  onFocus={() => setHoveredPointId(point.id)}
-                  onBlur={() =>
-                    setHoveredPointId((cur) => (cur === point.id ? null : cur))
-                  }
+                  onMouseEnter={() => enterHover(point.id)}
+                  onMouseLeave={() => leaveHover(point.id)}
+                  onFocus={() => enterHover(point.id)}
+                  onBlur={() => clearHover(point.id)}
                 >
                   <Plus size={13} />
                 </button>
@@ -1451,14 +1473,10 @@ export function GraphCanvas({
                     e.stopPropagation();
                     handleToggleNodeFold(point.id);
                   }}
-                  onMouseEnter={() => setHoveredPointId(point.id)}
-                  onMouseLeave={() =>
-                    setHoveredPointId((cur) => (cur === point.id ? null : cur))
-                  }
-                  onFocus={() => setHoveredPointId(point.id)}
-                  onBlur={() =>
-                    setHoveredPointId((cur) => (cur === point.id ? null : cur))
-                  }
+                  onMouseEnter={() => enterHover(point.id)}
+                  onMouseLeave={() => leaveHover(point.id)}
+                  onFocus={() => enterHover(point.id)}
+                  onBlur={() => clearHover(point.id)}
                 >
                   {isFolded ? (
                     <>

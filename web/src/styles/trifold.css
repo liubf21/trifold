@@ -2582,6 +2582,18 @@ pre {
   font-size: 1.25rem;
 }
 
+/* Zoomed out, dozens of cards share the viewport: skip hover/lineage transitions to prevent multi-frame repaint storms and flicker. */
+[data-far="true"] :is(
+  .tf-node-card,
+  .tf-return-badge,
+  .tf-fold-sheet,
+  .tf-fold-pill,
+  .tf-node-continue-btn,
+  .tf-fold-collapse-btn
+) {
+  transition: none;
+}
+
 .tf-node-preview {
   margin-top: 4px;
   font-size: 0.8125rem;

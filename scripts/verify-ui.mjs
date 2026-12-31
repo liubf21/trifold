@@ -696,14 +696,39 @@ function createPageChecks(fixture, width, height) {
   scenarios.set('canvas', async () => {
     await audit('initial graph', () => cards() === fixture.count && !!find(...fitAll) && !!find(...reset));
     check(innerWidth === width && innerHeight === height, `unexpected viewport ${innerWidth}x${innerHeight}`);
+    const world = () => $('.tf-canvas-viewport > div');
     const initial = zoom();
     check(initial >= 85, `canvas zoom=${initial}% (expected >=85%)`);
+    check(world().dataset.far === 'false' && world().style.willChange === 'transform',
+      `expected readable canvas willChange="transform", got far=${world().dataset.far} willChange=${JSON.stringify(world().style.willChange)}`);
     await click(...fitAll);
     await audit('overview');
-    check(zoom() < initial, `canvas zoom=${zoom}% after overview, initial=${initial}%`);
+    check(zoom() < 80 && zoom() < initial, `canvas zoom=${zoom()}% after overview, initial=${initial}%`);
+    check(world().dataset.far === 'true' && world().style.willChange === '',
+      `expected zoomed-out canvas to release will-change, got far=${world().dataset.far} willChange=${JSON.stringify(world().style.willChange)}`);
+    const [firstCard, secondCard] = all('.tf-node-card');
+    const edgePath = $('.tf-canvas-viewport svg[style*="z-index: 2"] path');
+    check(getComputedStyle(firstCard).transitionDuration === '0s',
+      `expected zoomed-out card transitions disabled, got ${getComputedStyle(firstCard).transitionDuration}`);
+    check(!edgePath || getComputedStyle(edgePath).transitionDuration === '0s',
+      `expected edge paths without opacity transition, got ${edgePath && getComputedStyle(edgePath).transitionDuration}`);
+    firstCard.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+    await frame();
+    check(all('.tf-node-card[data-dimmed="true"]').length > 0, 'hovering zoomed-out card should dim unrelated cards');
+    firstCard.dispatchEvent(new MouseEvent('mouseout', { bubbles: true, relatedTarget: $('.tf-canvas-viewport') }));
+    await frame();
+    check(all('.tf-node-card[data-dimmed="true"]').length > 0,
+      'crossing a narrow gap between zoomed-out cards should not immediately flash the whole canvas un-dimmed');
+    secondCard.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+    await frame();
+    check(secondCard.dataset.dimmed === 'false', 'moving to a second card should transfer hover focus immediately');
+    secondCard.dispatchEvent(new MouseEvent('mouseout', { bubbles: true, relatedTarget: $('.tf-canvas-viewport') }));
+    await wait(() => all('.tf-node-card[data-dimmed="true"]').length === 0, 'hover dimming should clear after leaving cards');
     await click(...reset);
     await audit('readable graph');
     check(zoom() >= 85, `canvas zoom=${zoom}% after restoring readable mode`);
+    check(world().dataset.far === 'false' && world().style.willChange === 'transform',
+      `expected readable canvas to restore willChange="transform", got far=${world().dataset.far} willChange=${JSON.stringify(world().style.willChange)}`);
   });
 
   scenarios.set('canvas position per goal', async () => {
