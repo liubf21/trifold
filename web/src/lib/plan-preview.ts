@@ -54,7 +54,7 @@ export function previewGraph(
       if (!next.tasks.some(t => t.id === op.taskId)) return;
       const id = op.tempId ?? `preview point ${index}`;
       next.points.push({
-        id, goalId, taskId: op.taskId, title: op.title, prompt: op.prompt, lockedByHuman: false,
+        id, goalId, taskId: op.taskId, title: op.title, prompt: op.prompt, lockedByHuman: false, pinned: false,
         harness: op.harness ?? defaultHarness, model: op.model ?? null, effort: op.effort ?? null,
         status: 'pending', conclusion: null, pendingQuestion: null, decisions: [], staleReason: null, staleCodes: [], version: 1,
         activeRunId: null, lastRunId: null, spawnedByRunId: null, nativeSessionId: null, nativeAnchorId: null, nativeSessionPath: null,

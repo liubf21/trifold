@@ -759,16 +759,46 @@ pre {
   margin-inline: auto;
 }
 
+.tf-global-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
 .tf-global-inbox h2 {
   font-size: var(--text-lead);
   font-weight: 600;
 }
 
+.tf-global-window {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--text-caption);
+  color: var(--color-muted);
+  white-space: nowrap;
+}
+
+.tf-global-window-select {
+  height: 28px;
+  min-width: 86px;
+  padding: 0 8px;
+  font-size: var(--text-caption);
+}
+
 .tf-global-counts {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 6px;
   margin-top: 10px;
+}
+
+.tf-badge-pinned {
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
 }
 
 .tf-global-inbox section {
@@ -780,6 +810,71 @@ pre {
 
 .tf-global-inbox h3 {
   font-weight: 600;
+}
+
+.tf-global-row-wrap {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: stretch;
+  border: 1px solid var(--color-border);
+  background: var(--color-surface);
+  border-radius: var(--radius-card);
+  overflow: hidden;
+}
+
+.tf-global-row-wrap:hover {
+  border-color: var(--color-border-strong);
+}
+
+.tf-global-row-wrap > .tf-global-row {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+.tf-global-pin-mark,
+.tf-node-pin {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  color: var(--color-accent);
+}
+
+.tf-global-pin {
+  align-self: stretch;
+  height: auto;
+  padding: 0 12px;
+  border-radius: 0;
+  border-left: 1px solid var(--color-border);
+  color: var(--color-muted);
+  white-space: nowrap;
+}
+
+.tf-global-pin[aria-pressed='true'] {
+  color: var(--color-accent);
+}
+
+.tf-global-pin:hover {
+  color: var(--color-ink);
+  background: var(--color-surface-hover);
+}
+
+.tf-global-pin[aria-pressed='true']:hover {
+  color: var(--color-accent);
+}
+
+@media (max-width: 520px) {
+  .tf-global-row-wrap {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .tf-global-pin {
+    height: 34px;
+    padding: 0 14px;
+    justify-content: flex-end;
+    border-left: 0;
+    border-top: 1px solid var(--color-border);
+  }
 }
 
 .tf-global-row {
@@ -3048,6 +3143,10 @@ pre {
   display: flex;
   align-items: center;
   gap: 14px;
+}
+
+.tf-point-pin[aria-pressed='true'] {
+  color: var(--color-accent);
 }
 
 .tf-section {

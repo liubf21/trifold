@@ -94,6 +94,7 @@ export interface UpdatePointInput {
   title?: string;
   prompt?: string;
   lockedByHuman?: boolean;
+  pinned?: boolean;
   harness?: HarnessKind;
   model?: string | null;
   effort?: ReasoningEffort | null;
@@ -261,7 +262,7 @@ export interface StoreLike {
   listCrossReadsForPoint(pointId: string): CrossReadRecord[];
 
   getGoalGraphSnapshot(goalId: string, liveRunIds: string[]): GoalGraphSnapshot | null;
-  getInboxSummary(liveRunIds: string[], nowMs?: number): GlobalInboxResponse;
+  getInboxSummary(liveRunIds: string[], nowMs?: number, windowMs?: number): GlobalInboxResponse;
 }
 
 export type InheritStrategy = 'auto' | 'append' | 'fork';

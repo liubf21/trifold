@@ -21,6 +21,7 @@ import {
   FolderClosed,
   LockKeyhole,
   Minus,
+  Pin,
   Plus,
   Scan,
   UnfoldHorizontal,
@@ -1359,6 +1360,9 @@ export function GraphCanvas({
                         <BookOpen size={11} />
                         <span>{xReadCount}</span>
                       </span>
+                    )}
+                    {point.pinned && (
+                      <span className="tf-node-pin" title={tr('已持续关注：固定显示在总览中')}><Pin size={14} role="img" aria-label={tr('已持续关注')} /></span>
                     )}
                     {point.lockedByHuman && (
                       <span className="tf-node-lock" title={tr('人工已锁定：AI 规划不会改写标题和意图与要求，不影响运行')}><LockKeyhole size={15} role="img" aria-label={tr('人工已锁定')} /></span>

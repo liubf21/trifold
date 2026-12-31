@@ -208,8 +208,9 @@ export function fetchGoalGraph(goalId: string, signal?: AbortSignal): Promise<Go
   );
 }
 
-export function fetchInbox(signal?: AbortSignal): Promise<GlobalInboxResponse> {
-  return requestJson<GlobalInboxResponse>('/api/inbox', { signal });
+export function fetchInbox(signal?: AbortSignal, recentHours?: number): Promise<GlobalInboxResponse> {
+  const query = recentHours !== undefined ? `?recentHours=${encodeURIComponent(String(recentHours))}` : '';
+  return requestJson<GlobalInboxResponse>(`/api/inbox${query}`, { signal });
 }
 
 export function fetchRun(runId: string, signal?: AbortSignal): Promise<{ run: Run }> {
@@ -287,6 +288,7 @@ export function updatePoint(
     title?: string;
     prompt?: string;
     lockedByHuman?: boolean;
+    pinned?: boolean;
     harness?: HarnessKind;
     model?: string | null;
     effort?: ReasoningEffort | null;

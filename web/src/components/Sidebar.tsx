@@ -1,6 +1,7 @@
 import { goalLabel } from '../lib/starter.ts';
+import { recentDoneWindowHours, recentWindowLabel, subscribeRecentDoneWindow } from '../lib/overview-window.ts';
 import { languagePreference, setLanguage, tr } from '../lib/i18n.ts';
-import { useState } from 'react';
+import { useState, useSyncExternalStore } from 'react';
 import {
   Archive,
   ArchiveRestore,
@@ -165,6 +166,7 @@ export function Sidebar({
   onOpenSettings,
 }: SidebarProps) {
   const [savingGoal, setSavingGoal] = useState(false);
+  const recentHours = useSyncExternalStore(subscribeRecentDoneWindow, recentDoneWindowHours);
 
   const [archiveOpen, setArchiveOpen] = useState(false);
   const [goalsOpen, setGoalsOpen] = useState(true);
@@ -283,7 +285,7 @@ export function Sidebar({
         <div className="tf-nav">
           {/* Not about one Goal, so it stands above them all. */}
           <div className="tf-nav-row" data-current={globalOpen}>
-            <button type="button" aria-current={globalOpen} title={tr('所有目标中运行中、待拍板、失败及最近 2 小时完成的探索点')} onClick={onOpenGlobal}>
+            <button type="button" aria-current={globalOpen} title={tr('所有目标中运行中、待拍板、失败、持续关注及最近 {0} 完成的探索点', recentWindowLabel(recentHours))} onClick={onOpenGlobal}>
               <Globe size={16} aria-hidden="true" />
               <span>{tr('总览')}</span>
             </button>

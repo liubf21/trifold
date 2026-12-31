@@ -19,6 +19,7 @@ import {
   type Run, type SessionEvent, type SessionEventKind, type SshHostEntry, type SshTestResult, type StaleCode,
 } from '../../../shared/types.ts';
 import { isActiveHumanGate } from '../../../shared/human-gate.ts';
+import { RECENT_DONE_WINDOW_HOURS_OPTIONS, RECENT_DONE_WINDOW_MS } from '../../../shared/global-inbox.ts';
 import { decisionHighlight, planPointContext } from '../core/context-compiler.ts';
 import {
   applyGraphPatch,
@@ -1147,7 +1148,16 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
 
       // GET /api/inbox
       if (method === 'GET' && pathname === '/api/inbox') {
-        sendJson(res, 200, store.getInboxSummary(runner.getLiveRunIds()));
+        const rawHours = url.searchParams.get('recentHours');
+        let windowMs = RECENT_DONE_WINDOW_MS;
+        if (rawHours !== null) {
+          const parsed = Number(rawHours);
+          if (!rawHours.trim() || !(RECENT_DONE_WINDOW_HOURS_OPTIONS as readonly number[]).includes(parsed)) {
+            return sendError(res, 400, `recentHours must be one of: ${RECENT_DONE_WINDOW_HOURS_OPTIONS.join(', ')}`);
+          }
+          windowMs = parsed * 60 * 60 * 1000;
+        }
+        sendJson(res, 200, store.getInboxSummary(runner.getLiveRunIds(), Date.now(), windowMs));
         return;
       }
 
@@ -1753,6 +1763,10 @@ export function createRequestHandler(deps: RouterDeps): http.RequestListener {
           if (body.lockedByHuman !== undefined) {
             if (typeof body.lockedByHuman !== 'boolean') return sendError(res, 400, 'lockedByHuman must be a boolean');
             patch.lockedByHuman = body.lockedByHuman;
+          }
+          if (body.pinned !== undefined) {
+            if (typeof body.pinned !== 'boolean') return sendError(res, 400, 'pinned must be a boolean');
+            patch.pinned = body.pinned;
           }
           if (body.harness !== undefined) {
             if (!isHarness(body.harness)) return sendError(res, 400, 'Invalid harness');

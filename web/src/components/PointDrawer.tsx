@@ -9,6 +9,8 @@ import { EffortSelect, ModelSelect, type ModelOverride } from './ModelEffort.tsx
 import { decisionKey, DecisionForm, type AnswerPoint } from './DecisionForm.tsx';
 import { Clamped, PointDecisions } from './PointDecisions.tsx';
 import { diagnostic, EVENT_KIND_LABEL, SOURCE_LABEL, terminalResumeCommand } from '../lib/diagnostics.ts';
+import { isDoneFrontierPoint } from '../../../shared/global-inbox.ts';
+import { recentDoneWindowHours, recentWindowLabel, subscribeRecentDoneWindow } from '../lib/overview-window.ts';
 import { findCommitRun, loadPostCommitReply, type PostCommitReply } from '../lib/commit-reply.ts';
 import { filterIndexedLinkCandidates, indexLinkCandidates } from '../lib/point-search.ts';
 import { displayTasks, goalLabel } from '../lib/starter.ts';
@@ -29,6 +31,8 @@ import {
   History,
   Loader2,
   Pencil,
+  Pin,
+  PinOff,
   Play,
   Plus,
   RefreshCw,
@@ -136,6 +140,7 @@ interface PointDrawerProps {
       prompt?: string;
       images?: File[];
       lockedByHuman?: boolean;
+      pinned?: boolean;
       harness?: HarnessKind;
       model?: string | null;
       effort?: ReasoningEffort | null;
@@ -224,6 +229,11 @@ export function PointDrawer({
   const task = tasks.find((t) => t.id === point.taskId);
   const runs = runsByPoint[point.id] ?? [];
   const latestRun = runs[0];
+  const currentGoal = goals.find((g) => g.id === point.goalId);
+  const recentHours = useSyncExternalStore(subscribeRecentDoneWindow, recentDoneWindowHours);
+  const pinned = Boolean(point.pinned);
+  const canTogglePin = !currentGoal?.archived && !task?.archived
+    && (pinned || point.status !== 'done' || isDoneFrontierPoint(point, { points: allPoints, tasks, edges, liveRunIds }));
 
   const spawnParent = useMemo(
     () => point.spawnedByRunId
@@ -923,7 +933,35 @@ export function PointDrawer({
             {!needsDecision && <StatusLabel meta={statusMeta} />}
             <span className="tf-point-attributes">
               <span>{tr('版本 {0}', point.version)}</span>
-              </span>
+              {canTogglePin && (
+                <button
+                  type="button"
+                  className="tf-btn tf-btn-sm tf-btn-ghost tf-point-pin"
+                  aria-pressed={pinned}
+                  disabled={actionBusy !== null}
+                  onClick={async () => {
+                    setActionBusy('pin');
+                    try {
+                      await onUpdatePoint(point.id, { pinned: !pinned });
+                    } finally {
+                      setActionBusy(null);
+                    }
+                  }}
+                  title={pinned
+                    ? tr('取消持续关注：恢复由总览按最近 {0} 窗口自动管理', recentWindowLabel(recentHours))
+                    : tr('持续关注：固定在总览中，超过 {0} 也不会自动隐藏', recentWindowLabel(recentHours))}
+                >
+                  {actionBusy === 'pin' ? (
+                    <Loader2 size={13} className="animate-spin" />
+                  ) : pinned ? (
+                    <PinOff size={13} />
+                  ) : (
+                    <Pin size={13} />
+                  )}
+                  <span>{pinned ? tr('取消关注') : tr('持续关注')}</span>
+                </button>
+              )}
+            </span>
           </div>
           {point.status === 'stale' && !runningId && (
             <p className="tf-point-reason">
